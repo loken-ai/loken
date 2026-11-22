@@ -22,7 +22,7 @@ use std::io::{self, Read, Write};
 const MAGIC: u32 = 0x4C4D_5731; // "LMW1"
 
 /// Bumped when the layout changes. A peer speaking another version is refused, not guessed at.
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
 /// Refuse a frame that claims an implausible payload rather than trying to allocate it: a
 /// corrupt or hostile length is otherwise an out-of-memory abort on the receiving node.

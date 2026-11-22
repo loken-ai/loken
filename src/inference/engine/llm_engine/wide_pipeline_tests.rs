@@ -26,6 +26,9 @@ const KEPT: usize = 3;
 /// Tokens each request generates.
 const NEW: usize = 20;
 
+/// Rows of a chunk of a streamed prompt.
+const CHUNK: usize = 2;
+
 /// The small file of `layout`, without a draft.
 fn file(layout: (&[u32], &[u32], &[u32])) -> MappedGguf {
     toy_files(layout, false).0
@@ -142,6 +145,23 @@ fn a_wide_head_and_tail_give_the_bits_of_the_whole_backend() {
                 m.reset_kv_from(0);
                 m.forward(&ids(&tokens), 0).unwrap()
             });
+            // The head streams the chunks of a prompt, the whole model reads them one at a time.
+            whole.reset_kv_from(0);
+            head.reset_kv_from(0);
+            let mut want = Vec::new();
+            for (i, rows) in tokens.chunks(CHUNK).enumerate() {
+                want = bits(&whole.forward(&ids(rows), i * CHUNK).unwrap());
+            }
+            let got = head
+                .forward_prefill_with_chunk(&ids(&tokens), 0, tokens.len(), CHUNK, &mut 0)
+                .unwrap();
+            assert_eq!(bits(&got), want, "{label}: a new prompt streamed in chunks");
+            let next = &ids(&block[..1]);
+            assert_eq!(
+                bits(&head.forward(next, tokens.len()).unwrap()),
+                bits(&whole.forward(next, tokens.len()).unwrap()),
+                "{label}: the decode after the streamed prompt"
+            );
             assert!(head.unusable().is_none(), "{label}");
             drop(head);
             server.join().unwrap();

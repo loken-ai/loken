@@ -201,6 +201,7 @@ A frame is little endian:
 A frame whose shape and length disagree, or whose length passes the cap, is refused before any allocation.
 
 A pipeline link carries 1 request at a time: a caller sends, then reads its reply.
+A chunk of a streamed prompt is a frame sent with no reply awaited, see [Streamed prefill](#streamed-prefill).
 The multiplexed link, which would route replies by request id, is written and reached by no code path, see [Status](STATUS.md#sharding-for-dense-transformers).
 
 Pipeline frames:
@@ -209,8 +210,35 @@ Pipeline frames:
 |---|---|---|
 | Boundary | Position of the first token | `[1, tokens, hidden]` in the stream's dtype. The answer is `[1, vocab]` f32 logits. |
 | Verify boundary | Top bit set | The answer holds the logits of every token, `[1, tokens, vocab]`. |
+| Streamed chunk | Bit 30 set | A boundary of a prompt chunk that is not the last. No answer. |
 | Cut | Length to cut the KV caches back to | One `Q8` byte for the operation. The answer is an empty `Q8` frame. |
 | Failure | none | A non-empty `Q8` answer holding the message. |
 
 A prefill chunk and a decode step are the same frame.  
 Each segment keeps the KV cache of its own layers.
+
+## Streamed prefill
+
+A prompt longer than one prefill chunk streams its chunks down the pipeline.
+The chunk size is the prefill chunk of the head, the one a single node uses.
+
+1. The head runs chunk 1 through its layers and sends its boundary as a streamed chunk.
+2. The head runs chunk 2 while the next segment runs chunk 1.
+3. Each segment runs a chunk, sends it on as a streamed chunk and reads the next one.
+4. The last chunk travels as a plain boundary. The last segment answers it with the logits.
+
+Every node works on a chunk of its own at once.
+With `n` chunks and `s` segments of equal speed, the logits come after `n + s - 1` chunk times instead of `n * s`.
+
+Each segment writes the KV of the chunks in the order they arrive, the same order as a sequential prefill.
+The logits and the KV equal those of a prefill that waits for each chunk, bit for bit on the CPU build.
+A chunk starts where the chunk before it ended, and a segment refuses one that does not.
+
+A failure inside a streamed prompt:
+
+- A segment that fails a chunk drops the chunks after it and answers the last chunk with the reason.
+- The head then cuts every segment back to where the prompt started, and the request fails with that reason.
+- The pipeline keeps serving, and the prompt can be read again.
+- A link that drops leaves the head unusable, as for any other frame.
+
+Every node of a pipeline speaks frame version 2. A node of an older build speaks version 1 and is refused by name.

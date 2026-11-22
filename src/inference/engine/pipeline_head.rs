@@ -8,6 +8,11 @@
 //!
 //! A Sinkhorn wide residual hands on a wide boundary, its mixer state with it.
 //! Its cut reaches the later segments with what its band sources left for the rows kept.
+//!
+//! A prompt read in chunks streams them down the pipeline one behind the other.
+//! The head runs a chunk and hands it on with no answer awaited, then runs the next.
+//! Each segment does the same, so every node works on a chunk of its own at once.
+//! Only the last chunk waits for the logits.
 
 use super::model_backend::{BoxedModelBackend, Capabilities, ModelBackend, PrefillShape};
 use crate::inference::generic_transformer::GenericHeteroTransformer;
@@ -105,26 +110,66 @@ impl PipelineHeadBackend {
         all_rows: bool,
     ) -> crate::tensor::Result<Tensor> {
         self.check()?;
-        let answer = if self.model.cuts_wide() {
+        let answer = self.pass(x, index_pos, all_rows);
+        if answer.is_err() {
+            // The segments hold the sequence up to the position this forward started at.
+            self.cut(index_pos);
+        }
+        answer
+    }
+
+    /// The rows `x` from `index_pos` through the head, handed on, and the logits that come back.
+    fn pass(
+        &mut self,
+        x: &Tensor,
+        index_pos: usize,
+        all_rows: bool,
+    ) -> crate::tensor::Result<Tensor> {
+        if self.model.cuts_wide() {
             let b = self.model.wide_head_forward(x, index_pos, all_rows)?;
-            self.link.wide_boundary(&b, all_rows)
-        } else {
-            let hidden = match all_rows {
-                true => self.model.segment_head_forward_all(x, index_pos)?,
-                false => self.model.segment_head_forward(x, index_pos)?,
-            };
-            match all_rows {
-                true => self.link.boundary_all(&hidden, index_pos),
-                false => self.link.boundary(&hidden, index_pos),
-            }
+            return self.link.wide_boundary(&b, all_rows);
+        }
+        let hidden = match all_rows {
+            true => self.model.segment_head_forward_all(x, index_pos)?,
+            false => self.model.segment_head_forward(x, index_pos)?,
         };
-        match answer {
-            Ok(logits) => Ok(logits),
-            Err(e) => {
-                // The segments hold the sequence up to the position this forward started at.
-                self.cut(index_pos);
-                Err(e)
+        match all_rows {
+            true => self.link.boundary_all(&hidden, index_pos),
+            false => self.link.boundary(&hidden, index_pos),
+        }
+    }
+
+    /// The rows `x` from `index_pos`, a chunk of a prompt that is not its last, through the
+    /// head and handed on with no answer awaited.
+    fn pass_more(&mut self, x: &Tensor, index_pos: usize) -> crate::tensor::Result<()> {
+        if self.model.cuts_wide() {
+            let b = self.model.wide_head_forward(x, index_pos, false)?;
+            return self.link.wide_boundary_more(&b);
+        }
+        let hidden = self.model.segment_head_forward(x, index_pos)?;
+        self.link.boundary_more(&hidden, index_pos)
+    }
+
+    /// The rows of `x` from `from` to `seq_len`, in chunks of `chunk_tokens`, streamed down the
+    /// pipeline, and the logits of the last row.
+    fn stream_prefill(
+        &mut self,
+        x: &Tensor,
+        index_pos: usize,
+        seq_len: usize,
+        chunk_tokens: usize,
+        from: usize,
+    ) -> crate::tensor::Result<Tensor> {
+        let mut off = from;
+        loop {
+            let n = chunk_tokens.min(seq_len - off);
+            let rows = x.narrow(1, off, n)?;
+            if off + n == seq_len {
+                return self.pass(&rows, index_pos + off, false);
             }
+            self.pass_more(&rows, index_pos + off)?;
+            off += n;
+            crate::request_metrics::note_prefill(off, seq_len)?;
         }
     }
 }
@@ -164,6 +209,36 @@ impl ModelBackend for PipelineHeadBackend {
 
     fn forward_all(&mut self, x: &Tensor, index_pos: usize) -> crate::tensor::Result<Tensor> {
         self.exchange(x, index_pos, true)
+    }
+
+    /// The chunks stream down the pipeline one behind the other.
+    /// The rows count as read once the last chunk's logits are back: a failure leaves `done`
+    /// where it was, and every segment is cut back to it.
+    fn forward_prefill_with_chunk(
+        &mut self,
+        x: &Tensor,
+        index_pos: usize,
+        seq_len: usize,
+        chunk_tokens: usize,
+        done: &mut usize,
+    ) -> crate::tensor::Result<Tensor> {
+        self.check()?;
+        let from = *done;
+        if from >= seq_len {
+            crate::tensor::bail!("empty prefill");
+        }
+        crate::request_metrics::note_prefill(from, seq_len)?;
+        match self.stream_prefill(x, index_pos, seq_len, chunk_tokens.max(1), from) {
+            Ok(logits) => {
+                *done = seq_len;
+                crate::request_metrics::note_prefill(seq_len, seq_len)?;
+                Ok(logits)
+            }
+            Err(e) => {
+                self.cut(index_pos + from);
+                Err(e)
+            }
+        }
     }
 
     fn widest_ffn(&self) -> usize {
@@ -231,6 +306,7 @@ impl ModelBackend for PipelineHeadBackend {
 mod tests {
     use super::super::model_backend::GenericBackend;
     use super::*;
+    use crate::distributed::wire::FrameHeader;
     use crate::inference::generic_transformer::tiny_model;
     use crate::inference::place::layer_executor::HeteroPlan;
     use crate::tensor::Device;
@@ -310,6 +386,268 @@ mod tests {
         assert!(head.broken.is_none());
         drop(head);
         server.join().unwrap();
+        tiny_model::remove(&path);
+    }
+
+    /// What a segment runs before each boundary.
+    type Pace = Box<dyn FnMut(&FrameHeader) -> crate::tensor::Result<()> + Send>;
+
+    /// The position bits of a boundary's `layer_id`.
+    fn position_of(h: &FrameHeader) -> usize {
+        (h.layer_id & ((1 << 30) - 1)) as usize
+    }
+
+    /// The layers `[from, to)` of the model at `path`, read alone.
+    fn share_of(path: &std::path::Path, from: usize, to: usize) -> GenericHeteroTransformer {
+        let plan = HeteroPlan::calculate_with_kv(to - from, 1 << 20, &[], &[], 1.0, 0)
+            .shifted(from, LAYERS);
+        let g = crate::tensor::quantized::gguf_file::open_mapped(path).unwrap();
+        let bytes = g.mmap.clone();
+        GenericHeteroTransformer::from_gguf(
+            g.content,
+            &bytes[..],
+            &std::collections::HashMap::new(),
+            &plan,
+        )
+        .unwrap()
+    }
+
+    /// A segment of the layers `[from, to)` serving on a loopback port, relaying to `next` and
+    /// running `pace` before each boundary. Its thread gives the model back once the head
+    /// hangs up.
+    fn stage(
+        path: &std::path::Path,
+        from: usize,
+        to: usize,
+        next: Option<std::net::SocketAddr>,
+        mut pace: Pace,
+    ) -> (
+        std::net::SocketAddr,
+        std::thread::JoinHandle<GenericHeteroTransformer>,
+    ) {
+        let mut model = share_of(path, from, to);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            crate::inference::serve::pipeline_segment::serve_paced(
+                &mut model, next, listener, &mut pace,
+            )
+            .unwrap();
+            model
+        });
+        (addr, thread)
+    }
+
+    /// A head over the segments `[1, 3)` and `[3, 4)`, the first paced by `interior` and the
+    /// second by `tail`, and the threads of the segments, the tail's last.
+    fn chain(
+        path: &std::path::Path,
+        interior: Pace,
+        tail: Pace,
+    ) -> (
+        PipelineHeadBackend,
+        Vec<std::thread::JoinHandle<GenericHeteroTransformer>>,
+    ) {
+        let (tail_addr, tail_thread) = stage(path, 3, LAYERS, None, tail);
+        let (addr, interior_thread) = stage(path, 1, 3, Some(tail_addr), interior);
+        let head = match PipelineHeadBackend::connect(share_of(path, 0, 1), addr, 1) {
+            Ok(head) => head,
+            Err((_, e)) => panic!("{e}"),
+        };
+        (head, vec![interior_thread, tail_thread])
+    }
+
+    fn unpaced() -> Pace {
+        Box::new(|_| Ok(()))
+    }
+
+    /// A pace that sleeps `d` before each boundary.
+    fn sleeping(d: std::time::Duration) -> Pace {
+        Box::new(move |_| {
+            std::thread::sleep(d);
+            Ok(())
+        })
+    }
+
+    /// The KV rows `model` holds for the sequence `tokens`.
+    fn kv_rows(
+        model: &mut GenericHeteroTransformer,
+        tokens: &[u32],
+    ) -> crate::inference::engine::model_backend::KvRows {
+        model.snapshot_kv(tokens.to_vec(), tokens.len()).unwrap();
+        let (index, held) = model.best_kv_snapshot(tokens).unwrap();
+        assert_eq!(held, tokens.len());
+        model.export_kv_rows(index, 0, held).unwrap()
+    }
+
+    /// The prompt's chunks one at a time, each waiting for the logits of the whole chain.
+    fn sequential(head: &mut PipelineHeadBackend, prompt: &[u32], chunk: usize) -> Vec<f32> {
+        let mut last = Vec::new();
+        for (i, rows) in prompt.chunks(chunk).enumerate() {
+            last = row(&head.forward(&ids(rows), i * chunk).unwrap());
+        }
+        last
+    }
+
+    /// The head, the chain's segments and their KV after a streamed prefill equal those after
+    /// the same chunks read one at a time, and the decode steps after it agree bit for bit.
+    #[test]
+    fn a_streamed_prefill_gives_the_logits_and_kv_of_the_sequential_one() {
+        let path = tiny_model::write("stream-kv", LAYERS);
+        let prompt = [1u32, 4, 2, 9, 3, 5, 8];
+        let (mut seq, seq_threads) = chain(&path, unpaced(), unpaced());
+        let (mut streamed, streamed_threads) = chain(&path, unpaced(), unpaced());
+        let want = sequential(&mut seq, &prompt, 2);
+        let got = row(&streamed
+            .forward_prefill_with_chunk(&ids(&prompt), 0, prompt.len(), 2, &mut 0)
+            .unwrap());
+        assert_eq!(got, want, "the prompt's logits");
+        let mut tokens = prompt.to_vec();
+        for t in [6u32, 10] {
+            let pos = tokens.len();
+            let want = row(&seq.forward(&ids(&[t]), pos).unwrap());
+            let got = row(&streamed.forward(&ids(&[t]), pos).unwrap());
+            assert_eq!(got, want, "decode at {pos}");
+            tokens.push(t);
+        }
+        assert_eq!(streamed.kv_len(), Some(tokens.len()));
+        assert!(
+            kv_rows(&mut streamed.model, &tokens) == kv_rows(&mut seq.model, &tokens),
+            "the head's KV"
+        );
+        drop(seq);
+        drop(streamed);
+        for (i, (s, p)) in seq_threads.into_iter().zip(streamed_threads).enumerate() {
+            let (mut s, mut p) = (s.join().unwrap(), p.join().unwrap());
+            assert!(
+                kv_rows(&mut p, &tokens) == kv_rows(&mut s, &tokens),
+                "the KV of segment {}",
+                i + 1
+            );
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// With every segment paced, a streamed prefill reaches its logits sooner than the same
+    /// chunks read one at a time: its chunks wait for the paces of the segments at once.
+    ///
+    /// The 2 runs are measured in the test, under the same load, with the pace as the unit.
+    /// The chunks read unpaced first give the time the work takes beside the paces.
+    /// The pace makes the paces the overlap saves twice that time at least.
+    /// The streamed run must save half of them: the margin is the unpaced time.
+    #[test]
+    fn a_streamed_prefill_reaches_its_logits_sooner() {
+        let path = tiny_model::write("stream-time", LAYERS);
+        let prompt = [1u32, 4, 2, 9, 3, 5, 8, 6, 10, 7, 2, 3];
+        let chunk = 2;
+        let chunks = prompt.len().div_ceil(chunk) as u32;
+        let paced_segments = 2;
+        // The paces a chunk read one at a time waits for that a streamed prefill overlaps.
+        let overlapped = (chunks - 1) * (paced_segments - 1);
+        let (mut bare, bare_threads) = chain(&path, unpaced(), unpaced());
+        let t = std::time::Instant::now();
+        sequential(&mut bare, &prompt, chunk);
+        let unpaced_time = t.elapsed();
+        drop(bare);
+        for t in bare_threads {
+            t.join().unwrap();
+        }
+        let pace = (unpaced_time * 2 / overlapped).max(std::time::Duration::from_millis(20));
+        let (mut seq, seq_threads) = chain(&path, sleeping(pace), sleeping(pace));
+        let (mut streamed, streamed_threads) = chain(&path, sleeping(pace), sleeping(pace));
+        let t = std::time::Instant::now();
+        let want = sequential(&mut seq, &prompt, chunk);
+        let seq_time = t.elapsed();
+        let t = std::time::Instant::now();
+        let got = row(&streamed
+            .forward_prefill_with_chunk(&ids(&prompt), 0, prompt.len(), chunk, &mut 0)
+            .unwrap());
+        let streamed_time = t.elapsed();
+        assert_eq!(got, want, "the prompt's logits");
+        let waited = pace * chunks * paced_segments;
+        assert!(seq_time >= waited, "{seq_time:?} for {waited:?} of paces");
+        let saved = pace * overlapped;
+        assert!(
+            streamed_time + saved / 2 < seq_time,
+            "streamed {streamed_time:?}, one chunk at a time {seq_time:?}, pace {pace:?}, \
+             overlap {saved:?}, unpaced {unpaced_time:?}"
+        );
+        drop(seq);
+        drop(streamed);
+        for t in seq_threads.into_iter().chain(streamed_threads) {
+            t.join().unwrap();
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// A segment that fails a chunk in the middle of a streamed prompt fails the prefill with
+    /// its reason. Every node is cut back to where the prompt started, and the same prompt read
+    /// again gives the logits of the whole model reading the same chunks.
+    #[test]
+    fn a_chunk_failing_mid_prefill_fails_the_request_and_keeps_the_pipeline() {
+        let path = tiny_model::write("stream-fail", LAYERS);
+        let prompt = [1u32, 4, 2, 9, 3, 5, 8];
+        let mut whole = GenericBackend(tiny_model::load(&path, LAYERS));
+        let mut want = Vec::new();
+        for (i, rows) in prompt.chunks(2).enumerate() {
+            want = row(&whole.forward(&ids(rows), i * 2).unwrap());
+        }
+        let mut failed = false;
+        let fail_once: Pace = Box::new(move |h| {
+            if position_of(h) == 2 && !failed {
+                failed = true;
+                crate::tensor::bail!("injected failure");
+            }
+            Ok(())
+        });
+        let (mut head, threads) = chain(&path, fail_once, unpaced());
+        let err = head
+            .forward_prefill_with_chunk(&ids(&prompt), 0, prompt.len(), 2, &mut 0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("injected failure"), "{err}");
+        assert!(head.unusable().is_none(), "the pipeline still serves");
+        assert_eq!(head.kv_len(), Some(0));
+        let mut done = 0;
+        let got = row(&head
+            .forward_prefill_with_chunk(&ids(&prompt), 0, prompt.len(), 2, &mut done)
+            .unwrap());
+        assert_eq!(done, prompt.len());
+        assert_eq!(got, want, "the prompt read again");
+        let want = row(&whole.forward(&ids(&[6]), prompt.len()).unwrap());
+        let got = row(&head.forward(&ids(&[6]), prompt.len()).unwrap());
+        assert_eq!(got, want, "the decode step after it");
+        drop(head);
+        for t in threads {
+            t.join().unwrap();
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// A segment that hangs up in the middle of a streamed prompt fails the prefill and leaves
+    /// the head unusable, with the reason.
+    #[test]
+    fn a_segment_lost_mid_prefill_leaves_the_head_unusable() {
+        let path = tiny_model::write("stream-lost", LAYERS);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tail = std::thread::spawn(move || {
+            // Take the first chunk, then hang up.
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            crate::distributed::wire::read_frame(&mut reader).unwrap();
+        });
+        let mut head = match PipelineHeadBackend::connect(share_of(&path, 0, 2), addr, 2) {
+            Ok(head) => head,
+            Err((_, e)) => panic!("{e}"),
+        };
+        let prompt = [1u32, 4, 2, 9, 3, 5, 8];
+        assert!(head
+            .forward_prefill_with_chunk(&ids(&prompt), 0, prompt.len(), 2, &mut 0)
+            .is_err());
+        tail.join().unwrap();
+        let why = head.unusable().expect("the lost segment is named");
+        assert!(why.contains("did not reach the next segment"), "{why}");
         tiny_model::remove(&path);
     }
 

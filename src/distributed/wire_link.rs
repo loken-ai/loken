@@ -12,6 +12,10 @@
 //! now rather than a silent swap later. Saying which half exists matters more than the half
 //! itself: an API that looks multiplexed and is not would be found by a second caller in
 //! production rather than by a test.
+//!
+//! A frame can also be sent with no reply awaited: the peer's handler answers it with nothing.
+//! The frames that follow it keep their order on the stream, and the next request reads the
+//! one reply its own frame gets.
 
 use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
@@ -44,6 +48,25 @@ impl WireLink {
             writer,
             next_request_id: 1,
         })
+    }
+
+    /// Send a tensor that gets no reply, and return once it is on the wire.
+    pub fn send(
+        &mut self,
+        layer_id: u32,
+        dtype: super::wire::WireDType,
+        shape: Vec<u32>,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        let h = FrameHeader {
+            request_id: self.next_request_id,
+            layer_id,
+            dtype,
+            shape,
+        };
+        self.next_request_id += 1;
+        write_frame(&mut self.writer, &h, payload)?;
+        self.writer.flush()
     }
 
     /// Send a tensor and wait for the reply that answers it.
@@ -89,9 +112,10 @@ impl WireLink {
 ///
 /// `handler` receives what arrived and returns what to send back; it keeps the request id, so
 /// the correlation is the transport's business rather than the caller's.
+/// A handler that returns `None` sends nothing back for that frame.
 pub fn serve_connection<F>(stream: TcpStream, mut handler: F) -> io::Result<()>
 where
-    F: FnMut(&FrameHeader, &[u8]) -> (FrameHeader, Vec<u8>),
+    F: FnMut(&FrameHeader, &[u8]) -> Option<(FrameHeader, Vec<u8>)>,
 {
     stream.set_nodelay(true)?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -103,7 +127,9 @@ where
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
         };
-        let (mut rh, rp) = handler(&h, &payload);
+        let Some((mut rh, rp)) = handler(&h, &payload) else {
+            continue;
+        };
         rh.request_id = h.request_id;
         write_frame(&mut writer, &rh, &rp)?;
         writer.flush()?;
@@ -114,7 +140,7 @@ where
 /// for port 0 and needs to know where to connect.
 pub fn serve_once<F>(listener: TcpListener, handler: F) -> io::Result<()>
 where
-    F: FnMut(&FrameHeader, &[u8]) -> (FrameHeader, Vec<u8>),
+    F: FnMut(&FrameHeader, &[u8]) -> Option<(FrameHeader, Vec<u8>)>,
 {
     let (stream, _peer) = listener.accept()?;
     serve_connection(stream, handler)
@@ -158,7 +184,7 @@ mod tests {
 
         // The peer echoes what it was handed: the test is the transport, not a computation.
         let server = std::thread::spawn(move || {
-            serve_once(listener, |h, p| (h.clone(), p.to_vec())).unwrap();
+            serve_once(listener, |h, p| Some((h.clone(), p.to_vec()))).unwrap();
         });
 
         let payload = activation(4096);
@@ -186,6 +212,33 @@ mod tests {
         );
 
         drop(link); // closing is what ends the peer's loop
+        server.join().unwrap();
+    }
+
+    /// Frames sent without a reply reach the peer in order, and the request after them reads
+    /// the reply to its own frame.
+    #[test]
+    fn frames_sent_without_a_reply_keep_their_order() {
+        let listener =
+            TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The peer answers only the frame of layer 9, with the layers it saw.
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            serve_once(listener, |h, _| {
+                seen.push(h.layer_id as u8);
+                (h.layer_id == 9).then(|| (h.clone(), seen.clone()))
+            })
+            .unwrap();
+        });
+        let mut link = WireLink::connect(addr).unwrap();
+        for layer in 0..3 {
+            link.send(layer, WireDType::Q8, vec![1], &[0]).unwrap();
+        }
+        let (h, seen) = link.request(9, WireDType::Q8, vec![4], &[0; 4]).unwrap();
+        assert_eq!(h.layer_id, 9);
+        assert_eq!(seen, vec![0, 1, 2, 9]);
+        drop(link);
         server.join().unwrap();
     }
 

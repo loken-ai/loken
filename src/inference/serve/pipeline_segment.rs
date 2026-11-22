@@ -15,6 +15,12 @@
 //!    operation; the answer is an empty `Q8` frame;
 //!  - failure: a non-empty `Q8` answer, whose bytes are the message.
 //!
+//! A prompt read in chunks streams them: every chunk but the last has bit 30 of `layer_id` set.
+//! Such a chunk gets no answer. Each segment runs it, hands it on and takes the next one, so
+//! every segment works on a chunk of its own at once. The last chunk is a boundary as above,
+//! and its answer carries the failure of any chunk of the prompt. The chunks of a prompt follow
+//! each other on the link in order, each starting where the one before it ended.
+//!
 //! A Sinkhorn wide-residual model crosses a cut with more than its residual:
 //!  - wide boundary: a `Q8` frame, the operation byte then the bytes of a `WideBoundary`.
 //!    `layer_id` holds only the bit that asks for every token's logits.
@@ -37,6 +43,9 @@ const OP_WIDE: u8 = 2;
 
 /// The bit of a boundary's `layer_id` that asks for the logits of every token.
 const ALL_ROWS: u32 = 1 << 31;
+
+/// The bit of a boundary's `layer_id` that says more chunks of the prompt follow.
+const MORE: u32 = 1 << 30;
 
 fn invalid(msg: impl Into<String>) -> crate::tensor::Error {
     crate::tensor::Error::msg(msg.into())
@@ -94,6 +103,14 @@ fn from_frame(h: &FrameHeader, bytes: &[u8]) -> crate::tensor::Result<Tensor> {
     }
 }
 
+/// `index_pos` as the position bits of a boundary's `layer_id`.
+fn position(index_pos: usize) -> crate::tensor::Result<u32> {
+    u32::try_from(index_pos)
+        .ok()
+        .filter(|p| p & (ALL_ROWS | MORE) == 0)
+        .ok_or_else(|| invalid("position above 2^30"))
+}
+
 fn answer(dtype: WireDType, shape: Vec<u32>, bytes: Vec<u8>) -> (FrameHeader, Vec<u8>) {
     (
         FrameHeader {
@@ -145,6 +162,20 @@ impl SegmentLink {
         self.exchange(hidden, index_pos, true)
     }
 
+    /// Hand `hidden`, a chunk of a prompt that is not its last, to the next segment, with no
+    /// answer awaited. The prompt's last chunk goes by [`Self::boundary`].
+    pub fn boundary_more(
+        &mut self,
+        hidden: &Tensor,
+        index_pos: usize,
+    ) -> crate::tensor::Result<()> {
+        let (dtype, shape, bytes) = to_frame(hidden)?;
+        let pos = position(index_pos)? | MORE;
+        self.link
+            .send(pos, dtype, shape, &bytes)
+            .map_err(link_error)
+    }
+
     fn exchange(
         &mut self,
         hidden: &Tensor,
@@ -152,15 +183,12 @@ impl SegmentLink {
         all_rows: bool,
     ) -> crate::tensor::Result<Tensor> {
         let (dtype, shape, bytes) = to_frame(hidden)?;
-        let pos = u32::try_from(index_pos)
-            .ok()
-            .filter(|p| p & ALL_ROWS == 0)
-            .ok_or_else(|| invalid("position above 2^31"))?;
+        let pos = position(index_pos)?;
         let pos = if all_rows { pos | ALL_ROWS } else { pos };
         let (h, payload) = self
             .link
             .request(pos, dtype, shape, &bytes)
-            .map_err(|e| invalid(format!("pipeline link: {e}")))?;
+            .map_err(link_error)?;
         if h.dtype == WireDType::Q8 {
             return Err(invalid(format!(
                 "pipeline segment: {}",
@@ -184,7 +212,7 @@ impl SegmentLink {
         let (h, payload) = self
             .link
             .request(flag, WireDType::Q8, shape, &bytes)
-            .map_err(|e| invalid(format!("pipeline link: {e}")))?;
+            .map_err(link_error)?;
         if h.dtype == WireDType::Q8 {
             return Err(invalid(format!(
                 "pipeline segment: {}",
@@ -192,6 +220,17 @@ impl SegmentLink {
             )));
         }
         from_frame(&h, &payload)
+    }
+
+    /// [`Self::wide_boundary`] for a chunk of a prompt that is not its last, with no answer
+    /// awaited.
+    pub fn wide_boundary_more(&mut self, b: &WideBoundary) -> crate::tensor::Result<()> {
+        let mut bytes = vec![OP_WIDE];
+        bytes.extend(b.to_bytes()?);
+        let shape = vec![u32::try_from(bytes.len()).map_err(|_| invalid("boundary above u32"))?];
+        self.link
+            .send(MORE, WireDType::Q8, shape, &bytes)
+            .map_err(link_error)
     }
 
     /// Cut the KV cache of every later segment back to `new_len` positions.
@@ -215,7 +254,7 @@ impl SegmentLink {
         let (h, payload) = self
             .link
             .request(len, WireDType::Q8, shape, &bytes)
-            .map_err(|e| invalid(format!("pipeline link: {e}")))?;
+            .map_err(link_error)?;
         match (h.dtype, payload.is_empty()) {
             (WireDType::Q8, true) => Ok(()),
             (WireDType::Q8, false) => Err(invalid(format!(
@@ -227,101 +266,189 @@ impl SegmentLink {
     }
 }
 
-/// One frame of the head, run by this segment: what the segments after it are asked, and what
-/// comes back to the head.
+/// Where a segment stands inside a prompt whose chunks arrive one behind the other.
+enum Stream {
+    /// No chunk of a prompt is pending.
+    Idle,
+    /// The chunks so far ran, and the next one starts at this position.
+    At(usize),
+    /// A chunk failed with this reason.
+    /// The chunks after it are dropped, and the prompt's last chunk is answered with it.
+    Failed(String),
+}
+
+/// A segment as it serves the head: its layers, the link to the segment after it, and where it
+/// stands in a streamed prompt.
+struct Segment<'a> {
+    model: &'a mut GenericHeteroTransformer,
+    down: Option<WireLink>,
+    stream: Stream,
+    /// Runs before each boundary, and fails it with its error.
+    pace: &'a mut dyn FnMut(&FrameHeader) -> crate::tensor::Result<()>,
+}
+
+fn link_error(e: std::io::Error) -> crate::tensor::Error {
+    invalid(format!("pipeline link: {e}"))
+}
+
+/// One frame of the head, run by this segment.
+/// Returns what comes back to the head, `None` for a chunk that is not a prompt's last.
 fn handle(
-    model: &mut GenericHeteroTransformer,
-    down: Option<&mut WireLink>,
+    seg: &mut Segment<'_>,
     h: &FrameHeader,
     payload: &[u8],
-) -> crate::tensor::Result<(FrameHeader, Vec<u8>)> {
-    let io = |e: std::io::Error| invalid(format!("pipeline link: {e}"));
-    if h.dtype == WireDType::Q8 && payload.first() == Some(&OP_WIDE) {
-        return handle_wide(model, down, h, &payload[1..]);
+) -> Option<(FrameHeader, Vec<u8>)> {
+    let boundary = h.dtype != WireDType::Q8 || payload.first() == Some(&OP_WIDE);
+    if !boundary {
+        // A cut ends any streamed prompt: the head gave it up.
+        seg.stream = Stream::Idle;
+        return Some(control(seg, h, payload).unwrap_or_else(|e| failure(&e.to_string())));
     }
-    if h.dtype == WireDType::Q8 {
-        if payload.first() != Some(&OP_CUT) {
-            return Err(invalid("unknown pipeline operation"));
+    let more = h.layer_id & MORE != 0;
+    let at = match std::mem::replace(&mut seg.stream, Stream::Idle) {
+        Stream::Failed(why) if more => {
+            seg.stream = Stream::Failed(why);
+            return None;
         }
-        let new_len = h.layer_id as usize;
-        // A wide residual's later segments take what this one's band sources left.
-        let relay = if model.cuts_wide() {
-            let settle = match payload.len() > 1 {
-                true => Some(WideSettle::from_bytes(&payload[1..])?),
-                false => None,
-            };
-            let mut relay = vec![OP_CUT];
-            if let Some(s) = model.wide_trim_after(new_len, settle.as_ref())? {
-                relay.extend(s.to_bytes()?);
-            }
-            relay
-        } else {
-            model.trim_kv(new_len);
-            payload.to_vec()
-        };
-        if let Some(down) = down {
-            let shape = vec![relay.len() as u32];
-            let (rh, rp) = down
-                .request(h.layer_id, WireDType::Q8, shape, &relay)
-                .map_err(io)?;
-            return Ok((rh, rp));
+        Stream::Failed(why) => return Some(failure(&why)),
+        Stream::At(next) => Some(next),
+        Stream::Idle => None,
+    };
+    match (run_boundary(seg, h, payload, at, more), more) {
+        (Ok((end, _)), true) => {
+            seg.stream = Stream::At(end);
+            None
         }
-        return Ok(answer(WireDType::Q8, vec![0], Vec::new()));
-    }
-    if model.cuts_wide() {
-        return Err(invalid("a wide residual takes wide boundaries"));
-    }
-    let all_rows = h.layer_id & ALL_ROWS != 0;
-    let index_pos = (h.layer_id & !ALL_ROWS) as usize;
-    let hidden = from_frame(h, payload)?;
-    match down {
-        Some(down) => {
-            let out = match all_rows {
-                true => model.segment_interior_forward_all(hidden, index_pos)?,
-                false => model.segment_interior_forward(hidden, index_pos)?,
-            };
-            let (dtype, shape, bytes) = to_frame(&out)?;
-            let (rh, rp) = down.request(h.layer_id, dtype, shape, &bytes).map_err(io)?;
-            Ok((rh, rp))
+        (Err(e), true) => {
+            seg.stream = Stream::Failed(e.to_string());
+            None
         }
-        None => {
-            let logits = if all_rows {
-                model.segment_tail_forward_all(hidden, index_pos)?
-            } else {
-                model.segment_tail_forward(hidden, index_pos)?
-            }
-            .to_dtype(DType::F32)?;
-            let (dtype, shape, bytes) = to_frame(&logits)?;
-            Ok(answer(dtype, shape, bytes))
-        }
+        (Ok((_, reply)), false) => reply,
+        (Err(e), false) => Some(failure(&e.to_string())),
     }
 }
 
-/// One wide boundary of the head, the bytes `bytes`, run by this segment.
-fn handle_wide(
-    model: &mut GenericHeteroTransformer,
-    down: Option<&mut WireLink>,
+/// A `Q8` frame of the head that carries no boundary: a cut of the KV caches.
+fn control(
+    seg: &mut Segment<'_>,
     h: &FrameHeader,
-    bytes: &[u8],
+    payload: &[u8],
 ) -> crate::tensor::Result<(FrameHeader, Vec<u8>)> {
-    let all_rows = h.layer_id & ALL_ROWS != 0;
-    let b = WideBoundary::from_bytes(bytes)?;
-    match down {
+    if payload.first() != Some(&OP_CUT) {
+        return Err(invalid("unknown pipeline operation"));
+    }
+    let new_len = h.layer_id as usize;
+    // A wide residual's later segments take what this one's band sources left.
+    let relay = if seg.model.cuts_wide() {
+        let settle = match payload.len() > 1 {
+            true => Some(WideSettle::from_bytes(&payload[1..])?),
+            false => None,
+        };
+        let mut relay = vec![OP_CUT];
+        if let Some(s) = seg.model.wide_trim_after(new_len, settle.as_ref())? {
+            relay.extend(s.to_bytes()?);
+        }
+        relay
+    } else {
+        seg.model.trim_kv(new_len);
+        payload.to_vec()
+    };
+    match seg.down.as_mut() {
         Some(down) => {
-            let out = model.wide_interior_forward(&b, all_rows)?;
-            let mut relay = vec![OP_WIDE];
-            relay.extend(out.to_bytes()?);
             let shape = vec![relay.len() as u32];
             down.request(h.layer_id, WireDType::Q8, shape, &relay)
-                .map_err(|e| invalid(format!("pipeline link: {e}")))
+                .map_err(link_error)
+        }
+        None => Ok(answer(WireDType::Q8, vec![0], Vec::new())),
+    }
+}
+
+/// A boundary of the head, run by this segment and handed on.
+///
+/// `at` is where the chunk must start when it follows a chunk of a streamed prompt.
+/// With `more` the chunk is not the prompt's last: it is handed on with no answer awaited.
+/// Returns the position after the chunk and, for a last chunk, what comes back to the head.
+fn run_boundary(
+    seg: &mut Segment<'_>,
+    h: &FrameHeader,
+    payload: &[u8],
+    at: Option<usize>,
+    more: bool,
+) -> crate::tensor::Result<(usize, Option<(FrameHeader, Vec<u8>)>)> {
+    let all_rows = h.layer_id & ALL_ROWS != 0;
+    let wide = h.dtype == WireDType::Q8;
+    if wide != seg.model.cuts_wide() {
+        return Err(invalid(match wide {
+            true => "a wide boundary reached a model whose residual is not wide",
+            false => "a wide residual takes wide boundaries",
+        }));
+    }
+    let wide_in = match wide {
+        true => Some(WideBoundary::from_bytes(&payload[1..])?),
+        false => None,
+    };
+    let first = match &wide_in {
+        Some(b) => b.first,
+        None => (h.layer_id & !(ALL_ROWS | MORE)) as usize,
+    };
+    if let Some(at) = at.filter(|&at| at != first) {
+        return Err(invalid(format!(
+            "a chunk starts at {first}, the chunk before it ended at {at}"
+        )));
+    }
+    (seg.pace)(h)?;
+    let model = &mut *seg.model;
+    // What the segment hands on, as a frame's parts, and the position after the chunk.
+    let (out, end) = match wide_in {
+        Some(b) => {
+            let end = b.first + b.rows();
+            let out = match seg.down {
+                Some(_) => {
+                    let mut relay = vec![OP_WIDE];
+                    relay.extend(model.wide_interior_forward(&b, all_rows)?.to_bytes()?);
+                    let shape = vec![relay.len() as u32];
+                    (WireDType::Q8, shape, relay)
+                }
+                None => to_frame(
+                    &model
+                        .wide_tail_forward(&b, all_rows)?
+                        .to_dtype(DType::F32)?,
+                )?,
+            };
+            (out, end)
         }
         None => {
-            let logits = model
-                .wide_tail_forward(&b, all_rows)?
-                .to_dtype(DType::F32)?;
-            let (dtype, shape, bytes) = to_frame(&logits)?;
-            Ok(answer(dtype, shape, bytes))
+            let hidden = from_frame(h, payload)?;
+            let end = first + hidden.dim(1)?;
+            let out = match (seg.down.is_some(), all_rows) {
+                (true, true) => model.segment_interior_forward_all(hidden, first)?,
+                (true, false) => model.segment_interior_forward(hidden, first)?,
+                (false, true) => model
+                    .segment_tail_forward_all(hidden, first)?
+                    .to_dtype(DType::F32)?,
+                (false, false) => model
+                    .segment_tail_forward(hidden, first)?
+                    .to_dtype(DType::F32)?,
+            };
+            (to_frame(&out)?, end)
         }
+    };
+    let (dtype, shape, bytes) = out;
+    match (seg.down.as_mut(), more) {
+        (Some(down), true) => {
+            down.send(h.layer_id, dtype, shape, &bytes)
+                .map_err(link_error)?;
+            Ok((end, None))
+        }
+        (Some(down), false) => {
+            let reply = down
+                .request(h.layer_id, dtype, shape, &bytes)
+                .map_err(link_error)?;
+            Ok((end, Some(reply)))
+        }
+        // The logits of a chunk before the prompt's last are not asked for.
+        (None, true) => Ok((end, None)),
+        (None, false) => Ok((end, Some(answer(dtype, shape, bytes)))),
     }
 }
 
@@ -333,13 +460,25 @@ pub fn serve_segment(
     next: Option<SocketAddr>,
     listener: TcpListener,
 ) -> std::io::Result<()> {
-    let mut down = next.map(WireLink::connect).transpose()?;
-    crate::distributed::wire_link::serve_once(listener, |h, payload| {
-        match handle(&mut model, down.as_mut(), h, payload) {
-            Ok(reply) => reply,
-            Err(e) => failure(&e.to_string()),
-        }
-    })
+    serve_paced(&mut model, next, listener, &mut |_| Ok(()))
+}
+
+/// [`serve_segment`] over a borrowed model, with `pace` run before each boundary.
+/// An error of `pace` fails that boundary as an error of the layers does.
+pub(crate) fn serve_paced(
+    model: &mut GenericHeteroTransformer,
+    next: Option<SocketAddr>,
+    listener: TcpListener,
+    pace: &mut dyn FnMut(&FrameHeader) -> crate::tensor::Result<()>,
+) -> std::io::Result<()> {
+    let down = next.map(WireLink::connect).transpose()?;
+    let mut seg = Segment {
+        model,
+        down,
+        stream: Stream::Idle,
+        pace,
+    };
+    crate::distributed::wire_link::serve_once(listener, |h, payload| handle(&mut seg, h, payload))
 }
 
 #[cfg(test)]
