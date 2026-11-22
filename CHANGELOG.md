@@ -18,6 +18,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Models: share one base model between text adapters picked per request.
 - Serving: keep the KV of a long context in host memory past the cards.
 - Cluster: stream prompt chunks through every stage of a pipeline at once.
+- Cluster: run several sequences through a pipeline, each with its own KV.
 
 ### Changed
 

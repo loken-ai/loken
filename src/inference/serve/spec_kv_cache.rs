@@ -168,6 +168,15 @@ impl SpecKvCache {
         }
     }
 
+    /// An empty cache of the same window and size, with no buffers yet.
+    /// Its first append makes buffers of the size this cache was made with.
+    pub fn empty_like(&self) -> Self {
+        let mut c = Self::new(self.max_seq_len);
+        c.window = self.window;
+        c.dim = self.dim;
+        c
+    }
+
     /// Bound this cache to a sliding window of `w` keys (gemma4 SWA layers).
     /// Sizes the buffer to `w + chunk` so a prefill chunk still sees its full
     /// window; append then slides (keeps last `w`) instead of growing. Must be

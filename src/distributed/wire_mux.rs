@@ -147,6 +147,7 @@ impl MuxLink {
 
         let h = FrameHeader {
             request_id,
+            sequence: 0,
             layer_id,
             dtype,
             shape,

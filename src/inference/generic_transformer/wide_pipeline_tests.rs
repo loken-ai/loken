@@ -11,7 +11,7 @@ use super::wide_sparse_frozen as frozen;
 use super::wide_sparse_oracle_tests::{generic, LAYOUTS};
 use super::*;
 use crate::inference::generic_transformer::wide_sparse_toy::prompt;
-use crate::inference::serve::pipeline_segment::{serve_segment, SegmentLink};
+use crate::inference::serve::pipeline_segment::{serve_segment, Logits, SegmentLink};
 
 /// The oracle's 2 layouts, then the 5-layer band of the V4.1 test
 /// `a_mid_band_boundary_survives_a_byte_crossing`, whose every band layer is a kv-source and an
@@ -414,6 +414,68 @@ fn segments_on_the_wire_give_the_bits_of_the_whole_model() {
                 }
             }
         }
+    }
+}
+
+/// A segment whose model holds 1 sequence makes a second one wait: the answer says so, the
+/// segment holds nothing of it, and the first sequence runs on with the bits of the whole model.
+/// Once the first ends, the second runs.
+#[test]
+fn a_second_sequence_waits_on_a_segment_that_holds_one() {
+    let (ratios, kv_src, index_src) = LAYOUTS[0];
+    let n = ratios.len();
+    let build = || generic(ratios, kv_src, index_src);
+    let tokens = prompt();
+    let mut whole = build();
+    let (mut head, mut link, threads) = wire_chain(&build, &[0, 1, n]);
+    let first = 3usize;
+    let (a, b) = (1u32, 2u32);
+    let want = whole.forward(&ids(&tokens[..first]), 0).unwrap();
+    let sent = head
+        .wide_head_forward(&ids(&tokens[..first]), 0, false)
+        .unwrap();
+    link.set_sequence(a);
+    assert_eq!(
+        bits(&link.wide_boundary(&sent, false).unwrap()),
+        bits(&want)
+    );
+    // The second sequence's prompt, as the head would hand it on.
+    let mut other = build();
+    other.narrow_to_layers(0, 1).unwrap();
+    let sent_b = other
+        .wide_head_forward(&ids(&tokens[..2]), 0, false)
+        .unwrap();
+    link.set_sequence(b);
+    link.post_wide_boundary(&sent_b, false).unwrap();
+    match link.receive_logits().unwrap() {
+        Logits::Wait(why) => assert!(why.contains("holds 1 sequence"), "{why}"),
+        Logits::Ready(_) => panic!("a second sequence ran on a model that holds 1"),
+    }
+    // The waiting sequence holds nothing: a cut that keeps a position of it is refused.
+    assert!(link.cut(1).is_err());
+    link.set_sequence(a);
+    let want = whole
+        .forward(&ids(&tokens[first..first + 1]), first)
+        .unwrap();
+    let sent = head
+        .wide_head_forward(&ids(&tokens[first..first + 1]), first, false)
+        .unwrap();
+    assert_eq!(
+        bits(&link.wide_boundary(&sent, false).unwrap()),
+        bits(&want)
+    );
+    link.end().unwrap();
+    link.set_sequence(b);
+    let mut alone = build();
+    let want = alone.forward(&ids(&tokens[..2]), 0).unwrap();
+    link.post_wide_boundary(&sent_b, false).unwrap();
+    assert_eq!(
+        bits(&link.receive_logits().unwrap().ready().unwrap()),
+        bits(&want)
+    );
+    drop(link);
+    for t in threads {
+        t.join().unwrap();
     }
 }
 

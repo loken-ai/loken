@@ -126,7 +126,7 @@ Smaller, by state then by priority:
 | Suffix drafting across requests | Speculation | A draft index built from earlier answers of the same model, kept in memory and cleared on unload, drafts faster than prompt lookup alone on repeated agent work. | Planned |
 | Tree drafting | Speculation | The verification pass checks a tree of candidates, and the width of the tree follows the cost of the experts it adds. | Planned |
 | Chunked pipeline prefill | Cluster | The chunks of a prompt cross a cut pipeline one behind the other, so every stage works at once, and a long prompt reaches its first token sooner than with each chunk waiting for the whole chain. | Done |
-| Several sequences through a cut pipeline | Cluster | A pipeline across machines serves several sequences at once, each with its own KV on every stage, and keeps speculative verification working. | Planned |
+| Several sequences through a cut pipeline | Cluster | A pipeline across machines serves several sequences at once, each with its own KV on every stage, and keeps speculative verification working. | Done |
 | Disk-streamed layers in the cut plan | Cluster | A node whose share of layers does not fit in its memory streams them from disk while the other stages work, and the cut plan counts that stream as capacity. | Planned |
 | Cut boundary sized by the link | Cluster | The activations that cross a cut are sent in the narrowest form the link needs, chosen from the link speed loken measured, and answers stay inside the bounds of the quality harness. | Planned |
 | Load-driven re-cut | Cluster | A cut pipeline moves layers between nodes when the load or the speed of a node changes, without dropping the requests in flight. | Planned |

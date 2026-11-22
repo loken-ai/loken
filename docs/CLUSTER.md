@@ -191,6 +191,7 @@ A frame is little endian:
 | magic | 4 bytes | The number `0x4C4D5731`. Another value is refused. |
 | version | 2 bytes | A peer on another version is refused. |
 | request id | 8 bytes | Matches a reply to its request. |
+| sequence | 4 bytes | The sequence the frame belongs to. The head assigns it. |
 | layer id | 4 bytes | The layer boundary, or the position of the first token for a pipeline boundary. |
 | dtype | 1 byte | `F32`, `F16`, `BF16` or `Q8`. |
 | rank | 1 byte | The number of dimensions. |
@@ -200,7 +201,10 @@ A frame is little endian:
 
 A frame whose shape and length disagree, or whose length passes the cap, is refused before any allocation.
 
-A pipeline link carries 1 request at a time: a caller sends, then reads its reply.
+A pipeline link carries several frames in flight.
+A segment hands a frame on and reads the next one without waiting for the answer.
+The answers come back from the last segment through every segment, in the order of the frames.
+The head reads them oldest first and checks each request id.
 A chunk of a streamed prompt is a frame sent with no reply awaited, see [Streamed prefill](#streamed-prefill).
 The multiplexed link, which would route replies by request id, is written and reached by no code path, see [Status](STATUS.md#sharding-for-dense-transformers).
 
@@ -212,10 +216,14 @@ Pipeline frames:
 | Verify boundary | Top bit set | The answer holds the logits of every token, `[1, tokens, vocab]`. |
 | Streamed chunk | Bit 30 set | A boundary of a prompt chunk that is not the last. No answer. |
 | Cut | Length to cut the KV caches back to | One `Q8` byte for the operation. The answer is an empty `Q8` frame. |
-| Failure | none | A non-empty `Q8` answer holding the message. |
+| End | none | One `Q8` byte. Every segment drops the KV of the sequence. The answer is an empty `Q8` frame. |
+| Failure | 1 when the sequence waits for room, else 0 | A non-empty `Q8` answer holding the message. |
+
+A segment that fails a frame hands on, in its place, a `Q8` frame that carries the failure.
+The last segment answers it with the failure, so the answers keep the order of the frames.
 
 A prefill chunk and a decode step are the same frame.  
-Each segment keeps the KV cache of its own layers.
+Each segment keeps the KV cache of its own layers, one per sequence.
 
 ## Streamed prefill
 
@@ -241,4 +249,36 @@ A failure inside a streamed prompt:
 - The pipeline keeps serving, and the prompt can be read again.
 - A link that drops leaves the head unusable, as for any other frame.
 
-Every node of a pipeline speaks frame version 2. A node of an older build speaks version 1 and is refused by name.
+## Several sequences
+
+A pipeline runs several sequences at once.
+Each node keeps a KV cache per sequence for its own layers.
+
+- The layers of a node hold the caches of one sequence.
+- The caches of the other sequences wait beside them.
+- A frame of another sequence exchanges the caches. No row is copied.
+- A sequence a node has not seen starts there with empty caches at its first frame.
+
+The head runs 1 step of each of several sequences in one pass:
+
+1. It runs the step of sequence 1 through its layers and hands the boundary on.
+2. It does the same for sequence 2, then the next ones, without reading an answer.
+3. It then reads the answers, oldest first.
+
+While a segment runs the step of one sequence, the segment before it runs the next one's.
+With `k` sequences and `s` segments of equal speed, a round of steps takes `k + s - 1` step times instead of `k * s`.
+Each sequence gets the logits it gets when served alone, bit for bit on the CPU build.
+
+A verify and its cut name their sequence, and touch the KV of that sequence alone.
+A sequence that ends sends an end frame, and every node drops its KV.
+A step that fails cuts its sequence back to where the step started, on every node.
+
+A new sequence waits when a node cannot hold it:
+
+- The model of the node keeps state outside its KV caches: a token mixer state, a cache cut over cards, a host tier, an indexer cache, a quantised cache on a card or a wide residual.
+- The node has less free memory than the caches of the sequence it already runs take.
+
+The node answers that the sequence waits, and the sequence then holds nothing on any node.
+The engine sends the requests of a pipeline head through it 1 at a time, as the sequence 0.
+
+Every node of a pipeline speaks frame version 3. A node of an older build speaks version 1 or 2 and is refused by name.

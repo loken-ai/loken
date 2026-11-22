@@ -149,6 +149,8 @@ pub mod qsa;
 mod reclaim;
 pub mod routing_calibration;
 mod segment;
+mod sequence_kv;
+pub use sequence_kv::{Refusal, SequenceKv, Sequences};
 mod speculate;
 mod splice;
 #[cfg(test)]

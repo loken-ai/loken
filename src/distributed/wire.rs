@@ -22,7 +22,7 @@ use std::io::{self, Read, Write};
 const MAGIC: u32 = 0x4C4D_5731; // "LMW1"
 
 /// Bumped when the layout changes. A peer speaking another version is refused, not guessed at.
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 
 /// Refuse a frame that claims an implausible payload rather than trying to allocate it: a
 /// corrupt or hostile length is otherwise an out-of-memory abort on the receiving node.
@@ -67,6 +67,8 @@ impl WireDType {
 pub struct FrameHeader {
     /// Which in-flight request this belongs to, so one connection can carry many.
     pub request_id: u64,
+    /// Which sequence of the pipeline it belongs to: each stage keeps a KV per sequence.
+    pub sequence: u32,
     /// Which layer boundary produced it.
     pub layer_id: u32,
     pub dtype: WireDType,
@@ -116,6 +118,7 @@ pub fn write_frame<W: Write>(w: &mut W, h: &FrameHeader, payload: &[u8]) -> io::
     w.write_all(&MAGIC.to_le_bytes())?;
     w.write_all(&VERSION.to_le_bytes())?;
     w.write_all(&h.request_id.to_le_bytes())?;
+    w.write_all(&h.sequence.to_le_bytes())?;
     w.write_all(&h.layer_id.to_le_bytes())?;
     w.write_all(&[h.dtype as u8])?;
     let rank = u8::try_from(h.shape.len())
@@ -150,6 +153,8 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<(FrameHeader, Vec<u8>)> {
     r.read_exact(&mut u64b)?;
     let request_id = u64::from_le_bytes(u64b);
     r.read_exact(&mut u32b)?;
+    let sequence = u32::from_le_bytes(u32b);
+    r.read_exact(&mut u32b)?;
     let layer_id = u32::from_le_bytes(u32b);
     r.read_exact(&mut u8b)?;
     let dtype = WireDType::from_u8(u8b[0])
@@ -171,6 +176,7 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<(FrameHeader, Vec<u8>)> {
     }
     let h = FrameHeader {
         request_id,
+        sequence,
         layer_id,
         dtype,
         shape,
@@ -212,6 +218,7 @@ mod tests {
         }
         let h = FrameHeader {
             request_id: 0xDEAD_BEEF_CAFE_1234,
+            sequence: 0x0102_0304,
             layer_id: 27,
             dtype: WireDType::F16,
             shape: vec![1, hidden as u32],
@@ -242,6 +249,7 @@ mod tests {
         for (i, hidden) in [8usize, 4096, 16].iter().enumerate() {
             let (mut h, p) = f16_activation(*hidden);
             h.request_id = i as u64 + 1;
+            h.sequence = i as u32 + 7;
             h.layer_id = i as u32 * 10;
             write_frame(&mut buf, &h, &p).unwrap();
         }
@@ -249,6 +257,7 @@ mod tests {
         for (i, hidden) in [8usize, 4096, 16].iter().enumerate() {
             let (h, p) = read_frame(&mut r).unwrap();
             assert_eq!(h.request_id, i as u64 + 1);
+            assert_eq!(h.sequence, i as u32 + 7);
             assert_eq!(h.layer_id, i as u32 * 10);
             assert_eq!(p.len(), hidden * 2);
         }

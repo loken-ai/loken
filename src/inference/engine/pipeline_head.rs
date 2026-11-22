@@ -13,18 +13,59 @@
 //! The head runs a chunk and hands it on with no answer awaited, then runs the next.
 //! Each segment does the same, so every node works on a chunk of its own at once.
 //! Only the last chunk waits for the logits.
+//!
+//! Several sequences run through the pipeline at once.
+//! The head assigns each its id, and every node keeps a KV cache per sequence.
+//! [`PipelineHeadBackend::run_sequences`] runs 1 forward of each of several sequences.
+//! It hands on every boundary before it reads the first answer.
+//! So while a segment runs the step of one sequence, the segment before it runs the next one's.
+//! A sequence ends on every node with [`PipelineHeadBackend::end_sequence`].
+//! The serial calls of the engine run the sequence [`SERIAL`].
 
 use super::model_backend::{BoxedModelBackend, Capabilities, ModelBackend, PrefillShape};
-use crate::inference::generic_transformer::GenericHeteroTransformer;
-use crate::inference::serve::pipeline_segment::SegmentLink;
+use crate::inference::generic_transformer::{GenericHeteroTransformer, Refusal, Sequences};
+use crate::inference::serve::pipeline_segment::{Logits, SegmentLink};
 use crate::tensor::Tensor;
+
+/// The sequence the serial calls of the engine run.
+pub(crate) const SERIAL: u32 = 0;
 
 pub(crate) struct PipelineHeadBackend {
     model: GenericHeteroTransformer,
     link: SegmentLink,
-    /// Why the segments after this one can no longer be trusted to hold the head's sequence:
+    /// Why the segments after this one can no longer be trusted to hold the head's sequences:
     /// the link failed, or a cut did not reach them. Nothing more is served once it is set.
     broken: Option<String>,
+    /// The caches the head's layers keep for each sequence.
+    sequences: Sequences,
+    /// The id the next sequence opened takes.
+    next_sequence: u32,
+}
+
+/// 1 forward of a sequence among several.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct SequenceStep {
+    pub seq: u32,
+    /// The token ids, `[1, tokens]`.
+    pub ids: Tensor,
+    pub index_pos: usize,
+    /// The logits of every token are asked for: the step is a verify.
+    pub all_rows: bool,
+    /// The rows of each chunk a prompt streams in.
+    pub chunk_tokens: usize,
+}
+
+/// What a [`SequenceStep`] gave.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum StepAnswer {
+    /// The logits of the last token, or of every token for a verify.
+    Logits(Tensor),
+    /// A node had no room for the sequence, for this reason.
+    /// The sequence then holds nothing on any node.
+    Wait(String),
+    /// The step failed.
+    /// The sequence is cut back on every node to the position the step started at.
+    Failed(crate::tensor::Error),
 }
 
 impl PipelineHeadBackend {
@@ -71,6 +112,8 @@ impl PipelineHeadBackend {
             model,
             link,
             broken: None,
+            sequences: Sequences::default(),
+            next_sequence: SERIAL + 1,
         })
     }
 
@@ -81,8 +124,42 @@ impl PipelineHeadBackend {
         }
     }
 
-    /// Cut the caches of every segment back to `new_len`; a cut that does not reach the
-    /// others ends the pipeline.
+    /// Why the head cannot run several sequences, `None` when it can.
+    /// A segment whose own model holds 1 sequence makes the others wait.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn sequences_unsupported_reason(&self) -> Option<&'static str> {
+        self.model.sequences_unsupported_reason()
+    }
+
+    /// The id of a new sequence: one no open sequence and not [`SERIAL`] holds.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn open_sequence(&mut self) -> u32 {
+        loop {
+            let id = self.next_sequence;
+            self.next_sequence = self.next_sequence.wrapping_add(1);
+            if id != SERIAL && !self.sequences.holds(id) {
+                return id;
+            }
+        }
+    }
+
+    /// Make the head's layers and the link run the sequence `seq`.
+    fn select(&mut self, seq: u32) -> Result<(), Refusal> {
+        self.sequences.select(&mut self.model, seq)?;
+        self.link.set_sequence(seq);
+        Ok(())
+    }
+
+    /// Make the head run the sequence of the serial calls.
+    fn serial(&mut self) -> crate::tensor::Result<()> {
+        self.select(SERIAL).map_err(|r| match r {
+            Refusal::Wait(why) => crate::tensor::Error::msg(format!("pipeline head: {why}")),
+            Refusal::Failed(e) => e,
+        })
+    }
+
+    /// Cut the caches of the sequence the head runs, on every segment, back to `new_len`; a cut
+    /// that does not reach the others ends the pipeline.
     ///
     /// A wide residual sends what its band sources left for the kept rows of a verify.
     fn cut(&mut self, new_len: usize) {
@@ -101,6 +178,38 @@ impl PipelineHeadBackend {
         }
     }
 
+    /// Cut the caches of the sequence `seq` on every node back to `new_len`.
+    /// A sequence the head holds nothing of is cut on the segments alone.
+    pub(crate) fn cut_sequence(&mut self, seq: u32, new_len: usize) -> crate::tensor::Result<()> {
+        self.check()?;
+        if !self.sequences.holds(seq) {
+            self.link.set_sequence(seq);
+            if let Err(e) = self.link.cut(new_len) {
+                self.broken = Some(format!("a cut of sequence {seq} did not reach: {e}"));
+            }
+            return self.check();
+        }
+        match self.select(seq) {
+            Ok(()) => self.cut(new_len),
+            Err(Refusal::Failed(e)) => return Err(e),
+            Err(Refusal::Wait(why)) => crate::tensor::bail!("pipeline head: {why}"),
+        }
+        self.check()
+    }
+
+    /// Drop the caches of the sequence `seq` on every node.
+    /// An end that does not reach the segments ends the pipeline.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn end_sequence(&mut self, seq: u32) -> crate::tensor::Result<()> {
+        self.check()?;
+        self.sequences.end(&mut self.model, seq);
+        self.link.set_sequence(seq);
+        if let Err(e) = self.link.end() {
+            self.broken = Some(format!("the end of sequence {seq} did not reach: {e}"));
+        }
+        self.check()
+    }
+
     /// The logits the last segment gives for the rows `x` from `index_pos`: every row's with
     /// `all_rows`, else the last row's.
     fn exchange(
@@ -110,7 +219,10 @@ impl PipelineHeadBackend {
         all_rows: bool,
     ) -> crate::tensor::Result<Tensor> {
         self.check()?;
-        let answer = self.pass(x, index_pos, all_rows);
+        self.serial()?;
+        let answer = self
+            .post(x, index_pos, all_rows)
+            .and_then(|_| self.link.receive_logits()?.ready());
         if answer.is_err() {
             // The segments hold the sequence up to the position this forward started at.
             self.cut(index_pos);
@@ -118,25 +230,17 @@ impl PipelineHeadBackend {
         answer
     }
 
-    /// The rows `x` from `index_pos` through the head, handed on, and the logits that come back.
-    fn pass(
-        &mut self,
-        x: &Tensor,
-        index_pos: usize,
-        all_rows: bool,
-    ) -> crate::tensor::Result<Tensor> {
+    /// The rows `x` from `index_pos` through the head, handed on with the answer read later.
+    fn post(&mut self, x: &Tensor, index_pos: usize, all_rows: bool) -> crate::tensor::Result<()> {
         if self.model.cuts_wide() {
             let b = self.model.wide_head_forward(x, index_pos, all_rows)?;
-            return self.link.wide_boundary(&b, all_rows);
+            return self.link.post_wide_boundary(&b, all_rows);
         }
         let hidden = match all_rows {
             true => self.model.segment_head_forward_all(x, index_pos)?,
             false => self.model.segment_head_forward(x, index_pos)?,
         };
-        match all_rows {
-            true => self.link.boundary_all(&hidden, index_pos),
-            false => self.link.boundary(&hidden, index_pos),
-        }
+        self.link.post_boundary(&hidden, index_pos, all_rows)
     }
 
     /// The rows `x` from `index_pos`, a chunk of a prompt that is not its last, through the
@@ -151,26 +255,99 @@ impl PipelineHeadBackend {
     }
 
     /// The rows of `x` from `from` to `seq_len`, in chunks of `chunk_tokens`, streamed down the
-    /// pipeline, and the logits of the last row.
-    fn stream_prefill(
+    /// pipeline, the last one posted with its answer read later.
+    /// `note` hears of the rows handed on.
+    fn stream_rows(
         &mut self,
         x: &Tensor,
         index_pos: usize,
         seq_len: usize,
         chunk_tokens: usize,
         from: usize,
-    ) -> crate::tensor::Result<Tensor> {
+        note: bool,
+    ) -> crate::tensor::Result<()> {
         let mut off = from;
         loop {
             let n = chunk_tokens.min(seq_len - off);
             let rows = x.narrow(1, off, n)?;
             if off + n == seq_len {
-                return self.pass(&rows, index_pos + off, false);
+                return self.post(&rows, index_pos + off, false);
             }
             self.pass_more(&rows, index_pos + off)?;
             off += n;
-            crate::request_metrics::note_prefill(off, seq_len)?;
+            if note {
+                crate::request_metrics::note_prefill(off, seq_len)?;
+            }
         }
+    }
+
+    /// 1 forward of each of `steps`, each over the caches of its own sequence, and what each
+    /// gave, in the order of `steps`.
+    ///
+    /// Every step's boundaries are handed on before the first answer is read.
+    /// A prompt streams its chunks as [`ModelBackend::forward_prefill_with_chunk`] does.
+    /// A sequence a node has no room for ends on every node.
+    /// A step that fails cuts its sequence back to where the step started.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn run_sequences(&mut self, steps: &[SequenceStep]) -> Vec<StepAnswer> {
+        let mut answers: Vec<Option<StepAnswer>> = steps.iter().map(|_| None).collect();
+        let mut posted = Vec::with_capacity(steps.len());
+        for (i, st) in steps.iter().enumerate() {
+            if let Err(e) = self.check() {
+                answers[i] = Some(StepAnswer::Failed(e));
+                continue;
+            }
+            let sent = match self.select(st.seq) {
+                Ok(()) => {
+                    let rows = st.ids.dim(1).unwrap_or(0);
+                    let chunk = match st.all_rows {
+                        true => rows,
+                        false => st.chunk_tokens.max(1),
+                    };
+                    match st.all_rows || rows <= chunk {
+                        true => self.post(&st.ids, st.index_pos, st.all_rows),
+                        false => self.stream_rows(&st.ids, st.index_pos, rows, chunk, 0, false),
+                    }
+                    .map_err(StepAnswer::Failed)
+                }
+                Err(Refusal::Wait(why)) => Err(StepAnswer::Wait(why)),
+                Err(Refusal::Failed(e)) => Err(StepAnswer::Failed(e)),
+            };
+            match sent {
+                Ok(()) => posted.push(i),
+                Err(a) => answers[i] = Some(a),
+            }
+        }
+        for i in posted {
+            let before = self.link.awaited();
+            let answer = match self.link.receive_logits() {
+                Ok(Logits::Ready(t)) => StepAnswer::Logits(t),
+                Ok(Logits::Wait(why)) => StepAnswer::Wait(why),
+                Err(e) => {
+                    // An answer not read leaves the link out of step with the frames.
+                    if self.link.awaited() == before && self.broken.is_none() {
+                        self.broken = Some(format!("an answer did not come back: {e}"));
+                    }
+                    StepAnswer::Failed(e)
+                }
+            };
+            answers[i] = Some(answer);
+        }
+        let answers: Vec<StepAnswer> = answers
+            .into_iter()
+            .map(|a| a.expect("every step has an answer"))
+            .collect();
+        for (st, a) in steps.iter().zip(&answers) {
+            let undone = match a {
+                StepAnswer::Logits(_) => continue,
+                StepAnswer::Wait(_) => self.end_sequence(st.seq),
+                StepAnswer::Failed(_) => self.cut_sequence(st.seq, st.index_pos),
+            };
+            if let Err(e) = undone {
+                tracing::warn!("pipeline head: sequence {} not put back: {e}", st.seq);
+            }
+        }
+        answers
     }
 }
 
@@ -223,12 +400,16 @@ impl ModelBackend for PipelineHeadBackend {
         done: &mut usize,
     ) -> crate::tensor::Result<Tensor> {
         self.check()?;
+        self.serial()?;
         let from = *done;
         if from >= seq_len {
             crate::tensor::bail!("empty prefill");
         }
         crate::request_metrics::note_prefill(from, seq_len)?;
-        match self.stream_prefill(x, index_pos, seq_len, chunk_tokens.max(1), from) {
+        let read = self
+            .stream_rows(x, index_pos, seq_len, chunk_tokens.max(1), from, true)
+            .and_then(|_| self.link.receive_logits()?.ready());
+        match read {
             Ok(logits) => {
                 *done = seq_len;
                 crate::request_metrics::note_prefill(seq_len, seq_len)?;
@@ -250,15 +431,24 @@ impl ModelBackend for PipelineHeadBackend {
     }
 
     fn trim_kv(&mut self, new_len: usize) {
-        self.cut(new_len);
+        if let Err(e) = self.cut_sequence(SERIAL, new_len) {
+            tracing::warn!("pipeline head: cut to {new_len}: {e}");
+        }
     }
 
     fn reset_kv_from(&mut self, keep: usize) {
-        self.cut(keep);
+        self.trim_kv(keep);
     }
 
+    /// The positions the caches of the serial sequence hold.
     fn kv_len(&self) -> Option<usize> {
-        self.model.kv_len()
+        match self.sequences.parked(SERIAL) {
+            Some(held) => held.len(),
+            None if self.sequences.holds(SERIAL) || self.sequences.open() == 0 => {
+                self.model.kv_len()
+            }
+            None => Some(0),
+        }
     }
 
     fn placement(&self) -> Option<crate::inference::place::Placement> {
@@ -412,6 +602,9 @@ mod tests {
         .unwrap()
     }
 
+    /// A segment's model once the head hung up, and the sequences it still held open.
+    type Served = (GenericHeteroTransformer, usize);
+
     /// A segment of the layers `[from, to)` serving on a loopback port, relaying to `next` and
     /// running `pace` before each boundary. Its thread gives the model back once the head
     /// hangs up.
@@ -421,19 +614,16 @@ mod tests {
         to: usize,
         next: Option<std::net::SocketAddr>,
         mut pace: Pace,
-    ) -> (
-        std::net::SocketAddr,
-        std::thread::JoinHandle<GenericHeteroTransformer>,
-    ) {
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<Served>) {
         let mut model = share_of(path, from, to);
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let thread = std::thread::spawn(move || {
-            crate::inference::serve::pipeline_segment::serve_paced(
+            let open = crate::inference::serve::pipeline_segment::serve_paced(
                 &mut model, next, listener, &mut pace,
             )
             .unwrap();
-            model
+            (model, open)
         });
         (addr, thread)
     }
@@ -444,10 +634,7 @@ mod tests {
         path: &std::path::Path,
         interior: Pace,
         tail: Pace,
-    ) -> (
-        PipelineHeadBackend,
-        Vec<std::thread::JoinHandle<GenericHeteroTransformer>>,
-    ) {
+    ) -> (PipelineHeadBackend, Vec<std::thread::JoinHandle<Served>>) {
         let (tail_addr, tail_thread) = stage(path, 3, LAYERS, None, tail);
         let (addr, interior_thread) = stage(path, 1, 3, Some(tail_addr), interior);
         let head = match PipelineHeadBackend::connect(share_of(path, 0, 1), addr, 1) {
@@ -518,7 +705,7 @@ mod tests {
         drop(seq);
         drop(streamed);
         for (i, (s, p)) in seq_threads.into_iter().zip(streamed_threads).enumerate() {
-            let (mut s, mut p) = (s.join().unwrap(), p.join().unwrap());
+            let (mut s, mut p) = (s.join().unwrap().0, p.join().unwrap().0);
             assert!(
                 kv_rows(&mut p, &tokens) == kv_rows(&mut s, &tokens),
                 "the KV of segment {}",
@@ -737,6 +924,332 @@ mod tests {
             };
             assert!(e.to_string().contains("must be in"), "{e}");
             assert_eq!(model.segment_layers(), LAYERS);
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// The logits a step gave, or the reason it gave none.
+    fn logits(a: StepAnswer) -> Vec<f32> {
+        match a {
+            StepAnswer::Logits(t) => row(&t),
+            StepAnswer::Wait(why) => panic!("the sequence waits: {why}"),
+            StepAnswer::Failed(e) => panic!("the step failed: {e}"),
+        }
+    }
+
+    /// A step of `seq` over `tokens` from `pos`, prompts streamed in chunks of 2.
+    fn step(seq: u32, tokens: &[u32], pos: usize) -> SequenceStep {
+        SequenceStep {
+            seq,
+            ids: ids(tokens),
+            index_pos: pos,
+            all_rows: false,
+            chunk_tokens: 2,
+        }
+    }
+
+    /// A sequence served through the pipeline beside the whole model serving it alone.
+    struct Alone {
+        seq: u32,
+        whole: GenericBackend,
+        tokens: Vec<u32>,
+    }
+
+    impl Alone {
+        /// The whole model's logits for `tokens` after the ones fed, prompts in chunks of 2.
+        fn feed(&mut self, tokens: &[u32]) -> Vec<f32> {
+            let pos = self.tokens.len();
+            let mut want = Vec::new();
+            for (i, rows) in tokens.chunks(2).enumerate() {
+                want = row(&self.whole.forward(&ids(rows), pos + i * 2).unwrap());
+            }
+            self.tokens.extend_from_slice(tokens);
+            want
+        }
+    }
+
+    /// `n` sequences prefilled together and decoded together, each step of every sequence in
+    /// 1 call, give bit for bit the logits of each sequence served alone by the whole model.
+    fn assert_sequences_give_the_logits_served_alone(n: usize) {
+        let path = tiny_model::write(&format!("multiseq{n}"), LAYERS);
+        let (mut head, threads) = chain(&path, unpaced(), unpaced());
+        assert!(head.sequences_unsupported_reason().is_none());
+        let prompts: [&[u32]; 3] = [&[1, 4, 2, 9, 3], &[7, 7, 1], &[5, 3, 8, 2, 6, 10, 4]];
+        let mut alone: Vec<Alone> = (0..n)
+            .map(|_| Alone {
+                seq: head.open_sequence(),
+                whole: GenericBackend(tiny_model::load(&path, LAYERS)),
+                tokens: Vec::new(),
+            })
+            .collect();
+        let steps: Vec<SequenceStep> = alone
+            .iter()
+            .zip(prompts)
+            .map(|(a, p)| step(a.seq, p, 0))
+            .collect();
+        for ((a, p), got) in alone
+            .iter_mut()
+            .zip(prompts)
+            .zip(head.run_sequences(&steps))
+        {
+            assert_eq!(logits(got), a.feed(p), "prompt of sequence {}", a.seq);
+        }
+        for round in 0..4u32 {
+            let steps: Vec<SequenceStep> = alone
+                .iter()
+                .enumerate()
+                .map(|(j, a)| step(a.seq, &[(round * 3 + j as u32) % 11], a.tokens.len()))
+                .collect();
+            let fed: Vec<u32> = steps.iter().map(|s| row_ids(&s.ids)[0]).collect();
+            for ((a, t), got) in alone.iter_mut().zip(fed).zip(head.run_sequences(&steps)) {
+                assert_eq!(logits(got), a.feed(&[t]), "round {round} of {}", a.seq);
+            }
+        }
+        assert_eq!(head.sequences.open(), n);
+        drop(head);
+        for t in threads {
+            assert_eq!(t.join().unwrap().1, n, "every stage holds every sequence");
+        }
+        tiny_model::remove(&path);
+    }
+
+    fn row_ids(t: &Tensor) -> Vec<u32> {
+        t.flatten_all().unwrap().to_vec1::<u32>().unwrap()
+    }
+
+    #[test]
+    fn two_sequences_at_once_give_the_logits_of_each_served_alone() {
+        assert_sequences_give_the_logits_served_alone(2);
+    }
+
+    #[test]
+    fn three_sequences_at_once_give_the_logits_of_each_served_alone() {
+        assert_sequences_give_the_logits_served_alone(3);
+    }
+
+    /// Ending one sequence drops its caches on every node, the others go on as served alone,
+    /// and a sequence opened after it starts from nothing.
+    #[test]
+    fn an_ended_sequence_frees_its_kv_on_every_stage_and_the_others_run_on() {
+        let path = tiny_model::write("multiseq-end", LAYERS);
+        let (mut head, threads) = chain(&path, unpaced(), unpaced());
+        let mut alone: Vec<Alone> = (0..3)
+            .map(|_| Alone {
+                seq: head.open_sequence(),
+                whole: GenericBackend(tiny_model::load(&path, LAYERS)),
+                tokens: Vec::new(),
+            })
+            .collect();
+        let prompts: [&[u32]; 3] = [&[1, 4, 2], &[9, 3, 5, 8], &[6, 2]];
+        let steps: Vec<SequenceStep> = alone
+            .iter()
+            .zip(prompts)
+            .map(|(a, p)| step(a.seq, p, 0))
+            .collect();
+        for ((a, p), got) in alone
+            .iter_mut()
+            .zip(prompts)
+            .zip(head.run_sequences(&steps))
+        {
+            assert_eq!(logits(got), a.feed(p));
+        }
+        // The middle sequence ends, mid-answer.
+        let ended = alone.remove(1);
+        head.end_sequence(ended.seq).unwrap();
+        assert!(!head.sequences.holds(ended.seq));
+        assert_eq!(head.sequences.open(), 2);
+        // A new sequence takes its place, from position 0.
+        alone.push(Alone {
+            seq: head.open_sequence(),
+            whole: GenericBackend(tiny_model::load(&path, LAYERS)),
+            tokens: Vec::new(),
+        });
+        for round in 0..3u32 {
+            let steps: Vec<SequenceStep> = alone
+                .iter()
+                .map(|a| match a.tokens.is_empty() {
+                    true => step(a.seq, &[3, 1, 4], 0),
+                    false => step(a.seq, &[round + 2], a.tokens.len()),
+                })
+                .collect();
+            let fed: Vec<Vec<u32>> = steps.iter().map(|s| row_ids(&s.ids)).collect();
+            for ((a, t), got) in alone.iter_mut().zip(fed).zip(head.run_sequences(&steps)) {
+                assert_eq!(logits(got), a.feed(&t), "round {round} of {}", a.seq);
+            }
+        }
+        // The rest end too: nothing is left open anywhere.
+        for a in &alone[..2] {
+            head.end_sequence(a.seq).unwrap();
+        }
+        assert_eq!(head.sequences.open(), 1);
+        drop(head);
+        for t in threads {
+            assert_eq!(
+                t.join().unwrap().1,
+                1,
+                "only the last sequence is still open"
+            );
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// A verify of one sequence, run in the same call as a decode step of another, and the cut
+    /// of its rejected rows, leave the other sequence's caches as they were: both go on as
+    /// served alone.
+    #[test]
+    fn a_verify_of_one_sequence_does_not_touch_another() {
+        let path = tiny_model::write("multiseq-verify", LAYERS);
+        let (mut head, threads) = chain(&path, unpaced(), unpaced());
+        let mut a = Alone {
+            seq: head.open_sequence(),
+            whole: GenericBackend(tiny_model::load(&path, LAYERS)),
+            tokens: Vec::new(),
+        };
+        let mut b = Alone {
+            seq: head.open_sequence(),
+            whole: GenericBackend(tiny_model::load(&path, LAYERS)),
+            tokens: Vec::new(),
+        };
+        let got = head.run_sequences(&[step(a.seq, &[1, 4, 2, 9], 0), step(b.seq, &[8, 6, 3], 0)]);
+        let mut got = got.into_iter();
+        assert_eq!(logits(got.next().unwrap()), a.feed(&[1, 4, 2, 9]));
+        assert_eq!(logits(got.next().unwrap()), b.feed(&[8, 6, 3]));
+        // The verify of 3 drafted rows of `a`, beside a decode step of `b`.
+        let draft = [5u32, 1, 8];
+        let pos = a.tokens.len();
+        let verify = SequenceStep {
+            all_rows: true,
+            ..step(a.seq, &draft, pos)
+        };
+        let got = head.run_sequences(&[verify, step(b.seq, &[2], b.tokens.len())]);
+        let mut got = got.into_iter();
+        let want = row(&a.whole.forward_all(&ids(&draft), pos).unwrap());
+        assert_eq!(logits(got.next().unwrap()), want, "the verify's logits");
+        assert_eq!(
+            logits(got.next().unwrap()),
+            b.feed(&[2]),
+            "the step beside it"
+        );
+        // 1 drafted row is kept: `a` is cut back over the 2 others on every node.
+        head.cut_sequence(a.seq, pos + 1).unwrap();
+        a.whole.trim_kv(pos + 1);
+        a.tokens.push(draft[0]);
+        for round in 0..3u32 {
+            let steps = [
+                step(a.seq, &[round + 3], a.tokens.len()),
+                step(b.seq, &[round + 7], b.tokens.len()),
+            ];
+            let mut got = head.run_sequences(&steps).into_iter();
+            assert_eq!(
+                logits(got.next().unwrap()),
+                a.feed(&[round + 3]),
+                "a, round {round}"
+            );
+            assert_eq!(
+                logits(got.next().unwrap()),
+                b.feed(&[round + 7]),
+                "b, round {round}"
+            );
+        }
+        drop(head);
+        for t in threads {
+            t.join().unwrap();
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// When a boundary of each sequence ran on a stage, and on which stage.
+    type Spans =
+        std::sync::Arc<std::sync::Mutex<Vec<(usize, u32, std::time::Instant, std::time::Instant)>>>;
+
+    /// A pace that sleeps `d` before each boundary and notes, in `spans`, when stage `stage`
+    /// ran the boundary of which sequence.
+    fn noted(stage: usize, d: std::time::Duration, spans: &Spans) -> Pace {
+        let spans = std::sync::Arc::clone(spans);
+        Box::new(move |h| {
+            let start = std::time::Instant::now();
+            std::thread::sleep(d);
+            spans
+                .lock()
+                .unwrap()
+                .push((stage, h.sequence, start, std::time::Instant::now()));
+            Ok(())
+        })
+    }
+
+    /// With every stage paced, 2 sequences served together finish sooner than one after the
+    /// other: the first stage runs a step of the second sequence while the last stage runs the
+    /// first sequence's.
+    #[test]
+    fn two_sequences_together_finish_sooner_than_one_after_the_other() {
+        let path = tiny_model::write("multiseq-time", LAYERS);
+        let pace = std::time::Duration::from_millis(20);
+        let decodes = 3u32;
+        let spans: Spans = Default::default();
+        let (mut apart, apart_threads) = chain(&path, sleeping(pace), sleeping(pace));
+        let (mut together, together_threads) =
+            chain(&path, noted(1, pace, &spans), noted(2, pace, &spans));
+        let prompts: [&[u32]; 2] = [&[1, 4], &[9, 3]];
+
+        let t = std::time::Instant::now();
+        let mut want = Vec::new();
+        for p in prompts {
+            let seq = apart.open_sequence();
+            let mut got = vec![logits(apart.run_sequences(&[step(seq, p, 0)]).remove(0))];
+            for i in 0..decodes {
+                let s = step(seq, &[i + 5], p.len() + i as usize);
+                got.push(logits(apart.run_sequences(&[s]).remove(0)));
+            }
+            want.push(got);
+        }
+        let apart_time = t.elapsed();
+
+        let t = std::time::Instant::now();
+        let seqs = [together.open_sequence(), together.open_sequence()];
+        let mut got = vec![Vec::new(), Vec::new()];
+        let first: Vec<SequenceStep> = seqs
+            .iter()
+            .zip(prompts)
+            .map(|(&s, p)| step(s, p, 0))
+            .collect();
+        for (g, a) in got.iter_mut().zip(together.run_sequences(&first)) {
+            g.push(logits(a));
+        }
+        for i in 0..decodes {
+            let steps: Vec<SequenceStep> = seqs
+                .iter()
+                .zip(prompts)
+                .map(|(&s, p)| step(s, &[i + 5], p.len() + i as usize))
+                .collect();
+            for (g, a) in got.iter_mut().zip(together.run_sequences(&steps)) {
+                g.push(logits(a));
+            }
+        }
+        let together_time = t.elapsed();
+        assert_eq!(got, want, "the logits served together and apart");
+        assert!(
+            together_time < apart_time,
+            "together {together_time:?}, one after the other {apart_time:?}"
+        );
+        // In every round the first stage starts the second sequence before the last stage
+        // ends the first one's step.
+        let spans = spans.lock().unwrap().clone();
+        let of = |stage: usize, seq: u32| -> Vec<_> {
+            spans
+                .iter()
+                .filter(|s| s.0 == stage && s.1 == seq)
+                .map(|s| (s.2, s.3))
+                .collect()
+        };
+        let (second_on_first, first_on_last) = (of(1, seqs[1]), of(2, seqs[0]));
+        assert_eq!(second_on_first.len(), decodes as usize + 1);
+        for (round, (b, a)) in second_on_first.iter().zip(&first_on_last).enumerate() {
+            assert!(b.0 < a.1, "round {round}: the stages did not overlap");
+        }
+        drop(apart);
+        drop(together);
+        for t in apart_threads.into_iter().chain(together_threads) {
+            t.join().unwrap();
         }
         tiny_model::remove(&path);
     }

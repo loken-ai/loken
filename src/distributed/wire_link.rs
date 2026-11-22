@@ -16,7 +16,12 @@
 //! A frame can also be sent with no reply awaited: the peer's handler answers it with nothing.
 //! The frames that follow it keep their order on the stream, and the next request reads the
 //! one reply its own frame gets.
+//!
+//! Several frames can wait for their replies at once when the peer answers in the order the
+//! frames came: each is posted, then the replies are received oldest first.
+//! Each reply must carry the id of the oldest frame still waiting.
 
+use std::collections::VecDeque;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
 
@@ -27,6 +32,8 @@ pub struct WireLink {
     reader: BufReader<TcpStream>,
     writer: BufWriter<TcpStream>,
     next_request_id: u64,
+    /// The ids of the frames posted whose reply is not received yet, oldest first.
+    awaited: VecDeque<u64>,
 }
 
 impl WireLink {
@@ -47,44 +54,24 @@ impl WireLink {
             reader,
             writer,
             next_request_id: 1,
+            awaited: VecDeque::new(),
         })
     }
 
-    /// Send a tensor that gets no reply, and return once it is on the wire.
-    pub fn send(
+    /// Write one frame of the next request id and return the id once it is on the wire.
+    fn write(
         &mut self,
+        sequence: u32,
         layer_id: u32,
         dtype: super::wire::WireDType,
         shape: Vec<u32>,
         payload: &[u8],
-    ) -> io::Result<()> {
-        let h = FrameHeader {
-            request_id: self.next_request_id,
-            layer_id,
-            dtype,
-            shape,
-        };
-        self.next_request_id += 1;
-        write_frame(&mut self.writer, &h, payload)?;
-        self.writer.flush()
-    }
-
-    /// Send a tensor and wait for the reply that answers it.
-    ///
-    /// The reply's request id is checked against the one sent. On a single-caller link that
-    /// can only fail if a peer replies out of order, and it is exactly the failure that a
-    /// multiplexed link must never make silently.
-    pub fn request(
-        &mut self,
-        layer_id: u32,
-        dtype: super::wire::WireDType,
-        shape: Vec<u32>,
-        payload: &[u8],
-    ) -> io::Result<(FrameHeader, Vec<u8>)> {
+    ) -> io::Result<u64> {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         let h = FrameHeader {
             request_id,
+            sequence,
             layer_id,
             dtype,
             shape,
@@ -93,7 +80,53 @@ impl WireLink {
         // The frame is only on the wire once the buffer is pushed; without this the peer waits
         // for a reply to something still sitting in this process.
         self.writer.flush()?;
+        Ok(request_id)
+    }
 
+    /// Send a tensor that gets no reply, and return once it is on the wire.
+    pub fn send(
+        &mut self,
+        sequence: u32,
+        layer_id: u32,
+        dtype: super::wire::WireDType,
+        shape: Vec<u32>,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        self.write(sequence, layer_id, dtype, shape, payload)
+            .map(|_| ())
+    }
+
+    /// Hand on a frame as it came, its request id kept, with no reply awaited here.
+    pub fn forward(&mut self, h: &FrameHeader, payload: &[u8]) -> io::Result<()> {
+        write_frame(&mut self.writer, h, payload)?;
+        self.writer.flush()
+    }
+
+    /// Send a tensor whose reply [`Self::receive`] reads later, and return once it is on the
+    /// wire.
+    pub fn post(
+        &mut self,
+        sequence: u32,
+        layer_id: u32,
+        dtype: super::wire::WireDType,
+        shape: Vec<u32>,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        let id = self.write(sequence, layer_id, dtype, shape, payload)?;
+        self.awaited.push_back(id);
+        Ok(())
+    }
+
+    /// The reply to the oldest frame posted and not answered yet.
+    ///
+    /// The reply's request id is checked against that frame's.
+    pub fn receive(&mut self) -> io::Result<(FrameHeader, Vec<u8>)> {
+        let Some(&request_id) = self.awaited.front() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no frame waits for a reply",
+            ));
+        };
         let (rh, rp) = read_frame(&mut self.reader)?;
         if rh.request_id != request_id {
             return Err(io::Error::new(
@@ -104,7 +137,37 @@ impl WireLink {
                 ),
             ));
         }
+        self.awaited.pop_front();
         Ok((rh, rp))
+    }
+
+    /// The frames posted whose reply is not received yet.
+    pub fn awaited(&self) -> usize {
+        self.awaited.len()
+    }
+
+    /// Send a tensor and wait for the reply that answers it.
+    ///
+    /// The reply's request id is checked against the one sent. On a single-caller link that
+    /// can only fail if a peer replies out of order, and it is exactly the failure that a
+    /// multiplexed link must never make silently.
+    /// Refused while a posted frame still waits for its reply: the next reply is that frame's.
+    pub fn request(
+        &mut self,
+        sequence: u32,
+        layer_id: u32,
+        dtype: super::wire::WireDType,
+        shape: Vec<u32>,
+        payload: &[u8],
+    ) -> io::Result<(FrameHeader, Vec<u8>)> {
+        if !self.awaited.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a request waits behind posted frames",
+            ));
+        }
+        self.post(sequence, layer_id, dtype, shape, payload)?;
+        self.receive()
     }
 }
 
@@ -195,7 +258,7 @@ mod tests {
         for layer in 0..ROUNDS {
             let t0 = std::time::Instant::now();
             let (h, got) = link
-                .request(layer as u32, WireDType::F16, vec![1, 4096], &payload)
+                .request(0, layer as u32, WireDType::F16, vec![1, 4096], &payload)
                 .unwrap();
             micros.push(t0.elapsed().as_micros());
             assert_eq!(got, payload, "round {layer}: byte for byte");
@@ -233,11 +296,40 @@ mod tests {
         });
         let mut link = WireLink::connect(addr).unwrap();
         for layer in 0..3 {
-            link.send(layer, WireDType::Q8, vec![1], &[0]).unwrap();
+            link.send(0, layer, WireDType::Q8, vec![1], &[0]).unwrap();
         }
-        let (h, seen) = link.request(9, WireDType::Q8, vec![4], &[0; 4]).unwrap();
+        let (h, seen) = link.request(0, 9, WireDType::Q8, vec![4], &[0; 4]).unwrap();
         assert_eq!(h.layer_id, 9);
         assert_eq!(seen, vec![0, 1, 2, 9]);
+        drop(link);
+        server.join().unwrap();
+    }
+
+    /// Frames posted one behind the other get their replies oldest first, each with its own
+    /// sequence, and a request waits for none of them.
+    #[test]
+    fn posted_frames_get_their_replies_in_order() {
+        let listener =
+            TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            serve_once(listener, |h, p| Some((h.clone(), p.to_vec()))).unwrap();
+        });
+        let mut link = WireLink::connect(addr).unwrap();
+        for seq in [3u32, 1, 2] {
+            link.post(seq, seq * 10, WireDType::Q8, vec![1], &[seq as u8])
+                .unwrap();
+        }
+        assert_eq!(link.awaited(), 3);
+        assert!(link.request(0, 0, WireDType::Q8, vec![1], &[0]).is_err());
+        for seq in [3u32, 1, 2] {
+            let (h, p) = link.receive().unwrap();
+            assert_eq!(
+                (h.sequence, h.layer_id, p),
+                (seq, seq * 10, vec![seq as u8])
+            );
+        }
+        assert!(link.receive().is_err(), "nothing is awaited");
         drop(link);
         server.join().unwrap();
     }
@@ -263,7 +355,7 @@ mod tests {
 
         let mut link = WireLink::connect(addr).unwrap();
         let err = link
-            .request(0, WireDType::F16, vec![1, 8], &activation(8))
+            .request(0, 0, WireDType::F16, vec![1, 8], &activation(8))
             .unwrap_err();
         assert!(format!("{err}").contains("for request"), "got: {err}");
         server.join().unwrap();
