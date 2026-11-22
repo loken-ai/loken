@@ -1122,8 +1122,10 @@ impl GenericHeteroTransformer {
     ) -> bool {
         // A residual that mixes through output hyper-connections has no stored form.
         // The token ids a Sinkhorn wide residual's engram layers hash are the restored prompt's.
+        // A model with a host tier keeps no stored state.
         if !self.is_recurrent()
             || self.output_hyper.is_some()
+            || self.has_kv_tier()
             || self.layers.iter().any(|l| l.cpu_q8_kv.is_some())
         {
             return false;

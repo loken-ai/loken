@@ -47,6 +47,7 @@ pub mod hf;
 pub mod kv_core;
 pub mod kv_disk;
 pub mod kv_host_tier;
+pub mod kv_tier_card;
 pub mod paged_attention;
 pub mod paged_kv;
 #[cfg(feature = "gpu")]

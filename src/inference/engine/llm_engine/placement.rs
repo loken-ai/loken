@@ -915,6 +915,8 @@ pub(crate) struct Layers {
     pub(crate) routed: Option<crate::inference::place::tensor_parallel::RoutedExperts>,
     /// Whether the block bytes hold the routed experts: false for a wide residual.
     pub(crate) experts_in_blocks: bool,
+    /// The host tier of the cache, when the cards hold less context than the model reaches.
+    pub(crate) kv_tier: Option<crate::inference::cache::kv_host_tier::TierLoad>,
 }
 
 /// Whether a file is the legacy vision model its own loader places whole.
@@ -1328,6 +1330,71 @@ pub(crate) fn plan(
         .flatten();
     let effective_ctx = tp_ctx.map_or(effective_ctx, |c| effective_ctx.min(c as usize));
 
+    // A context longer than the cards hold keeps its pages in host memory: each card holds a
+    // working set of pages per attending layer, and a step fetches the pages it reads.
+    // The tier pages the unquantised cache of global attention layers on whole cards.
+    let has_attn_sinks = content.tensor_infos.contains_key("blk.0.attn_sinks")
+        || content.tensor_infos.contains_key("blk.0.attn_sinks.weight");
+    let caps_scores = content
+        .metadata
+        .contains_key(&format!("{arch}.attn_logit_softcapping"));
+    let pages_cache = matches!(kv_quant, KvQuant::Off)
+        && !ask.context_parallel
+        && layer_share.is_none()
+        && wide_meta.is_none()
+        && card_mixers.is_none()
+        && sliding_window == 0
+        && pattern.is_empty()
+        && !has_attn_sinks
+        && !caps_scores
+        && !cuda_devices.is_empty();
+    let kv_tier = pages_cache
+        .then(|| {
+            use crate::inference::cache::kv_host_tier::{page_positions, PageShape, TierInputs};
+            let full = user_context_length.min(context_length) as u64;
+            let page = page_positions(full);
+            let shape = PageShape {
+                n_kv: dims.num_kv_heads,
+                head_dim: dims.head_dim,
+                page,
+            };
+            let page_bytes = shape.page_bytes(native_kv_bytes as usize);
+            let slowest = |rate: fn(usize) -> Option<f64>| {
+                cuda_devices
+                    .iter()
+                    .map(|&(i, _)| rate(i).unwrap_or(0.0))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let inputs = TierInputs {
+                context: full,
+                held_by_cards: ctx_for_planning,
+                card_room: attn_layers * page_bytes * (ctx_for_planning / page as u64),
+                layers: attn_layers as usize,
+                page_bytes,
+                layer_bytes: block_bytes / num_layers.max(1) as u64,
+                card_gbs: slowest(crate::inference::place::ladder::card_bandwidth),
+                link_gbs: slowest(crate::inference::place::ladder::card_link),
+                exact: ask.fidelity == Fidelity::Reference,
+            };
+            // Host memory keeps every position of every attending layer in F32.
+            let host_per_token = attn_layers * 2 * shape.row() as u64 * 4;
+            crate::inference::cache::kv_host_tier::TierLoad::of(
+                &inputs,
+                page,
+                crate::inference::place::layer_executor::host_spill_budget_bytes(),
+                host_per_token,
+            )
+        })
+        .flatten();
+    if let Some(t) = &kv_tier {
+        info!(
+            "KV context {} -> {}: the cards hold {} positions of each attending layer, host memory the rest",
+            effective_ctx,
+            t.reach,
+            t.held()
+        );
+    }
+
     // The embedding table joins the first layer's card when the plan can hold it there
     // without moving a layer.
     let stem_bytes = generic_weights.stem_bytes(content);
@@ -1393,6 +1460,7 @@ pub(crate) fn plan(
             cards: cuda_devices,
             routed,
             experts_in_blocks: card_mixers.is_none(),
+            kv_tier,
         }),
     })
 }
@@ -1410,8 +1478,25 @@ impl Layers {
         if host_only {
             (KvQuant::Off, self.host_ctx)
         } else {
-            (self.kv_quant, self.cache_ctx)
+            let ctx = self
+                .tier_for(plan)
+                .map_or(self.cache_ctx, |t| t.reach as usize);
+            (self.kv_quant, ctx)
         }
+    }
+
+    /// The host tier the layers build on `plan`: one whose layers all sit whole on cards.
+    pub(crate) fn tier_for(
+        &self,
+        plan: &HeteroPlan,
+    ) -> Option<crate::inference::cache::kv_host_tier::TierLoad> {
+        let on_cards = !plan.segments.is_empty()
+            && plan.tp_cards.is_none()
+            && plan
+                .segments
+                .iter()
+                .all(|s| matches!(s.kind, DeviceKind::Cuda(_)));
+        self.kv_tier.filter(|_| on_cards)
     }
 
     /// The plan the load builds when no build runs out of memory.

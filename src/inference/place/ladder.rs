@@ -387,7 +387,7 @@ pub fn card_bandwidth(idx: usize) -> Option<f64> {
 
 /// A card's link to the host in GB/s, read once: what the copies of experts to it are paced by.
 /// `None` where the driver does not say.
-fn card_link(idx: usize) -> Option<f64> {
+pub fn card_link(idx: usize) -> Option<f64> {
     #[cfg(feature = "gpu")]
     {
         static LINK: std::sync::OnceLock<Vec<(usize, f64)>> = std::sync::OnceLock::new();

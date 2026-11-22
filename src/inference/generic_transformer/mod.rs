@@ -118,6 +118,8 @@ pub mod hyper;
 mod key_scale;
 #[cfg(test)]
 mod kv_handover_tests;
+#[cfg(test)]
+mod kv_tier_tests;
 pub mod latent_mqa;
 mod layer_attn;
 #[cfg(feature = "microbench")]
@@ -126,6 +128,7 @@ mod layer_cpu_attn;
 mod layer_ffn;
 mod layer_forward;
 mod layer_rows_cpu;
+mod layer_tier;
 mod loader;
 #[cfg(test)]
 mod loading_tests;
@@ -352,6 +355,10 @@ pub struct GenericTransformerLayer {
     /// The layer's cache cut into ranges of positions over several cards, when the context is
     /// split: it then holds the history in place of `kv_cache` and the quantised caches.
     pub context: Option<context_parallel::ContextShards>,
+    /// The host tier of the layer's cache, when the load keeps a long context in host memory.
+    /// Once a sequence passes the positions `kv_cache` holds, its buffers are the card's page
+    /// slots and the tier holds the sequence.
+    pub kv_tier: Option<Box<crate::inference::cache::kv_tier_card::CardTier>>,
     /// The quantised KV cache (Q8_0 or Q4_0 KIVI) when `config.kv_quant` asks for one on a
     /// CUDA layer. It then holds the history: decode attends over it directly and
     /// multi-token paths dequantise it; the F-dtype `kv_cache` is only kept for donor

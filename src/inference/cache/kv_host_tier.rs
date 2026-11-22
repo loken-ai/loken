@@ -88,6 +88,17 @@ impl HostPages {
         self.len == 0
     }
 
+    /// Makes room for `positions` in all without moving the rows held.
+    pub fn reserve(&mut self, positions: usize) {
+        let row = self.shape.row();
+        let more = positions.saturating_sub(self.len) * row;
+        let pages = positions.div_ceil(self.shape.page) * row;
+        self.k.reserve(more);
+        self.v.reserve(more);
+        self.lo.reserve(pages.saturating_sub(self.lo.len()));
+        self.hi.reserve(pages.saturating_sub(self.hi.len()));
+    }
+
     /// Pages held, the last one possibly partial.
     pub fn pages(&self) -> usize {
         self.len.div_ceil(self.shape.page)
@@ -378,6 +389,14 @@ impl CardSlots {
         pages
     }
 
+    /// Records that `slot` holds `page`, as the rows a cache wrote in place do.
+    pub fn hold(&mut self, slot: usize, page: usize) {
+        if let Some(old) = self.slot_of(page) {
+            self.held[old] = None;
+        }
+        self.held[slot] = Some(page);
+    }
+
     /// Forgets every page, as a reset of the sequence does.
     pub fn clear(&mut self) {
         self.held.iter_mut().for_each(|h| *h = None);
@@ -470,9 +489,10 @@ pub fn plan(inputs: &TierInputs) -> Option<TierPlan> {
         return None;
     }
     let read = inputs.layer_bytes as f64 + (slots as u64 * inputs.page_bytes) as f64;
+    // A card or a link the driver does not describe paces nothing: every selected page is copied.
     let fetch_per_step = match inputs.card_gbs > 0.0 && inputs.link_gbs > 0.0 {
         true => (read * inputs.link_gbs / inputs.card_gbs / inputs.page_bytes as f64) as usize,
-        false => 0,
+        false => slots - KEPT_PAGES,
     };
     let selection = match inputs.exact {
         true => Selection::Every,
@@ -483,6 +503,49 @@ pub fn plan(inputs: &TierInputs) -> Option<TierPlan> {
         fetch_per_step,
         selection,
     })
+}
+
+/// Positions of one page for a sequence of `context` positions.
+///
+/// A step reads the key bounds of every page, 2 rows a page.
+/// The page is the smallest power of 2 at which those bounds weigh no more than one page of keys
+/// and values.
+pub fn page_positions(context: u64) -> usize {
+    ((context as f64).sqrt().ceil() as usize)
+        .max(1)
+        .next_power_of_two()
+}
+
+/// The tier one load builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierLoad {
+    pub plan: TierPlan,
+    /// Positions of one page.
+    pub page: usize,
+    /// The context the load reaches, host memory included.
+    pub reach: u64,
+}
+
+impl TierLoad {
+    /// The tier of `inputs` at `page` positions a page, `None` when [`plan`] engages none.
+    ///
+    /// Host memory keeps every page: `host_room` bytes at `host_bytes_per_token` a position.
+    pub fn of(
+        inputs: &TierInputs,
+        page: usize,
+        host_room: u64,
+        host_bytes_per_token: u64,
+    ) -> Option<Self> {
+        let plan = plan(inputs)?;
+        let held = (plan.slots * page) as u64;
+        let reach = reach(inputs.context, held, host_room, host_bytes_per_token);
+        (reach > held).then_some(Self { plan, page, reach })
+    }
+
+    /// Positions each attending layer holds on the card: its slots, a page each.
+    pub fn held(&self) -> usize {
+        self.plan.slots * self.page
+    }
 }
 
 /// The context a load reaches with the tier: `full`, cut where host memory runs out.
@@ -788,6 +851,46 @@ mod tests {
             ..inputs(131072, 8192)
         };
         assert_eq!(plan(&narrow), None);
+    }
+
+    #[test]
+    fn an_undescribed_link_copies_every_selected_page() {
+        let tier = plan(&TierInputs {
+            link_gbs: 0.0,
+            ..inputs(131072, 8192)
+        })
+        .unwrap();
+        assert_eq!(tier.fetch_per_step, tier.slots - KEPT_PAGES);
+    }
+
+    #[test]
+    fn the_bounds_of_every_page_weigh_no_more_than_one_page() {
+        assert_eq!(page_positions(131072), 512);
+        assert_eq!(page_positions(65536), 256);
+        assert_eq!(page_positions(100_000), 512);
+        for ctx in [1u64, 4096, 100_000, 1 << 20] {
+            let page = page_positions(ctx) as u64;
+            assert!(ctx.div_ceil(page) <= page, "{ctx}: {page}");
+        }
+    }
+
+    #[test]
+    fn a_load_reaches_past_its_cards_only_with_host_room() {
+        let per_token = 1 << 20;
+        let load = TierLoad::of(&inputs(131072, 8192), 16, 100_000u64 << 20, per_token).unwrap();
+        assert_eq!(load.held(), 64 * 16);
+        assert_eq!(load.reach, 100_000);
+        assert_eq!(TierLoad::of(&inputs(131072, 8192), 16, 0, per_token), None);
+    }
+
+    #[test]
+    fn a_page_written_in_place_is_held_by_its_slot() {
+        let mut slots = CardSlots::new(3);
+        slots.hold(0, 0);
+        slots.hold(1, 1);
+        slots.hold(2, 1);
+        assert_eq!(slots.slot_of(1), Some(2));
+        assert_eq!(slots.resident(), vec![0, 1]);
     }
 
     #[test]

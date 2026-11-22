@@ -442,6 +442,12 @@ impl GenericHeteroTransformer {
     /// moves past the rows; [`Self::verify_window_settle`] brings it back to the rows kept.
     pub fn verify_window_prepare(&mut self, pos: usize, ids: &[u32]) -> Result<()> {
         let rows = ids.len();
+        if self.kv_tier_takes(pos, rows) {
+            crate::tensor::bail!(
+                "graph_state: rows {pos}..{} reach the host tier of the KV cache, whose steps run eagerly",
+                pos + rows
+            );
+        }
         let most = self.verify_window_rows();
         if rows == 0 || rows > most {
             crate::tensor::bail!("a recorded verify of {rows} rows, of at most {most}");

@@ -950,6 +950,10 @@ impl LlmEngine {
                                         stem_on_card,
                                         draft_resident,
                                     )?;
+                                    // Past the cards, the attending layers keep their pages in host memory.
+                                    if let Some(tier) = layers.tier_for(plan) {
+                                        m.attach_kv_tier(&tier, layers.cache_ctx);
+                                    }
                                     // A wide residual's routed experts may take what the cards have
                                     // left beside the plan's cache and a request's work.
                                     // A card the load was offered outside the plan keeps routed

@@ -892,6 +892,7 @@ impl GenericHeteroTransformer {
                 ple_post_norm: None,
                 ple_output_scale: None,
                 context: None,
+                kv_tier: None,
                 kv_cache: SpecKvCache::new(config.effective_max_context()),
                 cpu_q8_kv: None,
                 host_q8_kv: false,

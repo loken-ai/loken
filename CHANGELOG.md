@@ -16,6 +16,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Models: load GGUF tensors in IQ1_S, IQ1_M, TQ1_0, TQ2_0 and NVFP4.
 - Cluster: copy a model from a peer that holds it, resuming after a cut.
 - Models: share one base model between text adapters picked per request.
+- Serving: keep the KV of a long context in host memory past the cards.
 
 ### Changed
 

@@ -932,6 +932,9 @@ impl GenericHeteroTransformer {
         if self.is_recurrent() {
             return Some("recurrent mixer");
         }
+        if self.has_kv_tier() {
+            return Some("the cache keeps a long context's pages in host memory");
+        }
         // The batched server prefills token ids; a prompt with embeddings spliced in is not.
         #[cfg(feature = "audio")]
         if self.spliced_audio.is_some() {

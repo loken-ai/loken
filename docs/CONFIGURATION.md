@@ -136,7 +136,7 @@ A key of that name in an older `config.toml` loads and is reported as no longer 
 | Sampling (`temperature`, `top_p`, `top_k`, repetition penalty, stop sequences) | The request, else the model's own recommendation (the `params` layer of an Ollama manifest, the checkpoint's generation config), else the Ollama API defaults. The repetition penalty defaults to 1.0, which penalises nothing. |
 | Seed | The request's, else a fresh one per request. |
 | Generation length | The request's cap, else the end of the context window. |
-| Context window | The request's `num_ctx`, a load request's included, else what the checkpoint declares. A quantised cache grows into it on demand. An F16 cache is sized by the placement plan. A model whose cards keep some of its weights in the room the plan leaves opens the working window when no request asks for more: a larger cache would take that room. A longer prompt reloads it with a wider window. |
+| Context window | The request's `num_ctx`, a load request's included, else what the checkpoint declares. A quantised cache grows into it on demand. An F16 cache is sized by the placement plan. An unquantised cache longer than the cards hold keeps its pages in host memory, see [A context past the cards](#a-context-past-the-cards). A model whose cards keep some of its weights in the room the plan leaves opens the working window when no request asks for more: a larger cache would take that room. A longer prompt reloads it with a wider window. |
 | Card a model loads on | The fastest card that holds it, from the probe. |
 | Memory each card offers | The measured free memory. The load keeps its own runtime reserve and backs off after an out-of-memory. |
 | Layers on cards, host threads | The placement plan, and the physical (or performance) cores. |
@@ -236,6 +236,31 @@ These layers keep their own cache: layers with a sliding window, attention sinks
 | Key | Default | What it does |
 |---|---|---|
 | `context_parallel` | `false` | Cut attention layers' caches over every card. |
+
+### A context past the cards
+
+An unquantised cache whose cards hold less than the window keeps its pages in host memory.
+At `reference` that is every such cache.
+At `balanced` and `fast` it is the cache of a model whose head shape the quantised kernels do not serve.
+
+- Each attending layer keeps on its card as many pages as the plan's room for its cache holds.
+- A page is the smallest power of 2 of positions at which the key bounds of every page weigh no more than 1 page of keys and values.
+- The window reaches the model's context, or the positions host memory holds at the load when that is less.
+- A sequence the cards hold uses the cache as it does without the tier.
+- Past the cards, every position goes to host memory and each step fetches the pages it reads.
+- The first page and the newest page stay on the card.
+- At `reference`, every step reads every page, a card's pages at a time, and merges the parts exactly.
+- At `balanced` and `fast`, a decode step reads the pages with the highest upper bound of their scores.
+- The pages fetched per step are what the host link copies in the time the card reads one layer.
+- A prompt reads every page.
+- The steps past the cards run outside the recorded decode step.
+
+The tier serves a model whose layers all sit whole on cards.
+A model keeps the context its cards hold when it has layers with a sliding window, attention sinks, capped scores, indexed or latent attention, a wide residual, layers sharing a cache, layers split across cards, or a cache cut over the cards.
+A model with the tier keeps no conversation snapshot and decodes serially.
+
+The load log gives the positions each layer keeps on its card and the reach in host memory, in a line that starts with `kv host tier:`.
+The first step of a sequence past the cards logs the position, the slots, the page and the copies a step makes.
 
 ### One directory for each disk cache
 

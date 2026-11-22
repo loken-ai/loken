@@ -1008,6 +1008,12 @@ impl GenericHeteroTransformer {
         // invalidates the graph - the request then continues on the
         // eager path (or re-captures at the wider state).
         self.graph_pos = pos;
+        // A step the host tier takes runs eagerly: no recorded step replays it.
+        if self.kv_tier_takes(pos, 1) {
+            return Err(crate::tensor::Error::msg(format!(
+                "graph_state: pos {pos} reaches the host tier of the KV cache, whose steps run eagerly"
+            )));
+        }
         #[cfg(feature = "gpu")]
         for (i, l) in self.layers.iter().enumerate() {
             if !self.layer_captured(i) {
@@ -1829,7 +1835,9 @@ impl GenericHeteroTransformer {
         // to the prefix a KV snapshot is reused at; it is kept by `snapshot_prefix`.
         // A cache cut over cards is kept as its rows on the host.
         // The cache of a layer on a Vulkan device has no snapshot form.
+        // A model with a host tier keeps no snapshot.
         self.layers.iter().all(|l| l.cpu_q8_kv.is_none())
+            && !self.has_kv_tier()
             && !self.is_recurrent()
             && self.vulkan.is_empty()
             && self.opencl.is_empty()
@@ -2953,6 +2961,11 @@ impl GenericTransformerLayer {
         discard: usize,
         delta: i64,
     ) -> crate::tensor::Result<()> {
+        if self.kv_tier_engaged() {
+            crate::tensor::bail!(
+                "kv host tier: a sequence in host memory keeps no shifted context"
+            );
+        }
         for shard in &mut self.tp_shards {
             shard.shift_kv_tail(from, discard, delta)?;
         }
@@ -2984,7 +2997,10 @@ impl GenericTransformerLayer {
                 tracing::warn!("context ranges not cut to {new_len}: {e}");
             }
         }
-        self.kv_cache.trim_to(new_len);
+        // A sequence the host tier holds is cut there, and the card cache with it.
+        if !self.kv_tier_trim(new_len) {
+            self.kv_cache.trim_to(new_len);
+        }
         // Keep the Q8 mirror in sync with the F-dtype cache; otherwise
         // speculative-decoding rollbacks leave Q8 with stale draft
         // positions and subsequent decode reads garbage.

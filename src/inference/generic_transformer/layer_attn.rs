@@ -629,6 +629,11 @@ impl GenericTransformerLayer {
         if self.alibi_slopes.is_some() && !matches!(x.device(), Device::Cpu) {
             crate::tensor::bail!("ALiBi attention runs on the host only");
         }
+        // A step past the card's positions attends through the host tier, row by row for a
+        // verify.
+        if shared_kv.is_none() && self.kv_tier_takes(index_pos, x.dim(1)?) {
+            return self.forward_attn_tiered(x, mask, index_pos, pre_computed_qkv);
+        }
         if self.attends_rows_as_decode(x, &shared_kv)? {
             return self.forward_attn_rows_as_decode(x, index_pos, pre_computed_qkv, donor_f16);
         }
@@ -1372,7 +1377,11 @@ impl GenericTransformerLayer {
 
     /// The output projection of the attention block. A decode step whose attention came
     /// through the general path lands in the graph's stable buffer when one is set.
-    fn attn_output_projection(&self, y: &Tensor, via_graph_buffer: bool) -> Result<Tensor> {
+    pub(super) fn attn_output_projection(
+        &self,
+        y: &Tensor,
+        via_graph_buffer: bool,
+    ) -> Result<Tensor> {
         let raw = self.attn_output.forward(y)?;
         if via_graph_buffer && y.dim(1)? == 1 {
             if let Some(buf) = self.graph_attn_proj_buffer.as_ref() {
@@ -1390,7 +1399,7 @@ impl GenericTransformerLayer {
     /// The attention block up to its output projection: `y` `[b, seq, n_head*head_dim]`,
     /// and whether the projection of it routes through the graph's stable buffer.
     /// `projected` carries the Q/K/V projections of `x` when they were computed ahead.
-    fn attend(
+    pub(super) fn attend(
         &mut self,
         x: &Tensor,
         mask: Option<&Tensor>,
@@ -1400,10 +1409,12 @@ impl GenericTransformerLayer {
         donor_f16: Option<&crate::inference::cache::cpu_f16_kv::CpuF16Kv>,
     ) -> Result<(Tensor, bool)> {
         let (b, seq, _) = x.dims3()?;
+        // A step through the host tier takes the unfused projections, then the tier's attention.
+        let tiered = shared_kv.is_none() && self.kv_tier_takes(index_pos, seq);
 
         // The fused paths read the layer's own caches; a cache cut over cards is read below.
         #[cfg(feature = "gpu")]
-        if projected.is_none() && shared_kv.is_none() && self.context.is_none() {
+        if projected.is_none() && shared_kv.is_none() && self.context.is_none() && !tiered {
             if let Some(done) = self.attend_split_fused(x, index_pos)? {
                 return Ok(done);
             }
@@ -1424,7 +1435,10 @@ impl GenericTransformerLayer {
         // KV auto-promote, this gives moondream decode +30 % (273 -> 355
         // tok/s) vs the dispatcher building Q/K/V separately then doing
         // partial RoPE via facade's standard chain.
-        let route = self.fused_decode_route(x, shared_kv.is_none())?;
+        let route = match tiered {
+            true => None,
+            false => self.fused_decode_route(x, shared_kv.is_none())?,
+        };
         let want_apq_fast = route.is_some();
         let want_apq_with_norm = route == Some(true);
         if want_apq_fast {
@@ -2055,6 +2069,15 @@ impl GenericTransformerLayer {
         }
         if let Some((dir, k0)) = &probe {
             super::draft_head::dump_rows(dir, &format!("attn{k0}_q_roped"), &q);
+        }
+
+        if tiered {
+            if use_graph_ops {
+                crate::tensor::bail!("kv host tier: a captured step reached the tier");
+            }
+            let k = self.apply_rotary_emb(&k, index_pos)?;
+            let y = self.attend_tiered(&q, &k, &v, index_pos)?;
+            return Ok((y, false));
         }
 
         // -- KV: compute or reuse from shared layer ----------------------

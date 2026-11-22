@@ -282,6 +282,13 @@ impl SpecKvCache {
         self.dropped = position.saturating_sub(self.current_seq_len);
     }
 
+    /// Names `position` as the position after the last row while another store holds the rows:
+    /// the buffers count as full and the positions past them as dropped.
+    pub fn stand_at(&mut self, position: usize) {
+        self.current_seq_len = position.min(self.max_seq_len);
+        self.dropped = position - self.current_seq_len;
+    }
+
     /// True when this cache is bounded to a sliding window (gemma4 SWA layers via
     /// set_window). The prefill attention uses this to gate the bounded SWA mask.
     pub fn is_windowed(&self) -> bool {
