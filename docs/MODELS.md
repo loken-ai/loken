@@ -385,6 +385,60 @@ That product copies the stack on each call, so a large stack runs slowly there.
 A rebuilt stack goes in the conversion ledger, and the load log sums the ledger.
 `/api/ps` names the formats of the expert stacks after those of the other projections.
 
+### Encoder-decoder models
+
+A checkpoint directory whose `config.json` sets `is_encoder_decoder` is served as a text-to-text model when its tensors follow the T5 or the BART layout.
+
+| Layout | Checkpoints read |
+|---|---|
+| T5 | T5, T5 v1.1, FLAN-T5 |
+| BART | BART, mBART |
+
+| Element | T5 layout | BART layout |
+|---|---|---|
+| Positions | A relative bias per head, bucketed by `relative_attention_num_buckets` and `relative_attention_max_distance` | A learned table per stack. The rows it holds beyond `max_position_embeddings` come first, and position 0 reads the next one |
+| Norms | Scale only, before each sublayer, with `layer_norm_epsilon` | A scale and a bias. Before each sublayer and after each stack when the checkpoint holds a stack norm, as mBART does. After each sum otherwise, as BART does |
+| Token rows | As stored | Scaled by the square root of `d_model` when `scale_embedding` is set, then normed when the checkpoint holds `layernorm_embedding` |
+| Attention | Projections without bias, scores unscaled | Projections with a bias, queries scaled by the head width to the power of minus one half |
+| Feed-forward | `feed_forward_proj`: ReLU, or a gated tanh GELU for `gated-gelu` | `activation_function` |
+| Head | Tied to the token table and scaled by `d_model` to the power of minus one half, unless `tie_word_embeddings` is false | Tied to the token table, plus `final_logits_bias` when the checkpoint holds it |
+
+The decoding reads these keys from `generation_config.json` first, then from `config.json`.
+
+| Key | Effect |
+|---|---|
+| `decoder_start_token_id` | The token the decoder reads first. `bos_token_id` when the key is absent |
+| `forced_bos_token_id` | The token the decoder writes first, as mBART writes its target language |
+| `eos_token_id` | The token that ends the answer |
+| `bad_words_ids` | Each entry of one token is never written |
+
+A model with a position table writes no more tokens than the table has rows.
+
+The layers of the encoder and of the decoder are placed as one stack through the generic hetero route, the encoder's first.
+The token table, the position tables and the head sit on the device of the last layer.
+
+| Tensor | Held in |
+|---|---|
+| A projection or the token table stored in `BF16` or `F16` | Its stored format |
+| A projection or the token table stored in `F32` | `F32` on the host and at the `reference` level. Half precision on a card at the other levels |
+| The feed-forward output projection of the T5 layout | Never `F16`, as in the reference: `F32` when stored in `F16`, `BF16` where the others go half |
+| Norms, biases, position tables | `F32` |
+
+The stream between the layers runs in `F32`.
+The placement counts each tensor at the width it is held in.
+
+The encoder reads the whole prompt once per request.
+Each decoder layer projects the keys and values of the encoder's output once per request, and keeps them for every step.
+The decoder's own keys and values grow by one row per token.
+
+| Route | Encoder input |
+|---|---|
+| `/v1/completions`, `/api/generate` | The prompt |
+| `/v1/chat/completions`, `/api/chat` | The last user message, when the checkpoint declares no chat template |
+
+The answer is the decoder's output, up to its end-of-sequence token.
+No cache is kept between requests.
+
 ### Embeddings and reranking
 
 | Model | Route |

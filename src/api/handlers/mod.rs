@@ -2300,6 +2300,7 @@ impl APIServer {
             template,
             vocabulary: weights.vocabulary,
             bare_package,
+            text_to_text: false,
         })
     }
 

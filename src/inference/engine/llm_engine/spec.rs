@@ -23,6 +23,7 @@ impl LlmEngine {
             last_stream_stats: self.last_stream_stats.clone(),
             embedding_model: self.embedding_model.clone(),
             dual_encoder: self.dual_encoder.clone(),
+            text_to_text: self.text_to_text.clone(),
             active: self.active.clone(),
             batching: self.batching.clone(),
             handover_rates: self.handover_rates.clone(),

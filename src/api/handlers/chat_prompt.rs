@@ -37,6 +37,8 @@ pub(crate) struct ChatFormat {
     /// True for an Ollama package with no template layer.
     /// `/api/generate` sends its prompt as given for such a package.
     pub bare_package: bool,
+    /// True for an encoder-decoder checkpoint, whose encoder reads the prompt as its input.
+    pub text_to_text: bool,
 }
 
 impl ChatFormat {
@@ -84,6 +86,7 @@ fn gguf_chat_format(path: &std::path::Path) -> ChatFormat {
         template: text("tokenizer.chat_template").cloned(),
         vocabulary: vocabulary_markers(tokens),
         bare_package: false,
+        text_to_text: false,
     }
 }
 
@@ -164,6 +167,7 @@ fn dir_chat_format(dir: &std::path::Path) -> ChatFormat {
             false => vocabulary_markers(tokens),
         },
         bare_package: false,
+        text_to_text: crate::inference::model::encoder_decoder::claims_checkpoint_dir(dir),
     }
 }
 
@@ -525,6 +529,25 @@ pub(crate) fn build_prompt(
     }
 }
 
+/// The prompt of an encoder-decoder without a chat template: the last user message alone,
+/// which its encoder reads as the input.
+pub(crate) fn text_to_text_prompt(messages: &[Message]) -> PreparedPrompt {
+    let prompt = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+    PreparedPrompt {
+        prompt,
+        tools_active: false,
+        tool_format: ToolFormat::Hermes,
+        grammar: None,
+        thinking_opened: false,
+        stable_prefix: None,
+    }
+}
+
 /// Bytes of `prompt` that the next turn of its conversation renders the same: the prompt up to
 /// where the template opens the assistant's turn differently for an answer than for a turn to
 /// be written. Found by rendering the conversation again with an answer after it and keeping
@@ -623,6 +646,9 @@ impl APIServer {
             &format,
             tower.as_ref().is_some_and(|a| a.instruction_format),
         );
+        if format.text_to_text && template.is_none() {
+            return text_to_text_prompt(spec.messages);
+        }
         // What opens a clip and marks where its embeddings go, as the loaded model's tower
         // declares it.
         let audio = tower
@@ -771,6 +797,7 @@ mod tests {
             ),
             vocabulary: "[INST][SYSTEM_PROMPT][TOOL_CALLS]".to_string(),
             bare_package: false,
+            text_to_text: false,
         };
         let mut clip = user("Transcribe this audio", None);
         clip.audios = Some(vec!["AAAA".to_string()]);
@@ -1086,5 +1113,19 @@ mod tests {
         let render = |_: &[Message]| String::from("x");
         let ended = [Message::new("assistant".to_string(), "done".to_string())];
         assert_eq!(stable_prefix_len(&ended, "x", &render), None);
+    }
+
+    /// An encoder-decoder without a template reads the last user message alone.
+    #[test]
+    fn a_text_to_text_prompt_is_the_last_user_message() {
+        let msgs = [
+            Message::new("system".to_string(), "Be brief.".to_string()),
+            user("translate English to French: Hello", None),
+            Message::new("assistant".to_string(), "Bonjour".to_string()),
+            user("translate English to German: How old are you?", None),
+        ];
+        let p = text_to_text_prompt(&msgs);
+        assert_eq!(p.prompt, "translate English to German: How old are you?");
+        assert!(!p.tools_active && p.grammar.is_none());
     }
 }

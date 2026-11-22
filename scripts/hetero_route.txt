@@ -23,6 +23,7 @@ family boogu
 family chronos2
 family clip
 family embedding
+family encoder_decoder
 family ezaudio
 family flux
 family flux2

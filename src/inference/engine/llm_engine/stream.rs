@@ -641,6 +641,9 @@ impl LlmEngine {
     ) -> Result<tokio::sync::mpsc::Receiver<Result<String, String>>, Box<dyn std::error::Error>>
     {
         let arrived = std::time::Instant::now();
+        if let Some(served) = self.text_to_text() {
+            return Ok(self.stream_text_to_text(served, prompt, params));
+        }
         // A grammar or token rules take the sequential path, one forward per token.
         if params.grammar.is_some() || params.rules.decodes_sequentially() {
             self.serve_serially().await;

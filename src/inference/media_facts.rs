@@ -459,7 +459,12 @@ fn fixed_shift(config: &serde_json::Value) -> Option<f32> {
 const CONFIGS: [&str; 3] = ["model_index.json", "config.json", "model_config.json"];
 
 /// What the configuration files directly in `dir` declare.
+///
+/// An encoder-decoder checkpoint the text routes serve declares no media.
 fn configs_in(dir: &Path) -> Option<MediaFacts> {
+    if crate::inference::model::encoder_decoder::claims_checkpoint_dir(dir) {
+        return None;
+    }
     CONFIGS
         .iter()
         .filter_map(|c| read_json(&dir.join(c)))

@@ -21,6 +21,8 @@ pub mod clip;
 /// Residual vector quantizers and causal convolutions shared by the speech codecs.
 pub mod codec_blocks;
 pub mod embedding;
+/// Text generation by an encoder stack and a decoder stack that attends to it.
+pub mod encoder_decoder;
 pub mod ezaudio;
 /// What every flow-matching sampler does to its time axis.
 pub mod flow_match;

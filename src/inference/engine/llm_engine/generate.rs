@@ -27,6 +27,10 @@ impl LlmEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        self.text_to_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         // THE PROMPT CACHE DESCRIBES A KV THAT NO LONGER EXISTS.
         //
         // Each entry records how many rows the resident cache held when it was written.
@@ -163,6 +167,9 @@ impl LlmEngine {
         prompt: &str,
         params: GenerationParams,
     ) -> Result<GenerationResult, Box<dyn std::error::Error>> {
+        if let Some(served) = self.text_to_text() {
+            return self.generate_text_to_text(served, prompt, params).await;
+        }
         // A grammar or token rules take the sequential path, one forward per token.
         if params.grammar.is_some() || params.rules.decodes_sequentially() {
             self.serve_serially().await;

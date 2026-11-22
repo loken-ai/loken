@@ -255,6 +255,9 @@ pub struct LlmEngine {
     /// checkpoint is one.
     dual_encoder:
         Arc<std::sync::Mutex<Option<Arc<crate::inference::model::clip::pair::DualEncoder>>>>,
+    /// The encoder-decoder this engine serves in place of a language model, when its
+    /// checkpoint is one.
+    text_to_text: Arc<std::sync::Mutex<Option<Arc<text_to_text::Served>>>>,
     /// Requests admitted and not yet finished.
     active: Arc<std::sync::atomic::AtomicUsize>,
     /// What the requests so far say about serial or batched serving.
@@ -295,6 +298,7 @@ impl InferenceEngine for LlmEngine {
             last_stream_stats: Arc::new(std::sync::Mutex::new(None)),
             embedding_model: Arc::new(Mutex::new(None)),
             dual_encoder: Arc::default(),
+            text_to_text: Arc::default(),
             active: Arc::default(),
             batching: Arc::default(),
             handover_rates: Arc::default(),
@@ -358,6 +362,7 @@ impl LlmEngine {
             last_stream_stats: Arc::new(std::sync::Mutex::new(None)),
             embedding_model: Arc::new(Mutex::new(None)),
             dual_encoder: Arc::default(),
+            text_to_text: Arc::default(),
             active: Arc::default(),
             batching: Arc::default(),
             handover_rates: Arc::default(),
@@ -1932,6 +1937,7 @@ pub use query::SegmentInputs;
 pub(crate) mod draft_mark;
 mod spec;
 mod stream;
+mod text_to_text;
 
 /// Blocks of the disk tier: long enough that a block file is a sequential read, short
 /// enough that a prompt loses little to alignment.

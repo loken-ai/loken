@@ -113,7 +113,7 @@ Smaller, by state then by priority:
 | Decision route | Models | A decision route takes a block of state and typed questions (choice, score, yes or no) and returns one calibrated probability per option in one pass, and several questions on one state cost one reading. Strands Decider 2B matches its reference on a fixed set, on the host and on a card. | Planned |
 | Adapters per request | Models | Several text adapters share one base model, and each request picks its own. | Done |
 | Pooling and classification | API | The classify, score and pooling routes work on the loaded models. | Partial |
-| Encoder-decoder models | Models | An encoder-decoder family serves text and speech as the reference implementation does. | Planned |
+| Encoder-decoder models | Models | An encoder-decoder family serves text and speech as the reference implementation does. | Partial |
 | Vision and video speed | Performance | An image or a video clip is read at most 1.2x slower than the reference engines. | Planned |
 | Image and sound quality measured | Quality | Every image, music and sound family has a quality score against its reference. | Planned |
 | Longer sound | Audio | A long sound renders in one piece, with no audible seam. | Planned |

@@ -514,6 +514,18 @@ impl LlmEngine {
             return Ok(());
         }
 
+        // An encoder-decoder checkpoint is served as a text-to-text model, beside no language
+        // model.
+        if crate::inference::model::encoder_decoder::claims_checkpoint_dir(&model_file) {
+            self.load_text_to_text(model_file.clone(), generation_defaults)
+                .await?;
+            info!(
+                "Encoder-decoder {model_id} loaded in {:.1}s",
+                load_start.elapsed().as_secs_f64()
+            );
+            return Ok(());
+        }
+
         // Load model in blocking thread since GGUF parsing and weight loading are CPU-intensive
         let load_report = self.load_report();
         let result = tokio::task::spawn_blocking(move || -> AnyResult<()> {
