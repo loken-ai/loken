@@ -574,6 +574,57 @@ fn checkpoint_shards(dir: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
     (files.len() == 1).then(|| files.remove(0)).map(|f| vec![f])
 }
 
+/// Whether a Hugging Face cache snapshot directory holds a safetensors checkpoint.
+/// Returns true when the directory contains a `config.json` and at least one
+/// `.safetensors` file, which is the layout of HF safetensors checkpoints.
+fn snapshot_is_safetensors_checkpoint(dir: &std::path::Path) -> bool {
+    dir.join("config.json").is_file()
+        && std::fs::read_dir(dir)
+            .ok()
+            .map(|e| {
+                e.flatten()
+                    .any(|f| f.path().extension().is_some_and(|x| x == "safetensors"))
+            })
+            .unwrap_or(false)
+}
+
+/// Whether a model is held as a safetensors checkpoint in the Hugging Face cache.
+/// Looks up the model's snapshot directory and checks whether it contains a
+/// safetensors checkpoint layout.
+fn model_manager_is_safetensors_checkpoint(hf_dir: &std::path::Path, model_id: &str) -> bool {
+    use crate::inference::load::model_dirs::read_order;
+    // Try the configured HF models directory first, then every HF directory the
+    // server reads, in read order.
+    use crate::inference::engine::llm_engine::discover::hub_root;
+    let mut dirs = vec![hf_dir.to_path_buf()];
+    dirs.extend(read_order(&crate::config::hf_models_dirs()));
+    // A directory is read as itself and as its `hub` subdirectory, where the cache keeps repositories.
+    for root in dirs.into_iter().flat_map(|d| [hub_root(d.clone()), d]) {
+        let dir_name = format!("models--{}", model_id.replace('/', "--"));
+        let model_dir = root.join(&dir_name);
+        let refs_main = model_dir.join("refs").join("main");
+        if refs_main.exists() {
+            if let Ok(revision) = std::fs::read_to_string(&refs_main) {
+                let revision = revision.trim();
+                let snapshot = model_dir.join("snapshots").join(revision);
+                if snapshot_is_safetensors_checkpoint(&snapshot) {
+                    return true;
+                }
+            }
+        }
+        // Fallback to a single snapshot directory if refs/main is missing.
+        if let Ok(rd) = std::fs::read_dir(model_dir.join("snapshots")) {
+            for entry in rd.flatten() {
+                let snapshot = entry.path();
+                if snapshot_is_safetensors_checkpoint(&snapshot) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The tensors the header of the safetensors file at `path` declares, by name.
 ///
 /// The header is the JSON object after the 8 bytes that give its length.
@@ -873,6 +924,23 @@ pub(crate) async fn ollama_pull_model(
     .and_then(|dir| crate::inference::media_facts::read(&dir));
     if media.is_some() {
         info!("   PULL complete: a media checkpoint, loaded on first request");
+        return Ok(Json(OllamaPullResponse {
+            status: "success".to_string(),
+            digest: Some(metadata.id),
+            total: Some(metadata.size),
+            completed: Some(metadata.size),
+        })
+        .into_response());
+    }
+
+    // Check if the downloaded model is a safetensors checkpoint. If so, the download
+    // succeeded and the model will load on first request. No need to load into memory now.
+    let safetensors_ckpt = model_manager_is_safetensors_checkpoint(
+        &std::path::PathBuf::from(&state.huggingface_models_dir),
+        &model_name,
+    );
+    if safetensors_ckpt {
+        info!("   PULL complete: a safetensors checkpoint, loaded on first request");
         return Ok(Json(OllamaPullResponse {
             status: "success".to_string(),
             digest: Some(metadata.id),
@@ -1824,5 +1892,41 @@ mod catalogue_tests {
         let found = hf_gguf_in(&[first, second], "org/later");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, Some(snap.join("later-q4.gguf")));
+    }
+
+    /// A safetensors checkpoint pull from Hugging Face: the download succeeds and the
+    /// pull answers success, because the model will load on first request through the
+    /// safetensors route. The checkpoint is laid out as the Hugging Face cache does.
+    #[tokio::test]
+    async fn pull_succeeds_for_a_safetensors_checkpoint() {
+        let dir = scratch("pull");
+        let hub_dir = dir.join("hub");
+        // Build a Hugging Face cache layout with a safetensors checkpoint.
+        let repo = hub_dir.join("models--org--ckpt");
+        let rev = "abcdef0123456789abcdef0123456789abcdef01";
+        let snap = repo.join("snapshots").join(rev);
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs/main"), rev).unwrap();
+        std::fs::write(
+            snap.join("config.json"),
+            r#"{"architectures": ["TestForCausalLM"], "model_type": "test",
+                "max_position_embeddings": 8192}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            snap.join("model.safetensors.index.json"),
+            r#"{"weight_map": {"layers.0.hc_attn_fn": "model-00001.safetensors"}}"#,
+        )
+        .unwrap();
+        // A tiny safetensors shard with a known tensor.
+        write_zero_safetensors(
+            &snap.join("model-00001.safetensors"),
+            &[("layers.0.hc_attn_fn", "BF16", &[4, 8], 2)],
+        );
+        // The server is given the directory above `hub`, as the configuration names it.
+        assert!(model_manager_is_safetensors_checkpoint(&dir, "org/ckpt"));
+        assert!(!model_manager_is_safetensors_checkpoint(&dir, "org/absent"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
