@@ -2252,9 +2252,13 @@ impl HybridStateCache {
         if prompt.len() < g {
             return;
         }
+        use crate::inference::place::layer_executor::host_spill_budget_bytes;
+        use crate::inference::place::vram_manager::give_way_host_ram;
         // A host with no room left takes no copy of the state for a store in host memory.
+        // The sleeping models' images give way first.
         if self.store.is_in_memory()
-            && crate::inference::place::layer_executor::host_spill_budget_bytes() == 0
+            && host_spill_budget_bytes() == 0
+            && (give_way_host_ram(1) == 0 || host_spill_budget_bytes() == 0)
         {
             tracing::info!("state cache: not stored: no host memory left");
             return;
@@ -2269,12 +2273,17 @@ impl HybridStateCache {
         // A store in host memory takes a write only while the host has the room for it now.
         if self.store.is_in_memory() {
             let bytes = end.host_bytes();
-            let mut room = crate::inference::place::layer_executor::host_spill_budget_bytes();
+            let mut room = host_spill_budget_bytes();
+            if !fits_in_memory(bytes, room) {
+                // The sleeping models' images give way first.
+                give_way_host_ram(memory_for_write(bytes).saturating_sub(room));
+                room = host_spill_budget_bytes();
+            }
             if !fits_in_memory(bytes, room) {
                 // The oldest states give way to the newest.
                 self.store
                     .free(memory_for_write(bytes).saturating_sub(room));
-                room = crate::inference::place::layer_executor::host_spill_budget_bytes();
+                room = host_spill_budget_bytes();
             }
             if !fits_in_memory(bytes, room) {
                 tracing::info!(

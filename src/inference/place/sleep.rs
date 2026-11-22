@@ -7,6 +7,10 @@
 //!
 //! The image is taken only when the files fit the host budget that every host spill is admitted
 //! against. A model that does not fit is unloaded.
+//!
+//! An image gives way to live work: a load, the state cache, the host needs of a model that runs.
+//! The oldest image goes first.
+//! A model whose image went loads from disk when it is asked for.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,6 +31,8 @@ pub fn fits(image_bytes: u64, budget: u64, held_unpinned: u64) -> bool {
 pub struct SleepImage {
     maps: Vec<memmap2::Mmap>,
     pinned: bool,
+    /// The order the image was taken in: a lower number is older.
+    taken: u64,
 }
 
 impl SleepImage {
@@ -51,7 +57,11 @@ impl SleepImage {
             pinned &= locked;
             maps.push(map);
         }
-        Ok(Self { maps, pinned })
+        Ok(Self {
+            maps,
+            pinned,
+            taken: 0,
+        })
     }
 
     /// Bytes the image holds.
@@ -65,10 +75,30 @@ impl SleepImage {
     }
 }
 
+/// The images that give way to `needed` bytes, oldest first, from `images`: each image's id, the
+/// order it was taken in and its bytes.
+/// Images go until their bytes reach `needed`.
+pub fn give_way_order(images: &[(String, u64, u64)], needed: u64) -> Vec<String> {
+    let mut by_age: Vec<&(String, u64, u64)> = images.iter().collect();
+    by_age.sort_by_key(|(_, taken, _)| *taken);
+    let mut freed = 0u64;
+    let mut order = Vec::new();
+    for (id, _, bytes) in by_age {
+        if freed >= needed {
+            break;
+        }
+        freed = freed.saturating_add(*bytes);
+        order.push(id.clone());
+    }
+    order
+}
+
 /// The sleeping models by id.
 #[derive(Default)]
 pub struct Sleepers {
     images: Mutex<HashMap<String, SleepImage>>,
+    /// The order the next image is taken in.
+    next: std::sync::atomic::AtomicU64,
 }
 
 impl Sleepers {
@@ -99,7 +129,10 @@ impl Sleepers {
         if !fits(size, budget, self.held_unpinned()) {
             return None;
         }
-        let image = SleepImage::capture(files).ok()?;
+        let mut image = SleepImage::capture(files).ok()?;
+        image.taken = self
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let held = (image.bytes(), image.pinned());
         self.images().insert(id.to_string(), image);
         Some(held)
@@ -113,6 +146,38 @@ impl Sleepers {
     /// Let the image of the model `id` go. Returns whether one was held.
     pub fn release(&self, id: &str) -> bool {
         self.images().remove(id).is_some()
+    }
+
+    /// Bytes all the images hold.
+    pub fn held(&self) -> u64 {
+        self.images().values().map(SleepImage::bytes).sum()
+    }
+
+    /// Let the oldest images go until they gave back `needed` bytes, or none is left.
+    /// Returns the bytes they held.
+    /// Each image that goes logs one line.
+    pub fn give_way(&self, needed: u64) -> u64 {
+        let mut images = self.images();
+        let held: Vec<(String, u64, u64)> = images
+            .iter()
+            .map(|(id, image)| (id.clone(), image.taken, image.bytes()))
+            .collect();
+        let mut freed = 0u64;
+        for id in give_way_order(&held, needed) {
+            let Some(image) = images.remove(&id) else {
+                continue;
+            };
+            let bytes = image.bytes();
+            drop(image);
+            freed = freed.saturating_add(bytes);
+            tracing::info!(
+                "Model {id} no longer sleeps: its {} MB image in host memory gives way to {} MB \
+                 needed, it loads from disk when asked",
+                bytes / 1_000_000,
+                needed / 1_000_000
+            );
+        }
+        freed
     }
 }
 
@@ -162,6 +227,53 @@ mod tests {
         assert!(!fits(11, 10, 0));
         assert!(!fits(5, 10, 6));
         assert!(!fits(u64::MAX, u64::MAX, 1));
+    }
+
+    const MB: u64 = 1_000_000;
+
+    /// The images of the incident: a 26 GB image taken first, an 18.5 GB image taken after it.
+    fn incident() -> Vec<(String, u64, u64)> {
+        vec![
+            ("qwen3-coder:30b".to_string(), 1, 18_556 * MB),
+            ("coder-26gb".to_string(), 0, 26_000 * MB),
+        ]
+    }
+
+    /// The oldest image gives way first, and only as many as the need asks.
+    #[test]
+    fn the_oldest_image_gives_way_first() {
+        assert_eq!(give_way_order(&incident(), 1), vec!["coder-26gb".to_string()]);
+        assert_eq!(
+            give_way_order(&incident(), 26_000 * MB),
+            vec!["coder-26gb".to_string()]
+        );
+        assert_eq!(
+            give_way_order(&incident(), 30_000 * MB),
+            vec!["coder-26gb".to_string(), "qwen3-coder:30b".to_string()]
+        );
+        assert!(give_way_order(&incident(), 0).is_empty());
+        assert_eq!(give_way_order(&incident(), u64::MAX).len(), 2);
+        assert!(give_way_order(&[], 1).is_empty());
+    }
+
+    /// Images given way leave the sleepers, oldest first, and report the bytes they held.
+    #[test]
+    fn images_give_way_oldest_first() {
+        let dir = std::env::temp_dir().join(format!("loken-sleep-way-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old.gguf"), dir.join("new.gguf"));
+        std::fs::write(&old, vec![1u8; 40_000]).unwrap();
+        std::fs::write(&new, vec![2u8; 30_000]).unwrap();
+        let sleepers = Sleepers::default();
+        sleepers.sleep("old", &[old]).expect("small files fit");
+        sleepers.sleep("new", std::slice::from_ref(&new)).expect("small files fit");
+        assert_eq!(sleepers.held(), 70_000);
+        assert_eq!(sleepers.give_way(1), 40_000);
+        assert!(!sleepers.sleeping("old"));
+        assert!(sleepers.sleeping("new"));
+        assert_eq!(sleepers.give_way(1), 30_000);
+        assert_eq!(sleepers.give_way(1), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

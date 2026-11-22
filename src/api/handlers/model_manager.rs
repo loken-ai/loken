@@ -1984,11 +1984,16 @@ impl APIServer {
         )
     }
 
-    /// Unloads idle language models, least recently used first, while the host has no room
-    /// left beyond its safety headroom: a load then needs the memory they hold.
+    /// Lets the sleeping models' images go, the oldest first, then unloads idle language models,
+    /// least recently used first, while the host has no room left beyond its safety headroom:
+    /// a load then needs the memory they hold.
     /// A machine with host memory to spare unloads nothing.
     pub(crate) async fn evict_for_host_room(&self, incoming_id: &str) {
         while crate::inference::place::layer_executor::host_spill_budget_bytes() == 0 {
+            // The oldest sleeping image goes before any loaded model.
+            if self.sleepers.give_way(1) > 0 {
+                continue;
+            }
             if self.evict_idle_llm(incoming_id).await == 0 {
                 return;
             }
@@ -2022,6 +2027,12 @@ impl APIServer {
 
     /// Installs the evictor the engines call when a generation runs out of memory.
     pub fn register_memory_hooks(&self) {
+        // The sleeping models' images give way first to any consumer short of host memory.
+        let sleepers = Arc::downgrade(&self.sleepers);
+        crate::inference::place::vram_manager::register_first_host_cache(
+            "sleeping-models",
+            Box::new(move |needed| sleepers.upgrade().map_or(0, |s| s.give_way(needed))),
+        );
         let server = self.clone();
         crate::inference::place::vram_manager::register_idle_llm_evictor(Box::new(move |except| {
             let server = server.clone();

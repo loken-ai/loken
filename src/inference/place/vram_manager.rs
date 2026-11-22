@@ -1001,6 +1001,8 @@ type HostCacheHook = Box<dyn Fn(u64) -> u64 + Send + Sync>;
 struct HostCache {
     hook: HostCacheHook,
     est_bytes: u64,
+    /// The cache gives way before every other: what it holds serves no live work.
+    first: bool,
 }
 
 static HOST_CACHES: OnceLock<Mutex<HashMap<&'static str, HostCache>>> = OnceLock::new();
@@ -1012,21 +1014,66 @@ fn host_caches() -> &'static Mutex<HashMap<&'static str, HostCache>> {
 /// Register (or refresh) a host cache. `hook` drops the cache and returns the bytes it actually
 /// freed (0 when empty or currently in use - use try_lock inside). Idempotent.
 pub fn register_host_cache(name: &'static str, est_bytes: u64, hook: HostCacheHook) {
-    host_caches()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(name, HostCache { hook, est_bytes });
+    host_caches().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        name,
+        HostCache {
+            hook,
+            est_bytes,
+            first: false,
+        },
+    );
 }
 
-/// Free registered host caches, biggest estimate first, until ~`needed_bytes` are recovered
-/// (or the registry is exhausted). Returns the total bytes the hooks reported freeing. Safe to
-/// call from sync contexts (the layer-planner's host-RAM guard).
+/// Register (or refresh) a host cache that gives way before every other one, to any consumer:
+/// what it holds serves no live work.
+/// `hook` is called as for [`register_host_cache`].
+pub fn register_first_host_cache(name: &'static str, hook: HostCacheHook) {
+    host_caches().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        name,
+        HostCache {
+            hook,
+            est_bytes: 0,
+            first: true,
+        },
+    );
+}
+
+/// Free registered host caches, those that give way first before the others, then the biggest
+/// estimate first, until ~`needed_bytes` are recovered (or the registry is exhausted).
+/// Returns the total bytes the hooks reported freeing. Safe to call from sync contexts (the
+/// layer-planner's host-RAM guard).
 pub fn reclaim_host_ram(needed_bytes: u64) -> u64 {
+    reclaim_from(needed_bytes, false)
+}
+
+/// Free the host caches that give way first, until ~`needed_bytes` are recovered.
+/// Returns the bytes their hooks reported freeing.
+/// A consumer that is itself a registered cache calls it, so it never drains itself.
+pub fn give_way_host_ram(needed_bytes: u64) -> u64 {
+    reclaim_from(needed_bytes, true)
+}
+
+/// The names of `caches` in the order a reclaim calls them: the caches that give way first,
+/// then the others, the biggest estimate first.
+/// `first_only` leaves the others out.
+fn reclaim_order(caches: &[(&'static str, u64, bool)], first_only: bool) -> Vec<&'static str> {
+    let mut v: Vec<&(&'static str, u64, bool)> = caches
+        .iter()
+        .filter(|(_, _, first)| *first || !first_only)
+        .collect();
+    v.sort_by_key(|(name, est, first)| (!*first, std::cmp::Reverse(*est), *name));
+    v.into_iter().map(|(name, _, _)| *name).collect()
+}
+
+/// [`reclaim_host_ram`], or [`give_way_host_ram`] when `first_only` is set.
+fn reclaim_from(needed_bytes: u64, first_only: bool) -> u64 {
     let order: Vec<&'static str> = {
         let map = host_caches().lock().unwrap_or_else(|e| e.into_inner());
-        let mut v: Vec<(&'static str, u64)> = map.iter().map(|(n, c)| (*n, c.est_bytes)).collect();
-        v.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
-        v.into_iter().map(|(n, _)| n).collect()
+        let caches: Vec<(&'static str, u64, bool)> = map
+            .iter()
+            .map(|(n, c)| (*n, c.est_bytes, c.first))
+            .collect();
+        reclaim_order(&caches, first_only)
     };
     let mut freed = 0u64;
     for name in order {
@@ -1049,6 +1096,27 @@ pub fn reclaim_host_ram(needed_bytes: u64) -> u64 {
         }
     }
     freed
+}
+
+#[cfg(test)]
+mod host_cache_order_tests {
+    use super::reclaim_order;
+
+    /// The sleeping images give way before the state cache, whose estimate puts it ahead of
+    /// every other cache.
+    #[test]
+    fn the_caches_that_give_way_first_come_before_the_state_cache() {
+        let caches = [
+            ("image-embeds", 2 << 30, false),
+            ("state-cache", u64::MAX, false),
+            ("sleeping-models", 0, true),
+        ];
+        assert_eq!(
+            reclaim_order(&caches, false),
+            vec!["sleeping-models", "state-cache", "image-embeds"]
+        );
+        assert_eq!(reclaim_order(&caches, true), vec!["sleeping-models"]);
+    }
 }
 
 /// The tests that touch the process-wide demand ledger take turns: the harness runs tests in

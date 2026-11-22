@@ -819,7 +819,15 @@ impl StateStore {
             .ok_or_else(|| anyhow!("state cache: {nblocks} blocks are outside {len} tokens"))?;
         let started = std::time::Instant::now();
         let mut written = 0u64;
-        if let Some(limit) = self.limit(self.held_bytes()) {
+        let mut limit = self.limit(self.held_bytes());
+        // A store in host memory has the sleeping models' images give way before it refuses.
+        if let (Some(_), Some(l)) = (&self.memory, limit) {
+            if manifest.len() as u64 > l {
+                crate::inference::place::vram_manager::give_way_host_ram(manifest.len() as u64 - l);
+                limit = self.limit(self.held_bytes());
+            }
+        }
+        if let Some(limit) = limit {
             if manifest.len() as u64 > limit {
                 self.relieve();
                 tracing::info!(

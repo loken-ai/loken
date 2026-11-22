@@ -11,41 +11,114 @@ pub(crate) fn available_host_ram_bytes() -> u64 {
     let mut sys = System::new();
     sys.refresh_memory();
     let host = sys.available_memory();
-    room_under_cap(host, memory_cap())
+    room_under_cap(host, memory_cap().map(|c| c.room))
 }
 
-/// What a process may take of `host` available bytes under a memory cap `(limit, held)`.
+/// What a process may take of `host` available bytes when its cgroups leave it `room`.
 /// Under a cap (a container, a systemd unit) the process dies at the cap, not at the host's
-/// memory: what the cap leaves, less what the group holds, bounds what it may take.
+/// memory.
 /// The smaller figure wins.
-fn room_under_cap(host: u64, cap: Option<(u64, u64)>) -> u64 {
-    match cap {
-        Some((limit, held)) => host.min(limit.saturating_sub(held)),
-        None => host,
-    }
+fn room_under_cap(host: u64, room: Option<u64>) -> u64 {
+    room.map_or(host, |room| host.min(room))
 }
 
-/// The tightest memory limit on this process, looking from its own cgroup up to the root, and
-/// the anonymous memory the group that sets it holds. Page cache is left out: it is given back
-/// under pressure. `None` when no level sets a limit.
-fn memory_cap() -> Option<(u64, u64)> {
+/// The memory limits on this process, read from the levels of its cgroups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemoryCap {
+    /// The tightest limit of any level.
+    limit: u64,
+    /// The least room any level leaves: its limit less what the level holds.
+    room: u64,
+}
+
+/// One level of a cgroup hierarchy that sets a memory limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CapLevel {
+    limit: u64,
+    /// Bytes the level holds that the kernel does not give back under pressure.
+    held: u64,
+}
+
+/// The memory limits on this process, from `/proc/self/cgroup` and the files under
+/// `/sys/fs/cgroup`.
+/// `None` when no level sets a limit.
+fn memory_cap() -> Option<MemoryCap> {
     let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let root = std::path::Path::new("/sys/fs/cgroup");
-    let mut dir = root.join(cgroup_path(&own)?.trim_start_matches('/'));
-    let mut tightest: Option<(u64, u64)> = None;
+    memory_cap_in(&own, std::path::Path::new("/sys/fs/cgroup"))
+}
+
+/// The memory limits on a process whose `/proc/<pid>/cgroup` reads `proc_cgroup`, with the
+/// cgroup file systems mounted at `root`.
+///
+/// Every level from the process's own cgroup up to the root is read.
+/// The unified hierarchy (v2) and the memory controller of v1 are both read.
+/// The tightest limit and the least room win.
+/// Swap is never counted as room.
+fn memory_cap_in(proc_cgroup: &str, root: &std::path::Path) -> Option<MemoryCap> {
+    let mut levels = Vec::new();
+    if let Some(path) = cgroup_path(proc_cgroup) {
+        levels.extend(cap_levels(root, path, &V2));
+    }
+    if let Some(path) = v1_memory_path(proc_cgroup) {
+        levels.extend(cap_levels(&root.join("memory"), path, &V1));
+    }
+    let limit = levels.iter().map(|l| l.limit).min()?;
+    let room = levels
+        .iter()
+        .map(|l| l.limit.saturating_sub(l.held))
+        .min()?;
+    Some(MemoryCap { limit, room })
+}
+
+/// The file names of one cgroup hierarchy's memory controller.
+struct CapFiles {
+    /// The limit, `max` for none.
+    limit: &'static str,
+    /// The bytes the level holds, page cache included.
+    usage: &'static str,
+    /// The `memory.stat` keys of the page cache the kernel gives back under pressure.
+    reclaimable: [&'static str; 2],
+}
+
+/// The unified hierarchy (v2).
+const V2: CapFiles = CapFiles {
+    limit: "memory.max",
+    usage: "memory.current",
+    reclaimable: ["active_file", "inactive_file"],
+};
+
+/// The memory controller of v1: its `total_` keys count the levels below.
+const V1: CapFiles = CapFiles {
+    limit: "memory.limit_in_bytes",
+    usage: "memory.usage_in_bytes",
+    reclaimable: ["total_active_file", "total_inactive_file"],
+};
+
+/// The levels that set a limit, from the cgroup `path` under `root` up to `root` itself.
+///
+/// A level holds its usage less its file pages on the active and inactive lists.
+/// Locked pages, shared memory and kernel memory stay counted.
+fn cap_levels(root: &std::path::Path, path: &str, files: &CapFiles) -> Vec<CapLevel> {
+    let read = |dir: &std::path::Path, name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let mut dir = root.join(path.trim_start_matches('/'));
+    let mut levels = Vec::new();
     loop {
-        let limit = std::fs::read_to_string(dir.join("memory.max"))
-            .ok()
-            .and_then(|s| parse_limit(&s));
-        if let Some(limit) = limit.filter(|l| tightest.is_none_or(|(t, _)| *l < t)) {
-            let held = std::fs::read_to_string(dir.join("memory.stat"))
-                .ok()
-                .and_then(|s| anonymous_bytes(&s))
-                .unwrap_or(0);
-            tightest = Some((limit, held));
+        if let Some(limit) = read(&dir, files.limit).and_then(|s| parse_limit(&s)) {
+            let usage = read(&dir, files.usage).and_then(|s| parse_limit(&s));
+            let stat = read(&dir, "memory.stat").unwrap_or_default();
+            let cache: u64 = files
+                .reclaimable
+                .iter()
+                .filter_map(|key| stat_value(&stat, key))
+                .sum();
+            let held = match usage {
+                Some(usage) => usage.saturating_sub(cache),
+                None => stat_value(&stat, "anon").unwrap_or(0),
+            };
+            levels.push(CapLevel { limit, held });
         }
-        if dir == root || !dir.pop() {
-            return tightest;
+        if dir == root || !dir.starts_with(root) || !dir.pop() {
+            return levels;
         }
     }
 }
@@ -72,15 +145,26 @@ fn cgroup_path(proc_cgroup: &str) -> Option<&str> {
     proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))
 }
 
-/// A `memory.max` value: bytes, `None` for `max` (no limit).
+/// The cgroup path of a process in the v1 memory controller, from `/proc/<pid>/cgroup`.
+fn v1_memory_path(proc_cgroup: &str) -> Option<&str> {
+    proc_cgroup.lines().find_map(|l| {
+        let mut fields = l.splitn(3, ':');
+        let (_, controllers, path) = (fields.next()?, fields.next()?, fields.next()?);
+        controllers.split(',').any(|c| c == "memory").then_some(path)
+    })
+}
+
+/// A limit or usage file's value: bytes, `None` for `max` (no limit).
 fn parse_limit(text: &str) -> Option<u64> {
     text.trim().parse().ok()
 }
 
-/// The `anon` line of a `memory.stat`.
-fn anonymous_bytes(stat: &str) -> Option<u64> {
-    stat.lines()
-        .find_map(|l| l.strip_prefix("anon ")?.trim().parse().ok())
+/// The value of the line `key` of a `memory.stat`.
+fn stat_value(stat: &str, key: &str) -> Option<u64> {
+    stat.lines().find_map(|l| {
+        let (name, value) = l.split_once(' ')?;
+        (name == key).then(|| value.trim().parse().ok()).flatten()
+    })
 }
 
 /// Safety headroom subtracted from `available_host_ram_bytes()` when budgeting the CPU spill.
@@ -101,7 +185,7 @@ pub(crate) fn host_ram_safety_headroom_bytes() -> u64 {
     let mut sys = System::new();
     sys.refresh_memory();
     let total = match memory_cap() {
-        Some((limit, _)) => sys.total_memory().min(limit),
+        Some(cap) => sys.total_memory().min(cap.limit),
         None => sys.total_memory(),
     };
     total / 4
@@ -2034,8 +2118,135 @@ mod memory_cap_tests {
         assert_eq!(parse_limit("60129542144\n"), Some(60129542144));
         assert_eq!(parse_limit("max\n"), None);
         let stat = "anon 7340032\nfile 1048576\nkernel 4096\n";
-        assert_eq!(anonymous_bytes(stat), Some(7340032));
-        assert_eq!(anonymous_bytes("file 1\n"), None);
+        assert_eq!(stat_value(stat, "anon"), Some(7340032));
+        assert_eq!(stat_value(stat, "file"), Some(1048576));
+        assert_eq!(stat_value("file_mapped 1\n", "file"), None);
+        assert_eq!(
+            v1_memory_path("5:cpu,cpuacct:/a\n4:memory:/user.slice/x.scope\n"),
+            Some("/user.slice/x.scope")
+        );
+        assert_eq!(v1_memory_path("0::/a\n"), None);
+    }
+
+    /// A cgroup tree written under the test's own directory.
+    struct Tree(std::path::PathBuf);
+
+    impl Tree {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "loken-cgroup-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Tree(dir)
+        }
+
+        /// Writes the files of the level `path` below the root.
+        fn level(&self, path: &str, files: &[(&str, String)]) {
+            let dir = self.0.join(path);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (name, text) in files {
+                std::fs::write(dir.join(name), text).unwrap();
+            }
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const GB: u64 = 1 << 30;
+
+    /// The scope of the incident: a 50 GB limit under a parent with no limit.
+    /// The level holds 47 GB, 44 GB of it locked images, and 2 GB of page cache.
+    #[test]
+    fn a_scope_limit_counts_locked_pages_and_leaves_out_the_page_cache() {
+        let tree = Tree::new("scope");
+        let stat = format!(
+            "anon {}\nfile {}\nactive_file {}\ninactive_file {}\nunevictable {}\n",
+            3 * GB,
+            46 * GB,
+            GB,
+            GB,
+            44 * GB
+        );
+        tree.level("user.slice", &[("memory.max", "max\n".to_string())]);
+        tree.level(
+            "user.slice/run-x.scope",
+            &[
+                ("memory.max", format!("{}\n", 50 * GB)),
+                ("memory.current", format!("{}\n", 49 * GB)),
+                ("memory.stat", stat),
+            ],
+        );
+        let cap = memory_cap_in("0::/user.slice/run-x.scope\n", &tree.0).unwrap();
+        assert_eq!(cap.limit, 50 * GB);
+        assert_eq!(cap.room, 3 * GB);
+        // The host's 15 GB available are more than the scope allows.
+        assert_eq!(room_under_cap(15 * GB, Some(cap.room)), 3 * GB);
+    }
+
+    /// A parent with a tighter room than the process's own level wins.
+    #[test]
+    fn a_tighter_parent_wins() {
+        let tree = Tree::new("parent");
+        tree.level(
+            "a",
+            &[
+                ("memory.max", format!("{}\n", 40 * GB)),
+                ("memory.current", format!("{}\n", 30 * GB)),
+            ],
+        );
+        tree.level(
+            "a/b",
+            &[
+                ("memory.max", format!("{}\n", 50 * GB)),
+                ("memory.current", format!("{}\n", 5 * GB)),
+            ],
+        );
+        let cap = memory_cap_in("0::/a/b\n", &tree.0).unwrap();
+        assert_eq!(cap, MemoryCap { limit: 40 * GB, room: 10 * GB });
+        // A level holding more than its limit leaves no room, and no underflow.
+        tree.level("a", &[("memory.current", format!("{}\n", 41 * GB))]);
+        let cap = memory_cap_in("0::/a/b\n", &tree.0).unwrap();
+        assert_eq!(cap.room, 0);
+    }
+
+    /// No level with a limit leaves the host's figure.
+    #[test]
+    fn no_limit_leaves_the_host_figure() {
+        let tree = Tree::new("nolimit");
+        tree.level("a", &[("memory.max", "max\n".to_string())]);
+        tree.level("a/b", &[("memory.max", "max\n".to_string())]);
+        assert_eq!(memory_cap_in("0::/a/b\n", &tree.0), None);
+        assert_eq!(room_under_cap(15 * GB, None), 15 * GB);
+    }
+
+    /// The memory controller of v1 is read from its own tree.
+    #[test]
+    fn a_v1_limit_is_read() {
+        let tree = Tree::new("v1");
+        tree.level(
+            "memory/docker/c1",
+            &[
+                ("memory.limit_in_bytes", format!("{}\n", 8 * GB)),
+                ("memory.usage_in_bytes", format!("{}\n", 6 * GB)),
+                (
+                    "memory.stat",
+                    format!("total_active_file {}\ntotal_inactive_file {}\n", GB, GB),
+                ),
+            ],
+        );
+        tree.level(
+            "memory",
+            &[("memory.limit_in_bytes", "9223372036854771712\n".to_string())],
+        );
+        let cap = memory_cap_in("4:memory:/docker/c1\n", &tree.0).unwrap();
+        assert_eq!(cap, MemoryCap { limit: 8 * GB, room: 4 * GB });
     }
 
     /// The anonymous memory of a process is read from its status file, in bytes.
@@ -2049,15 +2260,10 @@ mod memory_cap_tests {
     /// The host's figure and the cap's room: the smaller one wins.
     #[test]
     fn the_smaller_of_the_host_and_the_cap_wins() {
-        // A 1 GiB cap of which 300 MiB is held, on a host with 50 GiB available.
-        assert_eq!(
-            room_under_cap(50 << 30, Some((1 << 30, 300 << 20))),
-            724 << 20
-        );
+        // A cap leaving 724 MiB on a host with 50 GiB available.
+        assert_eq!(room_under_cap(50 << 30, Some(724 << 20)), 724 << 20);
         // A cap looser than the host leaves the host's figure.
-        assert_eq!(room_under_cap(2 << 30, Some((16 << 30, 1 << 30))), 2 << 30);
-        // A group holding more than its cap has no room, and no underflow.
-        assert_eq!(room_under_cap(2 << 30, Some((1 << 30, 3 << 30))), 0);
+        assert_eq!(room_under_cap(2 << 30, Some(15 << 30)), 2 << 30);
         assert_eq!(room_under_cap(2 << 30, None), 2 << 30);
     }
 }

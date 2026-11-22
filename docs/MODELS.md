@@ -26,6 +26,8 @@ A checkpoint directory keeps its safetensors shards and its JSON files.
 The next request loads it from that memory, without reading the disk.
 A model that does not fit is unloaded.
 An unload by name also frees a sleeping model.
+A sleeping model's files give way when the host runs short: for a load, for the state cache, or for the host needs of a model that runs.
+The oldest sleeping model goes first and loads from disk when it is asked for.
 
 Quantisations are read as the file carries them.  
 On a card, the block formats run through their own kernels.  
