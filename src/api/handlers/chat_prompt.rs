@@ -481,9 +481,13 @@ pub(crate) fn build_prompt(
     let thinking_off = thinking == Some("disabled");
     let render = |messages: &[Message]| -> String {
         let mut prompt = match spec.tools.filter(|_| tools_active) {
-            Some(tools) if template_takes_tools(template) => {
-                format_chat_prompt_with_tools_opts(messages, template, tools, &spec.template)
-            }
+            Some(tools) if template_takes_tools(template) => format_chat_prompt_with_tools_opts(
+                messages,
+                template,
+                tools,
+                thinking_off,
+                &spec.template,
+            ),
             Some(tools) if template_is_harmony(template) => format_harmony(messages, Some(tools)),
             Some(tools) if template_is_mistral_tools(template) => {
                 format_mistral_tools(messages, template.unwrap_or_default(), Some(tools))
@@ -901,6 +905,42 @@ mod tests {
             "{}",
             p.prompt
         );
+    }
+
+    /// A reasoning template given tools and no thinking preference renders its own default,
+    /// here an opened thinking block.
+    /// A caller that turns thinking off gets the template's own closed block.
+    #[test]
+    fn tools_leave_the_template_its_own_thinking_default() {
+        const TEMPLATE: &str = "{%- set enable_thinking = enable_thinking if enable_thinking \
+                                is defined else true %}{%- if tools %}<|im_start|>system\n\
+                                {%- for t in tools %}{{ t.function.name }}\n{%- endfor %}\
+                                <|im_end|>\n{%- endif %}{%- for m in messages %}<|im_start|>\
+                                {{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor %}\
+                                {%- if enable_thinking %}{{- '<|im_start|>assistant\n<think>\n' }}\
+                                {%- else %}{{- '<|im_start|>assistant\n<think></think>' }}\
+                                {%- endif %}";
+        let msgs = [user("find the retry loop", None)];
+        let tools = vec![tool("lsp_symbols")];
+        let s = spec(&msgs, Some(&tools), None);
+        let p = build_prompt(&s, Some(TEMPLATE), "", false, None);
+        assert!(p.tools_active);
+        assert!(p.prompt.contains("lsp_symbols"), "{}", p.prompt);
+        assert!(
+            p.prompt.ends_with("<|im_start|>assistant\n<think>\n"),
+            "{}",
+            p.prompt
+        );
+        assert!(p.thinking_opened);
+        let mut s = spec(&msgs, Some(&tools), None);
+        s.thinking = Some("disabled");
+        let p = build_prompt(&s, Some(TEMPLATE), "", false, None);
+        assert!(
+            p.prompt.ends_with("<|im_start|>assistant\n<think></think>"),
+            "{}",
+            p.prompt
+        );
+        assert!(!p.thinking_opened);
     }
 
     /// A grammar-constrained answer is the content, whatever the template does by default:

@@ -35,6 +35,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - API: answer success when a pull of a safetensors repository ends.
 - API: show the format and capabilities of a model in any listed directory.
 - API: ask for the key on the audio, image, video and metrics routes.
+- API: let a model reason before it calls a tool, and read a call written in its reasoning.
 - Placement: open the window the cards hold for a model that lends its cache room.
 - Placement: keep an idle model's prompt room when another model loads on its card.
 - Serving: wait for a busy model to finish rather than load a new one around it.

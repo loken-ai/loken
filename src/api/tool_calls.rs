@@ -88,6 +88,33 @@ impl ToolFormat {
             ToolFormat::DeepSeekDsml => &[DSML_CALLS_OPEN],
         }
     }
+
+    /// End markers that close a call. Empty for the formats whose call ends with its JSON
+    /// value.
+    fn end_markers(self) -> &'static [&'static str] {
+        match self {
+            ToolFormat::Hermes => &["</tool_call>", "</function>"],
+            ToolFormat::Mistral | ToolFormat::Llama3 => &[],
+            ToolFormat::Harmony => &["<|call|>"],
+            ToolFormat::DeepSeek => &[DS_CALL_END],
+            ToolFormat::DeepSeekDsml => &[DSML_CALLS_CLOSE],
+        }
+    }
+
+    /// Whether `text` holds a call in this format with its end: a start marker, then an end
+    /// marker after it when the format has one.
+    fn holds_closed_call(self, text: &str) -> bool {
+        let Some(start) = self
+            .start_markers()
+            .iter()
+            .filter_map(|m| text.find(m))
+            .min()
+        else {
+            return false;
+        };
+        let ends = self.end_markers();
+        ends.is_empty() || ends.iter().any(|m| text[start..].contains(m))
+    }
 }
 
 /// Decide whether tools should be injected for this request: true when a
@@ -548,17 +575,107 @@ fn make_call(name: &str, arguments: &Value) -> ToolCall {
 
 /// Lift a single `{"name":..,"arguments"/"parameters":..}` object into a
 /// `ToolCall`, accepting either argument key, and `"tool"` for the name.
+///
+/// The same object nested under a `"function"` key is read the same way.
 fn call_from_object(obj: &Value) -> Option<ToolCall> {
-    let name = obj
-        .get("name")
-        .or_else(|| obj.get("tool"))
-        .and_then(|v| v.as_str())?;
+    if let Some(inner) = nested_call_object(obj) {
+        return call_from_object(inner);
+    }
+    let name = call_name(obj)?;
     let args = obj
         .get("arguments")
         .or_else(|| obj.get("parameters"))
         .cloned()
-        .unwrap_or(Value::Null);
+        .unwrap_or_else(|| flat_arguments(obj));
     Some(make_call(name, &args))
+}
+
+/// The keys an object may name its call by, in the order they are read.
+const NAME_KEYS: [&str; 3] = ["name", "tool", "function"];
+
+/// The name of the call an object writes: a string under `"name"`, `"tool"` or `"function"`.
+fn call_name(obj: &Value) -> Option<&str> {
+    NAME_KEYS
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+}
+
+/// The arguments of a call written without an arguments object: its other keys.
+///
+/// `Null` when there are none.
+fn flat_arguments(obj: &Value) -> Value {
+    let Some(map) = obj.as_object() else {
+        return Value::Null;
+    };
+    let rest: serde_json::Map<String, Value> = map
+        .iter()
+        .filter(|(k, _)| {
+            !NAME_KEYS.contains(&k.as_str()) && k.as_str() != "type" && k.as_str() != "id"
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if rest.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(rest)
+    }
+}
+
+/// The call object an object holds under `"function"` when it names no call itself.
+fn nested_call_object(obj: &Value) -> Option<&Value> {
+    if call_name(obj).is_some() {
+        return None;
+    }
+    obj.get("function").filter(|f| f.is_object())
+}
+
+/// Whether a JSON value names a call: a string `"name"`, at its top or under `"function"`.
+fn names_a_call(v: &Value) -> bool {
+    let v = nested_call_object(v).unwrap_or(v);
+    v.get("name").and_then(|n| n.as_str()).is_some()
+}
+
+/// The complete calls a model wrote inside its reasoning, in its own tool format, with the
+/// reasoning left without them as the content.
+///
+/// `None` when the reasoning holds no call with its end marker, or none that parses.
+pub fn calls_in_reasoning(format: ToolFormat, reasoning: &str) -> Option<ToolParseResult> {
+    if !format.holds_closed_call(reasoning) {
+        return None;
+    }
+    let parsed = parse_tool_calls_native(format, reasoning);
+    (!parsed.calls.is_empty()).then_some(parsed)
+}
+
+/// The calls of a finished reply already split into its reasoning and its answer.
+///
+/// The calls come from the answer.
+/// When the answer holds none, the complete calls of the reasoning are lifted out of it, and
+/// the reasoning returned is what remains, `None` when nothing does.
+/// The content is the answer with its calls taken out.
+pub fn parse_reply_tool_calls(
+    format: ToolFormat,
+    reasoning: Option<String>,
+    answer: &str,
+) -> (Option<String>, ToolParseResult) {
+    let parsed = parse_tool_calls(format, answer);
+    if !parsed.calls.is_empty() {
+        return (reasoning, parsed);
+    }
+    let Some(lifted) = reasoning
+        .as_deref()
+        .and_then(|r| calls_in_reasoning(format, r))
+    else {
+        return (reasoning, parsed);
+    };
+    let left = lifted.content.trim().to_string();
+    (
+        (!left.is_empty()).then_some(left),
+        ToolParseResult {
+            content: parsed.content,
+            calls: lifted.calls,
+        },
+    )
 }
 
 /// Parse a completed generation for tool calls in the given family.
@@ -1289,7 +1406,7 @@ fn scan_bare_json_calls(raw: &str) -> ToolParseResult {
         if let Some(span) = first_json_object(&trimmed[start..]) {
             let end = start + span.len();
             if let Ok(v) = serde_json::from_str::<Value>(span) {
-                if v.get("name").and_then(|n| n.as_str()).is_some() {
+                if names_a_call(&v) {
                     if let Some(c) = call_from_object(&v) {
                         calls.push(c);
                     }
@@ -1394,6 +1511,16 @@ pub struct StreamToolScanner {
     /// Family markers plus the bare-JSON trigger (`{"name"`), since models
     /// frequently emit tool calls as bare JSON without the family marker.
     markers: Vec<&'static str>,
+    /// The reasoning of the same reply, read for a call when the answer holds none.
+    reasoning: String,
+}
+
+/// What a finished stream ends with.
+pub struct StreamEnd {
+    /// The calls of the answer, or when it holds none, the complete calls of the reasoning.
+    pub calls: Vec<ToolCall>,
+    /// The withheld answer text that is not a call, to send as content.
+    pub prose: String,
 }
 
 /// Bare-JSON tool-call trigger for streaming. Specific enough that normal
@@ -1417,7 +1544,13 @@ impl StreamToolScanner {
             emitted: 0,
             in_tool_region: false,
             markers,
+            reasoning: String::new(),
         }
+    }
+
+    /// Append a delta of the reasoning. Nothing of it is streamed from here.
+    pub fn push_reasoning(&mut self, delta: &str) {
+        self.reasoning.push_str(delta);
     }
 
     /// Append a delta and return the slice of natural content that is now
@@ -1485,6 +1618,27 @@ impl StreamToolScanner {
         }
         rest
     }
+
+    /// The calls of the finished stream and the withheld text that is not a call.
+    ///
+    /// The answer's own calls come first.
+    /// When it holds none, the complete calls the reasoning holds are the calls, and the
+    /// withheld answer text is prose.
+    pub fn end(&self) -> StreamEnd {
+        let calls = self.finalize();
+        if !calls.is_empty() {
+            return StreamEnd {
+                calls,
+                prose: String::new(),
+            };
+        }
+        StreamEnd {
+            calls: calls_in_reasoning(self.format, &self.reasoning)
+                .map(|p| p.calls)
+                .unwrap_or_default(),
+            prose: self.unstreamed().to_string(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1507,6 +1661,135 @@ mod tests {
         assert_eq!(streamed, "The crate name is \"loken\".\n");
         assert!(sc.finalize().is_empty());
         assert_eq!(sc.unstreamed(), "");
+    }
+
+    /// The call object nested under `"function"` parses with its arguments, in the tags and
+    /// bare.
+    #[test]
+    fn a_call_nested_under_function_parses() {
+        let raw = "<tool_call>\n{\"function\": {\"name\": \"lsp_symbols\", \"parameters\": \
+                   {\"path\": \"src/x.rs\", \"query\": \"retry\"}}}\n</tool_call>";
+        let r = parse_tool_calls(ToolFormat::Hermes, raw);
+        assert_eq!(r.calls.len(), 1, "{}", r.content);
+        let f = r.calls[0].function.as_ref().unwrap();
+        assert_eq!(f.name, "lsp_symbols");
+        let args: Value = serde_json::from_str(f.arguments.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            args,
+            serde_json::json!({"path": "src/x.rs", "query": "retry"})
+        );
+        assert_eq!(r.content, "");
+
+        let raw = "Looking.\n{\"type\": \"function\", \"function\": {\"name\": \"read\", \
+                   \"arguments\": {\"path\": \"a.rs\"}}}";
+        let r = parse_tool_calls(ToolFormat::Llama3, raw);
+        assert_eq!(r.calls.len(), 1, "{}", r.content);
+        let f = r.calls[0].function.as_ref().unwrap();
+        assert_eq!(f.name, "read");
+        assert_eq!(f.arguments.as_deref(), Some("{\"path\":\"a.rs\"}"));
+        assert_eq!(r.content, "Looking.");
+    }
+
+    /// A tagged call may name its function by a string under `"function"` and may write its
+    /// arguments beside the name.
+    #[test]
+    fn a_call_named_by_its_function_or_with_flat_arguments_parses() {
+        let raw = "<tool_call>\n{\"function\": \"grep\", \"parameters\": \
+                   {\"pattern\": \"retry\", \"limit\": 10}}\n</tool_call>";
+        let r = parse_tool_calls(ToolFormat::Hermes, raw);
+        assert_eq!(r.calls.len(), 1, "{}", r.content);
+        let f = r.calls[0].function.as_ref().unwrap();
+        assert_eq!(f.name, "grep");
+        let args: Value = serde_json::from_str(f.arguments.as_deref().unwrap()).unwrap();
+        assert_eq!(args, serde_json::json!({"pattern": "retry", "limit": 10}));
+
+        let raw = "<tool_call>\n{\"tool\": \"lsp_symbols\", \"query\": \"retry\"}\n</tool_call>";
+        let r = parse_tool_calls(ToolFormat::Hermes, raw);
+        assert_eq!(r.calls.len(), 1, "{}", r.content);
+        let f = r.calls[0].function.as_ref().unwrap();
+        assert_eq!(f.name, "lsp_symbols");
+        let args: Value = serde_json::from_str(f.arguments.as_deref().unwrap()).unwrap();
+        assert_eq!(args, serde_json::json!({"query": "retry"}));
+    }
+
+    /// A call the model wrote inside its reasoning, with an answer that holds none, comes out
+    /// as a call, and the reasoning keeps its text without it.
+    #[test]
+    fn a_call_written_in_the_reasoning_is_lifted_out() {
+        let text = "I need the symbols first.\n<tool_call>\n{\"name\": \"lsp_symbols\", \
+                    \"arguments\": {\"query\": \"retry\"}}\n</tool_call>\n</think>\n\n";
+        let (reasoning, answer) = crate::api::thinking::split_thinking_opened(true, text);
+        assert_eq!(answer, "");
+        let (reasoning, parsed) = parse_reply_tool_calls(ToolFormat::Hermes, reasoning, &answer);
+        assert_eq!(reasoning.as_deref(), Some("I need the symbols first."));
+        assert_eq!(parsed.calls.len(), 1);
+        let f = parsed.calls[0].function.as_ref().unwrap();
+        assert_eq!(f.name, "lsp_symbols");
+        assert_eq!(f.arguments.as_deref(), Some("{\"query\":\"retry\"}"));
+        assert_eq!(parsed.content, "");
+
+        // A call in the answer wins, and the reasoning is left whole.
+        let (reasoning, parsed) = parse_reply_tool_calls(
+            ToolFormat::Hermes,
+            Some("<tool_call>{\"name\": \"a\", \"arguments\": {}}</tool_call>".to_string()),
+            "<tool_call>{\"name\": \"b\", \"arguments\": {}}</tool_call>",
+        );
+        assert_eq!(parsed.calls[0].function.as_ref().unwrap().name, "b");
+        assert!(reasoning.unwrap().contains("\"a\""));
+
+        // A marker named in the reasoning, with no closed call after it, stays reasoning.
+        let thought = "Should I write <tool_call> now? {\"name\": \"a\"} later.".to_string();
+        let (reasoning, parsed) =
+            parse_reply_tool_calls(ToolFormat::Hermes, Some(thought.clone()), "Done.");
+        assert!(parsed.calls.is_empty());
+        assert_eq!(reasoning, Some(thought));
+        assert_eq!(parsed.content, "Done.");
+    }
+
+    /// Streamed: the reasoning deltas go out as they come, and the call they hold reaches the
+    /// end of the stream as a call.
+    #[test]
+    fn a_call_streamed_in_the_reasoning_ends_as_a_call() {
+        let mut split = crate::api::thinking::ThinkSplit::opened(true);
+        let mut sc = StreamToolScanner::new(ToolFormat::Hermes);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let chunks = [
+            "Let me look.\n<tool",
+            "_call>\n{\"function\": {\"name\": \"lsp_symbols\", ",
+            "\"parameters\": {\"query\": \"retry\"}}}\n</tool_call>\n</thi",
+            "nk>\n\n",
+        ];
+        let mut segments = Vec::new();
+        for c in chunks {
+            segments.extend(split.push(c));
+        }
+        segments.extend(split.finish());
+        for seg in segments {
+            match seg {
+                crate::api::thinking::Segment::Thinking(t) => {
+                    sc.push_reasoning(&t);
+                    reasoning.push_str(&t);
+                }
+                crate::api::thinking::Segment::Content(c) => content.push_str(&sc.push(&c)),
+            }
+        }
+        assert!(reasoning.contains("<tool_call>"), "{reasoning}");
+        assert_eq!(content, "");
+        let end = sc.end();
+        assert_eq!(end.calls.len(), 1);
+        let f = end.calls[0].function.as_ref().unwrap();
+        assert_eq!(f.name, "lsp_symbols");
+        assert_eq!(f.arguments.as_deref(), Some("{\"query\":\"retry\"}"));
+        assert_eq!(end.prose, "");
+
+        // The withheld answer text that is not a call is kept as prose beside the lifted call.
+        let mut sc = StreamToolScanner::new(ToolFormat::Hermes);
+        sc.push_reasoning("<tool_call>{\"name\": \"a\", \"arguments\": {}}</tool_call>");
+        let _ = sc.push("{\"name\": \"x\"");
+        let end = sc.end();
+        assert_eq!(end.calls.len(), 1);
+        assert_eq!(end.prose, "{\"name\": \"x\"");
     }
 
     #[test]

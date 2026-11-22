@@ -712,11 +712,12 @@ fn render_jinja(
     // `if not tools is defined`, and a none that is defined walks straight past that
     // guard into `tools | length`, which is where the render dies.
     let tools_value = tools_value.unwrap_or(Value::UNDEFINED);
-    // A tool turn is not a reasoning turn, nor is one whose caller turned thinking off.
-    // Reasoning templates render their own closed thinking block when `enable_thinking`
-    // is false, and leave the model free to open one when the variable is undefined.
-    // Undefined otherwise, so a plain conversation still reasons.
-    let enable_thinking = if tools.is_some() || thinking_off {
+    // False when the caller turned thinking off: reasoning templates render their own closed
+    // thinking block for it.
+    //
+    // Undefined otherwise, with tools or without: the template applies its own default, or a
+    // value the caller set in `variables`.
+    let enable_thinking = if thinking_off {
         Value::from(false)
     } else {
         Value::UNDEFINED
@@ -875,14 +876,22 @@ pub(crate) fn format_chat_prompt_with_tools(
     template: Option<&str>,
     tools: &[Tool],
 ) -> String {
-    format_chat_prompt_with_tools_opts(messages, template, tools, &TemplateOptions::default())
+    format_chat_prompt_with_tools_opts(
+        messages,
+        template,
+        tools,
+        false,
+        &TemplateOptions::default(),
+    )
 }
 
-/// [`format_chat_prompt_with_tools`] rendered with `opts`.
+/// [`format_chat_prompt_with_tools`] rendered with `opts`, with `enable_thinking` false when
+/// `thinking_off`.
 pub(crate) fn format_chat_prompt_with_tools_opts(
     messages: &[Message],
     template: Option<&str>,
     tools: &[Tool],
+    thinking_off: bool,
     opts: &TemplateOptions,
 ) -> String {
     if let Some(tmpl) = template {
@@ -892,14 +901,14 @@ pub(crate) fn format_chat_prompt_with_tools_opts(
                 messages,
                 opts.add_generation_prompt,
                 Some(tools),
-                false,
+                thinking_off,
                 &opts.variables,
             ) {
                 return rendered;
             }
         }
     }
-    format_chat_prompt_opts(messages, template, false, opts)
+    format_chat_prompt_opts(messages, template, thinking_off, opts)
 }
 
 #[cfg(test)]

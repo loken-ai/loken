@@ -249,14 +249,18 @@ pub(crate) async fn anthropic_messages_at(
                 );
                 let (thinking, answer) =
                     crate::api::thinking::split_thinking_opened(thinking_opened, &text);
-                let (text, calls) = if tools_active {
-                    let mut parsed = crate::api::tool_calls::parse_tool_calls(tool_format, &answer);
+                let (thinking, text, calls) = if tools_active {
+                    let (thinking, mut parsed) = crate::api::tool_calls::parse_reply_tool_calls(
+                        tool_format,
+                        thinking,
+                        &answer,
+                    );
                     if single_tool_call {
                         parsed.calls.truncate(1);
                     }
-                    (parsed.content, parsed.calls)
+                    (thinking, parsed.content, parsed.calls)
                 } else {
-                    (answer.clone(), Vec::new())
+                    (thinking, answer.clone(), Vec::new())
                 };
                 let (stop_kind, stop_seq) = result.finish_reason.anthropic();
                 let hit_max = stop_kind == "max_tokens" && calls.is_empty();
@@ -440,6 +444,9 @@ pub(crate) async fn anthropic_messages_at(
                         let Some(seg) = segments.pop() else { continue };
                         match seg {
                             crate::api::thinking::Segment::Thinking(t) => {
+                                if let Some(sc) = scanner.as_mut() {
+                                    sc.push_reasoning(&t);
+                                }
                                 if think_idx.is_none() {
                                     think_idx = Some(next_idx);
                                     next_idx += 1;
@@ -480,16 +487,15 @@ pub(crate) async fn anthropic_messages_at(
                             }
                         }
                     }
-                    let mut calls = scanner.as_ref().map(|s| s.finalize()).unwrap_or_default();
+                    let end = scanner.as_ref().map(|s| s.end());
+                    let (mut calls, prose) = end
+                        .map(|e| (e.calls, e.prose))
+                        .unwrap_or_default();
                     if single_tool_call {
                         calls.truncate(1);
                     }
                     let used_tools = !calls.is_empty();
-                    let tail = if used_tools {
-                        None
-                    } else {
-                        scanner.as_ref().map(|s| s.unstreamed()).filter(|t| !t.is_empty())
-                    };
+                    let tail = Some(prose.as_str()).filter(|t| !t.is_empty());
                     if tail.is_some() && text_idx.is_none() {
                         if let Some(ti) = think_idx {
                             yield Ok(Event::default()

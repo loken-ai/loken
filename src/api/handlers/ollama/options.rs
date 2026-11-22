@@ -466,6 +466,9 @@ pub(crate) async fn ollama_chat(
                                     let message = match seg {
                                         crate::api::thinking::Segment::Thinking(t) => {
                                             thought = true;
+                                            if let Some(sc) = tool_scanner.as_mut() {
+                                                sc.push_reasoning(&t);
+                                            }
                                             serde_json::json!({"role": "assistant", "content": "", "thinking": t})
                                         }
                                         crate::api::thinking::Segment::Content(c) => {
@@ -528,6 +531,9 @@ pub(crate) async fn ollama_chat(
                         for seg in end {
                             let message = match seg {
                                 crate::api::thinking::Segment::Thinking(t) => {
+                                    if let Some(sc) = tool_scanner.as_mut() {
+                                        sc.push_reasoning(&t);
+                                    }
                                     serde_json::json!({"role": "assistant", "content": "", "thinking": t})
                                 }
                                 crate::api::thinking::Segment::Content(c) => {
@@ -589,29 +595,23 @@ pub(crate) async fn ollama_chat(
                         // Tool calls (if any) are surfaced on the final
                         // message - Ollama clients read message.tool_calls
                         // off the terminal done frame.
-                        let tool_calls = tool_scanner
+                        let (tool_calls, prose) = tool_scanner
                             .as_ref()
-                            .map(|sc| sc.finalize())
+                            .map(|sc| sc.end())
+                            .map(|e| (e.calls, e.prose))
                             .unwrap_or_default();
                         let used_tools = !tool_calls.is_empty();
-                        // Flush any withheld buffer that turned out not to
-                        // be a tool call (bare-JSON false trigger).
-                        if !used_tools {
-                            if let Some(tail) = tool_scanner
-                                .as_ref()
-                                .map(|sc| sc.unstreamed())
-                                .filter(|t| !t.is_empty())
-                            {
-                                let flush = serde_json::json!({
-                                    "model": model_name_clone,
-                                    "created_at": crate::timestamp::now_rfc3339(),
-                                    "message": {"role": "assistant", "content": tail},
-                                    "done": false
-                                });
-                                let mut l = flush.to_string();
-                                l.push('\n');
-                                yield Ok::<_, std::io::Error>(axum::body::Bytes::from(l));
-                            }
+                        // The withheld answer text that is not a call goes out as content.
+                        if !prose.is_empty() {
+                            let flush = serde_json::json!({
+                                "model": model_name_clone,
+                                "created_at": crate::timestamp::now_rfc3339(),
+                                "message": {"role": "assistant", "content": prose},
+                                "done": false
+                            });
+                            let mut l = flush.to_string();
+                            l.push('\n');
+                            yield Ok::<_, std::io::Error>(axum::body::Bytes::from(l));
                         }
                         let done_reason = done_from_engine.unwrap_or(match max_tokens_cap {
                             Some(cap) if chunk_count >= cap => "length",
@@ -691,22 +691,26 @@ pub(crate) async fn ollama_chat(
                 );
                 let (chat_thinking, chat_body) =
                     crate::api::thinking::split_thinking_opened(thinking_opened, &text);
-                let (msg, _tool_called) = if tools_active {
-                    let parsed = crate::api::tool_calls::parse_tool_calls(tool_format, &chat_body);
+                let (chat_thinking, msg) = if tools_active {
+                    let (thinking, parsed) = crate::api::tool_calls::parse_reply_tool_calls(
+                        tool_format,
+                        chat_thinking.clone(),
+                        &chat_body,
+                    );
                     if parsed.calls.is_empty() {
                         (
+                            chat_thinking,
                             Message::new("assistant".to_string(), chat_body.clone()),
-                            false,
                         )
                     } else {
                         let mut m = Message::new("assistant".to_string(), parsed.content);
                         m.tool_calls = Some(parsed.calls);
-                        (m, true)
+                        (thinking, m)
                     }
                 } else {
                     (
+                        chat_thinking,
                         Message::new("assistant".to_string(), chat_body.clone()),
-                        false,
                     )
                 };
                 let mut msg = msg;

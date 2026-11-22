@@ -135,6 +135,9 @@ where
                         let delta = match seg {
                             crate::api::thinking::Segment::Thinking(t) => {
                                 reasoning_acc.push_str(&t);
+                                if let Some(sc) = tool_scanner.as_mut() {
+                                    sc.push_reasoning(&t);
+                                }
                                 if !include_reasoning {
                                     continue;
                                 }
@@ -205,6 +208,11 @@ where
             .chain(splitter.finish())
             .collect();
         for seg in tail {
+            if let (crate::api::thinking::Segment::Thinking(t), Some(sc)) =
+                (&seg, tool_scanner.as_mut())
+            {
+                sc.push_reasoning(t);
+            }
             let delta = match seg {
                 crate::api::thinking::Segment::Thinking(_) if !include_reasoning => {
                     continue
@@ -232,9 +240,10 @@ where
             chunk.service_tier = service_tier.clone();
             yield Ok(Event::default().data(to_json_string!(&chunk)));
         }
-        let mut tool_calls = tool_scanner
+        let (mut tool_calls, mut prose) = tool_scanner
             .as_ref()
-            .map(|sc| sc.finalize())
+            .map(|sc| sc.end())
+            .map(|e| (e.calls, e.prose))
             .unwrap_or_default();
         if single_tool_call {
             tool_calls.truncate(1);
@@ -247,6 +256,24 @@ where
         };
         if cut {
             tool_calls.clear();
+            prose = tool_scanner
+                .as_ref()
+                .map(|sc| sc.unstreamed().to_string())
+                .unwrap_or_default();
+        }
+        if let Some(tail) = Some(prose.as_str()).filter(|t| !t.is_empty()) {
+            // The withheld answer text that is not a call goes out as content before the
+            // calls.
+            let mut chunk = ChatCompletionChunk::new_delta_at(
+                &completion_id,
+                &model_name_clone,
+                created_at,
+                0,
+                ChunkDelta::content(tail.to_string()),
+                None,
+            );
+            chunk.service_tier = service_tier.clone();
+            yield Ok(Event::default().data(to_json_string!(&chunk)));
         }
         let used_tools = !tool_calls.is_empty();
         if used_tools {
@@ -265,22 +292,6 @@ where
             );
             tc_chunk.service_tier = service_tier.clone();
             yield Ok(Event::default().data(to_json_string!(&tc_chunk)));
-        } else if let Some(tail) =
-            tool_scanner.as_ref().map(|sc| sc.unstreamed()).filter(|t| !t.is_empty())
-        {
-            // Bare-JSON trigger fired on non-tool text:
-            // flush the withheld buffer as content so it
-            // isn't lost.
-            let mut chunk = ChatCompletionChunk::new_delta_at(
-                &completion_id,
-                &model_name_clone,
-                created_at,
-                0,
-                ChunkDelta::content(tail.to_string()),
-                None,
-            );
-            chunk.service_tier = service_tier.clone();
-            yield Ok(Event::default().data(to_json_string!(&chunk)));
         }
         let finish_reason = if used_tools {
             "tool_calls"

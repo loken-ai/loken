@@ -280,24 +280,31 @@ fn assistant_message(
 ) -> (Option<String>, Message, String) {
     let (reasoning, content) =
         crate::api::thinking::split_thinking_opened(shape.thinking_opened, content);
-    let (mut message, finish_reason) = if shape.tools_active {
-        let mut parsed = crate::api::tool_calls::parse_tool_calls(shape.tool_format, &content);
+    let (reasoning, mut message, finish_reason) = if shape.tools_active {
+        let (lifted, mut parsed) = crate::api::tool_calls::parse_reply_tool_calls(
+            shape.tool_format,
+            reasoning.clone(),
+            &content,
+        );
         if shape.single_tool_call {
             parsed.calls.truncate(1);
         }
         if parsed.calls.is_empty() || finish_reason == "length" {
             (
+                reasoning,
                 Message::new("assistant".to_string(), content),
                 finish_reason,
             )
         } else {
             (
+                lifted,
                 Message::with_tool_calls(parsed.content, parsed.calls),
                 "tool_calls".to_string(),
             )
         }
     } else {
         (
+            reasoning,
             Message::new("assistant".to_string(), content),
             finish_reason,
         )
