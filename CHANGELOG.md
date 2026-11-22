@@ -32,6 +32,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- API: show the format and capabilities of a model in any listed directory.
 - API: ask for the key on the audio, image, video and metrics routes.
 - Placement: open the window the cards hold for a model that lends its cache room.
 - Placement: keep an idle model's prompt room when another model loads on its card.

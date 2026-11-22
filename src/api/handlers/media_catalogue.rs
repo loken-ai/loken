@@ -287,7 +287,20 @@ pub(crate) fn aliased(id: &str) -> Option<&'static str> {
 /// A local entry or cached repository `id` names, with the catalogue id it is known by:
 /// the entry's id, a cached repository by its id or its name without the owner, or what an
 /// alias stands for.
+///
+/// `hf_dir` is read first, then every other Hugging Face directory of this process, in read
+/// order.
 pub(crate) fn resolve(hf_dir: &str, id: &str) -> Option<(String, PathBuf)> {
+    let mut dirs = vec![PathBuf::from(hf_dir)];
+    dirs.extend(crate::inference::load::model_dirs::read_order(
+        &crate::config::hf_models_dirs(),
+    ));
+    dirs.iter()
+        .find_map(|d| resolve_in(&d.to_string_lossy(), id))
+}
+
+/// [`resolve`] in the one directory `hf_dir`.
+fn resolve_in(hf_dir: &str, id: &str) -> Option<(String, PathBuf)> {
     let want = bare(id);
     if want.is_empty() {
         return None;

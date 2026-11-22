@@ -646,10 +646,24 @@ pub(crate) fn checkpoint_parameters(dir: &std::path::Path) -> Option<u64> {
 
 /// The GGUF a Hugging Face entry is, when it is one: the file a load resolves `model_id` to,
 /// which for a split set is its first part. A safetensors checkpoint answers `None`.
+///
+/// `hf` is read first, then every other Hugging Face directory of this process, in read order.
 fn hf_gguf(hf: &str, model_id: &str) -> Option<std::path::PathBuf> {
+    let mut dirs = vec![std::path::PathBuf::from(hf)];
+    dirs.extend(crate::inference::load::model_dirs::read_order(
+        &crate::config::hf_models_dirs(),
+    ));
+    hf_gguf_in(&dirs, model_id)
+}
+
+/// The GGUF `model_id` resolves to in the first of `dirs` that holds it.
+fn hf_gguf_in(dirs: &[std::path::PathBuf], model_id: &str) -> Option<std::path::PathBuf> {
     use crate::inference::engine::llm_engine::discover::{hub_root, resolve_hub_gguf};
-    let root = std::path::PathBuf::from(hf);
-    resolve_hub_gguf(model_id, &[hub_root(root.clone()), root])
+    let roots: Vec<std::path::PathBuf> = dirs
+        .iter()
+        .flat_map(|d| [hub_root(d.clone()), d.clone()])
+        .collect();
+    resolve_hub_gguf(model_id, &roots)
 }
 
 /// The family `/api/tags`, `/api/show` and `/api/ps` report: the media family the model's
@@ -1796,5 +1810,19 @@ mod catalogue_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, Some(snap.join("quant-q4.gguf")));
         assert_eq!(plain, None);
+    }
+
+    /// A GGUF in the second Hugging Face directory is found, behind a first one without it.
+    #[test]
+    fn a_gguf_in_a_later_store_is_found() {
+        let dir = scratch("stores");
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        std::fs::create_dir_all(first.join("hub")).unwrap();
+        let snap = second.join("hub/models--org--later/snapshots/abc");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("later-q4.gguf"), b"").unwrap();
+        let found = hf_gguf_in(&[first, second], "org/later");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, Some(snap.join("later-q4.gguf")));
     }
 }
