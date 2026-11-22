@@ -279,6 +279,30 @@ fn binary_vector(v: &serde_json::Value) -> serde_json::Value {
     )
 }
 
+/// The `truncate_prompt_tokens` of a request: `None` when absent, the number of tokens to keep
+/// from the end of each input, or why it is refused.
+fn truncation(body: &serde_json::Value, window: Option<usize>) -> Result<Option<usize>, String> {
+    let val = match body.get("truncate_prompt_tokens") {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    // Absent or JSON null gives Ok(None) (handled above and below).
+    if val.is_null() {
+        return Ok(None);
+    }
+    let k = match val.as_i64() {
+        Some(v) => v,
+        None => return Err("truncate_prompt_tokens must be an integer".into()),
+    };
+    if k == -1 {
+        Ok(window)
+    } else if k <= 0 {
+        Err("truncate_prompt_tokens must be positive or -1".into())
+    } else {
+        Ok(Some(k as usize))
+    }
+}
+
 /// The pairs a score request names: `text_1` against each of `text_2` when one is a string, or
 /// element by element when both are lists of the same length.
 pub(crate) fn score_pairs(
@@ -379,14 +403,47 @@ pub(crate) async fn classify(
     let Some(labels) = engine.classifier_labels().await else {
         return no_head(&model_name, "classify").into_response();
     };
+    let trunc_k = match truncation(&body, engine.context_window().await) {
+        Ok(t) => t,
+        Err(why) => return ApiError::Validation(why).into_response(),
+    };
     let mut data = Vec::with_capacity(texts.len());
     let mut tokens = 0usize;
     for (i, text) in texts.iter().enumerate() {
-        tokens += engine.count_tokens(text).await.unwrap_or(0);
-        match engine.classify(text).await {
-            Ok(logits) => data.push(classification(i, &logits, &labels)),
-            Err(e) => {
-                return ApiError::Internal(format!("classify (idx={i}): {e}")).into_response();
+        if let Some(k) = trunc_k {
+            // Tokenize the text with special tokens added as a prompt is read.
+            let Some(res) = engine.tokenize(text, true).await else {
+                return ApiError::Internal(format!("classify (idx={i}): no model loaded"))
+                    .into_response();
+            };
+            let (ids, _) = match res {
+                Ok(ids) => ids,
+                Err(e) => {
+                    return ApiError::Internal(format!("classify (idx={i}): tokenize: {e}"))
+                        .into_response()
+                }
+            };
+            // Keep the last k ids when there are more.
+            let kept: Vec<u32> = if ids.len() > k {
+                let start = ids.len() - k;
+                ids.into_iter().skip(start).collect()
+            } else {
+                ids
+            };
+            tokens += kept.len();
+            match engine.classify_ids(kept).await {
+                Ok(logits) => data.push(classification(i, &logits, &labels)),
+                Err(e) => {
+                    return ApiError::Internal(format!("classify (idx={i}): {e}")).into_response();
+                }
+            }
+        } else {
+            tokens += engine.count_tokens(text).await.unwrap_or(0);
+            match engine.classify(text).await {
+                Ok(logits) => data.push(classification(i, &logits, &labels)),
+                Err(e) => {
+                    return ApiError::Internal(format!("classify (idx={i}): {e}")).into_response();
+                }
             }
         }
     }
@@ -741,5 +798,45 @@ mod tests {
             bits[..3].contains(&float[0]),
             "bits {bits:?} float {float:?}"
         );
+    }
+
+    /// The `truncate_prompt_tokens` parsing rules.
+    #[test]
+    fn truncation_parses_absent_null_and_valid_values() {
+        let body = serde_json::json!({"model": "test"});
+        // Absent gives None.
+        assert_eq!(truncation(&body, Some(4096)).unwrap(), None);
+        // Null gives None.
+        let body = serde_json::json!({"model": "test", "truncate_prompt_tokens": null});
+        assert_eq!(truncation(&body, Some(4096)).unwrap(), None);
+        // Positive integer gives Some(k).
+        let body = serde_json::json!({"model": "test", "truncate_prompt_tokens": 5});
+        assert_eq!(truncation(&body, Some(4096)).unwrap(), Some(5));
+        // -1 with a window gives the window.
+        let body = serde_json::json!({"model": "test", "truncate_prompt_tokens": -1});
+        assert_eq!(truncation(&body, Some(4096)).unwrap(), Some(4096));
+        // -1 with no window gives None.
+        let body = serde_json::json!({"model": "test", "truncate_prompt_tokens": -1});
+        assert_eq!(truncation(&body, None).unwrap(), None);
+        // 0 is an error.
+        let body = serde_json::json!({"model": "test", "truncate_prompt_tokens": 0});
+        assert!(truncation(&body, Some(4096))
+            .unwrap_err()
+            .contains("truncate_prompt_tokens"));
+        // -2 is an error.
+        let body = serde_json::json!({"model": "test", "truncate_prompt_tokens": -2});
+        assert!(truncation(&body, Some(4096))
+            .unwrap_err()
+            .contains("truncate_prompt_tokens"));
+        // 3.5 is an error (not an integer).
+        let body = serde_json::json!({"model": "test", "truncate_prompt_tokens": 3.5});
+        assert!(truncation(&body, Some(4096))
+            .unwrap_err()
+            .contains("truncate_prompt_tokens"));
+        // "x" is an error (not an integer).
+        let body = serde_json::json!({"model": "test", "truncate_prompt_tokens": "x"});
+        assert!(truncation(&body, Some(4096))
+            .unwrap_err()
+            .contains("truncate_prompt_tokens"));
     }
 }

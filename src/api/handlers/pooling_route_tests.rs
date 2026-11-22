@@ -268,3 +268,53 @@ async fn a_model_without_a_head_is_refused_with_the_reason() {
     assert!(v.to_string().contains("cannot score"), "{v}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Truncation keeps the last k tokens when `truncate_prompt_tokens` is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn truncate_prompt_tokens_keeps_last_k_tokens() {
+    let (state, dir) = server_with_head(&["negative", "positive"]).await;
+    // "t1 t2 t3 t4 t5" is 5 tokens, truncating to 3 should use "t3 t4 t5".
+    let text = "t1 t2 t3 t4 t5";
+
+    // Classify with truncate_prompt_tokens: 3.
+    let (status, truncated) = classify(
+        &state,
+        json!({"model": HEAD_MODEL, "input": text, "truncate_prompt_tokens": 3}),
+    )
+    .await;
+    assert!(status.is_success(), "{truncated}");
+    let probs_truncated = floats(&truncated["data"][0]["probs"]);
+    let tokens_truncated: u64 = truncated["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert_eq!(tokens_truncated, 3, "should count 3 prompt tokens");
+
+    // Classify the same text without truncation.
+    let (status, untruncated) = classify(&state, json!({"model": HEAD_MODEL, "input": text})).await;
+    assert!(status.is_success(), "{untruncated}");
+    let probs_untruncated = floats(&untruncated["data"][0]["probs"]);
+    let tokens_untruncated: u64 = untruncated["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert!(
+        tokens_untruncated > 3,
+        "untruncated should have more tokens"
+    );
+
+    // The truncated result differs from the untruncated one.
+    assert!(
+        !close(&probs_truncated, &probs_untruncated),
+        "truncated should differ from untruncated"
+    );
+
+    // Compare with /pooling classify on the last 3 tokens ("t3 t4 t5").
+    let (status, pooled) = pooling(
+        &state,
+        json!({"model": HEAD_MODEL, "task": "classify", "input": "t3 t4 t5"}),
+    )
+    .await;
+    assert!(status.is_success(), "{pooled}");
+    let probs_pooled = floats(&pooled["data"][0]["data"]);
+    assert!(
+        close(&probs_truncated, &probs_pooled),
+        "{probs_truncated:?} vs {probs_pooled:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

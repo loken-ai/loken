@@ -84,10 +84,11 @@ pub(super) fn read_classifier(
     Some(ClassifierHead::new(layers, labels, pool, template))
 }
 
-/// What a head reads: one text, or a pair of texts.
+/// What a head reads: one text, or a pair of texts, or pre-tokenized ids.
 enum HeadInput {
     Text(String),
     Pair(String, String),
+    Ids(Vec<u32>),
 }
 
 impl LlmEngine {
@@ -107,6 +108,15 @@ impl LlmEngine {
         let mut rows = self
             .head_logits(HeadInput::Text(input.to_string()), false)
             .await?;
+        rows.pop().ok_or_else(|| "classify: no logits".into())
+    }
+
+    /// The head's logits for `ids` (pre-tokenized ids, as from tokenizing a text).
+    pub async fn classify_ids(
+        &self,
+        ids: Vec<u32>,
+    ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        let mut rows = self.head_logits(HeadInput::Ids(ids), false).await?;
         rows.pop().ok_or_else(|| "classify: no logits".into())
     }
 
@@ -161,15 +171,25 @@ impl LlmEngine {
                 .classifier
                 .clone()
                 .ok_or_else(|| anyhow!("the model has no classification head"))?;
-            let encoding = match &input {
-                HeadInput::Text(t) => super::encode_prompt(&state.tokenizer, t),
+            let ids: Vec<u32> = match &input {
+                HeadInput::Text(t) => super::encode_prompt(&state.tokenizer, t)
+                    .map_err(|e| anyhow!("classify encode: {e}"))?
+                    .get_ids()
+                    .to_vec(),
                 HeadInput::Pair(q, d) => match head.pair_prompt(q, d) {
-                    Some(p) => super::encode_prompt(&state.tokenizer, &p),
-                    None => state.tokenizer.encode((q.as_str(), d.as_str()), true),
+                    Some(p) => super::encode_prompt(&state.tokenizer, &p)
+                        .map_err(|e| anyhow!("classify encode: {e}"))?
+                        .get_ids()
+                        .to_vec(),
+                    None => state
+                        .tokenizer
+                        .encode((q.as_str(), d.as_str()), true)
+                        .map_err(|e| anyhow!("classify encode: {e}"))?
+                        .get_ids()
+                        .to_vec(),
                 },
-            }
-            .map_err(|e| anyhow!("classify encode: {e}"))?;
-            let ids: Vec<u32> = encoding.get_ids().to_vec();
+                HeadInput::Ids(ids) => ids.clone(),
+            };
             if ids.is_empty() {
                 return Err(anyhow!("classify: empty token sequence"));
             }
