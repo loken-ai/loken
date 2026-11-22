@@ -1063,3 +1063,47 @@ fn a_model_is_listed_once_per_placed_part_with_its_layers() {
     assert_eq!(out[0].status, "rendering sound");
     assert!(out[0].layer_distribution.is_none());
 }
+
+/// With a key required, every route family of the full router refuses a request without it.
+/// The health endpoint stays open.
+#[tokio::test]
+async fn every_route_family_asks_for_the_key() {
+    use tower::ServiceExt;
+    let mut state = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        "/nonexistent-hf-models".to_string(),
+    );
+    state.configure_auth(true, &["the-key".to_string()], &[], 0, 10);
+    let app = state.create_router();
+    let status = |method: &'static str, path: &'static str| {
+        let app = app.clone();
+        async move {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        }
+    };
+    for (method, path) in [
+        ("GET", "/v1/models"),
+        ("GET", "/metrics"),
+        ("POST", "/v1/audio/speech"),
+        ("POST", "/v1/audio/transcriptions"),
+        ("POST", "/voice"),
+        ("POST", "/v1/images/generations"),
+        ("POST", "/api/video/plan"),
+        ("GET", "/no/such/route"),
+    ] {
+        assert_eq!(
+            status(method, path).await,
+            axum::http::StatusCode::UNAUTHORIZED,
+            "{method} {path} answered without the key"
+        );
+    }
+    assert_ne!(
+        status("GET", "/health").await,
+        axum::http::StatusCode::UNAUTHORIZED
+    );
+}

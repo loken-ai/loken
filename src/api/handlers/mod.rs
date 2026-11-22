@@ -3149,99 +3149,7 @@ impl APIServer {
                 axum::routing::get(get_multi_device_status),
             )
             // Fallback 404 handler with logging
-            .fallback(handle_404)
-            // Defense-in-depth: convert ANY handler panic into a clean 500 instead
-            // of dropping the connection (client sees a reset, no response). Innermost
-            // layer so it wraps the handlers directly; the outer layers then format
-            // the 500 normally, so a single malformed request costs its own caller a
-            // 500 and no one else anything.
-            //
-            // This layer catches by UNWINDING, so it is worth exactly nothing if the
-            // profile aborts on panic - which the release profile did, for months,
-            // while this comment claimed the opposite. The gate below keeps the two
-            // in agreement.
-            .layer(CatchPanicLayer::new())
-            // An error on an Ollama route in Ollama's envelope, whichever handler or
-            // extractor raised it.
-            .layer(axum::middleware::from_fn(dialect_error_envelope))
-            // Work an engine runs between requests waits while a handler runs.
-            .layer(axum::middleware::from_fn(count_arrival))
-            // Global request timeout. It bounds every non-streaming handler and the
-            // time-to-first-byte of streaming ones - streaming BODIES are produced after
-            // the response is returned, so a long SSE generation is not cut off by it.
-            //
-            // This exists to release a WEDGED connection, not to decide how long
-            // legitimate work may take, and at 600 s it was doing the second: a video is
-            // minutes of denoise and a long one is many segments of it, so the ceiling sat
-            // below the honest cost of what was being asked for. Set far above any real
-            // render; a request still hanging after this has stopped being a render.
-            .layer(tower_http::timeout::TimeoutLayer::with_status_code(
-                axum::http::StatusCode::REQUEST_TIMEOUT,
-                std::time::Duration::from_secs(6 * 3600),
-            ))
-            // Every other route reads a JSON body into memory before it answers, so the
-            // ceiling is what a request carrying several base64 images or a clip's
-            // conditioning frame needs. Weights, file uploads and multipart media take
-            // `upload_body_limit` on their own routes.
-            .layer(axum::extract::DefaultBodyLimit::max(JSON_BODY_LIMIT))
-            // AUTHENTICATION. Applied to everything the router serves except the
-            // health endpoints, which a load balancer has to reach unauthenticated.
-            // Off unless the config turns it on, so an existing local install is
-            // untouched; on, it is the difference between "anyone who can route a
-            // packet here can delete my models" and not.
-            .layer(axum::middleware::from_fn_with_state(
-                self.auth.clone(),
-                require_api_key,
-            ))
-            // CORS. Wide open ONLY while the API is unauthenticated, where it protects
-            // nothing anyway - the browser is not the attacker's only option and
-            // same-origin would not stop a script that can simply use fetch from a
-            // server. Once auth is on the API is CREDENTIALED, and a wildcard origin
-            // there invites any page the user visits to spend their key, so origins
-            // must be named.
-            .layer(
-                CorsLayer::new()
-                    .allow_origin(cors_origin(&self.auth))
-                    .allow_methods(Any)
-                    .allow_headers(Any)
-                    // Without explicit expose_headers, browsers can't
-                    // read response headers like `x-request-id` or
-                    // `server-timing` from JS - only the safelisted
-                    // CORS-default ones. We expose everything since the
-                    // server has no auth and no sensitive header data.
-                    .expose_headers(Any)
-                    // Cache preflight for 1 hour. Browsers re-send
-                    // OPTIONS on every request without this, which
-                    // doubles the request count from JS clients. 1h
-                    // is the Chromium ceiling - Firefox caps at 24h
-                    // but ignores larger values gracefully.
-                    .max_age(std::time::Duration::from_secs(3600)),
-            )
-            // Gzip / brotli / zstd response compression when the
-            // client supports it (Accept-Encoding header). High-value
-            // for /v1/models (3KB+ JSON), /v1/embeddings (4KB+ b64
-            // string), large chat responses, and SRT/VTT subtitle
-            // dumps. Streaming SSE responses are skipped automatically
-            // (CompressionLayer detects text/event-stream).
-            .layer(CompressionLayer::new())
-            // Mint an `x-request-id` per request and propagate it to
-            // the response. OpenAI returns `X-Request-Id: req_xyz`;
-            // SDKs surface it for retry / log correlation. If the
-            // client supplied one, SetRequestId leaves it intact.
-            //
-            // Tower layers compose inside-out: the LAST `.layer()` is
-            // the innermost wrapper. To get Set-then-Propagate on the
-            // request side, declare them in *reverse* - Propagate
-            // outer, Set inner - so on request flow Set runs first
-            // (mints the ID), then Propagate snapshots it for the
-            // response.
-            .layer(axum::middleware::from_fn(
-                crate::api::request_id::scope_request_id,
-            ))
-            .layer(axum::middleware::from_fn(mirror_request_id))
-            .layer(PropagateRequestIdLayer::x_request_id())
-            .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-            .layer(TraceLayer::new_for_http());
+            .fallback(handle_404);
 
         // The scrape endpoint, when the feature asks for it. Folded in as a rebinding for the
         // same reason as the media families below: a chained builder cannot carry a cfg on one
@@ -3365,6 +3273,101 @@ impl APIServer {
                 axum::routing::post(video_generations),
             );
 
+        // A layer wraps only the routes added before it.
+        // The layers therefore come after the last route, the media families included.
+        let router = router
+            // Defense-in-depth: convert ANY handler panic into a clean 500 instead
+            // of dropping the connection (client sees a reset, no response). Innermost
+            // layer so it wraps the handlers directly; the outer layers then format
+            // the 500 normally, so a single malformed request costs its own caller a
+            // 500 and no one else anything.
+            //
+            // This layer catches by UNWINDING, so it is worth exactly nothing if the
+            // profile aborts on panic - which the release profile did, for months,
+            // while this comment claimed the opposite. The gate below keeps the two
+            // in agreement.
+            .layer(CatchPanicLayer::new())
+            // An error on an Ollama route in Ollama's envelope, whichever handler or
+            // extractor raised it.
+            .layer(axum::middleware::from_fn(dialect_error_envelope))
+            // Work an engine runs between requests waits while a handler runs.
+            .layer(axum::middleware::from_fn(count_arrival))
+            // Global request timeout. It bounds every non-streaming handler and the
+            // time-to-first-byte of streaming ones - streaming BODIES are produced after
+            // the response is returned, so a long SSE generation is not cut off by it.
+            //
+            // This exists to release a WEDGED connection, not to decide how long
+            // legitimate work may take, and at 600 s it was doing the second: a video is
+            // minutes of denoise and a long one is many segments of it, so the ceiling sat
+            // below the honest cost of what was being asked for. Set far above any real
+            // render; a request still hanging after this has stopped being a render.
+            .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+                axum::http::StatusCode::REQUEST_TIMEOUT,
+                std::time::Duration::from_secs(6 * 3600),
+            ))
+            // Every other route reads a JSON body into memory before it answers, so the
+            // ceiling is what a request carrying several base64 images or a clip's
+            // conditioning frame needs. Weights, file uploads and multipart media take
+            // `upload_body_limit` on their own routes.
+            .layer(axum::extract::DefaultBodyLimit::max(JSON_BODY_LIMIT))
+            // AUTHENTICATION. Applied to everything the router serves except the
+            // health endpoints, which a load balancer has to reach unauthenticated.
+            // Off unless the config turns it on, so an existing local install is
+            // untouched; on, it is the difference between "anyone who can route a
+            // packet here can delete my models" and not.
+            .layer(axum::middleware::from_fn_with_state(
+                self.auth.clone(),
+                require_api_key,
+            ))
+            // CORS. Wide open ONLY while the API is unauthenticated, where it protects
+            // nothing anyway - the browser is not the attacker's only option and
+            // same-origin would not stop a script that can simply use fetch from a
+            // server. Once auth is on the API is CREDENTIALED, and a wildcard origin
+            // there invites any page the user visits to spend their key, so origins
+            // must be named.
+            .layer(
+                CorsLayer::new()
+                    .allow_origin(cors_origin(&self.auth))
+                    .allow_methods(Any)
+                    .allow_headers(Any)
+                    // Without explicit expose_headers, browsers can't
+                    // read response headers like `x-request-id` or
+                    // `server-timing` from JS - only the safelisted
+                    // CORS-default ones. We expose everything since the
+                    // server has no auth and no sensitive header data.
+                    .expose_headers(Any)
+                    // Cache preflight for 1 hour. Browsers re-send
+                    // OPTIONS on every request without this, which
+                    // doubles the request count from JS clients. 1h
+                    // is the Chromium ceiling - Firefox caps at 24h
+                    // but ignores larger values gracefully.
+                    .max_age(std::time::Duration::from_secs(3600)),
+            )
+            // Gzip / brotli / zstd response compression when the
+            // client supports it (Accept-Encoding header). High-value
+            // for /v1/models (3KB+ JSON), /v1/embeddings (4KB+ b64
+            // string), large chat responses, and SRT/VTT subtitle
+            // dumps. Streaming SSE responses are skipped automatically
+            // (CompressionLayer detects text/event-stream).
+            .layer(CompressionLayer::new())
+            // Mint an `x-request-id` per request and propagate it to
+            // the response. OpenAI returns `X-Request-Id: req_xyz`;
+            // SDKs surface it for retry / log correlation. If the
+            // client supplied one, SetRequestId leaves it intact.
+            //
+            // Tower layers compose inside-out: the LAST `.layer()` is
+            // the innermost wrapper. To get Set-then-Propagate on the
+            // request side, declare them in *reverse* - Propagate
+            // outer, Set inner - so on request flow Set runs first
+            // (mints the ID), then Propagate snapshots it for the
+            // response.
+            .layer(axum::middleware::from_fn(
+                crate::api::request_id::scope_request_id,
+            ))
+            .layer(axum::middleware::from_fn(mirror_request_id))
+            .layer(PropagateRequestIdLayer::x_request_id())
+            .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+            .layer(TraceLayer::new_for_http());
         // Peer calls are checked on every route, so the guard comes after the last one.
         let router = crate::distributed::cluster_auth::guard(
             router,
