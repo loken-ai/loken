@@ -329,24 +329,10 @@ impl LlmEngine {
         self.find_model_file(model_id)
     }
 
-    /// The directories a hub repository id is looked up in: the configured models directory's
-    /// `huggingface/hub` and itself, then every configured HuggingFace hub root in the order a
-    /// repository held by several is read.
+    /// The directories a hub repository id is looked up in, as [`hub_roots_of`] lists them for
+    /// the configured models directory.
     pub(super) fn hub_roots(&self) -> Vec<PathBuf> {
-        let mut roots: Vec<PathBuf> = Vec::new();
-        if let Some(md) = &self.config.models_dir {
-            roots.push(md.join("huggingface").join("hub"));
-            roots.push(md.clone());
-        }
-        // The configured HuggingFace hub roots (from config.toml, OS-default fallback) - never
-        // a hardcoded absolute path.
-        let hf = crate::config::hf_models_dirs();
-        roots.extend(
-            crate::inference::load::model_dirs::read_order(&hf)
-                .into_iter()
-                .map(hub_root),
-        );
-        roots
+        hub_roots_of(self.config.models_dir.as_deref())
     }
 
     /// The files a load of this model reads: the image a sleeping model keeps in host memory.
@@ -600,6 +586,25 @@ impl LlmEngine {
 
         None
     }
+}
+
+/// The directories a hub repository id is looked up in for the configured models directory
+/// `models_dir`: its `huggingface/hub` and itself, then every configured HuggingFace hub root
+/// in the order a repository held by several is read.
+pub(crate) fn hub_roots_of(models_dir: Option<&std::path::Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(md) = models_dir {
+        roots.push(md.join("huggingface").join("hub"));
+        roots.push(md.to_path_buf());
+    }
+    // The configured HuggingFace hub roots (from config.toml, OS-default fallback).
+    let hf = crate::config::hf_models_dirs();
+    roots.extend(
+        crate::inference::load::model_dirs::read_order(&hf)
+            .into_iter()
+            .map(hub_root),
+    );
+    roots
 }
 
 /// The hub cache under a Hugging Face models directory, which may name the hub itself.

@@ -39,6 +39,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Serving: wait for a busy model to finish rather than load a new one around it.
 - State cache: store a long prompt's states when another write evicts its blocks.
 - Serving: answer a long prompt whose KV cache outgrows its card.
+- Serving: evict an idle model rather than run a new one on the host.
 
 ## [0.5.3] - 2026-11-20
 

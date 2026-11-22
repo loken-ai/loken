@@ -381,6 +381,8 @@ pub(crate) struct LoadedModelEntry {
     /// The other models and whether each was busy, when a load in full of this one was last
     /// priced or when it loaded; `None` before either.
     pub(crate) priced: std::sync::Mutex<Option<Vec<(String, bool)>>>,
+    /// Set while a task waits for the model's requests to end to price its load in full.
+    waiting: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// How long a copy counts as taken after a request was sent to it, before the request has
@@ -416,6 +418,7 @@ impl LoadedModelEntry {
             sent: std::sync::Mutex::new(Vec::new()),
             last: std::sync::atomic::AtomicUsize::new(0),
             priced: std::sync::Mutex::new(None),
+            waiting: Arc::default(),
         }
     }
 
@@ -484,6 +487,19 @@ impl LoadedModelEntry {
     /// Decode tokens per second for the main engine, or `None` when no rate has been measured.
     pub(crate) fn decode_tok_s(&self) -> Option<f64> {
         self.engine.pace().decode_tok_s()
+    }
+
+    /// Seconds until the keep-alive unloads the model, counted from its last request.
+    /// `default` minutes stand for a model without a keep-alive of its own.
+    /// A model kept loaded for ever has an infinite time left.
+    pub(crate) fn keep_left_secs(&self, default: i64) -> f64 {
+        let keep_alive = self.keep_alive_minutes.unwrap_or(default);
+        if keep_alive < 0 {
+            return f64::INFINITY;
+        }
+        let idle_secs =
+            (now_millis() - self.last_used.load(Ordering::Relaxed)).max(0) as f64 / 1000.0;
+        ((keep_alive * 60) as f64 - idle_secs).max(0.0)
     }
 
     /// Record activity on this entry (for LRU eviction ordering).
@@ -568,6 +584,58 @@ pub(crate) fn neighbours(engines: &[LoadedModelEntry], model_id: &str) -> Vec<(S
     out
 }
 
+/// The bytes `copies` hold, added up per card.
+fn held_by(copies: &[Arc<LlmEngine>]) -> Vec<(usize, u64)> {
+    let mut held: Vec<(usize, u64)> = Vec::new();
+    for (card, bytes) in copies.iter().flat_map(|c| c.pace().held()) {
+        match held.iter_mut().find(|(c, _)| *c == card) {
+            Some(entry) => entry.1 = entry.1.saturating_add(bytes),
+            None => held.push((card, bytes)),
+        }
+    }
+    held
+}
+
+/// The figures of the idle model `entry` as the choice against an incoming model reads them:
+/// no request to wait for, its load, its rates, the gap between its requests and the keep-alive
+/// it has left.
+/// `default` minutes stand for a model without a keep-alive of its own.
+pub(crate) fn idle_figures(entry: &LoadedModelEntry, default: i64) -> ShareInputs {
+    let pace = entry.engine.pace();
+    ShareInputs {
+        end_a: Some(0.0),
+        load_a: load_secs(&entry.model_id),
+        rate_a: entry.decode_tok_s(),
+        rate_a_beside: pace.beside_tok_s(),
+        gap_a: pace.mean_gap_secs(),
+        keep_a: Some(entry.keep_left_secs(default)),
+        idle_a: true,
+        ..ShareInputs::default()
+    }
+}
+
+/// Whether `plan` is not in full: it keeps weights on the host or spreads over several cards.
+/// A plan whole on one card with nothing on the host is in full, and so is an unknown plan.
+pub(crate) fn spread(plan: Option<&crate::inference::place::decode_time::PlanSignature>) -> bool {
+    plan.is_some_and(|p| p.host_bytes > 0 || p.cards.len() > 1)
+}
+
+/// The models of `engines` that wait for their requests to end before a load in full is priced:
+/// each serves a request, holds a plan that is not in full, and has other models beside it that
+/// changed since it was last priced.
+pub(crate) fn replace_after_requests(engines: &[LoadedModelEntry]) -> Vec<String> {
+    engines
+        .iter()
+        .filter(|e| e.busy() && e.replicas.is_empty())
+        .filter(|e| spread(e.engine.pace().plan().as_ref()))
+        .filter(|e| {
+            let state = neighbours(engines, &e.model_id);
+            e.priced.lock().unwrap_or_else(|p| p.into_inner()).as_ref() != Some(&state)
+        })
+        .map(|e| e.model_id.clone())
+        .collect()
+}
+
 /// Seconds until the requests running on `copies` are expected to end, `None` when a copy cannot
 /// say.
 pub(crate) fn expected_end_of(copies: &[Arc<LlmEngine>]) -> Option<f64> {
@@ -596,14 +664,18 @@ pub(crate) fn request_tokens(
         .or_else(|| (expected > 0).then_some(expected as f64))
 }
 
-/// `busy`, the figures of a busy model, with those of the incoming model `incoming_id` loaded
-/// with `config`: what its earlier loads and answers measured, and the plan it would build now
-/// beside the resident models.
+/// `resident`, the figures of a resident model, with those of the incoming model `incoming_id`
+/// loaded with `config`: what its earlier loads and answers measured, the plan it would build
+/// now beside the resident models, and the plan in full it would build once `given_back`, the
+/// bytes the resident model holds on each card, is free.
 /// The request's `max_tokens` gives the tokens it writes.
+/// The rate in full is the rate of the plan in full: one measured on a plan with host layers
+/// never stands for it.
 async fn incoming_figures(
     incoming_id: &str,
     config: &crate::inference::engine::llm_engine::InferenceConfig,
-    busy: ShareInputs,
+    resident: ShareInputs,
+    given_back: Vec<(usize, u64)>,
     max_tokens: Option<u64>,
 ) -> ShareInputs {
     let kept = crate::inference::engine::llm_engine::Pace::load(incoming_id).unwrap_or_default();
@@ -612,11 +684,19 @@ async fn incoming_figures(
         kept.mean_answer_tokens(),
         crate::distributed::rate_meter::expected_output_tokens(incoming_id),
     );
-    let dry = LlmEngine::with_config(config.clone()).dry_plan().await;
+    let engine = LlmEngine::with_config(config.clone());
+    let dry = engine.dry_plan().await;
     if let Err(e) = &dry {
-        info!("⚖️  {incoming_id}: no plan beside the busy models ({e})");
+        info!("⚖️  {incoming_id}: no plan beside the resident models ({e})");
     }
     let dry = dry.ok();
+    let full = match engine.dry_plan_given(given_back).await {
+        Ok(full) => Some(full),
+        Err(e) => {
+            info!("⚖️  {incoming_id}: no plan in full ({e})");
+            None
+        }
+    };
     let shares_card = dry.as_ref().is_none_or(|d| {
         d.cards
             .iter()
@@ -625,13 +705,15 @@ async fn incoming_figures(
     ShareInputs {
         tokens_b,
         load_b: load_secs(incoming_id),
-        rate_b: kept.decode_tok_s(),
+        rate_b: full
+            .as_ref()
+            .and_then(|d| kept.rate_on(d.predicted_tok_s, Some(&d.signature))),
         rate_b_beside: dry
             .as_ref()
             .and_then(|d| kept.rate_on(d.predicted_tok_s, Some(&d.signature))),
         beside_on_cards: dry.as_ref().is_some_and(|d| d.on_cards),
         shares_card,
-        ..busy
+        ..resident
     }
 }
 
@@ -659,6 +741,10 @@ pub(crate) struct ShareInputs {
     pub(crate) rate_a_beside: Option<f64>,
     /// Mean seconds between 2 requests of A.
     pub(crate) gap_a: Option<f64>,
+    /// Seconds until A's keep-alive unloads it, `None` when no keep-alive bounds it.
+    pub(crate) keep_a: Option<f64>,
+    /// A serves no request and no request waits for it.
+    pub(crate) idle_a: bool,
     /// Tokens B's request writes.
     pub(crate) tokens_b: Option<f64>,
     /// Seconds a load of B takes.
@@ -706,9 +792,14 @@ pub(crate) struct ShareChoice {
 /// The choice between waiting for busy model A and loading incoming model B beside it.
 ///
 /// Wait and evict costs `T_A + L_B + n_B/r_B + q_A*L_A`.
-/// `q_A = min(1, (L_B + n_B/r_B) / g_A)` is the chance that A is asked for while B runs.
-/// An unknown `g_A` counts A as asked for, and an unknown `L_A` as a free reload.
+/// `q_A = min(1, W / g_A)` is the chance that A is asked for within `W` seconds.
+/// `W` is the time B runs, `L_B + n_B/r_B`, bounded by `K_A`, the keep-alive A has left.
+/// Past its keep-alive, A unloads whichever choice is made, so its reload is not counted then.
+/// An unknown `g_A` counts a busy A as asked for within a `W` above 0, and an idle A as not
+/// asked for: nobody asks for it.
+/// An unknown `L_A` counts as a free reload.
 /// Run beside costs `L_B + n_B/r_B' + T_A*(r_A/r_A' - 1)`: B on its plan beside A, A slowed.
+/// An idle A, `T_A = 0`, is not slowed.
 /// Wait costs `T_A + L_B + n_B/r_B`, offered only when B's plan beside A holds no host block.
 ///
 /// A plan beside A on cards no running request uses runs both at their own rates: B runs beside.
@@ -722,7 +813,13 @@ pub(crate) fn choose_share(i: &ShareInputs) -> ShareChoice {
     let end_a = fine(i.end_a);
     let load_b = fine(i.load_b);
     let wait_evict = end_a.zip(load_b).zip(run_b).map(|((t, l), run)| {
-        let asked = rate(i.gap_a).map_or(1.0, |g| ((l + run) / g).min(1.0));
+        let window = fine(i.keep_a).map_or(l + run, |k| k.min(l + run));
+        let asked = match rate(i.gap_a) {
+            _ if window <= 0.0 => 0.0,
+            Some(g) => (window / g).min(1.0),
+            None if i.idle_a => 0.0,
+            None => 1.0,
+        };
         t + l + run + asked * fine(i.load_a).unwrap_or(0.0)
     });
     let rate_b_beside = match alone {
@@ -731,10 +828,12 @@ pub(crate) fn choose_share(i: &ShareInputs) -> ShareChoice {
     };
     let slowed_a = match alone {
         true => Some(0.0),
-        false => end_a
-            .zip(rate(i.rate_a))
-            .zip(rate(i.rate_a_beside))
-            .map(|((t, r), r_beside)| t * (r / r_beside - 1.0)),
+        false => end_a.and_then(|t| match t > 0.0 {
+            true => rate(i.rate_a)
+                .zip(rate(i.rate_a_beside))
+                .map(|(r, r_beside)| t * (r / r_beside - 1.0)),
+            false => Some(0.0),
+        }),
     };
     let beside = load_b
         .zip(fine(i.tokens_b))
@@ -867,6 +966,9 @@ pub(crate) fn choose_replace(i: &ReplaceInputs) -> ReplaceChoice {
     }
 }
 
+/// Held by the pass that moves or loads again the idle models: one runs at a time.
+static MIGRATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Waits `period`, then until no request runs on the model, and returns the engine list locked.
 /// A model is idle when no request runs on it: a prompt read for minutes keeps the model, and
 /// the wait starts over once the request is done.
@@ -964,11 +1066,17 @@ impl APIServer {
     /// it reloads waits for the load like any cold request.
     /// A model no card serves better loads again in full when [`Self::replace_in_full`] finds
     /// that it pays.
+    /// A model that serves a request when the pass ends is priced once its requests end, as
+    /// [`Self::replace_when_idle`] waits for them.
     pub(crate) async fn migrate_idle_models(&self) {
-        static MIGRATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let Ok(_one_pass) = MIGRATING.try_lock() else {
             return;
         };
+        self.migrate_pass().await;
+    }
+
+    /// The pass of [`Self::migrate_idle_models`], run under [`MIGRATING`].
+    async fn migrate_pass(&self) {
         loop {
             let cards = crate::inference::place::room::card_rooms();
             let idle: Vec<(String, Arc<LlmEngine>, i64)> = {
@@ -1049,9 +1157,69 @@ impl APIServer {
                 }
             }
             if !moved {
+                self.replace_when_idle().await;
                 return;
             }
         }
+    }
+
+    /// Waits, for each model [`replace_after_requests`] names, until no request runs on it, then
+    /// runs a pass of [`Self::migrate_idle_models`], which prices its load in full.
+    /// The pass waits for a pass that runs, so the model is priced once idle.
+    /// One wait runs per model at a time.
+    /// The wait ends with the model's unload.
+    pub(crate) async fn replace_when_idle(&self) {
+        let waits: Vec<(String, Vec<Arc<LlmEngine>>, Arc<std::sync::atomic::AtomicBool>)> = {
+            let engines = self.engines.read().await;
+            replace_after_requests(&engines)
+                .into_iter()
+                .filter_map(|id| {
+                    let e = engines.iter().find(|e| e.model_id == id)?;
+                    let started = !e.waiting.swap(true, Ordering::AcqRel);
+                    started.then(|| (id, e.copies(), e.waiting.clone()))
+                })
+                .collect()
+        };
+        for (model_id, copies, waiting) in waits {
+            info!(
+                "⚖️  {model_id} serves a request on a plan that is not in full: its load in full \
+                 is priced once its requests end"
+            );
+            self.price_when_idle(model_id, copies, waiting);
+        }
+    }
+
+    /// Spawns the wait of [`Self::replace_when_idle`] for `model_id`, served by `copies`, which
+    /// clears `waiting` once its requests end.
+    fn price_when_idle(
+        &self,
+        model_id: String,
+        copies: Vec<Arc<LlmEngine>>,
+        waiting: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let server = self.clone();
+        tokio::spawn(async move {
+            loop {
+                for copy in &copies {
+                    copy.until_no_request().await;
+                }
+                let busy = server
+                    .engines
+                    .read()
+                    .await
+                    .iter()
+                    .find(|e| e.model_id == model_id && Arc::ptr_eq(&e.engine, &copies[0]))
+                    .map(|e| e.busy());
+                if busy != Some(true) {
+                    break;
+                }
+            }
+            // The engine is not held while it is priced: a holder counts as a request.
+            drop(copies);
+            waiting.store(false, Ordering::Release);
+            let _one_pass = MIGRATING.lock().await;
+            server.migrate_pass().await;
+        });
     }
 
     /// Unloads `model_id` when a load of it in full pays, priced by [`choose_replace`]; returns
@@ -1086,10 +1254,8 @@ impl APIServer {
             {
                 return None;
             }
-            // A plan whole on one card with nothing on the host is already in full.
-            match entry.engine.pace().plan() {
-                Some(plan) if plan.host_bytes > 0 || plan.cards.len() > 1 => {}
-                _ => return None,
+            if !spread(entry.engine.pace().plan().as_ref()) {
+                return None;
             }
             let mut given_back = entry.engine.pace().held();
             let mut idle: Vec<(Vec<usize>, Option<f64>, Option<f64>)> = Vec::new();
@@ -1117,13 +1283,11 @@ impl APIServer {
                 }
             }
             let keep_alive = entry.keep_alive_minutes.unwrap_or(self.default_keep_alive);
-            let idle_secs =
-                (now_millis() - entry.last_used.load(Ordering::Relaxed)).max(0) as f64 / 1000.0;
             let keep_left = match (keep_alive, arriving) {
                 (k, _) if k < 0 => f64::INFINITY,
                 // The request on its way starts the keep-alive again.
                 (k, Some(_)) => (k * 60) as f64,
-                (k, None) => ((k * 60) as f64 - idle_secs).max(0.0),
+                (_, None) => entry.keep_left_secs(self.default_keep_alive),
             };
             (
                 entry.engine.clone(),
@@ -1138,7 +1302,7 @@ impl APIServer {
         let full = match engine.dry_plan_given(given_back).await {
             Ok(full) => full,
             Err(e) => {
-                tracing::debug!("⚖️  {model_id}: no plan in full ({e})");
+                info!("⚖️  {model_id}: no plan in full ({e}), it stays where it is");
                 return None;
             }
         };
@@ -1614,6 +1778,11 @@ impl APIServer {
     /// models keep for their later requests, then the least recently used language models that
     /// serve no request, other than `incoming_id`.
     ///
+    /// [`choose_share`] weighs each idle model against the incoming model: unload it, or place
+    /// the incoming model around it.
+    /// An idle model has no request to wait for, and its reload counts only while it would stay
+    /// loaded.
+    /// Each choice logs one line with its estimated times.
     /// A model serving a request is never unloaded under it.
     /// When only busy models are left, [`choose_share`] weighs the least recently used one
     /// against the incoming model, whose `config` gives the plan it would build beside it:
@@ -1634,6 +1803,10 @@ impl APIServer {
         config: &crate::inference::engine::llm_engine::InferenceConfig,
         max_tokens: Option<u64>,
     ) {
+        if need == 0 {
+            info!("⚖️  {incoming_id}: the size of its weights is not known, no model gives way");
+            return;
+        }
         let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut waited: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut asked = false;
@@ -1707,7 +1880,9 @@ impl APIServer {
                     }
                     return;
                 };
-                let inputs = incoming_figures(incoming_id, config, figures, max_tokens).await;
+                let given_back = held_by(&copies);
+                let inputs =
+                    incoming_figures(incoming_id, config, figures, given_back, max_tokens).await;
                 let choice = choose_share(&inputs);
                 let [wait_evict, beside, wait] = choice.costs.map(seconds);
                 info!(
@@ -1740,14 +1915,47 @@ impl APIServer {
                 waited.insert(id);
                 continue;
             };
+            let resident = {
+                let engines = self.engines.read().await;
+                engines
+                    .iter()
+                    .find(|e| e.model_id == victim)
+                    .map(|e| (idle_figures(e, self.default_keep_alive), held_by(&e.copies())))
+            };
+            tried.insert(victim.clone());
+            let Some((figures, given_back)) = resident else {
+                continue;
+            };
+            let inputs =
+                incoming_figures(incoming_id, config, figures, given_back, max_tokens).await;
+            let choice = choose_share(&inputs);
+            let evict = choice.choice == Share::WaitEvict;
             info!(
-                "⚖️  Evicting LRU model {victim} to make room for {incoming_id} \
-                 ({} MB needed, {} MB free beyond {} MB kept per card)",
+                "⚖️  {incoming_id} beside idle {victim}: evict {}, run beside {} \
+                 (in full {}, beside {}, reload of {victim} {}; {} MB needed, {} MB free beyond \
+                 {} MB kept per card): {}",
+                seconds(choice.costs[0]),
+                seconds(choice.costs[1]),
+                rate(inputs.rate_b),
+                rate(inputs.rate_b_beside),
+                seconds(inputs.load_a),
                 need >> 20,
                 free >> 20,
-                per_card >> 20
+                per_card >> 20,
+                if evict { "evict" } else { "run beside" }
             );
-            tried.insert(victim.clone());
+            if !evict {
+                return;
+            }
+            // A request that reached the model while it was priced keeps it.
+            let busy = {
+                let engines = self.engines.read().await;
+                engines.iter().any(|e| e.model_id == victim && e.busy())
+            };
+            if busy {
+                info!("⚖️  {victim} took a request while it was priced: it stays");
+                continue;
+            }
             let _ = self.unload_model(&victim).await;
         }
     }
@@ -2860,5 +3068,214 @@ mod tests {
         assert_eq!(back.models, vec!["reclaim-newer".to_string()]);
         drop(busy);
         assert!(engines.iter().all(|e| e.engine.pace().held().len() == 1));
+    }
+
+    /// The figures of the 2-card incident: an idle 35b model with 38 s of keep-alive left, and
+    /// an incoming 26 GB model offered 2.77 GB, whose plan beside it keeps 44 of its 48 layers
+    /// on the host.
+    /// B loads in 0.87 s and writes 16 tokens.
+    /// Its plan beside the idle model decodes 1.4 tok/s; its plan in full on the freed cards is
+    /// taken at 40 tok/s.
+    fn idle_incident() -> ShareInputs {
+        ShareInputs {
+            end_a: Some(0.0),
+            load_a: Some(20.0),
+            keep_a: Some(38.0),
+            idle_a: true,
+            tokens_b: Some(16.0),
+            load_b: Some(0.87),
+            rate_b: Some(40.0),
+            rate_b_beside: Some(1.4),
+            ..ShareInputs::default()
+        }
+    }
+
+    /// The first arrival of the incident had no rate beside and none in full: the idle model
+    /// gives way.
+    #[test]
+    fn the_incident_arrival_evicts_the_idle_model_with_nothing_measured() {
+        let choice = choose_share(&ShareInputs {
+            rate_b: None,
+            rate_b_beside: None,
+            ..idle_incident()
+        });
+        assert_eq!(choice.choice, Share::WaitEvict);
+        assert_eq!(choice.costs, [None; 3]);
+    }
+
+    /// With both rates measured, B's 11.4 s on the host plan exceed its 0.4 s in full: the idle
+    /// model, asked for by nobody, adds no reload and gives way.
+    #[test]
+    fn the_incident_evicts_the_idle_model_when_the_host_plan_is_slower() {
+        let choice = choose_share(&idle_incident());
+        assert_eq!(choice.choice, Share::WaitEvict);
+        let evict = choice.costs[0].unwrap();
+        assert!((evict - (0.87 + 16.0 / 40.0)).abs() < 1e-9, "{choice:?}");
+        let beside = choice.costs[1].unwrap();
+        assert!((beside - (0.87 + 16.0 / 1.4)).abs() < 1e-9, "{choice:?}");
+        assert_eq!(choice.costs[2], None, "the plan beside holds host layers");
+    }
+
+    /// An idle model asked for often counts its reload while B runs, and only until its
+    /// keep-alive would unload it anyway.
+    #[test]
+    fn an_idle_model_counts_its_reload_only_while_it_would_stay_loaded() {
+        let run = 0.87 + 16.0 / 40.0;
+        // Asked every second, within B's run of 1.27 s: its whole reload of 20 s counts.
+        let asked = choose_share(&ShareInputs {
+            gap_a: Some(1.0),
+            ..idle_incident()
+        });
+        assert!((asked.costs[0].unwrap() - (run + 20.0)).abs() < 1e-9);
+        assert_eq!(asked.choice, Share::Beside, "{asked:?}");
+        // Its keep-alive ends in 0.5 s: half a second of requests every second counts half.
+        let leaving = choose_share(&ShareInputs {
+            gap_a: Some(1.0),
+            keep_a: Some(0.5),
+            ..idle_incident()
+        });
+        assert!((leaving.costs[0].unwrap() - (run + 0.5 * 20.0)).abs() < 1e-9);
+        // A keep-alive already over counts no reload, whatever the gap.
+        let over = choose_share(&ShareInputs {
+            gap_a: Some(1.0),
+            keep_a: Some(0.0),
+            ..idle_incident()
+        });
+        assert!((over.costs[0].unwrap() - run).abs() < 1e-9);
+        assert_eq!(over.choice, Share::WaitEvict);
+        // A busy model with no measured gap still counts as asked for.
+        let busy = choose_share(&ShareInputs {
+            idle_a: false,
+            keep_a: None,
+            ..idle_incident()
+        });
+        assert!((busy.costs[0].unwrap() - (run + 20.0)).abs() < 1e-9);
+    }
+
+    /// An idle model is not slowed by B: running beside needs no rate of the idle model.
+    #[test]
+    fn an_idle_model_is_not_slowed_beside() {
+        let choice = choose_share(&ShareInputs {
+            rate_a: None,
+            rate_a_beside: None,
+            rate_b_beside: Some(39.0),
+            ..idle_incident()
+        });
+        assert!((choice.costs[1].unwrap() - (0.87 + 16.0 / 39.0)).abs() < 1e-9);
+    }
+
+    /// B left on the host plan of the incident loads again in full once the cards are free: 5
+    /// requests of 16 tokens in its 5 minutes save 55 s, against a load of 7 s.
+    /// A load of 120 s does not pay for itself.
+    #[test]
+    fn the_host_plan_of_the_incident_loads_again_in_full() {
+        let host = ReplaceInputs {
+            load_b: Some(7.0),
+            rate_now: Some(1.4),
+            rate_full: Some(40.0),
+            tokens_b: Some(16.0),
+            gap_b: Some(60.0),
+            keep_left: 300.0,
+            ..ReplaceInputs::default()
+        };
+        let choice = choose_replace(&host);
+        assert!(choice.replace, "{choice:?}");
+        let gain = 5.0 * 16.0 * (1.0 / 1.4 - 1.0 / 40.0);
+        assert!((choice.gain.unwrap() - gain).abs() < 1e-9);
+        let slow = choose_replace(&ReplaceInputs {
+            load_b: Some(120.0),
+            ..host
+        });
+        assert!(!slow.replace, "{slow:?}");
+    }
+
+    /// A model placed around another and still serving a request waits to be priced in full
+    /// once the other model leaves.
+    /// It does not wait while idle, once priced against the models beside it, or on a plan in
+    /// full.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_model_on_the_host_waits_to_be_priced_once_its_neighbour_leaves() {
+        use crate::inference::engine::llm_engine::{InferenceConfig, LlmEngine};
+        use crate::inference::place::decode_time::PlanSignature;
+        const GB: u64 = 1 << 30;
+        let entry = |id: &str, plan: PlanSignature, priced: Vec<(String, bool)>| {
+            let engine = Arc::new(LlmEngine::with_config(InferenceConfig {
+                model_id: id.to_string(),
+                ..InferenceConfig::default()
+            }));
+            engine.pace().placed(plan, vec![(1, 2 * GB)]);
+            let e = LoadedModelEntry::new(id.to_string(), engine, Some(5));
+            *e.priced.lock().unwrap() = Some(priced);
+            e
+        };
+        let host = PlanSignature {
+            cards: vec![1],
+            host_bytes: 25 * GB,
+        };
+        let full = PlanSignature {
+            cards: vec![0],
+            host_bytes: 0,
+        };
+        let beside = vec![("replace-left".to_string(), false)];
+        // The model it was placed around has left: the list holds the model alone.
+        let engines = vec![entry("replace-host", host.clone(), beside.clone())];
+        assert!(replace_after_requests(&engines).is_empty(), "idle: priced at once");
+        let running = engines[0].engine.admit_request().await;
+        assert_eq!(replace_after_requests(&engines), vec!["replace-host".to_string()]);
+        // Priced against the models now beside it, it waits for nothing.
+        *engines[0].priced.lock().unwrap() = Some(Vec::new());
+        assert!(replace_after_requests(&engines).is_empty());
+        drop(running);
+        // A plan whole on one card with nothing on the host is in full.
+        let engines = vec![entry("replace-full", full, beside.clone())];
+        let running = engines[0].engine.admit_request().await;
+        assert!(replace_after_requests(&engines).is_empty());
+        drop(running);
+        // The model it was placed around still there: nothing changed.
+        let engines = vec![
+            entry("replace-host", host.clone(), beside.clone()),
+            entry("replace-left", host, Vec::new()),
+        ];
+        let running = engines[0].engine.admit_request().await;
+        assert!(replace_after_requests(&engines).is_empty());
+        drop(running);
+    }
+
+    /// The figures of an idle model read no request to wait for and the keep-alive it has left.
+    #[test]
+    fn an_idle_model_reads_no_wait_and_its_keep_alive() {
+        let engine = Arc::new(LlmEngine::with_config(
+            crate::inference::engine::llm_engine::InferenceConfig::default(),
+        ));
+        let e = LoadedModelEntry::new("idle-figures".to_string(), engine, Some(5));
+        e.last_used.store(now_millis() - 262_000, Ordering::Relaxed);
+        let figures = idle_figures(&e, DEFAULT_KEEP_ALIVE_MINUTES);
+        assert_eq!(figures.end_a, Some(0.0));
+        assert!(figures.idle_a);
+        let left = figures.keep_a.unwrap();
+        assert!((37.0..=38.0).contains(&left), "{left}");
+        let forever = LoadedModelEntry::new("idle-forever".to_string(), e.engine.clone(), Some(-1));
+        assert_eq!(forever.keep_left_secs(DEFAULT_KEEP_ALIVE_MINUTES), f64::INFINITY);
+    }
+
+    /// A GGUF of a hub repository is sized by its file, so a load short of room makes room for
+    /// it.
+    #[tokio::test]
+    async fn a_hub_gguf_is_sized_by_its_file() {
+        use crate::inference::media_facts::fixture::Scratch;
+        let s = Scratch::new("hub-gguf-size");
+        let repo = s.0.join("hub/models--size-org--size-model-gguf");
+        let snapshot = repo.join("snapshots/r");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs/main"), "r").unwrap();
+        std::fs::write(snapshot.join("size-model-q4.gguf"), vec![0u8; 4096]).unwrap();
+        let state = APIServer::new(
+            "/nonexistent-ollama-models".to_string(),
+            s.0.to_string_lossy().into_owned(),
+        );
+        let id = "size-org/size-model-gguf";
+        let config = state.config_for_model(id);
+        assert_eq!(state.model_blob_size(id, &config), 4096);
     }
 }

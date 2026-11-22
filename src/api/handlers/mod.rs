@@ -1763,7 +1763,11 @@ impl APIServer {
         let mut window = window;
         if self.engine_serves(model_id).await {
             match self.replace_in_full(model_id, Some(max_tokens)).await {
-                None => return Ok(()),
+                None => {
+                    // A model that serves a request is priced in full once its requests end.
+                    self.replace_when_idle().await;
+                    return Ok(());
+                }
                 Some(held) => window = window.or((held > 0).then_some(held)),
             }
         }
@@ -2808,6 +2812,17 @@ impl APIServer {
         config
     }
 
+    /// The GGUF a load of the hub repository `model_id` with `config` reads, looked up in the
+    /// hub caches the loader reads and in the server's Hugging Face models directory.
+    /// `None` for a model of another layout.
+    fn hub_gguf(&self, model_id: &str, config: &InferenceConfig) -> Option<PathBuf> {
+        use crate::inference::engine::llm_engine::discover;
+        let mut roots = discover::hub_roots_of(config.models_dir.as_deref());
+        roots.push(discover::hub_root(PathBuf::from(&self.huggingface_models_dir)));
+        roots.dedup();
+        discover::resolve_hub_gguf(model_id, &roots)
+    }
+
     fn model_blob_size(
         &self,
         model_id: &str,
@@ -2822,6 +2837,18 @@ impl APIServer {
                 if bytes > 0 {
                     return bytes;
                 }
+            }
+        }
+        // A GGUF of a hub repository: every part of its set.
+        if let Some(file) = self.hub_gguf(model_id, config) {
+            let parts = crate::tensor::quantized::gguf_source::set_files(&file)
+                .unwrap_or_else(|_| vec![file.clone()]);
+            let bytes: u64 = parts
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                .sum();
+            if bytes > 0 {
+                return bytes;
             }
         }
         let (name, tag) = match model_id.split_once(':') {
@@ -2843,13 +2870,13 @@ impl APIServer {
     ) -> u64 {
         let path = match &config.models_dir {
             Some(dir) if dir.is_file() => Some(dir.clone()),
-            _ => {
+            _ => self.hub_gguf(model_id, config).or_else(|| {
                 let (name, tag) = model_id.split_once(':').unwrap_or((model_id, "latest"));
                 crate::inference::load::ollama_manager::OllamaManager::new(PathBuf::from(
                     &self.ollama_models_dir,
                 ))
                 .weights_blob(name, tag)
-            }
+            }),
         };
         path.and_then(|p| crate::inference::engine::llm_engine::per_card_reserve(&p))
             .unwrap_or(0)
