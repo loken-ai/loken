@@ -44,15 +44,14 @@ pub(crate) async fn peer_models(
         let client = client.clone();
         async move {
             let url = format!("{}/api/tags", endpoint.trim_end_matches('/'));
-            let answer = client
-                .get(&url)
-                .header(FORWARDED_HEADER, "1")
-                .send()
-                .await
-                .ok()?
-                .json::<OllamaListModelsResponse>()
-                .await
-                .ok()?;
+            let answer = crate::distributed::cluster_auth::send(
+                client.get(&url).header(FORWARDED_HEADER, "1"),
+            )
+            .await
+            .ok()?
+            .json::<OllamaListModelsResponse>()
+            .await
+            .ok()?;
             Some((node, answer.models))
         }
     });

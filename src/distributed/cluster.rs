@@ -1215,13 +1215,14 @@ impl Cluster {
             let model = model.to_string();
             let prompt = prompt.to_string();
             async move {
-                let r = client
-                    .post(format!("{}/api/cluster/prefix", url.trim_end_matches('/')))
-                    .timeout(std::time::Duration::from_millis(250))
-                    .json(&serde_json::json!({ "model": model, "prompt": prompt }))
-                    .send()
-                    .await
-                    .ok()?;
+                let r = super::cluster_auth::send(
+                    client
+                        .post(format!("{}/api/cluster/prefix", url.trim_end_matches('/')))
+                        .timeout(std::time::Duration::from_millis(250))
+                        .json(&serde_json::json!({ "model": model, "prompt": prompt })),
+                )
+                .await
+                .ok()?;
                 let v: serde_json::Value = r.json().await.ok()?;
                 Some((node, v.get("cached_tokens")?.as_u64()? as u32))
             }

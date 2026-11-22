@@ -2428,12 +2428,13 @@ impl APIServer {
         let asks = peers.iter().map(|(node, url)| {
             let client = client.clone();
             async move {
-                let reply = client
-                    .post(format!("{}/api/cluster/measure", url.trim_end_matches('/')))
-                    .json(&serde_json::json!({ "model": model_id }))
-                    .send()
-                    .await
-                    .and_then(|r| r.error_for_status());
+                let reply = crate::distributed::cluster_auth::send(
+                    client
+                        .post(format!("{}/api/cluster/measure", url.trim_end_matches('/')))
+                        .json(&serde_json::json!({ "model": model_id })),
+                )
+                .await
+                .and_then(|r| r.error_for_status());
                 match reply {
                     Ok(_) => info!("cluster auto-tune {model_id}: {node} measured its layers"),
                     Err(e) => {
@@ -2683,21 +2684,22 @@ impl APIServer {
             let tail_url = cluster
                 .peer_url(&seg.node)
                 .ok_or_else(|| format!("no endpoint known for {}", seg.node))?;
-            let resp = client
-                .post(format!(
-                    "{}/api/pipeline/tail",
-                    tail_url.trim_end_matches('/')
-                ))
-                .json(&serde_json::json!({
-                    "model": model_id,
-                    "from": seg.start,
-                    "to": seg.end,
-                    "next": next_addr.map(|a: std::net::SocketAddr| a.to_string()),
-                    "context": window,
-                }))
-                .send()
-                .await
-                .map_err(|e| format!("tail {}: {e}", seg.node))?;
+            let resp = crate::distributed::cluster_auth::send(
+                client
+                    .post(format!(
+                        "{}/api/pipeline/tail",
+                        tail_url.trim_end_matches('/')
+                    ))
+                    .json(&serde_json::json!({
+                        "model": model_id,
+                        "from": seg.start,
+                        "to": seg.end,
+                        "next": next_addr.map(|a: std::net::SocketAddr| a.to_string()),
+                        "context": window,
+                    })),
+            )
+            .await
+            .map_err(|e| format!("tail {}: {e}", seg.node))?;
             if !resp.status().is_success() {
                 return Err(format!("tail {} refused: {}", seg.node, resp.status()));
             }
@@ -3363,6 +3365,12 @@ impl APIServer {
                 axum::routing::post(video_generations),
             );
 
+        // Peer calls are checked on every route, so the guard comes after the last one.
+        let router = crate::distributed::cluster_auth::guard(
+            router,
+            crate::distributed::cluster_auth::current(),
+            UPLOAD_BODY_LIMIT,
+        );
         // The state binds LAST: every family group above is added to a Router that still
         // carries it, and binding turns the type into the one the caller expects.
         router.with_state(self.clone())

@@ -235,6 +235,68 @@ pub struct ClusterConfigToml {
     /// failure domain and a relayed stream that the arithmetic does not model.
     #[serde(default = "default_min_speedup")]
     pub min_speedup: f64,
+    /// The secret every node of the cluster holds.
+    /// The nodes sign their announcements, their peer calls and their wire links with it.
+    /// A file holding it is refused when others can read it.
+    #[serde(default)]
+    pub secret: Option<Secret>,
+}
+
+/// A secret read from the configuration.
+/// Its debug form does not show it.
+#[derive(Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// A configuration file that holds the cluster secret and that others can read.
+#[derive(Debug)]
+pub struct ExposedSecret(pub PathBuf);
+
+impl std::fmt::Display for ExposedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} holds the cluster secret and is readable by others; run `chmod 600 {}`",
+            self.0.display(),
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for ExposedSecret {}
+
+impl ClusterConfigToml {
+    /// The cluster secret, `None` when `secret` is not set.
+    /// An empty secret is refused.
+    pub fn secret(&self) -> Result<Option<String>> {
+        match &self.secret {
+            None => Ok(None),
+            Some(Secret(s)) if s.is_empty() => {
+                Err(anyhow!("[cluster] the cluster secret is empty"))
+            }
+            Some(Secret(s)) => Ok(Some(s.clone())),
+        }
+    }
+}
+
+/// Whether others than the owner may read the file at `path`.
+#[cfg(unix)]
+fn readable_by_others(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o077 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn readable_by_others(_path: &Path) -> bool {
+    false
 }
 
 fn default_cluster_name() -> String {
@@ -269,6 +331,10 @@ impl Config {
         let config: Config =
             toml::from_str(&content).map_err(|e| anyhow!("Failed to parse config file: {}", e))?;
 
+        let holds_secret = config.cluster.as_ref().is_some_and(|c| c.secret.is_some());
+        if holds_secret && readable_by_others(path) {
+            return Err(ExposedSecret(path.to_path_buf()).into());
+        }
         Ok(config)
     }
 
@@ -532,6 +598,7 @@ mod tests {
             "cluster.min_speedup",
             "cluster.name",
             "cluster.node_id",
+            "cluster.secret",
             "energy.carbon_intensity",
             "huggingface_models_dir",
             "inference.context_parallel",
@@ -564,6 +631,50 @@ mod tests {
     }
 
     use super::*;
+
+    fn cluster(body: &str) -> ClusterConfigToml {
+        toml::from_str(body).unwrap()
+    }
+
+    #[test]
+    fn the_cluster_secret_comes_from_the_file() {
+        assert_eq!(
+            cluster("secret = \"s3\"").secret().unwrap(),
+            Some("s3".to_string())
+        );
+        assert!(cluster("secret = \"\"").secret().is_err());
+        // No secret: the cluster runs unauthenticated, and the node warns at start.
+        assert_eq!(cluster("").secret().unwrap(), None);
+    }
+
+    #[test]
+    fn the_cluster_secret_does_not_show_in_the_debug_form() {
+        let c = cluster("secret = \"hunter2\"");
+        assert!(!format!("{c:?}").contains("hunter2"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_holding_the_secret_that_others_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::inference::load::model_dirs::tests::scratch("config-secret");
+        let path = dir.join("config.toml");
+        let set_mode = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        std::fs::write(&path, "[cluster]\nsecret = \"s3\"\n").unwrap();
+        set_mode(0o644);
+        let refused = Config::load(&path).unwrap_err();
+        assert!(refused.downcast_ref::<ExposedSecret>().is_some());
+        assert!(refused.to_string().contains("chmod 600"), "{refused}");
+        set_mode(0o600);
+        assert!(Config::load(&path).is_ok());
+        // A file without a secret loads whatever its mode.
+        std::fs::write(&path, "[cluster]\nname = \"c\"\n").unwrap();
+        set_mode(0o644);
+        assert!(Config::load(&path).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn test_config_parsing() {

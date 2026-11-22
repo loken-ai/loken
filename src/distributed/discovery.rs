@@ -20,6 +20,9 @@
 //!   address. Filtered on the node id, not the address: a machine has several addresses and
 //!   announces only one.
 //!
+//! A cluster with a secret seals each announcement, and a datagram the secret did not seal is
+//! dropped, see [`super::cluster_auth`].
+//!
 //! Discovery ADDS to the seed list, it does not replace it. Multicast does not cross routers,
 //! so a cluster spanning subnets still needs seeds, and a node that has both must end with the
 //! union.
@@ -28,6 +31,8 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::Duration;
+
+use super::cluster_auth::{self, ClusterAuth};
 
 /// The group nodes announce on. Administratively scoped (239.x), so it stays inside the
 /// organisation rather than leaking onto a wider network.
@@ -76,6 +81,29 @@ impl Announcement {
             node_id,
             endpoint,
         })
+    }
+
+    /// The datagram this node sends: the encoding, sealed when the cluster has a secret.
+    pub fn seal(&self, auth: Option<&ClusterAuth>, now_ms: u64) -> Vec<u8> {
+        match auth {
+            Some(auth) => auth.seal_announcement(self.encode(), now_ms),
+            None => self.encode(),
+        }
+    }
+
+    /// The announcement a datagram carries.
+    ///
+    /// Without a secret, an unsealed datagram as [`Self::decode`] reads it.
+    /// With one, a datagram sealed by the same secret within the window, dated later than the
+    /// last one accepted from its node.
+    pub fn open(bytes: &[u8], auth: Option<&ClusterAuth>, now_ms: u64) -> Option<Self> {
+        let Some(auth) = auth else {
+            return Self::decode(bytes);
+        };
+        let (body, time_ms) = auth.open_announcement(bytes, now_ms)?;
+        let heard = Self::decode(body)?;
+        auth.accept_announcement(&heard.node_id, time_ms)
+            .then_some(heard)
     }
 }
 
@@ -195,10 +223,10 @@ pub fn bind_discovery(interface: Ipv4Addr) -> io::Result<UdpSocket> {
     Ok(sock)
 }
 
-/// Say who we are.
-pub fn announce(sock: &UdpSocket, a: &Announcement) -> io::Result<()> {
+/// Say who we are, sealed with `auth` when the cluster has a secret.
+pub fn announce(sock: &UdpSocket, a: &Announcement, auth: Option<&ClusterAuth>) -> io::Result<()> {
     let to = SocketAddr::V4(SocketAddrV4::new(DISCOVERY_GROUP, DISCOVERY_PORT));
-    sock.send_to(&a.encode(), to)?;
+    sock.send_to(&a.seal(auth, cluster_auth::wall_ms()), to)?;
     Ok(())
 }
 
@@ -207,10 +235,11 @@ pub fn announce(sock: &UdpSocket, a: &Announcement) -> io::Result<()> {
 /// A datagram that does not parse is dropped and the loop continues: anyone can send anything
 /// to a multicast group, and a listener that dies on the first malformed packet is a node that
 /// any machine on the network can remove from the cluster.
-pub fn receive(sock: &UdpSocket) -> Option<Announcement> {
+/// With a secret, a datagram not sealed by it is dropped the same way.
+pub fn receive(sock: &UdpSocket, auth: Option<&ClusterAuth>) -> Option<Announcement> {
     let mut buf = [0u8; 512];
     match sock.recv_from(&mut buf) {
-        Ok((n, _from)) => Announcement::decode(&buf[..n]),
+        Ok((n, _from)) => Announcement::open(&buf[..n], auth, cluster_auth::wall_ms()),
         Err(_) => None,
     }
 }
@@ -301,6 +330,68 @@ mod tests {
         );
     }
 
+    fn secret(s: &str) -> ClusterAuth {
+        ClusterAuth::new("prod", s, 1000)
+    }
+
+    #[test]
+    fn a_sealed_announcement_opens_with_the_same_secret() {
+        let a = ann("prod", "gpu-a", "http://192.0.2.4:11435");
+        let now = cluster_auth::wall_ms();
+        let sealed = a.seal(Some(&secret("s")), now);
+        assert_eq!(
+            Announcement::open(&sealed, Some(&secret("s")), now),
+            Some(a)
+        );
+        assert_eq!(Announcement::open(&sealed, Some(&secret("t")), now), None);
+    }
+
+    #[test]
+    fn a_tampered_announcement_is_dropped() {
+        let a = ann("prod", "gpu-a", "http://192.0.2.4:11435");
+        let now = cluster_auth::wall_ms();
+        let auth = secret("s");
+        let sealed = a.seal(Some(&auth), now);
+        let text = String::from_utf8(sealed).unwrap();
+        let moved = text.replace("192.0.2.4", "192.0.2.5");
+        assert_eq!(Announcement::open(moved.as_bytes(), Some(&auth), now), None);
+        let redated = text.replacen(&now.to_string(), &(now + 1).to_string(), 1);
+        assert_eq!(
+            Announcement::open(redated.as_bytes(), Some(&auth), now),
+            None
+        );
+    }
+
+    #[test]
+    fn a_replayed_announcement_is_dropped() {
+        let a = ann("prod", "gpu-a", "http://192.0.2.4:11435");
+        let auth = secret("s");
+        let now = cluster_auth::wall_ms();
+        let sealed = a.seal(Some(&auth), now);
+        assert!(Announcement::open(&sealed, Some(&auth), now).is_some());
+        assert_eq!(Announcement::open(&sealed, Some(&auth), now + 10), None);
+        let older = a.seal(Some(&auth), now - 10);
+        assert_eq!(Announcement::open(&older, Some(&auth), now), None);
+        let next = a.seal(Some(&auth), now + 10);
+        assert!(Announcement::open(&next, Some(&auth), now + 10).is_some());
+        let stale = ann("prod", "gpu-b", "http://b").seal(Some(&auth), now - 1001);
+        assert_eq!(Announcement::open(&stale, Some(&auth), now), None);
+    }
+
+    #[test]
+    fn an_unsealed_announcement_is_dropped_when_the_cluster_has_a_secret() {
+        let a = ann("prod", "gpu-a", "http://192.0.2.4:11435");
+        let now = cluster_auth::wall_ms();
+        assert_eq!(
+            Announcement::open(&a.encode(), Some(&secret("s")), now),
+            None
+        );
+        // A node without a secret reads an unsealed one as before, and no sealed one.
+        assert_eq!(Announcement::open(&a.encode(), None, now), Some(a.clone()));
+        let sealed = a.seal(Some(&secret("s")), now);
+        assert_eq!(Announcement::open(&sealed, None, now), None);
+    }
+
     /// The loopback path, end to end: a node announces, another hears it. Skipped when the
     /// environment has no multicast rather than failing - a sandbox without it must not read
     /// as a broken protocol.
@@ -315,13 +406,13 @@ mod tests {
         };
         let _ = sender.set_multicast_loop_v4(true);
         let a = ann("prod", "gpu-b", "http://127.0.0.1:11436");
-        if announce(&sender, &a).is_err() {
+        if announce(&sender, &a, None).is_err() {
             return;
         }
         // One timeout's worth of attempts, so a dropped datagram does not fail the test.
         let mut book = PeerBook::default();
         for _ in 0..4 {
-            if let Some(heard) = receive(&listener) {
+            if let Some(heard) = receive(&listener, None) {
                 book.learn("prod", "gpu-a", &heard);
             }
             if book.discovered() > 0 {

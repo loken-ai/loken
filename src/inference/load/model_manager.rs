@@ -372,6 +372,7 @@ impl ModelManager {
                         tag,
                         peers,
                         progress.clone(),
+                        crate::distributed::cluster_auth::current().as_deref(),
                     )
                     .await
                     .map_err(|e| tracing::warn!("{e}; pulling from the registry"))

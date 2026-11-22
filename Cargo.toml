@@ -47,8 +47,9 @@ async-stream = "0.3"
 async-trait = "0.1"
 rand = "0.10"
 
-# Cryptography, for the API-key authentication
+# Cryptography, for the API-key authentication and the cluster secret
 sha2 = "0.10"
+hmac = "0.12"
 hex = "0.4"
 
 # CLI

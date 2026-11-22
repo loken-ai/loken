@@ -154,6 +154,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     info!("✅ Successfully loaded config.toml");
                     config
                 }
+                // A file that exposes the cluster secret stops the start.
+                Err(e) if e.downcast_ref::<loken::config::ExposedSecret>().is_some() => {
+                    return Err(e.into());
+                }
                 Err(e) => {
                     warn!("⚠️  Failed to load config.toml: {}. Using defaults.", e);
                     warn!(
@@ -356,7 +360,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Absent section = this node runs alone and nothing below happens, which is what
             // keeps the single-machine path exactly what it was.
             if let Some(cc) = config.cluster.clone() {
-                use loken::distributed::{cluster, cluster_runtime, discovery};
+                use loken::distributed::{cluster, cluster_auth, cluster_runtime, discovery};
                 // A node id nobody had to type: the hostname is already unique on a network
                 // and is what an operator reads in a log anyway.
                 let node_id = if cc.node_id.is_empty() {
@@ -378,6 +382,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let handle = cluster::Cluster::new(cfg);
                 api_server.attach_cluster(handle.clone());
 
+                // Installed before the router is built, which reads it.
+                let auth = match cc.secret()? {
+                    Some(secret) => {
+                        let auth = std::sync::Arc::new(cluster_auth::ClusterAuth::new(
+                            &cc.name,
+                            &secret,
+                            cc.gossip_interval_ms,
+                        ));
+                        cluster_auth::install(auth.clone());
+                        info!("Cluster '{}' is authenticated by its secret", cc.name);
+                        Some(auth)
+                    }
+                    None => {
+                        warn!(
+                            "Cluster '{}' is not authenticated: any machine on the network can \
+                             join it. Set secret in [cluster].",
+                            cc.name
+                        );
+                        None
+                    }
+                };
+
                 let book = std::sync::Arc::new(std::sync::Mutex::new(
                     discovery::PeerBook::with_seeds(cc.join.clone()),
                 ));
@@ -387,6 +413,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     advertise.clone(),
                     book.clone(),
                     std::time::Duration::from_millis(cc.gossip_interval_ms),
+                    auth,
                 );
                 cluster_runtime::spawn_gossip(handle, book, api_server.cluster_started());
                 info!(

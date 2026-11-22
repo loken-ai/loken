@@ -66,3 +66,4 @@ model_id = "qwen3:0.6b"
 # name = "home"
 # advertise = "http://192.0.2.10:11435"
 # join = []
+# secret = "..."                   # the shared secret, in a file only you can read (chmod 600)

@@ -399,7 +399,7 @@ impl OllamaManager {
         let blob_url = |digest: &str| {
             format!("https://registry.ollama.ai/v2/{registry_namespace}/blobs/{digest}")
         };
-        self.store_pulled(name, tag, &manifest, &client, blob_url, progress)
+        self.store_pulled(name, tag, &manifest, &client, blob_url, progress, None)
             .await?;
         info!("   ✅ Successfully pulled {}:{}", name, tag);
         Ok(())
@@ -410,6 +410,8 @@ impl OllamaManager {
     ///
     /// Every digest is checked to be `sha256:` and 64 hex digits before it names a file.
     /// A blob already in the store is kept.
+    /// Each blob request is signed with `auth` when the source is a peer of a cluster with a secret.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn store_pulled(
         &self,
         name: &str,
@@ -418,6 +420,7 @@ impl OllamaManager {
         client: &reqwest::Client,
         blob_url: impl Fn(&str) -> String,
         progress: Option<ProgressCallback>,
+        auth: Option<&crate::distributed::cluster_auth::ClusterAuth>,
     ) -> Result<()> {
         let layers_count = manifest
             .layers
@@ -469,7 +472,15 @@ impl OllamaManager {
                 base: downloaded_size,
                 total: total_size,
             };
-            fetch_blob(client, &blob_url(&blob.digest), blob, &blobs_dir, &sink).await?;
+            fetch_blob(
+                client,
+                &blob_url(&blob.digest),
+                blob,
+                &blobs_dir,
+                &sink,
+                auth,
+            )
+            .await?;
 
             downloaded_size += blob.size as u64;
             if let Some(ref cb) = progress {
@@ -851,6 +862,7 @@ async fn fetch_blob(
     blob: &OllamaDescriptor,
     blobs_dir: &Path,
     progress: &Progress<'_>,
+    auth: Option<&crate::distributed::cluster_auth::ClusterAuth>,
 ) -> Result<()> {
     use sha2::Digest;
     let file_name = blob.digest.replace(':', "-");
@@ -880,8 +892,7 @@ async fn fetch_blob(
         if held > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={held}-"));
         }
-        let mut resp = request
-            .send()
+        let mut resp = crate::distributed::cluster_auth::send_with(request, auth)
             .await
             .map_err(|e| anyhow!("Failed to download blob {}: {e}", blob.digest))?;
         if !resp.status().is_success() {

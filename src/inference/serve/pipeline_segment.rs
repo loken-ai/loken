@@ -176,8 +176,9 @@ impl Reply {
 
 /// Tell the segment listening at `addr` that no head will come: it ends when the connection
 /// closes, as it does when a head hangs up, and frees what it holds.
+/// With a cluster secret, the connection proves it first, as a head's does.
 pub fn release_segment(addr: SocketAddr) {
-    drop(std::net::TcpStream::connect(addr));
+    drop(crate::distributed::cluster_auth::connect_wire(addr));
 }
 
 /// What the pipeline answered a boundary with.
@@ -197,9 +198,10 @@ pub struct SegmentLink {
 }
 
 impl SegmentLink {
+    /// With a cluster secret, the link proves it to the segment before any frame.
     pub fn connect(addr: SocketAddr) -> std::io::Result<Self> {
         Ok(Self {
-            link: WireLink::connect(addr)?,
+            link: WireLink::from_stream(crate::distributed::cluster_auth::connect_wire(addr)?)?,
             sequence: 0,
         })
     }
@@ -692,6 +694,7 @@ fn relay_answers(from: TcpStream, to: TcpStream) {
 /// Serve the segment `model` holds on `listener` until the head hangs up. `next` is the node
 /// running the layers after this segment, `None` when this one ends the stack and answers with
 /// logits. Blocking: run it on its own thread.
+/// With a cluster secret, a connection that does not prove it is closed and the next is awaited.
 pub fn serve_segment(
     mut model: GenericHeteroTransformer,
     next: Option<SocketAddr>,
@@ -709,8 +712,11 @@ pub(crate) fn serve_paced(
     listener: TcpListener,
     pace: &mut dyn FnMut(&FrameHeader) -> crate::tensor::Result<()>,
 ) -> std::io::Result<usize> {
-    let down_stream = next.map(TcpStream::connect).transpose()?;
-    let (up, _) = listener.accept()?;
+    let down_stream = next
+        .map(crate::distributed::cluster_auth::connect_wire)
+        .transpose()?;
+    let auth = crate::distributed::cluster_auth::current();
+    let up = crate::distributed::cluster_auth::accept_peer(&listener, auth.as_deref())?;
     up.set_nodelay(true)?;
     let mut reader = BufReader::new(up.try_clone()?);
     let mut answers = None;

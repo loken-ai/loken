@@ -32,6 +32,35 @@ Without a `[cluster]` section no cluster path runs.
 | `join` | `[]` | Seed URLs of peers. Discovery adds to the list. A node routes and plans only when `join` is not empty. |
 | `gossip_interval_ms` | `1000` | Period of the state poll and of the multicast announcement. |
 | `min_speedup` | `1.15` | A request moves to a peer only when the peer's predicted completion is this many times faster. |
+| `secret` | unset | The secret every node of the cluster holds. See [Authentication](#authentication). |
+
+## Authentication
+
+A cluster with a secret signs all its traffic with it.
+A node without the secret is refused.
+A node with a secret sends and accepts no unsigned cluster traffic.
+
+| Traffic | Proof | Refused |
+|---|---|---|
+| Announcement | 2 fields after `endpoint`: the time in milliseconds and an HMAC-SHA256 of the datagram up to that time | A missing or wrong tag. A time more than one `gossip_interval_ms` from the receiver's clock. A time not later than the last announcement of the same `node_id`. |
+| Peer HTTP call | The header `x-loken-cluster-auth`: the time in milliseconds, a random nonce and an HMAC-SHA256 of the method, the path, the `x-loken-forwarded` value, the SHA-256 of the body, the time and the nonce | `401` for a missing or wrong header, a time more than one `gossip_interval_ms` from the receiver's clock, or a nonce already accepted within that window. |
+| Pipeline wire | A challenge and a response each way when the link opens, before any frame | The link is closed. A segment then waits for the next connection. |
+
+A peer call is a request to a route between nodes, or a request that carries `x-loken-forwarded`.
+`GET /api/cluster/peers` and the other routes stay as they are.
+
+Each kind of traffic has its own key.
+A key is the SHA-256 of its purpose, the cluster name and the secret.
+The secret itself never crosses the network and is never logged.
+
+The nodes need clocks that agree within one `gossip_interval_ms`.
+The first signed message refused for its time logs the offset once.
+
+| Configuration | Behaviour |
+|---|---|
+| `secret` in a file that others can read | The node does not start and asks for `chmod 600`. |
+| An empty secret | The node does not start. |
+| No secret | The cluster works unauthenticated, and the node logs a warning at start. |
 
 ## Routes
 
@@ -49,7 +78,8 @@ Peers send no key, so a node with `require_auth` on refuses their polls.
 | `GET /api/cluster/blobs/{digest}` | an optional `Range` | The bytes of a blob that a listed model's manifest names. A `Range` answers `206` with the bytes asked for. A digest that is not `sha256:` and 64 hex digits, or that no listed manifest names, answers `404`. |
 | `POST /api/pipeline/tail` | `model`, `from`, `to`, `next`, `context` | `port`: the wire port. The node serves layers `[from, to)` and relays to `next`, a `host:port`, unless it holds the last segment. |
 
-`measure`, `prefill`, `manifest`, `blobs` and `pipeline/tail` are calls between nodes.  
+`state`, `prefix`, `measure`, `prefill`, `manifest`, `blobs` and `pipeline/tail` are calls between nodes.  
+With a cluster secret, they answer `401` to a call without its signature, see [Authentication](#authentication).  
 `GET /api/tags` lists the models of the peers beside the local ones, each under `node`.
 
 ## Discovery and membership
@@ -57,7 +87,7 @@ Peers send no key, so a node with `require_auth` on refuses their polls.
 | Part | Behaviour |
 |---|---|
 | Announcement | A UDP datagram to the multicast group `239.255.42.99`, port `41999`, carrying `cluster`, `node_id` and `endpoint`. |
-| Ignored | An announcement with another `cluster`, one with this node's own `node_id`, and a malformed datagram. |
+| Ignored | An announcement with another `cluster`, one with this node's own `node_id`, and a malformed datagram. With a secret, an announcement it did not sign. |
 | Peer book | The union of the `join` seeds and the announced endpoints, without duplicates. A peer that moves is the same `node_id` at a new endpoint. |
 | No multicast | A bind failure logs `cluster: no multicast discovery (...); seeds only` once. The seeds still work. |
 | State poll | Every `gossip_interval_ms`, a node polls `GET /api/cluster/state` of each known endpoint. The poll times the round trip. A failed poll is a debug line. |
@@ -183,6 +213,7 @@ A split is refused for models whose layers read state outside themselves: per-la
 Control traffic is HTTP and JSON.  
 Activations travel on a persistent TCP connection in binary frames.
 A tail opens its wire port on every interface at a port the system assigns, and returns it from `/api/pipeline/tail`.
+With a cluster secret, a link opens with a challenge and a response each way, see [Authentication](#authentication).
 
 A frame is little endian:
 

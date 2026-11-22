@@ -19,6 +19,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Serving: keep the KV of a long context in host memory past the cards.
 - Cluster: stream prompt chunks through every stage of a pipeline at once.
 - Cluster: run several sequences through a pipeline, each with its own KV.
+- Cluster: sign announcements, peer calls and wire links with a shared secret.
 
 ### Changed
 

@@ -634,6 +634,8 @@ A client that follows the SSE specification ignores comment lines.
 | `POST /api/cluster/prefill` | Read a `prompt` for a peer serving the same model and answer its KV cache as `application/octet-stream`. A node that accepts `application/vnd.loken.prefill-stream` gets the reading as it goes, then the KV cache. |
 | `POST /api/cluster/prefix` | How much of a prompt this node already holds in its KV. |
 
+In a cluster with a secret, the calls between nodes carry a signature and are refused without it, see [Authentication](CLUSTER.md#authentication).
+
 ### Placement preview
 
 `POST /api/models/plan` takes `{"model": "<name>"}` and answers the plan a load of that model would build now.

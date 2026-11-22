@@ -175,17 +175,18 @@ pub(super) fn pull_prompt_from_peer(
         .timeout(None)
         .build()
         .and_then(|client| {
-            client
-                .post(format!(
-                    "{}/api/cluster/prefill",
-                    peer.trim_end_matches('/')
-                ))
-                .header(
-                    reqwest::header::ACCEPT,
-                    format!("{}, application/octet-stream", prefill_stream::MEDIA_TYPE),
-                )
-                .json(&serde_json::json!({ "model": model_name, "prompt": prompt }))
-                .send()
+            crate::distributed::cluster_auth::send_blocking(
+                client
+                    .post(format!(
+                        "{}/api/cluster/prefill",
+                        peer.trim_end_matches('/')
+                    ))
+                    .header(
+                        reqwest::header::ACCEPT,
+                        format!("{}, application/octet-stream", prefill_stream::MEDIA_TYPE),
+                    )
+                    .json(&serde_json::json!({ "model": model_name, "prompt": prompt })),
+            )
         })
         .and_then(|r| r.error_for_status())
         .map_err(|e| e.to_string())

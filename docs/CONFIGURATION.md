@@ -509,6 +509,9 @@ See [CLUSTER.md](CLUSTER.md) for the model.
 | `join` | `[]` | Seed URLs of peers. Discovery adds to the list. A node routes and plans only when this list is not empty. |
 | `gossip_interval_ms` | `1000` | How often peers exchange state. |
 | `min_speedup` | `1.15` | Predicted speedup below which a request is not handed over. |
+| `secret` | unset | The secret every node of the cluster holds. Nodes sign their cluster traffic with it and refuse traffic not signed by it. A file holding it that others can read stops the start: run `chmod 600` on it. |
+
+Without `secret`, the node logs at start that its cluster is not authenticated.
 
 ## Command line and environment
 

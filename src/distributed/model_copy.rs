@@ -7,6 +7,7 @@
 use anyhow::{anyhow, Result};
 
 use super::cluster::PeerView;
+use super::cluster_auth::{self, ClusterAuth};
 use crate::inference::load::ollama_manager::{OllamaManager, OllamaManifest, ProgressCallback};
 
 /// The peer route that answers the manifest of a model the peer lists.
@@ -91,21 +92,25 @@ pub async fn serve_blob(
 /// The peer answers the manifest, then each blob the store lacks.
 /// Each blob is checked against its digest before it enters the store.
 /// The manifest is written once every blob is in.
+/// Every request is signed with `auth` when the cluster has a secret.
 pub async fn copy_from_peer(
     store: &OllamaManager,
     name: &str,
     tag: &str,
     peer: &str,
     progress: Option<ProgressCallback>,
+    auth: Option<&ClusterAuth>,
 ) -> Result<()> {
     let base = peer.trim_end_matches('/');
     let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{base}{MANIFEST_ROUTE}"))
-        .json(&serde_json::json!({ "model": format!("{name}:{tag}") }))
-        .send()
-        .await
-        .map_err(|e| anyhow!("{peer}: manifest of {name}:{tag} not fetched: {e}"))?;
+    let resp = cluster_auth::send_with(
+        client
+            .post(format!("{base}{MANIFEST_ROUTE}"))
+            .json(&serde_json::json!({ "model": format!("{name}:{tag}") })),
+        auth,
+    )
+    .await
+    .map_err(|e| anyhow!("{peer}: manifest of {name}:{tag} not fetched: {e}"))?;
     if !resp.status().is_success() {
         return Err(anyhow!(
             "{peer}: manifest of {name}:{tag} answered {}",
@@ -118,7 +123,7 @@ pub async fn copy_from_peer(
         .map_err(|e| anyhow!("{peer}: manifest of {name}:{tag} unreadable: {e}"))?;
     let blob_url = |digest: &str| format!("{base}{BLOB_ROUTE}/{digest}");
     store
-        .store_pulled(name, tag, &manifest, &client, blob_url, progress)
+        .store_pulled(name, tag, &manifest, &client, blob_url, progress, auth)
         .await
 }
 
@@ -134,10 +139,11 @@ pub async fn copy_from_peers(
     tag: &str,
     peers: &[String],
     progress: Option<ProgressCallback>,
+    auth: Option<&ClusterAuth>,
 ) -> Result<String> {
     let mut failures = Vec::new();
     for peer in peers {
-        match copy_from_peer(store, name, tag, peer, progress.clone()).await {
+        match copy_from_peer(store, name, tag, peer, progress.clone(), auth).await {
             Ok(()) => {
                 tracing::info!("cluster: {name}:{tag} copied from {peer}");
                 return Ok(peer.clone());
@@ -248,7 +254,7 @@ mod tests {
         let url = peer(&held, &hf).await;
         let node = OllamaManager::with_dirs(vec![empty.clone()]);
 
-        let from = copy_from_peers(&node, NAME, TAG, std::slice::from_ref(&url), None)
+        let from = copy_from_peers(&node, NAME, TAG, std::slice::from_ref(&url), None, None)
             .await
             .unwrap();
 
@@ -262,6 +268,61 @@ mod tests {
             listed_manifest(&OllamaManager::with_dirs(vec![held.clone()]), "tiny:1b")
         );
         assert!(partials(&empty).is_empty());
+        for d in [held, empty, hf] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A node with a cluster secret refuses a peer call without its signature, or signed with
+    /// another secret, and serves a signed one.
+    /// A route that is not a peer route stays open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_route_serves_only_calls_signed_with_the_secret() {
+        let (held, empty, hf) = (
+            scratch("signed-held"),
+            scratch("signed-empty"),
+            scratch("signed-hf"),
+        );
+        let weights = weights();
+        put_model(&held, &weights, &weights);
+        let state = crate::api::handlers::APIServer::new(
+            held.to_string_lossy().into_owned(),
+            hf.to_string_lossy().into_owned(),
+        );
+        let secret = |s: &str| ClusterAuth::new("prod", s, 1000);
+        let guarded = cluster_auth::guard(
+            state.create_router(),
+            Some(Arc::new(secret("s3"))),
+            usize::MAX,
+        );
+        let url = serve(guarded).await;
+        let node = OllamaManager::with_dirs(vec![empty.clone()]);
+
+        let unsigned = reqwest::Client::new()
+            .post(format!("{url}{MANIFEST_ROUTE}"))
+            .json(&serde_json::json!({ "model": format!("{NAME}:{TAG}") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unsigned.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let peers = std::slice::from_ref(&url);
+        assert!(copy_from_peers(&node, NAME, TAG, peers, None, None)
+            .await
+            .is_err());
+        assert!(
+            copy_from_peers(&node, NAME, TAG, peers, None, Some(&secret("other")))
+                .await
+                .is_err()
+        );
+        assert!(node.get_model_path(NAME, TAG).is_none());
+
+        let from = copy_from_peers(&node, NAME, TAG, peers, None, Some(&secret("s3")))
+            .await
+            .unwrap();
+        assert_eq!(from, url);
+        assert!(node.get_model_path(NAME, TAG).is_some());
+        let tags = reqwest::get(format!("{url}/api/tags")).await.unwrap();
+        assert!(tags.status().is_success());
         for d in [held, empty, hf] {
             let _ = std::fs::remove_dir_all(d);
         }
@@ -336,7 +397,7 @@ mod tests {
         let url = serve(app).await;
         let node = OllamaManager::with_dirs(vec![empty.clone()]);
 
-        copy_from_peers(&node, NAME, TAG, &[url], None)
+        copy_from_peers(&node, NAME, TAG, &[url], None, None)
             .await
             .unwrap();
 
@@ -379,13 +440,14 @@ mod tests {
         let node = OllamaManager::with_dirs(vec![empty.clone()]);
         let blob = empty.join("blobs").join(weights_digest.replace(':', "-"));
 
-        let refused = copy_from_peers(&node, NAME, TAG, std::slice::from_ref(&bad_url), None).await;
+        let refused =
+            copy_from_peers(&node, NAME, TAG, std::slice::from_ref(&bad_url), None, None).await;
         assert!(refused.is_err());
         assert!(!blob.exists());
         assert!(partials(&empty).is_empty());
         assert!(node.get_model_path(NAME, TAG).is_none());
 
-        let from = copy_from_peers(&node, NAME, TAG, &[bad_url, good_url.clone()], None)
+        let from = copy_from_peers(&node, NAME, TAG, &[bad_url, good_url.clone()], None, None)
             .await
             .unwrap();
         assert_eq!(from, good_url);

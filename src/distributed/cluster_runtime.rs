@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::cluster::{Cluster, FORWARDED_HEADER};
+use super::cluster_auth::{self, ClusterAuth};
 use super::discovery::{self, Announcement, PeerBook};
 use super::membership::NodeState;
 use super::routing::NodeRates;
@@ -113,12 +114,13 @@ pub fn now_ms(started: Instant) -> u64 {
 /// Ask one peer how it is, and time the asking.
 pub async fn poll_peer(client: &reqwest::Client, url: &str) -> Result<(PeerReport, f64), String> {
     let t0 = Instant::now();
-    let resp = client
-        .get(format!("{}/api/cluster/state", url.trim_end_matches('/')))
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-        .map_err(|e| format!("{url}: {e}"))?;
+    let resp = cluster_auth::send(
+        client
+            .get(format!("{}/api/cluster/state", url.trim_end_matches('/')))
+            .timeout(Duration::from_secs(2)),
+    )
+    .await
+    .map_err(|e| format!("{url}: {e}"))?;
     let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if !resp.status().is_success() {
         return Err(format!("{url}: {}", resp.status()));
@@ -131,12 +133,14 @@ pub async fn poll_peer(client: &reqwest::Client, url: &str) -> Result<(PeerRepor
 ///
 /// Runs on a blocking thread rather than the async runtime: the socket read has a timeout and
 /// spends its life waiting, which is exactly what a runtime worker must not do.
+/// With `auth`, announcements go out sealed and only sealed ones are taken in.
 pub fn spawn_discovery(
     cluster_name: String,
     node_id: String,
     endpoint: String,
     book: Arc<std::sync::Mutex<PeerBook>>,
     interval: Duration,
+    auth: Option<Arc<ClusterAuth>>,
 ) {
     std::thread::spawn(move || {
         let sock = match discovery::bind_discovery(std::net::Ipv4Addr::UNSPECIFIED) {
@@ -157,12 +161,12 @@ pub fn spawn_discovery(
         let mut last_announce = Instant::now() - interval;
         loop {
             if last_announce.elapsed() >= interval {
-                let _ = discovery::announce(&sock, &me);
+                let _ = discovery::announce(&sock, &me, auth.as_deref());
                 last_announce = Instant::now();
             }
             // Returns on its own timeout, so the announcement above keeps its cadence even
             // when nobody is talking.
-            if let Some(heard) = discovery::receive(&sock) {
+            if let Some(heard) = discovery::receive(&sock, auth.as_deref()) {
                 let mut b = book.lock().unwrap_or_else(|e| e.into_inner());
                 if b.learn(&cluster_name, &node_id, &heard) {
                     tracing::info!("cluster: {} joined at {}", heard.node_id, heard.endpoint);
@@ -272,9 +276,7 @@ pub async fn forward_request(
     if !relay_marked(headers) {
         request = request.header(FORWARDED_HEADER, "1");
     }
-    let resp = request
-        .json(body)
-        .send()
+    let resp = cluster_auth::send(request.json(body))
         .await
         .map_err(|e| format!("forward to {url}: {e}"))?;
     Ok((resp.status(), resp.headers().clone(), resp))
@@ -310,12 +312,13 @@ pub async fn forward_request_bytes(
     if !relay_marked(headers) {
         request = request.header(FORWARDED_HEADER, "1");
     }
-    let resp = request
-        .header(reqwest::header::CONTENT_TYPE, content_type)
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| format!("forward to {url}: {e}"))?;
+    let resp = cluster_auth::send(
+        request
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body),
+    )
+    .await
+    .map_err(|e| format!("forward to {url}: {e}"))?;
     Ok((resp.status(), resp.headers().clone(), resp))
 }
 

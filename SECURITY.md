@@ -10,6 +10,9 @@ Before the daemon listens on any other address, set `require_auth`, `api_keys` a
 The listening address is the security boundary.
 Inside it there is none.
 
+A cluster that crosses a network sets `secret` under `[cluster]`.
+Its nodes then refuse any node without the secret, see [Authentication](docs/CLUSTER.md#authentication).
+
 Prompts leave the machine only for a peer you configured, in `[cluster]` or as `prefill_peer`.  
 The network is reached to fetch a model you asked for, and by cluster nodes announcing themselves when configured.  
 It is reached to fetch an image given by URL only from a host listed in `image_fetch_hosts` under `[inference]`.
