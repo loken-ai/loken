@@ -896,3 +896,136 @@ fn a_prompt_read_from_a_stored_state_reports_the_tokens_it_spared() {
     assert!(b.try_restore_prefix(&longer).unwrap().is_some());
     assert_eq!(b.prefix_covered(), text.len());
 }
+
+/// The forced failures of the grid prefill, set for the life of the guard.
+struct ForcedLateOom;
+
+impl ForcedLateOom {
+    /// Passes in chunks wider than `wider` run out of memory from position `at` on.
+    fn set(at: usize, wider: usize) -> Self {
+        use crate::inference::engine::model_backend::{FORCED_LATE_OOM, PREFILL_ROWS_READ};
+        FORCED_LATE_OOM.with(|c| c.set((at, wider)));
+        PREFILL_ROWS_READ.with(|c| c.set(0));
+        Self
+    }
+
+    /// Rows the passes read since the guard was set.
+    fn rows(&self) -> usize {
+        crate::inference::engine::model_backend::PREFILL_ROWS_READ.with(|c| c.get())
+    }
+}
+
+impl Drop for ForcedLateOom {
+    fn drop(&mut self) {
+        crate::inference::engine::model_backend::FORCED_LATE_OOM
+            .with(|c| c.set((usize::MAX, usize::MAX)));
+        crate::inference::engine::llm_engine::reset_adaptive_prefill_chunk();
+    }
+}
+
+/// The logits of a cold prefill of `tokens` in chunks of 100, with no cache.
+fn cold_logits(fx: &Fixture, tokens: &[u32]) -> Vec<f32> {
+    let mut cold = fx.model();
+    let mut last = None;
+    for (i, c) in tokens.chunks(100).enumerate() {
+        let x = Tensor::new(c, &Device::Cpu).unwrap().unsqueeze(0).unwrap();
+        last = Some(cold.forward(&x, i * 100).unwrap());
+    }
+    floats(&last.unwrap())
+}
+
+/// A model put back at a state its prefill kept reads the rest as the model that never went
+/// past it: the same bits.
+#[test]
+fn a_model_put_back_at_a_kept_state_reads_on_like_one_that_stopped_there() {
+    let fx = Fixture::new("resume-at");
+    let text = prompt(5 * BLOCK + 9);
+    let at = 3 * BLOCK;
+    let layout = fx.model().state_layout(BLOCK);
+    let rest = |m: &mut GenericHeteroTransformer| {
+        let x = Tensor::new(&text[at..], &Device::Cpu)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        bits(&m.forward(&x, at).unwrap())
+    };
+
+    let mut straight = fx.model();
+    let (_, grid) = straight
+        .prefill_with_grid(&text[..at], 0, BLOCK, BLOCK, &layout)
+        .unwrap();
+    assert!(grid.iter().all(|p| p.pos < at));
+    let point = straight.capture_point(at, &layout).unwrap();
+    let want = rest(&mut straight);
+
+    // A model that read past the state, as a pass cut short does, is put back at it.
+    let mut past = fx.model();
+    past.prefill_with_grid(&text[..at + BLOCK + 5], 0, BLOCK, BLOCK, &layout)
+        .unwrap();
+    assert!(past.resume_at(&point).unwrap());
+    assert_eq!(rest(&mut past), want);
+}
+
+/// A state-cache prefill that runs out of memory part way reads on from the last state it kept,
+/// in smaller chunks: no row before that state is read again, and the logits are a cold
+/// prefill's.
+#[test]
+fn a_late_failure_reads_on_from_the_last_kept_state() {
+    use crate::inference::engine::model_backend::{GenericBackend, ModelBackend};
+    let fx = Fixture::new("resume-read");
+    let store = open_store(&fx.store_dir());
+    let mut m = fx.model();
+    attach(&mut m, &store, b"");
+    let mut b = GenericBackend(m);
+    let text = prompt(1100);
+    let forced = ForcedLateOom::set(1000, 300);
+    let logits = b.try_restore_prefix(&text).unwrap().unwrap();
+    let rows = forced.rows();
+    drop(forced);
+    assert_eq!(rows, text.len(), "each row was read once");
+    let (warm, cold) = (floats(&logits), cold_logits(&fx, &text));
+    let worst = warm
+        .iter()
+        .zip(&cold)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    let scale = cold.iter().map(|x| x.abs()).fold(0f32, f32::max);
+    assert!(
+        worst <= 1e-3 * scale.max(1.0),
+        "resumed and cold differ by {worst} (scale {scale})"
+    );
+    assert_eq!(argmax(&warm), argmax(&cold));
+}
+
+/// A state-cache prefill that runs out of memory at every size stores the prompt it read up to
+/// its last kept state, so the read after a new placement starts there.
+#[test]
+fn a_failed_read_stores_the_prompt_read_up_to_its_last_state() {
+    use crate::inference::engine::model_backend::{GenericBackend, ModelBackend};
+    let fx = Fixture::new("resume-store");
+    let store = open_store(&fx.store_dir());
+    let mut m = fx.model();
+    attach(&mut m, &store, b"");
+    let mut b = GenericBackend(m);
+    let text = prompt(1100);
+    let forced = ForcedLateOom::set(1000, 0);
+    let read = b.try_restore_prefix(&text);
+    let rows = forced.rows();
+    drop(forced);
+    assert!(
+        read.is_ok_and(|l| l.is_none()),
+        "the read goes to the cold prefill"
+    );
+    assert!(
+        rows < text.len(),
+        "{rows} rows read: no row before the kept state twice"
+    );
+    // The rows read end at the last kept state: the passes after it failed at their first chunk.
+    let kept = rows;
+    wait_for_len(&store, kept);
+
+    let mut fresh = fx.model();
+    attach(&mut fresh, &store, b"");
+    let covered = fresh.state_cache().unwrap().restore(&mut fresh, &text);
+    assert_eq!(covered, kept);
+}

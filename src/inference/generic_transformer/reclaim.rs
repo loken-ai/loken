@@ -2,6 +2,7 @@
 //! another component: see `place::reclaim`.
 
 use super::{GenericHeteroTransformer, LayerDevice};
+use crate::inference::engine::model_backend::CardRoom;
 
 impl GenericHeteroTransformer {
     /// The ordinals of the cards the model runs on.
@@ -46,6 +47,48 @@ impl GenericHeteroTransformer {
     #[cfg(not(feature = "gpu"))]
     pub fn kv_growth_by_card(&self, _planned: usize) -> Vec<(usize, u64)> {
         Vec::new()
+    }
+
+    /// The room of each card that keeps a quantised cache, for a prefill that reaches position
+    /// `upto`: what the driver has free, what the caches there still grow by to hold `upto`
+    /// positions and the answer's tokens, and the history a layer there reads back at `upto`.
+    pub(crate) fn prompt_card_rooms(&self, upto: usize) -> Vec<CardRoom> {
+        let read_back = self.prefill_history_bytes(upto);
+        self.kv_growth_by_card(upto.saturating_add(self.answer_tokens))
+            .into_iter()
+            .map(|(card, growth)| CardRoom {
+                free: crate::inference::place::vram_manager::free_on(card).unwrap_or(0),
+                growth,
+                read_back,
+            })
+            .collect()
+    }
+
+    /// Grows every quantised cache to hold `upto` positions and the answer's tokens, before a
+    /// prefill reads them.
+    /// A card that runs out of memory ends it with a KV cache growth error.
+    /// Any other refusal leaves the cache to grow as rows arrive.
+    #[cfg(feature = "gpu")]
+    pub fn reserve_quant_caches(&mut self, upto: usize) -> crate::tensor::Result<()> {
+        let total = upto.saturating_add(self.answer_tokens);
+        for layer in &mut self.layers {
+            let Some(cache) = layer.quant_kv.as_mut() else {
+                continue;
+            };
+            if let Err(e) = cache.reserve(total) {
+                if crate::inference::place::ladder::is_out_of_memory(&e) {
+                    return Err(crate::tensor::Error::msg(e.to_string()));
+                }
+                tracing::debug!("quantised cache not grown ahead of the prefill: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Grows every quantised cache ahead of a prefill: none without a card runtime.
+    #[cfg(not(feature = "gpu"))]
+    pub fn reserve_quant_caches(&mut self, _upto: usize) -> crate::tensor::Result<()> {
+        Ok(())
     }
 
     /// Gives back the extra expert slots of the layers on card `card`, the coldest first, until

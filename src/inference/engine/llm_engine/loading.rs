@@ -1036,7 +1036,11 @@ impl LlmEngine {
                                         true => String::new(),
                                         false => format!(", routed experts of layers {} in host memory", host_experts.join(", ")),
                                     };
-                                    info!("✅ {arch} loaded: layers {placement}{host_experts} (kv_quant={kv:?}, kv_ctx={ctx:?})");
+                                    // A quantised cache grows past the window the cards were sized for, up to its ceiling.
+                                    info!(
+                                        "✅ {arch} loaded: layers {placement}{host_experts} (kv_quant={kv:?}, kv_ctx={ctx:?}, cards sized for {} positions)",
+                                        layers.planned_ctx
+                                    );
                                     // The decode rate the plan predicts, which the first answer
                                     // after the load sets against the rate it measures.
                                     // The block bytes of a wide residual's plan hold no routed expert.
@@ -1657,6 +1661,50 @@ mod tower_offer_tests {
         );
         assert_eq!(super::beside_the_tower(cards.clone(), None), cards);
         assert_eq!(super::beside_the_tower(Vec::new(), Some(1_500)), Vec::new());
+    }
+
+    /// The window the cards hold is chosen over the offers less the tower: a window nobody
+    /// asked for halves until every block sits on the cards beside the tower.
+    #[test]
+    fn the_window_the_cards_hold_leaves_the_tower_its_room() {
+        use crate::inference::place::ladder::Demand;
+        use crate::inference::place::layer_executor::DeviceKind;
+        const GB: u64 = 1 << 30;
+        let cards = vec![(0, 6 * GB), (1, 6 * GB)];
+        let at = |ctx: u64| Demand {
+            layers: 8,
+            block_bytes: 8 * GB,
+            kv_bytes_per_layer: ctx * (GB / 32768),
+            runtime_reserve: GB,
+            ..Demand::default()
+        };
+        let window = |cards: &[(usize, u64)]| {
+            crate::inference::place::llm::context_the_cards_hold(
+                65536,
+                1024,
+                cards,
+                |_| None,
+                false,
+                at,
+            )
+        };
+        let on_cards = |ctx: u64, cards: &[(usize, u64)]| {
+            at(ctx)
+                .plan(cards)
+                .segments
+                .iter()
+                .all(|s| matches!(s.kind, DeviceKind::Cuda(_)))
+        };
+        let beside = super::beside_the_tower(cards.clone(), Some(GB / 2));
+        let without = window(&cards);
+        let with = window(&beside);
+        assert!(on_cards(without, &cards));
+        assert!(on_cards(with, &beside));
+        assert!(
+            !on_cards(without, &beside),
+            "the tower takes room the wider window needs"
+        );
+        assert!(with < without);
     }
 }
 

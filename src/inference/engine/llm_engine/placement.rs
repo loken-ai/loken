@@ -1197,9 +1197,11 @@ pub(crate) fn plan(
     // Cap user_context_length at the model's GGUF context: the model cannot generate beyond its
     // trained context. The plan chose its context because the cards can hold it; the cache
     // must be allocated at that size or the plan promised room the allocation then takes back.
-    // A quantised cache was planned at its initial cap and grows on demand, so its ceiling is
-    // the configured context; an F-dtype cache is allocated in full at the context the plan
-    // chose.
+    // A quantised cache starts at the working window and grows on demand up to the configured
+    // context, past the context the plan sized the cards for.
+    // A growth that a card cannot hold places the request again, with that card keeping more
+    // back.
+    // An F-dtype cache is allocated in full at the context the plan chose.
     let effective_ctx = if matches!(kv_quant, KvQuant::Q4 | KvQuant::Q8) {
         user_context_length.min(context_length)
     } else {

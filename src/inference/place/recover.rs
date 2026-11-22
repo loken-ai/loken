@@ -7,10 +7,90 @@
 
 use super::ladder::{is_out_of_memory, PRESSURE_RUNGS};
 
+/// The words the error of a KV cache that could not grow on a card carries, whatever wraps it.
+pub const CACHE_GROWTH: &str = "KV cache growth";
+
+/// Whether `err` is a KV cache that ran out of card memory while it grew.
+/// A smaller work size frees no room for it: the cache needs room of its own, or fewer layers
+/// on its card.
+pub fn is_cache_growth<E: std::fmt::Display + ?Sized>(err: &E) -> bool {
+    is_out_of_memory(err) && err.to_string().contains(CACHE_GROWTH)
+}
+
+/// The words the error of a card that ran out of memory carries when another card of the model
+/// has the room that card would keep back at its next placement.
+pub const CARD_SHORT: &str = "another card has room";
+
+/// Whether `err` is a failure that a new placement answers, not a smaller size: a KV cache that
+/// could not grow, or a card that ran out while another card of the model has room.
+pub fn needs_placement<E: std::fmt::Display + ?Sized>(err: &E) -> bool {
+    let s = err.to_string();
+    is_out_of_memory(err) && (s.contains(CACHE_GROWTH) || s.contains(CARD_SHORT))
+}
+
+/// Whether a card of `total` bytes that lacked `lacked` gives its layers to a card with
+/// `other_free` bytes free: that card holds what the short card keeps back at its next placement.
+pub fn moves_off(total: u64, lacked: Option<u64>, other_free: u64) -> bool {
+    other_free >= super::vram_manager::card_pressure_step(total, lacked)
+}
+
+/// The error of `err`, an out-of-memory failure of a model on `cards` (one bit per ordinal),
+/// marked for a new placement when the card that ran out is one of them and another holds what
+/// it keeps back at its next placement; `None` otherwise.
+pub fn card_short_elsewhere(cards: u64, err: &dyn std::fmt::Display) -> Option<String> {
+    if !is_out_of_memory(err) || needs_placement(err) {
+        return None;
+    }
+    let short = super::vram_manager::last_oom_card()?;
+    let on = |card: usize| card < u64::BITS as usize && cards >> card & 1 == 1;
+    if !on(short) {
+        return None;
+    }
+    let gpus = super::device_probe::probe_cuda_gpus();
+    let total = gpus.iter().find(|g| g.index == short)?.total;
+    let (other, free) = gpus
+        .iter()
+        .filter(|g| g.index != short && on(g.index))
+        .filter_map(|g| super::vram_manager::free_on(g.index).map(|free| (g.index, free)))
+        .max_by_key(|&(_, free)| free)?;
+    moves_off(total, super::vram_manager::card_shortfall(short), free).then(|| {
+        format!(
+            "{err}; card {short} is short while card {other} has {} MB free: {CARD_SHORT}",
+            free >> 20
+        )
+    })
+}
+
+/// Whether `err` is a forward's work that ran out of card memory: an out-of-memory error other
+/// than a KV cache growth.
+pub fn is_work_out_of_memory<E: std::fmt::Display + ?Sized>(err: &E) -> bool {
+    is_out_of_memory(err) && !is_cache_growth(err)
+}
+
+/// The error of a KV cache that could not grow by `bytes` on card `card`, from the allocation
+/// error `err`.
+///
+/// The card is noted as the one that ran out, with what the growth lacked there.
+/// The request's re-plan then makes that card keep that much more back.
+pub fn cache_growth_failed(card: usize, bytes: u64, err: &dyn std::fmt::Display) -> String {
+    let free = super::vram_manager::free_on(card).unwrap_or(0);
+    let lacked = bytes.saturating_sub(free);
+    super::vram_manager::note_card_oom(card);
+    super::vram_manager::note_card_shortfall(card, lacked);
+    format!(
+        "{CACHE_GROWTH} on card {card}: {} MB more needed, {} MB short ({err})",
+        bytes >> 20,
+        lacked >> 20
+    )
+}
+
 /// Runs `attempt` at `first`, and each time it runs out of card memory at the next size
 /// `smaller` offers, until it offers none. Once the sizes are spent, `make_room` may free
 /// memory held elsewhere, once, and the last size runs again when it did. Returns the
 /// outcome with the size it ran at; any other failure ends the walk at once.
+///
+/// A failure that a new placement answers skips the smaller sizes and goes to the caller: a
+/// KV cache that could not grow, or a card short while another card of the model has room.
 pub fn shrink_on_oom<T, E: std::fmt::Display>(
     what: &str,
     first: usize,
@@ -24,6 +104,14 @@ pub fn shrink_on_oom<T, E: std::fmt::Display>(
         match attempt(size) {
             Ok(v) => return Ok((v, size)),
             Err(e) if !is_out_of_memory(&e) => return Err(e),
+            Err(e) if needs_placement(&e) => {
+                tracing::warn!(
+                    "{what}: out of memory at {size} ({e}); the model is placed again rather than \
+                     run at a smaller size; {}",
+                    super::device_probe::card_memory_report()
+                );
+                return Err(e);
+            }
             Err(e) => match smaller(size) {
                 Some(next) if next < size => {
                     tracing::warn!(
@@ -192,6 +280,42 @@ pub async fn retry_on_oom_for<T, A, AF, O, R, E, EF, P, PF>(
     mut attempt: A,
     oom: O,
     release: R,
+    evict_idle: E,
+    replan: P,
+) -> T
+where
+    A: FnMut() -> AF,
+    AF: std::future::Future<Output = T>,
+    O: Fn(&T) -> Option<String>,
+    R: Fn(),
+    E: FnMut() -> EF,
+    EF: std::future::Future<Output = u64>,
+    P: FnMut(u64, String) -> PF,
+    PF: std::future::Future<Output = Option<T>>,
+{
+    let message = {
+        let outcome = attempt().await;
+        match oom(&outcome) {
+            None => return outcome,
+            Some(message) => message,
+        }
+    };
+    retry_on_oom_after(
+        owner, what, message, attempt, oom, release, evict_idle, replan,
+    )
+    .await
+}
+
+/// [`retry_on_oom_for`] for a request that already ran out of card memory with `message`: the
+/// walk starts at the step after the first attempt.
+#[allow(clippy::too_many_arguments)]
+pub async fn retry_on_oom_after<T, A, AF, O, R, E, EF, P, PF>(
+    owner: &str,
+    what: &str,
+    mut message: String,
+    mut attempt: A,
+    oom: O,
+    release: R,
     mut evict_idle: E,
     mut replan: P,
 ) -> T
@@ -205,22 +329,19 @@ where
     P: FnMut(u64, String) -> PF,
     PF: std::future::Future<Output = Option<T>>,
 {
-    let mut message = {
-        let outcome = attempt().await;
-        match oom(&outcome) {
-            None => return outcome,
-            Some(message) => message,
-        }
-    };
-    tracing::warn!("{what}: out of memory ({message}); returning the pools and retrying");
-    release();
-    message = {
-        let outcome = attempt().await;
-        match oom(&outcome) {
-            None => return outcome,
-            Some(message) => message,
-        }
-    };
+    // A failure that a new placement answers is not retried with the pools alone: a retry
+    // would read the whole prompt again into the same placement.
+    if !needs_placement(&message) {
+        tracing::warn!("{what}: out of memory ({message}); returning the pools and retrying");
+        release();
+        message = {
+            let outcome = attempt().await;
+            match oom(&outcome) {
+                None => return outcome,
+                Some(message) => message,
+            }
+        };
+    }
     // What other models keep for their later requests goes before any of them is unloaded.
     if super::reclaim::give_back_all(owner) {
         release();
@@ -396,6 +517,11 @@ mod tests {
     /// residents to evict and re-plans that succeed while `replans_ok` lasts; returns the
     /// attempt that ended the walk, the evictions asked for and the re-plans run.
     fn run(outcomes: &[bool], idle: u64, replans_ok: u64) -> (usize, u64, u64) {
+        run_with("out of memory", outcomes, idle, replans_ok)
+    }
+
+    /// [`run`] with every out-of-memory attempt failing with `message`.
+    fn run_with(message: &str, outcomes: &[bool], idle: u64, replans_ok: u64) -> (usize, u64, u64) {
         let attempts = Cell::new(0usize);
         let evictions = Cell::new(0u64);
         let replans = Cell::new(0u64);
@@ -406,7 +532,7 @@ mod tests {
                 attempts.set(n + 1);
                 std::future::ready((n, outcomes.get(n).copied().unwrap_or(true)))
             },
-            |&(_, is_oom)| is_oom.then(|| "out of memory".to_string()),
+            |&(_, is_oom)| is_oom.then(|| message.to_string()),
             || {},
             || {
                 let n = evictions.get();
@@ -448,6 +574,102 @@ mod tests {
     #[test]
     fn a_replan_that_fails_ends_the_walk() {
         assert_eq!(run(&[], 0, 0).0, usize::MAX);
+    }
+
+    /// The error of a KV cache that could not grow on a card.
+    fn growth_error() -> String {
+        format!(
+            "quantised KV append: {CACHE_GROWTH} on card 0: 143 MB more needed, 89 MB short \
+             (alloc_zeros: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"))"
+        )
+    }
+
+    /// Only an out-of-memory error that names a cache growth is one.
+    #[test]
+    fn a_cache_growth_is_told_from_the_work_of_a_forward() {
+        assert!(is_cache_growth(&growth_error()));
+        assert!(!is_work_out_of_memory(&growth_error()));
+        let work = "alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")";
+        assert!(!is_cache_growth(work));
+        assert!(is_work_out_of_memory(work));
+        assert!(!is_cache_growth(&format!("{CACHE_GROWTH}: shape mismatch")));
+    }
+
+    /// The error of a card short while another card of the model has room.
+    fn short_error() -> String {
+        format!(
+            "alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"); card 0 is short \
+             while card 1 has 4642 MB free: {CARD_SHORT}"
+        )
+    }
+
+    /// A failure that a new placement answers runs once: no smaller size, no room asked for.
+    #[test]
+    fn a_failure_for_a_new_placement_runs_once() {
+        for error in [growth_error(), short_error()] {
+            let asked = Cell::new(0);
+            let mut tried = Vec::new();
+            let got: Result<(usize, usize), String> = shrink_on_oom(
+                "t",
+                2048,
+                |s| (s > 32).then(|| (s / 2).max(32)),
+                |_| {
+                    asked.set(asked.get() + 1);
+                    true
+                },
+                |s| {
+                    tried.push(s);
+                    Err(error.clone())
+                },
+            );
+            assert_eq!(got.unwrap_err(), error);
+            assert_eq!(tried, vec![2048]);
+            assert_eq!(asked.get(), 0);
+        }
+    }
+
+    /// A short card gives its layers away when another card holds the step its next placement
+    /// keeps back: what it lacked, at least a sixteenth of the card.
+    #[test]
+    fn a_short_card_moves_off_when_another_holds_its_step() {
+        const GB: u64 = 1 << 30;
+        let total = 16 * GB;
+        assert!(moves_off(total, Some(300 << 20), 4 * GB));
+        assert!(moves_off(total, None, total / 16));
+        assert!(!moves_off(total, None, total / 16 - 1));
+        assert!(!moves_off(total, Some(5 * GB), 4 * GB));
+    }
+
+    /// Only an out-of-memory error marked for a new placement is one.
+    #[test]
+    fn a_new_placement_is_told_from_a_smaller_size() {
+        assert!(needs_placement(&growth_error()));
+        assert!(needs_placement(&short_error()));
+        assert!(!needs_placement(
+            "alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")"
+        ));
+        assert!(!needs_placement(&format!("shape mismatch: {CARD_SHORT}")));
+    }
+
+    /// An error marked already, or no out-of-memory error, is not marked again.
+    #[test]
+    fn a_marked_error_is_not_marked_again() {
+        assert_eq!(card_short_elsewhere(u64::MAX, &short_error()), None);
+        assert_eq!(card_short_elsewhere(u64::MAX, &growth_error()), None);
+        assert_eq!(card_short_elsewhere(u64::MAX, &"shape mismatch"), None);
+    }
+
+    /// A request whose failure a new placement answers skips the retry with the pools alone:
+    /// the next attempt follows a step that frees room or moves layers.
+    #[test]
+    fn a_failure_for_a_new_placement_skips_the_retry_with_the_pools_alone() {
+        let marked = short_error();
+        assert_eq!(run_with(&marked, &[true, false], 3, 9), (1, 1, 0));
+        assert_eq!(run_with(&marked, &[true, false], 0, 9), (1, 1, 1));
+        let (ended, evictions, replans) = run_with(&marked, &[], 0, 9);
+        assert_eq!(evictions, 1);
+        assert_eq!(replans, PRESSURE_RUNGS);
+        assert_eq!(ended, 1 + PRESSURE_RUNGS as usize - 1);
     }
 }
 

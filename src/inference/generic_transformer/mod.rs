@@ -778,6 +778,9 @@ pub struct GenericHeteroTransformer {
     prefix_covered: usize,
     /// The most a request's decode took of a card beyond its start, in bytes.
     decode_reserve: u64,
+    /// The tokens the running request's answer is expected to write, which its caches take
+    /// beside the prompt's positions.
+    answer_tokens: usize,
     /// The most card bytes a prefill forward was measured to keep live per row, beside the
     /// model's state and the history its layers read back.
     prefill_row_bytes: std::sync::atomic::AtomicU64,

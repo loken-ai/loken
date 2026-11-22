@@ -379,8 +379,10 @@ impl Q8KvCache {
         };
         let token_bytes = self.n_kv_heads * (self.head_dim / Q8_0_BLOCK_SIZE) * Q8_0_TYPE_SIZE;
         // The amortized geometric target first (doubling keeps appends O(1)), then the
-        // minimal capacity that holds `new_cap`. An out-of-memory failure at the minimal
-        // size propagates to the prefill, which shrinks its chunk.
+        // minimal capacity that holds `new_cap`.
+        // The minimal size runs once more after the card's free pool blocks go back.
+        // An out-of-memory failure there ends as a KV cache growth error: the request is placed
+        // again with that card keeping more back.
         let alloc_pair = |cap: usize| {
             let bytes = cap * token_bytes;
             let k = self.cuda_device.alloc_zeros::<u8>(bytes)?;
@@ -388,13 +390,29 @@ impl Q8KvCache {
             Ok::<_, anyhow::Error>((cap, bytes, k, v))
         };
         let minimal = self.core.minimal_target(new_cap);
-        let ((target, new_kv_bytes, mut new_k, mut new_v), _) =
-            crate::inference::place::recover::shrink_on_oom(
-                "Q8KvCache::grow_to",
-                target,
-                |cap| (minimal < cap).then_some(minimal),
-                |_| false,
-                alloc_pair,
+        let walked = match crate::inference::place::recover::shrink_on_oom(
+            "Q8KvCache::grow_to",
+            target,
+            |cap| self.core.smaller_target(cap, minimal),
+            |_| false,
+            &alloc_pair,
+        ) {
+            Err(e) if crate::inference::place::ladder::is_out_of_memory(&e) => {
+                crate::tensor::cuda::reclaim_pool(self.cuda_device.native());
+                alloc_pair(minimal)
+            }
+            walked => walked.map(|(got, _)| got),
+        };
+        let (target, new_kv_bytes, mut new_k, mut new_v) =
+            walked.map_err(
+                |e| match crate::inference::place::ladder::is_out_of_memory(&e) {
+                    true => anyhow!(crate::inference::place::recover::cache_growth_failed(
+                        self.cuda_device.ordinal(),
+                        (2 * minimal * token_bytes) as u64,
+                        &e,
+                    )),
+                    false => e,
+                },
             )?;
         if !self.core.is_empty() {
             let used_bytes = self.core.len() * token_bytes;
@@ -1088,6 +1106,15 @@ impl Q8KvCache {
     /// Bytes one position takes in each of the K and V buffers.
     fn token_bytes(&self) -> usize {
         self.n_kv_heads * (self.head_dim / Q8_0_BLOCK_SIZE) * Q8_0_TYPE_SIZE
+    }
+
+    /// Grows the buffers to hold `total` positions, never past the ceiling, before the rows
+    /// arrive: no step of a prefill then grows them beside its own work.
+    pub fn reserve(&mut self, total: usize) -> Result<()> {
+        if total > self.core.cap() {
+            self.grow_to(total)?;
+        }
+        Ok(())
     }
 
     /// Device bytes the cache takes as it grows from its capacity now to `up_to` positions,

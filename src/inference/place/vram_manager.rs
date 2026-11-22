@@ -1603,6 +1603,22 @@ pub fn note_card_shortfall(card: usize, bytes: u64) {
     s.push((card, bytes));
 }
 
+/// What the last prefill that ran out on card `card` lacked there, left for the re-plan to take.
+pub fn card_shortfall(card: usize) -> Option<u64> {
+    let s = CARD_SHORTFALL.lock().unwrap_or_else(|e| e.into_inner());
+    s.iter().find(|(c, _)| *c == card).map(|(_, bytes)| *bytes)
+}
+
+/// Forgets the card that last ran out of memory and what each card lacked.
+/// A pass calls it before it runs, so a failure reads only the notes of its own run.
+pub fn forget_oom_notes() {
+    LAST_OOM_CARD.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+    CARD_SHORTFALL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// What the last prefill that ran out on card `card` lacked there, once.
 pub fn take_card_shortfall(card: usize) -> Option<u64> {
     let mut s = CARD_SHORTFALL.lock().unwrap_or_else(|e| e.into_inner());

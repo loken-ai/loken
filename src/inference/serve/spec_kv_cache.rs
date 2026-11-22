@@ -548,13 +548,39 @@ impl SpecKvCache {
 
     /// Grow the buffers by their own size, or by `step` when that is more, until they hold
     /// `total` positions.
+    /// A card that runs out of memory ends the growth with a KV cache growth error.
     fn grow_to(&mut self, total: usize, step: usize) -> Result<()> {
         let dim = self.dim;
         while total > self.max_seq_len {
             let grow = self.max_seq_len.max(step);
-            self.grow_by(grow, dim)?;
+            if let Err(e) = self.grow_by(grow, dim) {
+                return Err(self.growth_error(grow, e));
+            }
         }
         Ok(())
+    }
+
+    /// The error of a growth by `grow` positions that failed with `e`.
+    /// An out-of-memory failure on a card becomes a KV cache growth error for that card.
+    fn growth_error(&self, grow: usize, e: crate::tensor::Error) -> crate::tensor::Error {
+        let Some(k) = self.k.as_ref() else {
+            return e;
+        };
+        let crate::tensor::DeviceLocation::Cuda { gpu_id } = k.device().location() else {
+            return e;
+        };
+        if !crate::inference::place::ladder::is_out_of_memory(&e) {
+            return e;
+        }
+        // The grown buffers hold the old positions and the new ones, K and V.
+        let positions = (self.max_seq_len + grow) as u64;
+        let bytes = 2
+            * positions
+            * (k.elem_count() / self.max_seq_len.max(1)) as u64
+            * k.dtype().size_in_bytes() as u64;
+        crate::tensor::Error::msg(crate::inference::place::recover::cache_growth_failed(
+            gpu_id, bytes, &e,
+        ))
     }
 
     /// Extend both buffers by `grow` positions. The buffers and the capacity change together

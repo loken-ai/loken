@@ -111,6 +111,14 @@ impl QuantKv {
         }
     }
 
+    /// Grows the buffers to hold `total` positions before the rows arrive.
+    pub fn reserve(&mut self, total: usize) -> Result<()> {
+        match self {
+            QuantKv::Q8(c) => c.reserve(total),
+            QuantKv::Q4(c) => c.reserve(total),
+        }
+    }
+
     /// Device bytes the cache takes as it grows from its capacity now to `up_to` positions,
     /// never past its ceiling.
     pub fn growth_bytes(&self, up_to: usize) -> u64 {

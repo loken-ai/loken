@@ -2340,6 +2340,16 @@ impl GenericHeteroTransformer {
             .min()
     }
 
+    /// Sets the tokens the running request's answer is expected to write.
+    pub fn set_answer_tokens(&mut self, tokens: usize) {
+        self.answer_tokens = tokens;
+    }
+
+    /// The tokens the running request's answer is expected to write.
+    pub fn answer_tokens(&self) -> usize {
+        self.answer_tokens
+    }
+
     /// A request's decode took `bytes` of a card beyond what it had at its start, the
     /// recorded step, windows and head among them: the snapshots leave that much room.
     pub fn note_decode_reserve(&mut self, bytes: u64) {

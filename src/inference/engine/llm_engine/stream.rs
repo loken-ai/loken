@@ -622,11 +622,83 @@ impl LlmEngine {
         )
         .await;
         let (first, rx) = started?;
+        // A step that runs out of card memory once the answer began places the model again,
+        // and the answer goes on from the text it wrote: no out-of-memory error reaches the
+        // client.
+        let said = match &first {
+            Some(Ok(text)) => text.clone(),
+            _ => String::new(),
+        };
+        let engine = self.clone_for_spec();
+        let prompt_owned = prompt.to_string();
+        let resumed = params.clone();
+        let cancel = params.cancel.clone();
+        let rx = forward_through_oom(
+            rx,
+            said,
+            move || {
+                cancel
+                    .as_ref()
+                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+            },
+            move |said, pieces, message| {
+                let engine = engine.clone_for_spec();
+                let prompt = format!("{prompt_owned}{said}");
+                let params = GenerationParams {
+                    max_tokens: resumed.max_tokens.map(|n| n.saturating_sub(pieces)),
+                    ..resumed.clone()
+                };
+                async move { engine.resume_answer(&prompt, params, message).await }
+            },
+        );
         // The request runs beside another engine when the process runs more requests than
         // this engine does.
         let (_, running) = super::batching::requests_on(None);
         let beside = running > self.in_flight();
         let rx = self.pace.watch(rx, max_tokens, beside);
+        Ok(match first {
+            Some(first) => prepend_message(first, rx),
+            None => rx,
+        })
+    }
+
+    /// An answer that ran out of card memory with `message` after it began, read on from
+    /// `prompt`, the request's prompt and the text written so far: the out-of-memory ladder
+    /// starts at the step after the failed attempt, and the model is placed again as it lacks.
+    async fn resume_answer(
+        &self,
+        prompt: &str,
+        params: GenerationParams,
+        message: String,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<String, String>>, String> {
+        let _work = self.declare_request_work().await;
+        let started = crate::inference::place::recover::retry_on_oom_after(
+            &self.config.model_id,
+            &self.config.model_id,
+            message,
+            || async {
+                let mut rx = match self.generate_stream_once(prompt, params.clone()).await {
+                    Ok(rx) => rx,
+                    Err(e) => return Err(e.to_string()),
+                };
+                let first = rx.recv().await;
+                if opens_out_of_memory(&first) {
+                    while rx.recv().await.is_some() {}
+                }
+                Ok((first, rx))
+            },
+            |outcome| match outcome {
+                _ if params.cancelled() => None,
+                Err(e) if is_out_of_memory(e) => Some(e.clone()),
+                Ok((first @ Some(Err(e)), _)) if opens_out_of_memory(first) => Some(e.clone()),
+                _ => None,
+            },
+            release_cuda_pools,
+            || crate::inference::place::vram_manager::evict_idle_llm(&self.config.model_id),
+            |_, oom| async move { (!self.reload_further_off().await).then_some(Err(oom)) },
+        )
+        .await;
+        let (first, rx) = started?;
         Ok(match first {
             Some(first) => prepend_message(first, rx),
             None => rx,
@@ -709,6 +781,7 @@ impl LlmEngine {
         // back-pressure - matches Ollama's eval_duration semantics so
         // lokprof computes comparable tok/s in stream mode.
         let stream_stats_slot = self.stream_stats_slot();
+        let answer_tokens = self.answer_tokens(params.max_tokens);
         // Spec-decode: capture the drafter engine + a runtime Handle. The stream
         // decode runs on a raw std::thread with NO tokio context, so the lazy drafter
         // load (async, !Send) needs an explicit Handle::block_on. Off unless
@@ -871,6 +944,7 @@ impl LlmEngine {
                         return;
                     }
                 };
+                state.model.set_answer_tokens(answer_tokens);
 
                 // Token ids decode back to the prompt, so only the count is logged.
                 debug!("Prompt tokens: {}", prompt_tokens.len());
@@ -4122,6 +4196,66 @@ fn opens_out_of_memory(first: &Option<Result<String, String>>) -> bool {
 
 /// A receiver that yields `first`, then every message of `rest`, with the
 /// capacity of `rest`. Dropping it closes `rest` on the next message.
+/// Forwards the answer `rx` that began with `said`.
+///
+/// A message that is an out-of-memory error, unless `cancelled`, is not forwarded: `resume` gets
+/// the text forwarded so far, the pieces forwarded and the error, and the answer goes on with
+/// the stream it returns.
+/// A resume that fails, or one that ends again without a piece written, forwards its error.
+fn forward_through_oom<C, F, Fut>(
+    mut rx: tokio::sync::mpsc::Receiver<Result<String, String>>,
+    mut said: String,
+    cancelled: C,
+    mut resume: F,
+) -> tokio::sync::mpsc::Receiver<Result<String, String>>
+where
+    C: Fn() -> bool + Send + 'static,
+    F: FnMut(String, usize, String) -> Fut + Send + 'static,
+    Fut: std::future::Future<
+            Output = Result<tokio::sync::mpsc::Receiver<Result<String, String>>, String>,
+        > + Send,
+{
+    let (tx, out) = tokio::sync::mpsc::channel(rx.max_capacity());
+    tokio::spawn(async move {
+        let mut pieces = usize::from(!said.is_empty());
+        // Pieces written since the last resume: a resume that writes none ends the answer.
+        let mut since = pieces;
+        while let Some(message) = rx.recv().await {
+            let error = match message {
+                Ok(text) => {
+                    said.push_str(&text);
+                    pieces += 1;
+                    since += 1;
+                    if tx.send(Ok(text)).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                Err(e) if is_out_of_memory(&e) && !cancelled() && since > 0 => e,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            };
+            tracing::warn!(
+                "answer: out of memory after {pieces} pieces ({error}); the model is placed again \
+                 and the answer goes on"
+            );
+            match resume(said.clone(), pieces, error).await {
+                Ok(next) => {
+                    rx = next;
+                    since = 0;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
+        }
+    });
+    out
+}
+
 fn prepend_message(
     first: Result<String, String>,
     mut rest: tokio::sync::mpsc::Receiver<Result<String, String>>,
@@ -4142,7 +4276,7 @@ fn prepend_message(
 
 #[cfg(test)]
 mod tests {
-    use super::{opens_out_of_memory, prepend_message};
+    use super::{forward_through_oom, opens_out_of_memory, prepend_message};
 
     use super::super::generation_defaults::GenerationDefaults;
     use super::super::params::{FinishReason, GenerationParams};
@@ -4274,5 +4408,90 @@ mod tests {
             seen.push(message);
         }
         assert_eq!(seen, vec![Ok("a".into()), Ok("b".into()), Err("c".into())]);
+    }
+
+    type Messages = Vec<Result<String, String>>;
+
+    /// A stream of `messages`, ended.
+    async fn stream_of(messages: Messages) -> tokio::sync::mpsc::Receiver<Result<String, String>> {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        for m in messages {
+            tx.send(m).await.unwrap();
+        }
+        rx
+    }
+
+    /// The incident's decode failure: the cache growth at the first decode token.
+    const GROWTH: &str = "Forward failed at pos=188436: quantised KV append: KV cache growth on \
+         card 0: 195 MB more needed, 108 MB short (alloc_zeros: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \
+         \"out of memory\")); the quantised history is kept";
+
+    /// Reads `rx` to its end.
+    async fn all(mut rx: tokio::sync::mpsc::Receiver<Result<String, String>>) -> Messages {
+        let mut seen = Vec::new();
+        while let Some(m) = rx.recv().await {
+            seen.push(m);
+        }
+        seen
+    }
+
+    /// An answer whose decode runs out of card memory goes on from the text it wrote: the
+    /// client sees the pieces of both streams and no error.
+    #[tokio::test]
+    async fn an_answer_that_runs_out_goes_on_from_its_text() {
+        let first = stream_of(vec![Ok("b".into()), Err(GROWTH.into())]).await;
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let rx = forward_through_oom(
+            first,
+            "a".into(),
+            || false,
+            move |said, pieces, error| {
+                seen.lock().unwrap().push((said, pieces, error));
+                async { Ok(stream_of(vec![Ok("c".into())]).await) }
+            },
+        );
+        assert_eq!(all(rx).await, vec![Ok("b".into()), Ok("c".into())]);
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!((asked[0].0.as_str(), asked[0].1), ("ab", 2));
+        assert!(asked[0].2.contains("KV cache growth"));
+    }
+
+    /// Any other error, a cancelled answer, a resume that fails and a resume that runs out
+    /// before writing a piece each end the answer with their error.
+    #[tokio::test]
+    async fn an_answer_ends_on_an_error_no_resume_answers() {
+        let resumed = |messages: Messages| {
+            move |_: String, _: usize, _: String| {
+                let messages = messages.clone();
+                async move { Ok(stream_of(messages).await) }
+            }
+        };
+        let other = stream_of(vec![Err("shape mismatch".into())]).await;
+        let rx = forward_through_oom(other, "a".into(), || false, resumed(Vec::new()));
+        assert_eq!(all(rx).await, vec![Err("shape mismatch".into())]);
+
+        let cancelled = stream_of(vec![Err(GROWTH.into())]).await;
+        let rx = forward_through_oom(cancelled, "a".into(), || true, resumed(Vec::new()));
+        assert_eq!(all(rx).await, vec![Err(GROWTH.into())]);
+
+        let failed = stream_of(vec![Err(GROWTH.into())]).await;
+        let rx = forward_through_oom(
+            failed,
+            "a".into(),
+            || false,
+            |_, _, _| async { Err("no placement".to_string()) },
+        );
+        assert_eq!(all(rx).await, vec![Err("no placement".into())]);
+
+        let again = stream_of(vec![Err(GROWTH.into())]).await;
+        let rx = forward_through_oom(
+            again,
+            "a".into(),
+            || false,
+            resumed(vec![Err(GROWTH.into())]),
+        );
+        assert_eq!(all(rx).await, vec![Err(GROWTH.into())]);
     }
 }

@@ -1607,20 +1607,88 @@ impl GenericHeteroTransformer {
         stride: usize,
         layout: &Layout,
     ) -> Result<(Tensor, Vec<Point>)> {
+        let mut grid = Vec::new();
+        let logits = self.prefill_with_grid_into(prompt, from, chunk, stride, layout, &mut grid)?;
+        Ok((logits, grid))
+    }
+
+    /// [`Self::prefill_with_grid`] that adds the states at the cuts to `grid`.
+    /// A pass that fails leaves in `grid` the states it kept before the failure.
+    pub(crate) fn prefill_with_grid_into(
+        &mut self,
+        prompt: &[u32],
+        from: usize,
+        chunk: usize,
+        stride: usize,
+        layout: &Layout,
+        grid: &mut Vec<Point>,
+    ) -> Result<Tensor> {
         let cache = self.hybrid_cache.clone();
-        let first = cache
-            .as_ref()
-            .map_or(0, |c| c.tuning().get().manifest_bytes);
+        let first = match grid.last() {
+            Some(p) => p.host_bytes(),
+            None => cache
+                .as_ref()
+                .map_or(0, |c| c.tuning().get().manifest_bytes),
+        };
         let mut room = move |bytes: u64| match &cache {
             Some(c) => c.host_room_for(bytes),
             None => crate::inference::place::layer_executor::host_spill_budget_bytes() >= bytes,
         };
-        self.prefill_with_grid_within(prompt, from, chunk, stride, layout, first, &mut room)
+        self.prefill_grid_within(prompt, from, chunk, stride, layout, first, &mut room, grid)
+    }
+
+    /// Puts the model back at `point`, a state the running prefill kept on the host: each cache
+    /// is cut to the point's position, each windowed layer takes the point's rows and each
+    /// recurrent mixer the point's state.
+    ///
+    /// Returns false, the model left as it was, when a cut cannot give the point back: a layer
+    /// holds fewer rows than the point or keeps latent rows, or the model keeps a draft head or
+    /// a token log.
+    pub(crate) fn resume_at(&mut self, point: &Point) -> Result<bool> {
+        let cuts = point.draft.is_none()
+            && self.wide_sparse.is_none()
+            && self.layers.len() == point.layers.len()
+            && self
+                .layers
+                .iter()
+                .zip(&point.layers)
+                .all(|(l, held)| match held {
+                    Held::Nothing | Held::Mixer(_) | Held::Window(_) => true,
+                    Held::Global(_) => resident_len(l) >= point.pos,
+                    Held::Latent(_) | Held::Band(_) => false,
+                });
+        if !cuts {
+            return Ok(false);
+        }
+        self.trim_kv(point.pos);
+        for (l, held) in self.layers.iter_mut().zip(&point.layers) {
+            // The experts a cut pass left in transit are forgotten.
+            #[cfg(feature = "gpu")]
+            if let Some(tier) = l.moe.as_ref().and_then(|m| m.tier.as_ref()) {
+                tier.reset_stage()?;
+            }
+            match held {
+                Held::Mixer(m) => {
+                    let state = m.state(&l.cos.device())?;
+                    l.state_restore(&state)?;
+                }
+                Held::Window(_) => {
+                    let snap = held_snapshot(l, held, &[], &mut 0)?;
+                    super::graph::restore_layer(l, &snap)?;
+                    rebuild_host_rows(l);
+                }
+                _ => {}
+            }
+        }
+        super::graph::end_windows_at(&mut self.layers, point.pos);
+        self.invalidate_graph_state();
+        Ok(true)
     }
 
     /// [`Self::prefill_with_grid`] that keeps a state only when `room` grants its bytes, the
     /// bytes of the state kept before it, `first` for the first.
     /// Once `room` refuses a state, the prefill keeps no state past it.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prefill_with_grid_within(
         &mut self,
@@ -1632,11 +1700,29 @@ impl GenericHeteroTransformer {
         first: u64,
         room: &mut dyn FnMut(u64) -> bool,
     ) -> Result<(Tensor, Vec<Point>)> {
+        let mut grid = Vec::new();
+        let logits =
+            self.prefill_grid_within(prompt, from, chunk, stride, layout, first, room, &mut grid)?;
+        Ok((logits, grid))
+    }
+
+    /// [`Self::prefill_with_grid_within`] that adds the states at the cuts to `grid`.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_grid_within(
+        &mut self,
+        prompt: &[u32],
+        from: usize,
+        chunk: usize,
+        stride: usize,
+        layout: &Layout,
+        first: u64,
+        room: &mut dyn FnMut(u64) -> bool,
+        grid: &mut Vec<Point>,
+    ) -> Result<Tensor> {
         let mut point_bytes = first;
         let mut full = false;
         let stride = stride.max(1);
         let chunk = chunk.max(1);
-        let mut grid = Vec::new();
         let mut pos = from;
         let mut last = None;
         let total = prompt.len().saturating_sub(from);
@@ -1655,12 +1741,27 @@ impl GenericHeteroTransformer {
                             .to_string(),
                     ));
                 }
+                #[cfg(test)]
+                {
+                    use crate::inference::engine::model_backend::{
+                        FORCED_LATE_OOM, PREFILL_ROWS_READ,
+                    };
+                    // A pass in chunks wider than `wider` runs out at position `at` and past it.
+                    let (at, wider) = FORCED_LATE_OOM.with(|c| c.get());
+                    if chunk > wider && pos >= at {
+                        return Err(crate::tensor::Error::msg(
+                            "alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")"
+                                .to_string(),
+                        ));
+                    }
+                    PREFILL_ROWS_READ.with(|c| c.set(c.get() + n));
+                }
                 let x = Tensor::new(&prompt[pos..pos + n], &Device::Cpu)?.unsqueeze(0)?;
                 let mark = self.prefill_forward_mark();
                 let out = self.forward(&x, pos);
                 if out
                     .as_ref()
-                    .is_err_and(crate::inference::place::ladder::is_out_of_memory)
+                    .is_err_and(crate::inference::place::recover::is_work_out_of_memory)
                 {
                     self.note_prefill_shortfall(n, pos + n);
                 }
@@ -1688,8 +1789,7 @@ impl GenericHeteroTransformer {
                 }
             }
         }
-        let logits = last.ok_or_else(|| crate::tensor::Error::msg("empty prefill".to_string()))?;
-        Ok((logits, grid))
+        last.ok_or_else(|| crate::tensor::Error::msg("empty prefill".to_string()))
     }
 }
 

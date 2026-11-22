@@ -130,6 +130,13 @@ impl KvCore {
         need.max(self.cap + 1).min(self.max)
     }
 
+    /// The capacity to try after `tried` did not fit in memory: halfway from the capacity now to
+    /// `tried`, and `minimal` once halfway is below it; `None` once `minimal` was tried.
+    /// The growth that fits is the largest of the halvings, so the next one comes later.
+    pub fn smaller_target(&self, tried: usize, minimal: usize) -> Option<usize> {
+        (tried > minimal).then(|| (self.cap + (tried.saturating_sub(self.cap)) / 2).max(minimal))
+    }
+
     /// The buffers were made anew at `cap` tokens.
     pub fn set_cap(&mut self, cap: usize) {
         self.cap = cap.min(self.max);
@@ -327,6 +334,26 @@ mod tests {
         assert!(!v_scatter_words_ok(0));
         assert!(!v_scatter_words_ok(3 * 18));
         assert!(!v_scatter_words_ok(5 * 34));
+    }
+
+    /// A growth that does not fit tries the halfway capacities down to the smallest that holds
+    /// the rows: the incident's cache at the end of a 188436-token prompt, which its doubling to
+    /// 262144 does not fit, never steps one position at a time while a larger step fits.
+    #[test]
+    fn a_growth_that_does_not_fit_halves_its_step_down_to_the_rows() {
+        let c = KvCore::new(188_436, 262_144);
+        let need = 188_437;
+        let target = c.grow_target(need).unwrap().unwrap();
+        assert_eq!(target, 262_144);
+        let minimal = c.minimal_target(need);
+        let mut tried = vec![target];
+        while let Some(next) = c.smaller_target(*tried.last().unwrap(), minimal) {
+            assert!(next < *tried.last().unwrap());
+            tried.push(next);
+        }
+        assert_eq!(tried[1], 188_436 + (262_144 - 188_436) / 2);
+        assert_eq!(*tried.last().unwrap(), minimal);
+        assert!(tried.len() < 20, "{} sizes tried", tried.len());
     }
 
     #[test]

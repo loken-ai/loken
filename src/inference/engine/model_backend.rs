@@ -93,6 +93,60 @@ fn remembered_chunk(remembered: usize, chunk: usize) -> usize {
     remembered.clamp(PREFILL_CHUNK_TOKENS_MIN.min(chunk), chunk)
 }
 
+/// What a card has for a prefill's chunks once the prompt is read, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CardRoom {
+    /// What the driver has free on the card before the prefill.
+    pub free: u64,
+    /// What the caches on the card grow by to hold the prompt.
+    pub growth: u64,
+    /// The history a layer on the card reads back at the prompt's end.
+    pub read_back: u64,
+}
+
+/// Rows of a chunk that every card of `rooms` affords at the prompt's end: its free bytes less
+/// the prompt's cache growth, the history read back and the chunk's `fixed` bytes, over the
+/// `per_token` bytes a row keeps live; `None` when no card is listed.
+pub(crate) fn rows_beside_the_prompt(
+    rooms: &[CardRoom],
+    per_token: usize,
+    fixed: usize,
+) -> Option<usize> {
+    rooms
+        .iter()
+        .map(|r| {
+            let left = r
+                .free
+                .saturating_sub(r.growth)
+                .saturating_sub(r.read_back)
+                .saturating_sub(fixed as u64);
+            (left / per_token.max(1) as u64) as usize
+        })
+        .min()
+}
+
+/// The chunk a prefill starts at: `first`, or the largest rung of the ladder under it that the
+/// `rows` afforded beside the prompt hold.
+/// A chunk the rows hold is kept.
+pub(crate) fn chunk_beside_the_prompt(first: usize, rows: Option<usize>) -> usize {
+    rows.map_or(first, |rows| first.min(chunk_for_rows(rows, first)))
+}
+
+/// `e`, the failure of a prefill pass of a model on `cards` (one bit per ordinal), marked for a
+/// new placement when the card that ran out is short while another card of the model has room.
+fn placed_elsewhere(cards: u64, e: crate::tensor::Error) -> crate::tensor::Error {
+    match crate::inference::place::recover::card_short_elsewhere(cards, &e) {
+        Some(marked) => crate::tensor::Error::msg(marked),
+        None => e,
+    }
+}
+
+/// The chunk a prefill takes after `chunk` ran out of card memory: half of it, down to the
+/// smallest chunk, and none once it is there.
+fn halved_chunk(chunk: usize) -> Option<usize> {
+    (chunk > PREFILL_CHUNK_TOKENS_MIN).then(|| (chunk / 2).max(PREFILL_CHUNK_TOKENS_MIN))
+}
+
 /// The chunk a prefill starts at: `chunk` unless an earlier prefill had to shrink to a smaller
 /// one, which stands until the cards hold more than when it shrank by what the larger chunk
 /// needs on top of it, at `per_token` bytes a row.
@@ -369,6 +423,73 @@ pub(crate) trait ModelBackend: Send {
         0
     }
 
+    /// The room of each card for a prefill that reaches position `upto`; empty for a model that
+    /// does not measure it.
+    fn prompt_rooms(&self, _upto: usize) -> Vec<CardRoom> {
+        Vec::new()
+    }
+
+    /// Grows the caches to hold `upto` positions, and the answer's tokens, before a prefill
+    /// reads them.
+    fn reserve_prompt_cache(&mut self, _upto: usize) -> crate::tensor::Result<()> {
+        Ok(())
+    }
+
+    /// Sets the tokens the running request's answer is expected to write: the caches take them
+    /// beside the prompt's positions before the prefill.
+    fn set_answer_tokens(&mut self, _tokens: usize) {}
+
+    /// The chunk a prefill reaching `upto` starts at, from `first`: smaller when a card's room
+    /// beside the prompt's cache and history does not hold `first` rows.
+    ///
+    /// A model that has not measured a forward keeps `first`: its first chunk measures what a
+    /// row keeps live, and the rest is sized after it (see [`Self::measures_rows_first`]).
+    fn chunk_for_prompt(&self, first: usize, upto: usize) -> usize {
+        if self.measured_prefill_row_bytes() == 0 {
+            tracing::debug!(
+                "prefill to position {upto}: chunks of {first} rows until a forward measures \
+                 what a row keeps live"
+            );
+            return first;
+        }
+        let rooms = self.prompt_rooms(upto);
+        let shape = self.prefill_shape();
+        // PLACEMENT-EXEMPT: the tightest card only names the room the chunk is sized by; no card is chosen.
+        let Some(tightest) = rooms
+            .iter()
+            .min_by_key(|r| r.free.saturating_sub(r.growth).saturating_sub(r.read_back))
+        else {
+            tracing::debug!(
+                "prefill to position {upto}: chunks of {first} rows: no card of the model keeps \
+                 a quantised cache to size them by"
+            );
+            return first;
+        };
+        let rows = rows_beside_the_prompt(&rooms, shape.bytes_per_token, shape.fixed_bytes);
+        let chunk = chunk_beside_the_prompt(first, rows);
+        let line = format!(
+            "prefill to position {upto}: chunks of {chunk} rows (from {first}): the tightest card \
+             has {} MB free, the prompt's cache takes {} MB more and its history {} MB, a row \
+             keeps {} B live, {} rows left",
+            tightest.free >> 20,
+            tightest.growth >> 20,
+            tightest.read_back >> 20,
+            shape.bytes_per_token,
+            rows.unwrap_or(0)
+        );
+        match chunk < first {
+            true => tracing::info!("{line}"),
+            false => tracing::debug!("{line}"),
+        }
+        chunk
+    }
+
+    /// Whether a prefill of `rows` more rows at `chunk` reads one chunk first, to measure what a
+    /// row keeps live before the rest is sized: a model on cards that has not measured a forward.
+    fn measures_rows_first(&self, rows: usize, chunk: usize) -> bool {
+        rows > chunk && self.measured_prefill_row_bytes() == 0 && self.prefill_shape().cards != 0
+    }
+
     /// The most card bytes a prefill forward of this model was measured to keep live per row;
     /// 0 before one ran on a card, or for a model that does not measure.
     fn measured_prefill_row_bytes(&self) -> u64 {
@@ -402,13 +523,15 @@ pub(crate) trait ModelBackend: Send {
         let sizing = prefill_sizing(self.prefill_shape());
         let chunk_start = self.serial_prefill_rows(seq_len, sizing);
         // A prompt that fits one chunk runs as one forward; a longer one starts from the last
-        // chunk that fit this model, clamped into [MIN, default]. Each out-of-memory failure
-        // halves the chunk down to the floor, which shrinks the activation peak, the attention
-        // scores and the KV growth transient without changing the final chunk's logits, and
-        // goes on from the first chunk that did not complete: the rows read before it keep
-        // their cache. A recurrent state cannot be cut back to that row, so such a model, or one
-        // whose cache cannot be cut, reads again from `index_pos`. At the floor the card is full
-        // of something else, so room is asked for once before the failure surfaces.
+        // chunk that fit this model, clamped into [MIN, default]. Each out-of-memory failure of
+        // the forward's work halves the chunk down to the floor, which shrinks the activation
+        // peak and the attention scores without changing the final chunk's logits, and goes on
+        // from the first chunk that did not complete: the rows read before it keep their cache.
+        // A recurrent state cannot be cut back to that row, so such a model, or one whose cache
+        // cannot be cut, reads again from `index_pos`. At the floor the card is full of
+        // something else, so room is asked for once before the failure surfaces.
+        // A failure that a new placement answers takes no smaller chunk: a KV cache that could
+        // not grow, or a card short while another card of the model has room.
         let (per_token, fixed) = {
             let sh = self.prefill_shape();
             (sh.bytes_per_token, sh.fixed_bytes)
@@ -418,9 +541,14 @@ pub(crate) trait ModelBackend: Send {
         let cards = self.prefill_shape().cards;
         let free_at_start = || crate::inference::place::vram_manager::free_on_cards(cards) as usize;
         let free_now = (seq_len > chunk_start).then(free_at_start);
+        // A longer one takes no more rows than the cards hold beside the prompt's cache and
+        // history at its end.
         let first = match free_now {
             None => seq_len,
-            Some(free) => start_chunk(chunk_start, per_token, free),
+            Some(free) => self.chunk_for_prompt(
+                start_chunk(chunk_start, per_token, free),
+                index_pos + seq_len,
+            ),
         };
         let resumes = self.capabilities().trim_kv && !self.is_recurrent();
         let history = self.prefill_history_bytes(index_pos + seq_len);
@@ -430,10 +558,7 @@ pub(crate) trait ModelBackend: Send {
         let (logits, chunk_tokens) = crate::inference::place::recover::shrink_on_oom(
             "prefill",
             first,
-            |chunk| {
-                (chunk > PREFILL_CHUNK_TOKENS_MIN)
-                    .then(|| (chunk / 2).max(PREFILL_CHUNK_TOKENS_MIN))
-            },
+            halved_chunk,
             |chunk| {
                 // One chunk's activation peak, from what the model keeps live per token, beside
                 // the history a layer reads back at the prompt's end.
@@ -441,6 +566,7 @@ pub(crate) trait ModelBackend: Send {
                 crate::inference::place::vram_manager::ensure_gpu_headroom_blocking("llm", want)
             },
             |chunk| {
+                crate::inference::place::vram_manager::forget_oom_notes();
                 // A failed pass leaves partial KV behind; the session prefix [0, index_pos)
                 // and the chunks the pass completed stay.
                 if replay {
@@ -463,9 +589,28 @@ pub(crate) trait ModelBackend: Send {
                 };
                 replay_measures = true;
                 crate::inference::generic_transformer::set_prefill_settle(room < pass);
-                let r = self.forward_prefill_with_chunk(x, index_pos, seq_len, chunk, &mut done);
+                // A model that has not measured a forward reads one chunk first.
+                // The caches then take the prompt's positions, before the chunks that follow.
+                // The rest takes the chunk the cards hold beside the prompt once a row's bytes
+                // are known.
+                let mut chunk = chunk;
+                let mut r = Ok(None);
+                let head = self.measures_rows_first(seq_len - done, chunk);
+                if head {
+                    r = self
+                        .forward_prefill_with_chunk(x, index_pos, done + chunk, chunk, &mut done)
+                        .map(Some);
+                }
+                let r = r
+                    .and_then(|_| self.reserve_prompt_cache(index_pos + seq_len))
+                    .and_then(|()| {
+                        if head {
+                            chunk = self.chunk_for_prompt(chunk, index_pos + seq_len);
+                        }
+                        self.forward_prefill_with_chunk(x, index_pos, seq_len, chunk, &mut done)
+                    });
                 crate::inference::generic_transformer::set_prefill_settle(false);
-                r
+                r.map_err(|e| placed_elsewhere(cards, e))
             },
         )?;
         // Remember a chunk that had to shrink, so later requests start at it.
@@ -1477,6 +1622,9 @@ impl GenericBackend {
         // a failure ends in the caller prefilling the whole prompt from position 0 instead,
         // which starts a fresh state; a card running out of memory is answered first by the
         // smaller chunk the cold prefill would take, from the state restored again.
+        // A pass that runs out of memory goes on from the last state it kept.
+        // A failure that a new placement answers ends the request's read here, the prompt read
+        // so far stored for the read after the re-plan.
         let logits = match &cache {
             Some(cache) => {
                 let (per_token, fixed) = {
@@ -1486,17 +1634,19 @@ impl GenericBackend {
                 let free_now = crate::inference::place::vram_manager::free_on_cards(
                     self.prefill_shape().cards,
                 ) as usize;
-                let first = start_chunk(chunk, per_token, free_now);
-                let mut replay = false;
-                let grid = std::cell::RefCell::new(Vec::new());
+                let first =
+                    self.chunk_for_prompt(start_chunk(chunk, per_token, free_now), prompt.len());
+                let cards = self.prefill_shape().cards;
+                // The states the passes kept on the way, and the position the next pass starts
+                // from, where the model stands while `standing` holds.
+                let mut grid = Vec::new();
+                let mut from = covered;
+                let mut standing = true;
                 let started = std::time::Instant::now();
                 let walked = crate::inference::place::recover::shrink_on_oom(
                     "state cache prefill",
                     first,
-                    |c| {
-                        (c > PREFILL_CHUNK_TOKENS_MIN)
-                            .then(|| (c / 2).max(PREFILL_CHUNK_TOKENS_MIN))
-                    },
+                    halved_chunk,
                     |c| {
                         let want = (c * per_token.max(1) + fixed) as u64;
                         crate::inference::place::vram_manager::ensure_gpu_headroom_blocking(
@@ -1504,8 +1654,11 @@ impl GenericBackend {
                         )
                     },
                     |c| {
-                        if replay {
+                        crate::inference::place::vram_manager::forget_oom_notes();
+                        if !standing {
                             self.0.trim_kv(0);
+                            grid.clear();
+                            from = covered;
                             if covered > 0 && cache.restore(&mut self.0, prompt) != covered {
                                 return Err(crate::tensor::Error::msg(
                                     "state cache: the stored state went away during a replay"
@@ -1513,24 +1666,84 @@ impl GenericBackend {
                                 ));
                             }
                         }
-                        replay = true;
-                        let stride = cache.stride(c, prompt.len() - covered);
-                        let (logits, points) =
-                            self.0
-                                .prefill_with_grid(prompt, covered, c, stride, cache.layout())?;
-                        *grid.borrow_mut() = points;
-                        Ok(logits)
+                        standing = false;
+                        // A model that has not measured a forward reads one chunk first.
+                        // The caches then take the prompt's positions, before the chunks that
+                        // follow.
+                        // The rest takes the chunk the cards hold beside the prompt once a row's
+                        // bytes are known.
+                        let mut c = c;
+                        let mut head = self.measures_rows_first(prompt.len() - from, c);
+                        let e = loop {
+                            if !head {
+                                self.reserve_prompt_cache(prompt.len())?;
+                            }
+                            let end = match head {
+                                true => from + c,
+                                false => prompt.len(),
+                            };
+                            let stride = cache.stride(c, prompt.len() - from);
+                            let pass = self.0.prefill_with_grid_into(
+                                &prompt[..end],
+                                from,
+                                c,
+                                stride,
+                                cache.layout(),
+                                &mut grid,
+                            );
+                            match pass {
+                                Ok(logits) if end == prompt.len() => return Ok(logits),
+                                Ok(_) => {
+                                    from = end;
+                                    head = false;
+                                    self.reserve_prompt_cache(prompt.len())?;
+                                    c = self.chunk_for_prompt(c, prompt.len());
+                                }
+                                Err(e) => break e,
+                            }
+                        };
+                        // A pass that ran out of memory goes on from the last state it kept.
+                        if crate::inference::place::ladder::is_out_of_memory(&e) {
+                            if let Some(p) = grid.last() {
+                                match self.0.resume_at(p) {
+                                    Ok(true) => {
+                                        tracing::info!(
+                                            "state cache prefill: the next pass reads on from the \
+                                             state kept at token {}",
+                                            p.pos
+                                        );
+                                        from = p.pos;
+                                        standing = true;
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => tracing::info!(
+                                        "state cache prefill: the kept state at token {} is not \
+                                         taken back ({e}); the next pass reads from the start",
+                                        p.pos
+                                    ),
+                                }
+                            }
+                        }
+                        Err(placed_elsewhere(cards, e))
                     },
                 );
+                let secs = started.elapsed().as_secs_f64();
                 match walked {
                     Ok((logits, used)) => {
                         remember_shrunk_chunk(used, chunk, prompt.len() - covered, free_now);
-                        let secs = started.elapsed().as_secs_f64();
                         cache.tuning().prefilled(prompt.len() - covered, secs);
-                        cache.save(&self.0, prompt, grid.into_inner(), Some(secs));
+                        cache.save(&self.0, prompt, grid, Some(secs));
                         return Ok(Some((logits, true)));
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        // The prompt read so far is stored, so the request read again after a
+                        // new placement starts from it.
+                        if standing && from > covered {
+                            grid.retain(|p| p.pos < from);
+                            cache.save(&self.0, &prompt[..from], grid, Some(secs));
+                        }
+                        Err(e)
+                    }
                 }
             }
             None => {
@@ -1573,6 +1786,11 @@ impl GenericBackend {
                 if crate::request_metrics::prefill_cancelled() {
                     return Err(e);
                 }
+                // A cold prefill of the whole prompt needs the same cards: a failure that a new
+                // placement answers goes to the request's re-plan instead.
+                if crate::inference::place::recover::needs_placement(&e) {
+                    return Err(e);
+                }
                 tracing::warn!("prefix snapshot advance failed ({e}); prefilling the whole prompt");
                 return Ok(None);
             }
@@ -1601,6 +1819,10 @@ impl GenericBackend {
         let (per_token, fixed) = (shape.bytes_per_token, shape.fixed_bytes);
         let free_now = crate::inference::place::vram_manager::free_on_cards(shape.cards) as usize;
         let first = start_chunk(chunk, per_token, free_now).min(rows.max(1));
+        let first = match rows > first {
+            true => self.chunk_for_prompt(first, to),
+            false => first,
+        };
         let resumes = !self.0.is_recurrent();
         let history = self.prefill_history_bytes(to);
         let mut done = 0usize;
@@ -1608,12 +1830,13 @@ impl GenericBackend {
         let (logits, used) = crate::inference::place::recover::shrink_on_oom(
             "prefill",
             first,
-            |c| (c > PREFILL_CHUNK_TOKENS_MIN).then(|| (c / 2).max(PREFILL_CHUNK_TOKENS_MIN)),
+            halved_chunk,
             |c| {
                 let want = (c * per_token.max(1) + fixed) as u64 + history;
                 crate::inference::place::vram_manager::ensure_gpu_headroom_blocking("llm", want)
             },
             |c| {
+                crate::inference::place::vram_manager::forget_oom_notes();
                 if replay {
                     // A failed pass is answered first by the memory only later requests use.
                     self.reclaim_for_chunk((c * per_token.max(1) + fixed) as u64 + history);
@@ -1626,7 +1849,22 @@ impl GenericBackend {
                     }
                 }
                 replay = true;
+                // A model that has not measured a forward reads one chunk first.
+                // The caches then take the span's positions, before the chunks that follow.
+                // The rest takes the chunk the cards hold beside the prompt once a row's bytes
+                // are known.
+                let mut c = c;
+                let head = self.measures_rows_first(rows - done, c);
+                if head {
+                    self.forward_prefill_with_chunk(&span, from, done + c, c, &mut done)
+                        .map_err(|e| placed_elsewhere(shape.cards, e))?;
+                }
+                self.reserve_prompt_cache(to)?;
+                if head {
+                    c = self.chunk_for_prompt(c, to);
+                }
                 self.forward_prefill_with_chunk(&span, from, rows, c, &mut done)
+                    .map_err(|e| placed_elsewhere(shape.cards, e))
             },
         )?;
         remember_shrunk_chunk(used, chunk, rows, free_now);
@@ -1756,6 +1994,20 @@ impl ModelBackend for GenericBackend {
         self.0.running_format()
     }
 
+    fn prompt_rooms(&self, upto: usize) -> Vec<CardRoom> {
+        // The pools' free blocks count as free: the prompt's own allocations take them.
+        crate::inference::place::ladder::release_pools();
+        self.0.prompt_card_rooms(upto)
+    }
+
+    fn reserve_prompt_cache(&mut self, upto: usize) -> crate::tensor::Result<()> {
+        self.0.reserve_quant_caches(upto)
+    }
+
+    fn set_answer_tokens(&mut self, tokens: usize) {
+        self.0.set_answer_tokens(tokens);
+    }
+
     fn reclaim_prefill_room(&mut self, need: u64) -> bool {
         self.reclaim_for_chunk(need)
     }
@@ -1845,7 +2097,7 @@ impl ModelBackend for GenericBackend {
                 .forward_prefill_layer_major(&rest, index_pos + *done, chunk_tokens);
             if logits
                 .as_ref()
-                .is_err_and(crate::inference::place::ladder::is_out_of_memory)
+                .is_err_and(crate::inference::place::recover::is_work_out_of_memory)
             {
                 self.0
                     .note_prefill_shortfall(chunk_tokens, index_pos + seq_len);
@@ -1876,7 +2128,7 @@ impl ModelBackend for GenericBackend {
             let out = self.forward(&chunk, index_pos + off);
             if out
                 .as_ref()
-                .is_err_and(crate::inference::place::ladder::is_out_of_memory)
+                .is_err_and(crate::inference::place::recover::is_work_out_of_memory)
             {
                 self.0.note_prefill_shortfall(n, index_pos + off + n);
             }
@@ -2946,6 +3198,245 @@ mod remembered_chunk_tests {
         let chunk = PREFILL_CHUNK_TOKENS_MIN - 8;
         assert_eq!(remembered_chunk(PREFILL_CHUNK_TOKENS_MIN, chunk), chunk);
         assert_eq!(remembered_chunk(1, chunk), chunk);
+    }
+}
+
+#[cfg(test)]
+mod prompt_room_tests {
+    use super::{
+        chunk_beside_the_prompt, rows_beside_the_prompt, CardRoom, PREFILL_CHUNK_TOKENS_MIN,
+    };
+
+    /// The 2-card load of the incident: 23 layers on card 0, 5 of them attending, a Q8 cache,
+    /// a prompt of 188436 tokens, the 2048-row cap.
+    const PROMPT: u64 = 188_436;
+    const CAP: usize = 2048;
+    /// Card 0 offers 13.56 GB to the layers, beside the 0.55 GB kept for whole chunks.
+    const OFFERED: u64 = 13_561_328_704;
+    const RESERVE: u64 = 550_000_000;
+    /// A layer's weights; with the cache planned at 131072 positions a layer takes 580 MB.
+    const LAYER_WEIGHTS: u64 = 544_560_192;
+    const LAYERS: u64 = 23;
+    const ATTENDING: u64 = 5;
+    /// K and V of a position of one attending layer: 2 heads of 256 values in Q8 blocks of 32
+    /// values in 34 bytes.
+    const POSITION: u64 = 2 * 2 * (256 / 32) * 34;
+    /// The positions the cache holds after the load.
+    const HELD: u64 = 4096;
+    /// What a forward of the model was measured to keep live per row.
+    const PER_TOKEN: usize = 187_787;
+
+    /// Card 0 as the prompt finds it, its free bytes left by the load.
+    fn card0(free: u64) -> CardRoom {
+        CardRoom {
+            free,
+            growth: ATTENDING * (PROMPT - HELD) * POSITION,
+            // One layer's K and V history read back in F16.
+            read_back: 2 * PROMPT * 2 * 256 * 2,
+        }
+    }
+
+    fn loaded_free() -> u64 {
+        OFFERED + RESERVE - LAYERS * LAYER_WEIGHTS
+    }
+
+    /// The incident's card 0 holds the prompt's cache and history with chunks of 1024 rows, not
+    /// 2048: the chunk shrinks, the layers stay.
+    #[test]
+    fn the_incident_takes_a_chunk_its_card_holds_at_the_prompts_end() {
+        let card1 = CardRoom {
+            free: 4_482_000_000,
+            ..card0(0)
+        };
+        let room = card0(loaded_free());
+        let rows = rows_beside_the_prompt(&[room, card1], PER_TOKEN, 0);
+        let chunk = chunk_beside_the_prompt(CAP, rows);
+        assert_eq!(chunk, 1024);
+        let at_end = |rows: usize| room.growth + room.read_back + (rows * PER_TOKEN) as u64;
+        assert!(at_end(chunk) <= room.free);
+        assert!(at_end(CAP) > room.free, "2048 rows do not fit at the end");
+    }
+
+    /// The answer's tokens take their room beside the prompt before the prefill: the chunk
+    /// leaves it, and the decode then writes into a cache that holds the whole answer.
+    #[test]
+    fn the_answer_takes_its_room_beside_the_prompt() {
+        // The answer of a request that asks for up to 4096 tokens.
+        const ANSWER: u64 = 4096;
+        let prompt_only = card0(loaded_free());
+        let with_answer = CardRoom {
+            growth: ATTENDING * (PROMPT + ANSWER - HELD) * POSITION,
+            ..prompt_only
+        };
+        let rows = rows_beside_the_prompt(&[with_answer], PER_TOKEN, 0);
+        let chunk = chunk_beside_the_prompt(CAP, rows);
+        assert!(
+            chunk
+                <= chunk_beside_the_prompt(
+                    CAP,
+                    rows_beside_the_prompt(&[prompt_only], PER_TOKEN, 0)
+                )
+        );
+        let at_end = with_answer.growth + with_answer.read_back + (chunk * PER_TOKEN) as u64;
+        assert!(at_end <= with_answer.free);
+    }
+
+    /// A card with room for the prompt keeps the chunk it would take anyway.
+    #[test]
+    fn a_card_with_room_keeps_its_chunk() {
+        let rows = rows_beside_the_prompt(&[card0(8_000_000_000)], PER_TOKEN, 0);
+        assert_eq!(chunk_beside_the_prompt(CAP, rows), CAP);
+        assert_eq!(chunk_beside_the_prompt(CAP, None), CAP);
+        assert_eq!(chunk_beside_the_prompt(300, rows), 300);
+    }
+
+    /// A backend that reports what the sizing reads, and nothing else.
+    struct Sized {
+        measured: u64,
+        rooms: Vec<CardRoom>,
+    }
+
+    impl super::ModelBackend for Sized {
+        fn forward(
+            &mut self,
+            _x: &crate::tensor::Tensor,
+            _index_pos: usize,
+        ) -> crate::tensor::Result<crate::tensor::Tensor> {
+            crate::tensor::bail!("no forward")
+        }
+        fn measured_prefill_row_bytes(&self) -> u64 {
+            self.measured
+        }
+        fn prompt_rooms(&self, _upto: usize) -> Vec<CardRoom> {
+            self.rooms.clone()
+        }
+        fn prefill_shape(&self) -> super::PrefillShape {
+            super::PrefillShape {
+                bytes_per_token: self.measured.max(1) as usize,
+                cards: 1,
+                ..super::PrefillShape::from_widest_ffn(0)
+            }
+        }
+        fn take_generic(
+            self: Box<Self>,
+        ) -> Result<super::GenericHeteroTransformer, super::BoxedModelBackend> {
+            Err(self)
+        }
+        fn into_serial(
+            self: Box<Self>,
+        ) -> Result<super::BoxedModelBackend, super::BoxedModelBackend> {
+            Err(self)
+        }
+    }
+
+    /// A model that has not measured a forward reads one chunk before the rest is sized, and
+    /// keeps its chunk until then; once measured, the incident's card takes 1024 rows.
+    #[test]
+    fn the_rest_is_sized_once_a_forward_measured_a_row() {
+        use super::ModelBackend;
+        let rooms = vec![card0(loaded_free())];
+        let fresh = Sized {
+            measured: 0,
+            rooms: rooms.clone(),
+        };
+        assert!(fresh.measures_rows_first(PROMPT as usize, CAP));
+        assert!(!fresh.measures_rows_first(CAP, CAP));
+        assert_eq!(fresh.chunk_for_prompt(CAP, PROMPT as usize), CAP);
+        let measured = Sized {
+            measured: PER_TOKEN as u64,
+            rooms,
+        };
+        assert!(!measured.measures_rows_first(PROMPT as usize, CAP));
+        assert_eq!(measured.chunk_for_prompt(CAP, PROMPT as usize), 1024);
+        let unlisted = Sized {
+            measured: PER_TOKEN as u64,
+            rooms: Vec::new(),
+        };
+        assert_eq!(unlisted.chunk_for_prompt(CAP, PROMPT as usize), CAP);
+    }
+
+    /// A card the prompt's cache alone fills takes the smallest chunk: the walk then places the
+    /// model again.
+    #[test]
+    fn a_card_the_cache_fills_takes_the_smallest_chunk() {
+        let rows = rows_beside_the_prompt(&[card0(1_000_000_000)], PER_TOKEN, 0);
+        assert_eq!(rows, Some(0));
+        assert_eq!(chunk_beside_the_prompt(CAP, rows), PREFILL_CHUNK_TOKENS_MIN);
+    }
+}
+
+#[cfg(test)]
+mod prefill_ladder_tests {
+    use super::{halved_chunk, PREFILL_CHUNK_TOKENS_MIN};
+    use crate::inference::place::recover::{shrink_on_oom, CACHE_GROWTH};
+    use std::cell::Cell;
+
+    const FIRST: usize = PREFILL_CHUNK_TOKENS_MIN * 64;
+
+    /// Walks the prefill's chunk ladder from `FIRST` with every pass failing with `error`;
+    /// returns the chunks tried and the times room was asked for.
+    fn walk(error: &str) -> (Vec<usize>, usize) {
+        let asked = Cell::new(0);
+        let mut tried = Vec::new();
+        let got: Result<((), usize), String> = shrink_on_oom(
+            "prefill",
+            FIRST,
+            halved_chunk,
+            |_| {
+                asked.set(asked.get() + 1);
+                false
+            },
+            |chunk| {
+                tried.push(chunk);
+                Err(error.to_string())
+            },
+        );
+        assert_eq!(got.unwrap_err(), error);
+        (tried, asked.get())
+    }
+
+    /// A forward whose work runs out halves its chunk down to the smallest chunk, and stops
+    /// there.
+    #[test]
+    fn the_chunk_halves_down_to_the_floor_and_stops() {
+        let (tried, asked) =
+            walk("alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")");
+        let mut want = vec![FIRST];
+        while let Some(next) = halved_chunk(*want.last().unwrap()) {
+            want.push(next);
+        }
+        assert_eq!(tried, want);
+        assert_eq!(*tried.last().unwrap(), PREFILL_CHUNK_TOKENS_MIN);
+        assert_eq!(halved_chunk(PREFILL_CHUNK_TOKENS_MIN), None);
+        assert_eq!(asked, 1);
+    }
+
+    /// A KV cache that could not grow takes no smaller chunk: the pass runs once and the failure
+    /// goes to the request's re-plan.
+    #[test]
+    fn a_cache_that_cannot_grow_takes_no_smaller_chunk() {
+        let error = format!(
+            "quantised KV append: {CACHE_GROWTH} on card 0: 143 MB more needed, 89 MB short \
+             (alloc_zeros: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")); the \
+             quantised history is kept"
+        );
+        let (tried, asked) = walk(&error);
+        assert_eq!(tried, vec![FIRST]);
+        assert_eq!(asked, 0);
+    }
+
+    /// A card short while another card of the model has room takes no smaller chunk either:
+    /// the pass runs once and the failure goes to the request's re-plan.
+    #[test]
+    fn a_short_card_beside_a_roomy_one_takes_no_smaller_chunk() {
+        let error = format!(
+            "alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"); card 0 is short \
+             while card 1 has 4642 MB free: {}",
+            crate::inference::place::recover::CARD_SHORT
+        );
+        let (tried, asked) = walk(&error);
+        assert_eq!(tried, vec![FIRST]);
+        assert_eq!(asked, 0);
     }
 }
 

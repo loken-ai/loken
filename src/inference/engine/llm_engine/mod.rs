@@ -398,6 +398,18 @@ impl LlmEngine {
         &self.pace
     }
 
+    /// The tokens a request with the limit `max_tokens` is expected to write, as the model
+    /// manager counts them: the limit, the mean of the model's answers under it, else what the
+    /// rate meter expects. Its caches take them beside the prompt before the prefill.
+    pub(crate) fn answer_tokens(&self, max_tokens: Option<usize>) -> usize {
+        crate::api::handlers::request_tokens(
+            max_tokens.map(|n| n as u64),
+            self.pace.kept().mean_answer_tokens(),
+            crate::distributed::rate_meter::expected_output_tokens(&self.config.model_id),
+        )
+        .map_or(0, |tokens| tokens.ceil() as usize)
+    }
+
     /// The models in the store whose ordinary vocabulary is the target's and whose file is
     /// smaller, smallest first, each with what it asks of one card.
     /// Every piece sits at the same id on both sides, so each can draft for the target.
