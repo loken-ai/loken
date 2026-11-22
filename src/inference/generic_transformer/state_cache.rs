@@ -39,7 +39,7 @@ use super::latent_mqa::LatentMqaState;
 use super::mixer::{ConvState, Mixer, MixerState, SsmState};
 use super::packed_rows::Grid;
 use super::*;
-use crate::inference::cache::state_disk::{Entry, StateStore};
+use crate::inference::cache::state_disk::{Entry, PrefixKeys, StateStore};
 use crate::inference::cache::state_tune;
 use anyhow::{anyhow, bail, Result as AnyResult};
 use sha2::{Digest, Sha256};
@@ -2188,7 +2188,9 @@ impl HybridStateCache {
         let identity = model.cache_scope.mixed_into(&self.identity);
         let keys = self.store.keys(&identity, prompt);
         let nblocks = prompt.len() / g;
-        let first = self.store.first_missing_block(&keys, nblocks);
+        // The blocks on disk stay there until the last state is put: only the others are copied.
+        let held = self.store.hold(&keys, nblocks);
+        let first = held.first();
         let blocks = match model.capture_blocks(first..nblocks, layout) {
             Ok(blocks) => blocks,
             Err(e) => {
@@ -2208,41 +2210,70 @@ impl HybridStateCache {
         std::thread::spawn(move || {
             ticket.run(|| {
                 let keys = this.store.keys(&identity, &tokens);
-                let mut points = grid;
-                points.push(end);
-                for p in points {
-                    let manifest = encode_manifest(&identity, &this.layout, &p);
-                    let mut lost = false;
-                    let put = this.store.put(&keys, p.pos, &manifest, p.pos / g, |b| {
-                        match b.checked_sub(first).and_then(|i| blocks.get(i)) {
-                            Some(bytes) => bytes.clone(),
-                            None => {
-                                lost = true;
-                                Vec::new()
-                            }
-                        }
-                    });
-                    match put {
-                        Ok(()) if lost => {
-                            // A block that was on disk when the rows were copied has gone since.
-                            for e in this.store.candidates(&keys, p.pos) {
-                                if e.len == p.pos {
-                                    this.store.forget(&e);
-                                }
-                            }
-                        }
-                        Ok(()) => tracing::info!(
-                            "state cache: stored a {}-token state ({} KiB manifest, {} blocks)",
-                            p.pos,
-                            manifest.len() >> 10,
-                            p.pos / g
-                        ),
-                        Err(e) => tracing::warn!("state cache: not stored at {}: {e}", p.pos),
-                    }
-                }
+                let points = grid
+                    .into_iter()
+                    .chain(std::iter::once(end))
+                    .map(|p| (p.pos, encode_manifest(&identity, &this.layout, &p)));
+                put_points(&this.store, &keys, g, first, &blocks, points);
+                drop(held);
             })
         });
     }
+}
+
+/// Puts each of `points`, a position and its manifest in ascending positions, as a state of the
+/// sequence `keys` hashes in blocks of `g` tokens.
+/// `blocks` holds the bytes of the blocks from `first` on.
+/// A block before `first` that is not on disk stops every point that needs it, with one log line.
+/// The points before it stay stored.
+/// Returns the points stored.
+fn put_points(
+    store: &StateStore,
+    keys: &PrefixKeys,
+    g: usize,
+    first: usize,
+    blocks: &[Vec<u8>],
+    points: impl IntoIterator<Item = (usize, Vec<u8>)>,
+) -> usize {
+    let mut lost: Option<usize> = None;
+    let (mut stored, mut skipped) = (0, 0);
+    for (pos, manifest) in points {
+        let nblocks = pos / g;
+        if lost.is_some_and(|b| nblocks > b) {
+            skipped += 1;
+            continue;
+        }
+        let mut gone = None;
+        let put = store.put(keys, pos, &manifest, nblocks, |b| {
+            match b.checked_sub(first).and_then(|i| blocks.get(i)) {
+                Some(bytes) => bytes.clone(),
+                None => {
+                    gone = Some(b);
+                    Vec::new()
+                }
+            }
+        });
+        match (put, gone) {
+            (_, Some(b)) => {
+                lost = Some(b);
+                skipped += 1;
+            }
+            (Ok(()), None) => {
+                stored += 1;
+                tracing::info!(
+                    "state cache: stored a {pos}-token state ({} KiB manifest, {nblocks} blocks)",
+                    manifest.len() >> 10
+                );
+            }
+            (Err(e), None) => tracing::warn!("state cache: not stored at {pos}: {e}"),
+        }
+    }
+    if let Some(b) = lost {
+        tracing::warn!(
+            "state cache: block {b} left the store after the rows were copied; {skipped} states not stored"
+        );
+    }
+    stored
 }
 
 /// A draft head's state encoded and decoded again, for the round-trip test.
@@ -2297,6 +2328,29 @@ pub(crate) fn restore_from_bytes(
     model
         .restore_point(&point, &rows, tokens)
         .map_err(|e| anyhow!("{e}"))
+}
+
+#[cfg(test)]
+mod put_points_tests {
+    use crate::inference::cache::state_disk::StateStore;
+
+    /// A block before the copied ones that left the store stops the points that need it, and
+    /// the points before them are stored.
+    #[test]
+    fn a_block_that_left_the_store_stops_only_the_points_that_need_it() {
+        let store = StateStore::in_memory(1 << 20, 8);
+        let scope = [3u8; 32];
+        let t: Vec<u32> = (0..48).collect();
+        let keys = store.keys(&scope, &t);
+        // Block 0 is on disk, block 1 is not, and the copy starts at block 2.
+        store.put(&keys, 8, b"m", 1, |_| vec![1u8; 10]).unwrap();
+        let blocks = vec![vec![2u8; 10]; 4];
+        let points = [12, 16, 24, 40].map(|pos| (pos, b"m".to_vec()));
+        assert_eq!(super::put_points(&store, &keys, 8, 2, &blocks, points), 1);
+        let lens: Vec<usize> = store.candidates(&keys, 48).iter().map(|e| e.len).collect();
+        assert_eq!(lens, vec![12, 8]);
+        assert_eq!(store.block_count(), 1);
+    }
 }
 
 #[cfg(test)]

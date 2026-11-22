@@ -19,7 +19,8 @@
 //! Durability: every file is written beside its name, synced, then renamed in, so a reader sees a
 //! whole file or none. A manifest is written only after every block it names is on disk, and a
 //! block a put is about to reference is counted before it is written, so eviction cannot take it
-//! away between the two. At open, a stray or foreign file is removed, a manifest whose block is
+//! away between the two. A write that copies only the blocks not on disk holds the others from
+//! the moment it looks until its last put, so eviction cannot take them away either. At open, a stray or foreign file is removed, a manifest whose block is
 //! missing is dropped, and a block no manifest names is removed; an unreadable index is dropped
 //! with a log line and rebuilt from the names.
 //!
@@ -183,6 +184,26 @@ impl WriteTicket {
 impl Drop for WriteTicket {
     fn drop(&mut self) {
         self.pending.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Blocks on disk that a write relies on, kept from eviction while this lives.
+/// Dropping it releases them, and deletes those no state names.
+pub struct HeldBlocks {
+    store: Arc<StateStore>,
+    hashes: Vec<Key>,
+}
+
+impl HeldBlocks {
+    /// The first block not held: the blocks before it stay on disk while the hold lives.
+    pub fn first(&self) -> usize {
+        self.hashes.len()
+    }
+}
+
+impl Drop for HeldBlocks {
+    fn drop(&mut self) {
+        self.store.release_blocks(&self.hashes);
     }
 }
 
@@ -735,16 +756,45 @@ impl StateStore {
         }
     }
 
-    /// The first of the first `nblocks` blocks of the sequence `keys` hashes that is not on disk,
-    /// `nblocks` when all are. A caller that needs only the missing blocks' bytes starts there.
-    pub fn first_missing_block(&self, keys: &PrefixKeys, nblocks: usize) -> usize {
-        let g = self.lock();
-        (0..nblocks)
-            .find(|&b| {
-                keys.block_hash(b)
-                    .is_none_or(|h| !g.block_bytes.contains_key(&h))
-            })
-            .unwrap_or(nblocks)
+    /// Holds the blocks on disk at the head of the first `nblocks` blocks of the sequence `keys`
+    /// hashes, up to the first one missing.
+    /// A held block counts as a reference: eviction keeps it on disk until the hold is dropped.
+    /// A caller copies only the blocks from [`HeldBlocks::first`] on and puts its states while it
+    /// keeps the hold.
+    pub fn hold(self: &Arc<Self>, keys: &PrefixKeys, nblocks: usize) -> HeldBlocks {
+        let mut g = self.lock();
+        let hashes: Vec<Key> = (0..nblocks)
+            .map_while(|b| keys.block_hash(b).filter(|h| g.block_bytes.contains_key(h)))
+            .collect();
+        for h in &hashes {
+            *g.refs.entry(*h).or_default() += 1;
+        }
+        drop(g);
+        HeldBlocks {
+            store: self.clone(),
+            hashes,
+        }
+    }
+
+    /// Drops one reference from each of `hashes`, deleting the blocks no one names any more.
+    fn release_blocks(&self, hashes: &[Key]) {
+        let mut freed = Vec::new();
+        {
+            let mut g = self.lock();
+            for h in hashes {
+                if let Some(n) = g.refs.get_mut(h) {
+                    *n -= 1;
+                    if *n == 0 {
+                        g.refs.remove(h);
+                        g.block_bytes.remove(h);
+                        freed.push(*h);
+                    }
+                }
+            }
+        }
+        for h in freed {
+            self.unlink(&self.block_path(&h));
+        }
     }
 
     /// Store the state after the first `len` tokens of the sequence `keys` hashes: `manifest` is
@@ -794,25 +844,7 @@ impl StateStore {
                 *g.refs.entry(*h).or_default() += 1;
             }
         }
-        let release = |this: &Self| {
-            let mut freed = Vec::new();
-            {
-                let mut g = this.lock();
-                for h in &hashes {
-                    if let Some(n) = g.refs.get_mut(h) {
-                        *n -= 1;
-                        if *n == 0 {
-                            g.refs.remove(h);
-                            g.block_bytes.remove(h);
-                            freed.push(*h);
-                        }
-                    }
-                }
-            }
-            for h in freed {
-                this.unlink(&this.block_path(&h));
-            }
-        };
+        let release = |this: &Self| this.release_blocks(&hashes);
         for (b, h) in hashes.iter().enumerate() {
             if self.lock().block_bytes.contains_key(h) {
                 continue;
@@ -902,8 +934,10 @@ impl StateStore {
         Ok(bytes.len() as u64)
     }
 
-    /// Drop every state and return the bytes that held. A store in host memory is registered
-    /// with the host-memory registry through this, so any consumer short of memory can empty it.
+    /// Drop every state and return the bytes given back.
+    /// The blocks a write holds stay until its hold is dropped.
+    /// A store in host memory is registered with the host-memory registry through this, so any
+    /// consumer short of memory can empty it.
     pub fn release_all(&self) -> u64 {
         let held = self.held_bytes();
         let entries: Vec<Entry> = self.lock().entries.values().cloned().collect();
@@ -911,7 +945,7 @@ impl StateStore {
             self.unlink(&self.path_of(&e));
             self.drop_entry(&e.key);
         }
-        held
+        held.saturating_sub(self.held_bytes())
     }
 
     /// Give back what the store holds beyond its limit now. A store in host memory calls this
@@ -1364,6 +1398,64 @@ mod tests {
         put(&store, &big, 7, &[0u8; 120]);
         assert!(store.candidates(&store.keys(&SCOPE, &big), 7).is_empty());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A write that copied only the blocks missing still finds the others when another write
+    /// evicts the states that named them before its first put.
+    /// The store is back within its budget once the write lets go of them.
+    #[test]
+    fn a_write_keeps_the_blocks_it_did_not_copy_until_its_last_put() {
+        // Blocks are 30 bytes with their header, manifests 24 + 16 per block + payload.
+        let budget = 400;
+        let store = Arc::new(StateStore::in_memory(budget, 8));
+        let t = seq(64, 5);
+        put(&store, &t, 24, b"aa");
+        let keys = store.keys(&SCOPE, &t);
+        let held = store.hold(&keys, 8);
+        assert_eq!(held.first(), 3);
+        // Another conversation's 394-byte state evicts the only state naming blocks 0..3.
+        let other = seq(64, 9000);
+        put(&store, &other, 64, b"zz");
+        assert!(store.candidates(&keys, 64).is_empty());
+        let copied = |b: usize| {
+            if b < held.first() {
+                Vec::new()
+            } else {
+                vec![2u8; 10]
+            }
+        };
+        for len in [40, 64] {
+            store
+                .put(&keys, len, b"bb", len / 8, copied)
+                .unwrap_or_else(|e| panic!("the state at {len} was not stored: {e}"));
+        }
+        drop(held);
+        assert_eq!(store.candidates(&keys, 64)[0].len, 64);
+        assert_eq!(
+            store
+                .read_block(&store.candidates(&keys, 64)[0].blocks[0])
+                .unwrap(),
+            vec![1u8; 10]
+        );
+        assert!(store.stats().1 <= budget, "{} bytes held", store.stats().1);
+        assert_eq!(store.block_count(), 8);
+    }
+
+    /// Dropping a hold deletes the held blocks no state names any more.
+    #[test]
+    fn dropping_a_hold_deletes_the_blocks_no_state_names() {
+        let store = Arc::new(StateStore::in_memory(1 << 20, 8));
+        let t = seq(32, 5);
+        put(&store, &t, 16, b"aa");
+        let keys = store.keys(&SCOPE, &t);
+        let held = store.hold(&keys, 4);
+        assert_eq!(held.first(), 2);
+        let e = store.candidates(&keys, 32).remove(0);
+        store.forget(&e);
+        assert_eq!(store.block_count(), 2, "held blocks stay");
+        drop(held);
+        assert_eq!(store.stats(), (0, 0));
+        assert_eq!(store.block_count(), 0);
     }
 
     #[test]
