@@ -1944,6 +1944,8 @@ pub(crate) use loading::{per_card_reserve, Warmup};
 pub use loading::configure_thread_pool;
 mod query;
 mod routing_steps;
+mod lazy_grammar;
+pub(crate) use lazy_grammar::LazyToolSpec;
 mod sequential;
 pub use query::SegmentInputs;
 pub(crate) mod draft_mark;

@@ -38,6 +38,7 @@ pub(crate) mod request_figures;
 pub(crate) mod thinking;
 pub(crate) mod thinking_budget;
 pub(crate) mod tool_calls;
+pub(crate) mod tool_grammar;
 
 // Production features. Internal to the crate - none of these
 // types are surfaced through loken::api re-exports today, so the

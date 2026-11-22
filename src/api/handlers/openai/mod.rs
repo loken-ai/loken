@@ -787,7 +787,11 @@ pub(crate) async fn chat_completion_at(
         let mut params = params;
         let _cancel = engine.cancel_guard(&mut params);
         if let Some(search) = beam {
-            vllm::check_beam_request(false, params.grammar.is_some())?;
+            // A call grammar that holds from a call's opener on leaves a beam search as it was.
+            let constrained = params.grammar.as_deref().is_some_and(|g| {
+                crate::inference::engine::llm_engine::LazyToolSpec::from_spec(g).is_none()
+            });
+            vllm::check_beam_request(false, constrained)?;
             let probe = std::sync::Arc::new(crate::request_metrics::RequestProbe::default());
             params.probe = Some(probe.clone());
             let energy = crate::energy_report::begin_with(Some(probe.clone()));

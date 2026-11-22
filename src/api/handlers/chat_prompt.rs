@@ -268,6 +268,8 @@ pub(crate) struct PreparedPrompt {
     pub prompt: String,
     pub tools_active: bool,
     pub tool_format: ToolFormat,
+    /// The grammar of the answer: the structured output asked for, the call a required tool
+    /// call imposes, or the format's call grammar that holds from a call's opener to its end.
     pub grammar: Option<String>,
     /// Whether the template already opened the thinking block.
     pub thinking_opened: bool,
@@ -523,11 +525,20 @@ pub(crate) fn build_prompt(
                 crate::api::tool_calls::forced_call_schema(tools, only.as_deref())
             )
         });
+    // A call the client leaves to the model is held to the format's call grammar from its
+    // opener to its end, and the text around it stays free.
+    let lazy = spec
+        .tools
+        .filter(|_| tools_active)
+        .and_then(|tools| {
+            crate::api::tool_grammar::lazy_tool_spec(tool_format, tools, thinking_opened)
+        })
+        .map(|lazy| lazy.to_spec());
     PreparedPrompt {
         prompt,
         tools_active,
         tool_format,
-        grammar: spec.output_grammar.clone().or(forced),
+        grammar: spec.output_grammar.clone().or(forced).or(lazy),
         thinking_opened,
         stable_prefix,
     }
@@ -671,6 +682,7 @@ impl APIServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inference::engine::llm_engine::LazyToolSpec;
 
     fn tool(name: &str) -> Tool {
         serde_json::from_value(serde_json::json!({
@@ -763,7 +775,53 @@ mod tests {
             false,
             None,
         );
-        assert!(p.grammar.is_none());
+        let g = p
+            .grammar
+            .expect("a call left to the model has a call grammar");
+        assert!(LazyToolSpec::from_spec(&g).is_some(), "{g}");
+    }
+
+    /// A call the model may write is held to the format's call grammar from its opener: the
+    /// grammar names every tool and starts in the reasoning block the prompt opened.
+    /// A request without a tool, or with tools switched off, has no grammar.
+    #[test]
+    fn a_call_left_to_the_model_is_held_from_its_opener() {
+        let msgs = [user("hi", None)];
+        let tools = vec![tool("get_weather"), tool("get_time")];
+        let auto = serde_json::json!("auto");
+        for choice in [None, Some(&auto)] {
+            let p = build_prompt(
+                &spec(&msgs, Some(&tools), choice),
+                Some(CHATML),
+                "",
+                false,
+                None,
+            );
+            let g = p.grammar.expect("a tool request has a call grammar");
+            let lazy = LazyToolSpec::from_spec(&g)
+                .expect("a lazy grammar")
+                .unwrap();
+            assert!(lazy.triggers.contains(&"<tool_call>".to_string()));
+            assert!(lazy.lark.contains("get_weather") && lazy.lark.contains("get_time"));
+            assert_eq!(lazy.opened_reasoning, None);
+        }
+        let thinking = format!("{{# enable_thinking #}}{CHATML}");
+        let p = build_prompt(
+            &spec(&msgs, Some(&tools), None),
+            Some(&thinking),
+            "",
+            false,
+            None,
+        );
+        let lazy = LazyToolSpec::from_spec(&p.grammar.unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.thinking_opened, lazy.opened_reasoning.is_some());
+        let none = serde_json::json!("none");
+        for (tools, choice) in [(None, None), (Some(&tools), Some(&none))] {
+            let p = build_prompt(&spec(&msgs, tools, choice), Some(CHATML), "", false, None);
+            assert!(p.grammar.is_none());
+        }
     }
 
     /// The audio sentinel goes in front of the last user turn with a clip, and only when

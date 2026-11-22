@@ -40,6 +40,9 @@ pub(crate) const SPLIT_MARKERS: [&str; 9] = [
     "<|channel>",
     "<channel|>",
 ];
+/// The open and close markers of the reasoning blocks written as text in an answer, `<think>`
+/// first. Harmony's channels are left out: their markers name a channel, not a block.
+pub(crate) const REASONING_BLOCKS: [(&str, &str); 2] = [(OPEN, CLOSE), (OPEN_GEMMA, CLOSE_GEMMA)];
 const HARMONY_NOISE: [&str; 5] = [
     "<|start|>assistant<|channel|>final<|message|>",
     "<|channel|>final<|message|>",
