@@ -21,6 +21,7 @@ use opencl3::{
 use std::collections::HashMap;
 use std::ptr::null_mut;
 
+use super::low_rank::{self, LowRank};
 use super::opencl_probe::{device_language_option, LanguageNeed};
 use crate::tensor::quantized::GgmlDType;
 
@@ -61,6 +62,43 @@ const ROW_BLOCK: usize = 4;
 
 const FLAG_BIAS: u32 = 1;
 const FLAG_RESIDUAL: u32 = 2;
+
+/// The kernels that add a low-rank pair to a projection's output.
+///
+/// `low_rank_down`: `t[token, j] = sum_i x[token, i] * down[j, i]`, one workgroup of
+/// [`LOW_RANK_THREADS`] per (j, token).
+/// `low_rank_up`: `y[token, o] += scale * sum_j t[token, j] * up[o, j]`, one thread per
+/// (output, token).
+const LOW_RANK_SRC: &str = "
+__kernel void low_rank_down(__global const float* x, __global const float* down,
+                            __global float* t, const uint k, const uint rank) {
+    __local float red[64];
+    const uint j = get_group_id(0);
+    const uint token = get_group_id(1);
+    const uint li = get_local_id(0);
+    float s = 0.0f;
+    for (uint i = li; i < k; i += 64) s += x[token * k + i] * down[j * k + i];
+    red[li] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint w = 32; w > 0; w >>= 1) {
+        if (li < w) red[li] += red[li + w];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (li == 0) t[token * rank + j] = red[0];
+}
+__kernel void low_rank_up(__global const float* t, __global const float* up, __global float* y,
+                          const uint n, const uint rank, const float scale) {
+    const uint o = get_global_id(0);
+    const uint token = get_global_id(1);
+    if (o >= n) return;
+    float s = 0.0f;
+    for (uint j = 0; j < rank; ++j) s += t[token * rank + j] * up[o * rank + j];
+    y[token * n + o] += scale * s;
+}
+";
+
+/// Threads of a `low_rank_down` workgroup: the size of its reduction array.
+const LOW_RANK_THREADS: usize = 64;
 
 /// The shape of the layers.
 #[derive(Debug, Clone)]
@@ -629,6 +667,53 @@ struct Head {
     logits: Buffer<f32>,
 }
 
+/// One pair of an adapter on a projection of a layer, on the device.
+struct LowRankPair {
+    layer: usize,
+    site: usize,
+    rank: usize,
+    cols: usize,
+    rows: usize,
+    /// `[rank, cols]`.
+    down: Buffer<f32>,
+    /// `[rows, rank]`.
+    up: Buffer<f32>,
+}
+
+/// The adapters on the device: their kernels, their pairs and the ones in use.
+#[derive(Default)]
+struct Adapters {
+    /// `low_rank_down` and `low_rank_up`, built with the first pair.
+    kernels: Option<(Kernel, Kernel)>,
+    /// The pairs of the adapters attached to the model, added at strength 1.
+    attached: Vec<LowRankPair>,
+    /// The pairs of each adapter a request selected once, by name.
+    held: Vec<(String, Vec<LowRankPair>)>,
+    /// The held adapters the running request selected: their place in `held` and strength.
+    selected: Vec<(usize, f32)>,
+    /// The activations against a pair's `down`: [`CHUNK`] rows of the largest rank held.
+    scratch: Option<Buffer<f32>>,
+    /// The rank `scratch` holds rows of.
+    widest: usize,
+}
+
+impl Adapters {
+    /// The pairs the steps add, each with its strength.
+    fn active(&self) -> impl Iterator<Item = (&LowRankPair, f32)> {
+        self.attached.iter().map(|p| (p, 1.0)).chain(
+            self.selected
+                .iter()
+                .flat_map(|&(at, s)| self.held[at].1.iter().map(move |p| (p, s))),
+        )
+    }
+
+    /// Whether a pair in use corrects projection `site` of layer `layer`.
+    fn corrects(&self, layer: usize, site: usize) -> bool {
+        self.active()
+            .any(|(p, _)| p.layer == layer && p.site == site)
+    }
+}
+
 /// Layers on one OpenCL device.
 pub struct OpenClStack {
     ctx: Context,
@@ -668,6 +753,7 @@ pub struct OpenClStack {
     /// The time of a chunk's attention at the first position and its growth with each position
     /// after: first with a workgroup to a (row, head), then with each tiled program.
     attention_cost: Vec<(f64, f64)>,
+    adapters: Adapters,
     /// The time of each stage, while a test traces the stack.
     #[cfg(test)]
     trace: std::sync::Mutex<Option<Trace>>,
@@ -829,6 +915,7 @@ impl OpenClStack {
             fused_chunk: true,
             prompt_tiles,
             attention_cost: Vec::new(),
+            adapters: Adapters::default(),
             cos: upload_f32(&ctx, cos)?,
             sin: upload_f32(&ctx, sin)?,
             table_positions: cos.len() / half,
@@ -917,6 +1004,151 @@ impl OpenClStack {
     /// Whether the output head is on the device.
     pub fn has_head(&self) -> bool {
         self.head.is_some()
+    }
+
+    /// The matrix of projection `site` of layer `l`.
+    fn projection(l: &Layer, site: usize) -> Option<&Matrix> {
+        match site {
+            low_rank::Q => Some(&l.q),
+            low_rank::K => Some(&l.k),
+            low_rank::V => Some(&l.v),
+            low_rank::O => Some(&l.o),
+            low_rank::GATE => Some(&l.gate),
+            low_rank::UP => Some(&l.up),
+            low_rank::DOWN => Some(&l.down),
+            _ => None,
+        }
+    }
+
+    /// The pairs `pairs` on the device, each checked against the projection it names.
+    fn upload_pairs(&mut self, pairs: &[LowRank]) -> Result<Vec<LowRankPair>> {
+        if self.adapters.kernels.is_none() && !pairs.is_empty() {
+            let program = Program::create_and_build_from_source(&self.ctx, LOW_RANK_SRC, "")
+                .map_err(|log| anyhow!("OpenCL adapter kernels: {log}"))?;
+            self.adapters.kernels = Some((
+                Kernel::create(&program, "low_rank_down")?,
+                Kernel::create(&program, "low_rank_up")?,
+            ));
+        }
+        let mut out = Vec::with_capacity(pairs.len());
+        for p in pairs {
+            let shape = self
+                .layers
+                .get(p.layer)
+                .and_then(|l| Self::projection(l, p.site))
+                .map(|w| (w.rows, w.cols));
+            if shape != Some((p.rows, p.cols)) || !p.is_whole() {
+                bail!(
+                    "an adapter pair of {}x{} rank {} on projection {} of layer {}, which is {shape:?}",
+                    p.rows,
+                    p.cols,
+                    p.rank,
+                    p.site,
+                    p.layer
+                );
+            }
+            out.push(LowRankPair {
+                layer: p.layer,
+                site: p.site,
+                rank: p.rank,
+                cols: p.cols,
+                rows: p.rows,
+                down: upload_f32(&self.ctx, &p.down)?,
+                up: upload_f32(&self.ctx, &p.up)?,
+            });
+        }
+        let widest = pairs.iter().map(|p| p.rank).max().unwrap_or(0);
+        if widest > self.adapters.widest {
+            self.adapters.scratch = Some(scratch(&self.ctx, CHUNK * widest)?);
+            self.adapters.widest = widest;
+        }
+        Ok(out)
+    }
+
+    /// Keeps the pairs of adapter `name` on the device for the requests that select it.
+    ///
+    /// Returns the bytes they take there.
+    /// An adapter already held is not uploaded again.
+    pub fn hold_adapter(&mut self, name: &str, pairs: &[LowRank]) -> Result<u64> {
+        if !self.holds_adapter(name) {
+            let held = self.upload_pairs(pairs)?;
+            self.adapters.held.push((name.to_string(), held));
+        }
+        Ok(pairs.iter().map(LowRank::bytes).sum())
+    }
+
+    /// Whether the pairs of adapter `name` are on the device.
+    pub fn holds_adapter(&self, name: &str) -> bool {
+        self.adapters.held.iter().any(|(n, _)| n == name)
+    }
+
+    /// Replaces the pairs of the adapters attached to the model, which every step adds.
+    /// An empty list attaches none.
+    pub fn set_attached(&mut self, pairs: &[LowRank]) -> Result<()> {
+        self.adapters.attached = self.upload_pairs(pairs)?;
+        Ok(())
+    }
+
+    /// Selects the held adapters the next steps add, each at its strength.
+    /// An empty list adds none.
+    pub fn select_adapters(&mut self, wanted: &[(String, f32)]) -> Result<()> {
+        let mut selected = Vec::with_capacity(wanted.len());
+        for (name, strength) in wanted {
+            let at = self
+                .adapters
+                .held
+                .iter()
+                .position(|(n, _)| n == name)
+                .ok_or_else(|| anyhow!("adapter {name} is not on the OpenCL device"))?;
+            selected.push((at, *strength));
+        }
+        self.adapters.selected = selected;
+        Ok(())
+    }
+
+    /// Adds the pairs in use on projection `site` of layer `li` to its output `y`, from the
+    /// `c` rows of f32 activations `x`.
+    fn low_rank(
+        &self,
+        li: usize,
+        site: usize,
+        x: &Buffer<f32>,
+        y: &Buffer<f32>,
+        c: usize,
+    ) -> Result<()> {
+        let (Some((down_k, up_k)), Some(t)) = (
+            self.adapters.kernels.as_ref(),
+            self.adapters.scratch.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        for (p, strength) in self.adapters.active() {
+            if p.layer != li || p.site != site {
+                continue;
+            }
+            unsafe {
+                ExecuteKernel::new(down_k)
+                    .set_arg(x)
+                    .set_arg(&p.down)
+                    .set_arg(t)
+                    .set_arg(&(p.cols as u32))
+                    .set_arg(&(p.rank as u32))
+                    .set_global_work_sizes(&[p.rank * LOW_RANK_THREADS, c])
+                    .set_local_work_sizes(&[LOW_RANK_THREADS, 1])
+                    .enqueue_nd_range(&self.queue)?;
+                ExecuteKernel::new(up_k)
+                    .set_arg(t)
+                    .set_arg(&p.up)
+                    .set_arg(y)
+                    .set_arg(&(p.rows as u32))
+                    .set_arg(&(p.rank as u32))
+                    .set_arg(&strength)
+                    .set_global_work_sizes(&[p.rows.div_ceil(64) * 64, c])
+                    .set_local_work_sizes(&[64, 1])
+                    .enqueue_nd_range(&self.queue)?;
+            }
+        }
+        Ok(())
     }
 
     /// Layers in the stack.
@@ -1029,7 +1261,9 @@ impl OpenClStack {
         while done < n {
             let c = CHUNK.min(n - done);
             let chunk = &rows[done * hidden..(done + c) * hidden];
-            let mut single = c == 1 && self.mega_on && self.mega.is_some();
+            // A pair in use joins a projection between the phases of a layer.
+            let adapted = self.adapters.active().next().is_some();
+            let mut single = c == 1 && self.mega_on && self.mega.is_some() && !adapted;
             let head = logits && done + c == n && to == self.layers.len();
             loop {
                 // The rows go in, the step runs and its results come back with one wait for
@@ -1231,6 +1465,9 @@ impl OpenClStack {
         self.mat_vec(&l.q, xn, &self.q, c, l.q_bias.as_ref(), None)?;
         self.mat_vec(&l.k, xn, &self.k, c, l.k_bias.as_ref(), None)?;
         self.mat_vec(&l.v, xn, &self.v, c, l.v_bias.as_ref(), None)?;
+        self.low_rank(li, low_rank::Q, &self.xn, &self.q, c)?;
+        self.low_rank(li, low_rank::K, &self.xn, &self.k, c)?;
+        self.low_rank(li, low_rank::V, &self.xn, &self.v, c)?;
         self.stage("q k v")?;
         unsafe {
             ExecuteKernel::new(kern.get("qkv_post"))
@@ -1270,15 +1507,19 @@ impl OpenClStack {
             q: &self.qa,
         };
         self.mat_vec(&l.o, att, nxt, c, None, Some(cur))?;
+        self.low_rank(li, low_rank::O, &self.att, nxt, c)?;
         self.stage("o")?;
         self.rms_norm(nxt, &l.ffn_norm, &self.xn, c, 0, c)?;
         self.stage("norms")?;
         self.quantize(&self.xn, &self.qn, c, s.hidden)?;
         self.stage("quantise")?;
+        // A pair in use on the gate or the up joins its output before the SiLU.
+        let adapted =
+            self.adapters.corrects(li, low_rank::GATE) || self.adapters.corrects(li, low_rank::UP);
         self.gate_up(
             li,
             c,
-            l.gate.fmt == l.up.fmt && (c == 1 || self.fused_chunk),
+            l.gate.fmt == l.up.fmt && (c == 1 || self.fused_chunk) && !adapted,
         )?;
         self.stage("gate up")?;
         self.quantize(&self.act, &self.qf, c, s.ffn)?;
@@ -1288,6 +1529,7 @@ impl OpenClStack {
             q: &self.qf,
         };
         self.mat_vec(&l.down, act, nxt, c, None, Some(nxt))?;
+        self.low_rank(li, low_rank::DOWN, &self.act, nxt, c)?;
         self.stage("down")
     }
 
@@ -1469,6 +1711,8 @@ impl OpenClStack {
         } else {
             self.mat_vec(&l.gate, xn, &self.act, c, None, None)?;
             self.mat_vec(&l.up, xn, &self.act2, c, None, None)?;
+            self.low_rank(li, low_rank::GATE, &self.xn, &self.act, c)?;
+            self.low_rank(li, low_rank::UP, &self.xn, &self.act2, c)?;
             let n = c * s.ffn;
             unsafe {
                 ExecuteKernel::new(kern.get("silu_mul"))

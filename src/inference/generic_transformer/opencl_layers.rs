@@ -212,6 +212,97 @@ impl OpenClLayers {
             .collect()
     }
 
+    /// Whether every segment holds the pairs of adapter `name` on its device.
+    #[cfg(any(feature = "vulkan", feature = "opencl"))]
+    pub(crate) fn holds_adapter(&self, name: &str) -> bool {
+        #[cfg(feature = "opencl")]
+        return self.segments.iter().all(|s| s.stack.holds_adapter(name));
+        #[cfg(not(feature = "opencl"))]
+        {
+            let _ = name;
+            true
+        }
+    }
+
+    /// Keeps the pairs of adapter `name` on the device of each segment, for the requests that
+    /// select it, and returns the bytes they take there.
+    /// `pairs` name the model's layers; each segment takes those of its own layers.
+    #[cfg(any(feature = "vulkan", feature = "opencl"))]
+    pub(crate) fn hold_adapter(
+        &mut self,
+        name: &str,
+        pairs: &[crate::inference::kernel::low_rank::LowRank],
+    ) -> Result<u64> {
+        #[cfg(feature = "opencl")]
+        {
+            let mut bytes = 0;
+            for s in &mut self.segments {
+                let own = Self::own_pairs(s, pairs);
+                bytes += s.stack.hold_adapter(name, &own).map_err(|e| {
+                    crate::tensor::Error::msg(format!(
+                        "opencl({}): adapter {name}: {e:#}",
+                        s.device
+                    ))
+                })?;
+            }
+            Ok(bytes)
+        }
+        #[cfg(not(feature = "opencl"))]
+        {
+            let _ = (name, pairs);
+            Ok(0)
+        }
+    }
+
+    /// Replaces the pairs of the attached adapters on the device of each segment.
+    /// `pairs` name the model's layers; each segment takes those of its own layers.
+    #[cfg(any(feature = "vulkan", feature = "opencl"))]
+    pub(crate) fn set_attached(
+        &mut self,
+        pairs: &[crate::inference::kernel::low_rank::LowRank],
+    ) -> Result<()> {
+        #[cfg(feature = "opencl")]
+        for s in &mut self.segments {
+            let own = Self::own_pairs(s, pairs);
+            s.stack.set_attached(&own).map_err(|e| {
+                crate::tensor::Error::msg(format!("opencl({}): attached adapters: {e:#}", s.device))
+            })?;
+        }
+        #[cfg(not(feature = "opencl"))]
+        let _ = pairs;
+        Ok(())
+    }
+
+    /// Selects the held adapters the next steps of every segment add, each at its strength.
+    #[cfg(any(feature = "vulkan", feature = "opencl"))]
+    pub(crate) fn select_adapters(&mut self, wanted: &[(String, f32)]) -> Result<()> {
+        #[cfg(feature = "opencl")]
+        for s in &mut self.segments {
+            s.stack
+                .select_adapters(wanted)
+                .map_err(|e| crate::tensor::Error::msg(format!("{e:#}")))?;
+        }
+        #[cfg(not(feature = "opencl"))]
+        let _ = wanted;
+        Ok(())
+    }
+
+    /// The pairs of `pairs` on the layers of segment `s`, counted from its first layer.
+    #[cfg(feature = "opencl")]
+    fn own_pairs(
+        s: &Segment,
+        pairs: &[crate::inference::kernel::low_rank::LowRank],
+    ) -> Vec<crate::inference::kernel::low_rank::LowRank> {
+        pairs
+            .iter()
+            .filter(|p| (s.from..s.to).contains(&p.layer))
+            .map(|p| crate::inference::kernel::low_rank::LowRank {
+                layer: p.layer - s.from,
+                ..p.clone()
+            })
+            .collect()
+    }
+
     /// Forgets the logits of an earlier step.
     pub(crate) fn clear_logits(&mut self) {
         #[cfg(feature = "opencl")]

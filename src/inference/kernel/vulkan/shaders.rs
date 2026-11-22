@@ -192,6 +192,63 @@ fn main(
 }
 "#;
 
+/// `t[token, j] = sum_i x[token, i] * down[j, i]`: the activations of a projection against each
+/// row of a low-rank pair's `down`, `[rank, k]`.
+/// Args: k, rank.
+/// One workgroup of 256 lanes per (j, token); `k` is a multiple of 4.
+const LOW_RANK_DOWN: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> down: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> t: array<f32>;
+var<workgroup> red: array<f32, 64>;
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_index) li: u32,
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_id) sg: u32,
+    @builtin(num_subgroups) sgs: u32,
+) {
+    let k4 = arg(0u) / 4u;
+    let rank = arg(1u);
+    let j = wid.x;
+    let token = wid.y;
+    var s = 0.0;
+    for (var i = li; i < k4; i = i + 256u) { s = s + dot(x[token * k4 + i], down[j * k4 + i]); }
+    s = subgroupAdd(s);
+    if (lane == 0u) { red[sg] = s; }
+    workgroupBarrier();
+    if (li == 0u) {
+        var tot = 0.0;
+        for (var i = 0u; i < sgs; i = i + 1u) { tot = tot + red[i]; }
+        t[token * rank + j] = tot;
+    }
+}
+"#;
+
+/// `y[off + token * stride + o] += scale * sum_j t[token, j] * up[o, j]`: the products of
+/// [`LOW_RANK_DOWN`] against each row of a low-rank pair's `up`, `[n, rank]`, added to a
+/// projection's output.
+/// Args: n, rank, off, stride, scale.
+/// One lane per (output, token), workgroups of 64 lanes.
+const LOW_RANK_UP: &str = r#"
+@group(0) @binding(0) var<storage, read> t: array<f32>;
+@group(0) @binding(1) var<storage, read> up: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let n = arg(0u);
+    let rank = arg(1u);
+    let o = wid.x * 64u + li;
+    let token = wid.y;
+    if (o >= n) { return; }
+    var s = 0.0;
+    for (var j = 0u; j < rank; j = j + 1u) { s = s + t[token * rank + j] * up[o * rank + j]; }
+    let at = arg(2u) + token * arg(3u) + o;
+    y[at] = y[at] + argf(4u) * s;
+}
+"#;
+
 /// The router of a mixture of experts: for each token, the logits of every expert over the
 /// normed activations, their softmax, and the `K` best with their weights, written to `route` as
 /// (expert, weight bits). One workgroup of 256 lanes a token; `256 / EP` lanes an expert, `EP`
@@ -1613,6 +1670,8 @@ fn source(name: &str, wg: u32) -> anyhow::Result<String> {
     let body = match name {
         "quant" => QUANT.to_string(),
         "post_norm" => POST_NORM.to_string(),
+        "low_rank_down" => LOW_RANK_DOWN.to_string(),
+        "low_rank_up" => LOW_RANK_UP.to_string(),
         "mv_q4k" | "mx_q4k" => matvec(Q4K_ITEM),
         "mv_q6k" | "mx_q6k" => matvec(Q6K_ITEM),
         "mv_q8_0" | "mx_q8_0" => matvec(Q8_0_ITEM),

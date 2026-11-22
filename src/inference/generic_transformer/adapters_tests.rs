@@ -188,6 +188,12 @@ fn full_adapter() -> Adapter {
 /// The checkpoint `tensors` loaded on the host as the server loads a dense checkpoint, at the
 /// level that keeps its weights as stored.
 fn load(tensors: &Floats) -> GenericHeteroTransformer {
+    let plan = HeteroPlan::calculate_with_kv(layer_count(), 1 << 20, &[], &[], 1.0, 0);
+    load_on(tensors, &plan)
+}
+
+/// The checkpoint `tensors` loaded as [`load`] loads it, its layers placed as `plan` says.
+fn load_on(tensors: &Floats, plan: &HeteroPlan) -> GenericHeteroTransformer {
     use crate::inference::engine::llm_engine::FloatWeights;
     use crate::inference::generic_transformer::set_float_weights;
     use crate::inference::load::awq_loader as awql;
@@ -200,15 +206,13 @@ fn load(tensors: &Floats) -> GenericHeteroTransformer {
     set_float_weights(FloatWeights::AsStored);
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (_, shards) = awql::checkpoint_shards(&dir).unwrap();
-        let layers = awql::parse_config_json(&dir_str).unwrap().n_layers;
-        let plan = HeteroPlan::calculate_with_kv(layers, 1 << 20, &[], &[], 1.0, 0);
         GenericWeights::Awq {
             dir: &dir_str,
             shards: &shards,
         }
         .build(
             &HashMap::new(),
-            &plan,
+            plan,
             crate::inference::engine::llm_engine::KvQuant::Off,
             None,
             false,
@@ -571,4 +575,172 @@ fn an_adapter_reaches_a_gate_and_up_the_load_fused() {
     }
     super::tiny_model::remove(&path);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Every layer of the base on the Vulkan or OpenCL device `kind`.
+#[cfg(any(feature = "vulkan", feature = "opencl"))]
+fn on_device(kind: crate::inference::place::layer_executor::DeviceKind) -> HeteroPlan {
+    use crate::inference::place::layer_executor::HeteroSegment;
+    HeteroPlan {
+        segments: vec![HeteroSegment {
+            kind,
+            layer_start: 0,
+            layer_end: layer_count(),
+            free_memory_bytes: u64::MAX,
+        }],
+        tp_cards: None,
+        total_layers: layer_count(),
+        host_experts_from: None,
+    }
+}
+
+/// The device's logits agree with the host's within 1% of the host's largest logit.
+/// The half-precision rounding of a device's caches stays under it.
+#[cfg(any(feature = "vulkan", feature = "opencl"))]
+fn assert_near(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) {
+    assert!(
+        got.iter().flatten().all(|v| v.is_finite()),
+        "{what}: a logit is not finite"
+    );
+    let (far, top) = distance(got, want);
+    eprintln!("{what}: logits {far} apart, the largest is {top}");
+    assert!(
+        far <= 0.01 * top,
+        "{what}: logits {far} apart, the largest is {top}"
+    );
+}
+
+/// Attaches the adapter file at `path` to the projections of `model` as `/api/layers/swap`
+/// attaches one, and gives the accelerator stacks its pairs.
+#[cfg(any(feature = "vulkan", feature = "opencl"))]
+fn attach(model: &mut GenericHeteroTransformer, path: &std::path::Path) {
+    let file = crate::inference::load::lora::LoraFile::load(&path.to_string_lossy(), &Device::Cpu)
+        .unwrap();
+    for d in model.adapter_deltas(&file, 1.0).unwrap() {
+        assert_eq!(d.share, 0, "a layer of this base is not shared");
+        super::adapters::site_mut(&mut model.layers[d.layer], d.slot)
+            .unwrap()
+            .add_lora(d.delta)
+            .unwrap();
+    }
+    model.note_adapters_changed();
+    model.attach_on_accelerators().unwrap();
+}
+
+/// The base with every layer on the Vulkan or OpenCL device `kind` takes the adapters a
+/// request selects there, and the adapters attached to the model.
+///
+/// Each selection gives the host's logits with the same adapters, within [`assert_near`].
+/// Each adapter moves the logits further than that tolerance.
+/// The base after the adapters gives the base's bits back.
+#[cfg(any(feature = "vulkan", feature = "opencl"))]
+fn adapters_on_device(
+    kind: crate::inference::place::layer_executor::DeviceKind,
+    what: &str,
+    placed: &dyn Fn(&GenericHeteroTransformer) -> bool,
+) {
+    let mut card = load_on(&base(), &on_device(kind));
+    assert!(placed(&card), "{what}: no layer on the device");
+    let mut host = load(&base());
+    let card_base = run(&mut card);
+    assert_near(&format!("{what}: the base"), &card_base, &run(&mut host));
+    let dir = load_both(&mut host);
+    for name in ["attention", "full"] {
+        card.load_adapter(name, &dir.join(format!("{name}.safetensors")))
+            .unwrap();
+    }
+    for wanted in [
+        vec![("attention", 1.0f32)],
+        vec![("full", 1.0)],
+        vec![("full", 0.5)],
+        vec![("attention", 1.0), ("full", 1.0)],
+    ] {
+        let wanted: Vec<(String, f32)> = wanted.iter().map(|(n, s)| (n.to_string(), *s)).collect();
+        let label = format!("{what}: {wanted:?}");
+        host.select_adapters(&wanted).unwrap();
+        card.select_adapters(&wanted).unwrap();
+        let got = run(&mut card);
+        assert_near(&label, &got, &run(&mut host));
+        let (moved, top) = distance(&got, &card_base);
+        assert!(
+            moved > 0.01 * top,
+            "{label}: the adapters moved the logits only {moved}, the largest is {top}"
+        );
+        host.select_adapters(&[]).unwrap();
+        card.select_adapters(&[]).unwrap();
+        assert_eq!(
+            run(&mut card),
+            card_base,
+            "{label}: the base after the adapters"
+        );
+    }
+
+    let full = dir.join("full.safetensors");
+    attach(&mut host, &full);
+    attach(&mut card, &full);
+    let attached = run(&mut card);
+    assert_near(
+        &format!("{what}: the attached adapter"),
+        &attached,
+        &run(&mut host),
+    );
+    host.select_adapters(&[("attention".to_string(), 1.0)])
+        .unwrap();
+    card.select_adapters(&[("attention".to_string(), 1.0)])
+        .unwrap();
+    assert_near(
+        &format!("{what}: an adapter selected beside the attached one"),
+        &run(&mut card),
+        &run(&mut host),
+    );
+    card.select_adapters(&[]).unwrap();
+    assert_eq!(
+        run(&mut card),
+        attached,
+        "{what}: the attached adapter after the selection"
+    );
+    card.set_adapters(&[]).unwrap();
+    assert_eq!(
+        run(&mut card),
+        card_base,
+        "{what}: the base after the attached adapter"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The adapters on every Vulkan GPU the loader lists.
+#[cfg(feature = "vulkan")]
+#[test]
+fn adapters_run_on_vulkan() {
+    use crate::inference::place::layer_executor::DeviceKind;
+    let devices = crate::inference::kernel::vulkan::devices();
+    if devices.is_empty() {
+        eprintln!("skipping: no Vulkan device");
+        return;
+    }
+    for d in devices {
+        let what = format!("vulkan {}", d.name);
+        adapters_on_device(DeviceKind::Vulkan(d.index), &what, &|m| {
+            !m.vulkan.is_empty()
+        });
+    }
+}
+
+/// The adapters on every OpenCL GPU the loader lists.
+#[cfg(feature = "opencl")]
+#[test]
+fn adapters_run_on_opencl() {
+    use crate::inference::place::layer_executor::DeviceKind;
+    let devices = crate::inference::kernel::opencl::layer_devices();
+    if devices.is_empty() {
+        eprintln!("skipping: no OpenCL device");
+        return;
+    }
+    for (i, id) in devices.into_iter().enumerate() {
+        let name = opencl3::device::Device::new(id)
+            .name()
+            .unwrap_or_else(|_| "unknown".to_string());
+        let what = format!("opencl {name}");
+        adapters_on_device(DeviceKind::OpenCL(i), &what, &|m| !m.opencl.is_empty());
+    }
 }

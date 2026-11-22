@@ -741,6 +741,13 @@ impl QMatMul {
         self.lora_fused.is_some() || self.selected.is_some()
     }
 
+    /// The fused pair of the attached adapters, `([1, in, R], [1, R, out])` with the strengths
+    /// folded into `up`.
+    #[cfg_attr(not(any(feature = "vulkan", feature = "opencl")), allow(dead_code))]
+    pub fn attached_pair(&self) -> Option<&(Tensor, Tensor)> {
+        self.lora_fused.as_ref()
+    }
+
     /// Set the fused pair of the adapters the running request selected, `None` to run on the
     /// weight and the attached adapters alone.
     ///

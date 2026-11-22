@@ -6,6 +6,9 @@
 //! A request selects its adapters before its forwards and clears them after.
 //! Each projection then adds the fused pair of the selected adapters to the weight's answer.
 //! A request that selects none runs on the base weights alone.
+//!
+//! A layer a Vulkan or OpenCL stack runs takes its pairs on the stack's device.
+//! The stack holds each adapter's pairs from the first request that selects it.
 
 use super::projection::QMatMul;
 use super::*;
@@ -74,6 +77,22 @@ pub(crate) fn site_mut(part: &mut GenericTransformerLayer, slot: usize) -> Optio
         UP => Some(&mut part.ffn_up),
         6 => Some(&mut part.ffn_down),
         FUSED_QKV => part.attn_qkv.as_mut(),
+        _ => None,
+    }
+}
+
+/// The projection of `part` in `slot`, as [`site_mut`] names it.
+#[cfg(any(feature = "vulkan", feature = "opencl"))]
+fn site(part: &GenericTransformerLayer, slot: usize) -> Option<&QMatMul> {
+    match slot {
+        0 => part.attn_q.as_ref(),
+        1 => part.attn_k.as_ref(),
+        2 => part.attn_v.as_ref(),
+        3 => Some(&part.attn_output),
+        GATE => part.ffn_gate.as_ref(),
+        UP => Some(&part.ffn_up),
+        6 => Some(&part.ffn_down),
+        FUSED_QKV => part.attn_qkv.as_ref(),
         _ => None,
     }
 }
@@ -302,11 +321,6 @@ impl GenericHeteroTransformer {
     ///
     /// A change of the selection moves the graph generation.
     pub fn select_adapters(&mut self, wanted: &[(String, f32)]) -> Result<()> {
-        if !wanted.is_empty() {
-            if let Some(why) = self.adapter_refusal() {
-                return Err(Error(format!("adapters refused: {why}")));
-            }
-        }
         if !wanted.is_empty() || !self.adapter_library.selected.is_empty() {
             self.note_adapters_changed();
         }
@@ -363,6 +377,10 @@ impl GenericHeteroTransformer {
                 weight.select_lora(pair);
             }
         }
+        if let Err(e) = self.select_on_accelerators(wanted) {
+            self.select_adapters(&[])?;
+            return Err(e);
+        }
         self.adapter_library.selected = wanted.iter().map(|(n, _)| n.clone()).collect();
         Ok(())
     }
@@ -372,17 +390,144 @@ impl GenericHeteroTransformer {
         &self.adapter_library.selected
     }
 
-    /// Why an adapter cannot reach every layer of this model, `None` when it can.
+    /// Puts the pairs of each adapter of `wanted` on the devices of the Vulkan and OpenCL
+    /// stacks that lack them, then selects `wanted` on every stack.
+    fn select_on_accelerators(&mut self, wanted: &[(String, f32)]) -> Result<()> {
+        #[cfg(any(feature = "vulkan", feature = "opencl"))]
+        {
+            if self.vulkan.is_empty() && self.opencl.is_empty() {
+                return Ok(());
+            }
+            for (name, _) in wanted {
+                if self.vulkan.holds_adapter(name) && self.opencl.holds_adapter(name) {
+                    continue;
+                }
+                let mut pairs = Vec::new();
+                for p in self.adapter_library.pairs(name).unwrap_or_default() {
+                    if p.share == 0 && self.on_accelerator(p.layer) {
+                        self.low_rank_pairs(p.layer, p.slot, &p.down, &p.up, &mut pairs)?;
+                    }
+                }
+                let bytes = self.vulkan.hold_adapter(name, &pairs)?
+                    + self.opencl.hold_adapter(name, &pairs)?;
+                tracing::info!(
+                    "adapter {name}: {:.1} MB on the Vulkan and OpenCL devices",
+                    bytes as f64 / 1e6
+                );
+            }
+            self.vulkan.select_adapters(wanted)?;
+            self.opencl.select_adapters(wanted)
+        }
+        #[cfg(not(any(feature = "vulkan", feature = "opencl")))]
+        {
+            let _ = wanted;
+            Ok(())
+        }
+    }
+
+    /// Gives the Vulkan and OpenCL stacks the pairs of the attached adapters, read from the
+    /// projections of their layers.
+    pub(crate) fn attach_on_accelerators(&mut self) -> Result<()> {
+        #[cfg(any(feature = "vulkan", feature = "opencl"))]
+        {
+            if self.vulkan.is_empty() && self.opencl.is_empty() {
+                return Ok(());
+            }
+            let mut pairs = Vec::new();
+            for layer in 0..self.layers.len() {
+                if !self.on_accelerator(layer) {
+                    continue;
+                }
+                for slot in 0..=FUSED_QKV {
+                    let attached = site(&self.layers[layer], slot)
+                        .and_then(|p| p.attached_pair())
+                        .cloned();
+                    if let Some((down, up)) = attached {
+                        self.low_rank_pairs(layer, slot, &down, &up, &mut pairs)?;
+                    }
+                }
+            }
+            self.vulkan.set_attached(&pairs)?;
+            self.opencl.set_attached(&pairs)
+        }
+        #[cfg(not(any(feature = "vulkan", feature = "opencl")))]
+        Ok(())
+    }
+
+    /// Whether a Vulkan or OpenCL stack runs layer `layer`.
+    #[cfg(any(feature = "vulkan", feature = "opencl"))]
+    fn on_accelerator(&self, layer: usize) -> bool {
+        self.vulkan.device_of(layer).is_some() || self.opencl.device_of(layer).is_some()
+    }
+
+    /// Appends to `out` the pairs a stack adds for the pair `(down, up)` on projection `slot` of
+    /// layer `layer`, `([1, in, r], [1, r, out])`.
     ///
-    /// A Vulkan or OpenCL stack computes its layers from the file's blocks, which carry no adapter.
-    pub(crate) fn adapter_refusal(&self) -> Option<&'static str> {
-        if !self.vulkan.is_empty() {
-            return Some("layers run through Vulkan, which adds no adapter");
+    /// A stack holds q, k and v apart, and the gate and the up apart.
+    /// The `up` of a fused QKV pair splits at the columns of q, k and v, as [`Self::adapter_deltas`]
+    /// placed them.
+    /// The `up` of a fused gate and up pair splits at the middle, the gate's columns first.
+    /// A part whose columns are all zero corrects nothing and is left out.
+    /// A layer with routed experts runs no dense FFN, so its FFN pairs are left out.
+    #[cfg(any(feature = "vulkan", feature = "opencl"))]
+    fn low_rank_pairs(
+        &self,
+        layer: usize,
+        slot: usize,
+        down: &Tensor,
+        up: &Tensor,
+        out: &mut Vec<crate::inference::kernel::low_rank::LowRank>,
+    ) -> Result<()> {
+        use crate::inference::kernel::low_rank::{self, LowRank};
+        let part = &self.layers[layer];
+        let (_, cols, rank) = down.dims3()?;
+        let width = up.dim(2)?;
+        let parts: Vec<(usize, usize, usize)> = match slot {
+            FUSED_QKV => {
+                let q = self.config.n_head * self.config.head_dim;
+                let kv = self.config.n_kv_head * self.config.head_dim;
+                vec![
+                    (low_rank::Q, 0, q),
+                    (low_rank::K, q, kv),
+                    (low_rank::V, q + kv, kv),
+                ]
+            }
+            UP if part.ffn_gate.is_none() => {
+                vec![
+                    (low_rank::GATE, 0, width / 2),
+                    (low_rank::UP, width / 2, width / 2),
+                ]
+            }
+            _ => vec![(slot, 0, width)],
+        };
+        let host = |t: &Tensor| -> Result<Vec<f32>> {
+            t.to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()
+        };
+        let down = host(&down.squeeze(0)?.t()?.contiguous()?)?;
+        let up = up.squeeze(0)?;
+        for (site, offset, rows) in parts {
+            let ffn = matches!(site, low_rank::GATE | low_rank::UP | low_rank::DOWN);
+            if ffn && part.moe.is_some() {
+                continue;
+            }
+            let up = host(&up.narrow(1, offset, rows)?.t()?.contiguous()?)?;
+            if up.iter().all(|v| *v == 0.0) {
+                continue;
+            }
+            out.push(LowRank {
+                layer,
+                site,
+                rank,
+                cols,
+                rows,
+                down: down.clone(),
+                up,
+            });
         }
-        if !self.opencl.is_empty() {
-            return Some("layers run through OpenCL, which adds no adapter");
-        }
-        None
+        Ok(())
     }
 
     /// Moves the graph generation.

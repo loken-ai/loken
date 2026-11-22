@@ -160,7 +160,9 @@ It corrects the `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj` a
 A layer that fuses q, k and v into 1 projection takes their 3 deltas on it.
 A layer that fuses the gate and the up into 1 projection takes their 2 deltas on it.
 An adapter that corrects no projection of the model is refused.
-A model with layers on a Vulkan or OpenCL device refuses adapters.
+A layer on a Vulkan or OpenCL device takes the adapter on that device.
+The device holds the adapter's pairs in F32 from the first request that names it.
+Its kernels add each pair to the output of the projection it corrects.
 
 A request with `adapters` decodes 1 token per step on the sequential path, 1 request at a time.
 It is not batched with other requests.

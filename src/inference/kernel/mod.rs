@@ -57,6 +57,8 @@ pub mod fused;
 #[path = "fused_cpu.rs"]
 pub mod fused;
 pub mod image_attention;
+#[cfg(any(feature = "vulkan", feature = "opencl"))]
+pub mod low_rank;
 #[cfg(feature = "opencl")]
 pub mod opencl;
 pub mod opencl_probe;

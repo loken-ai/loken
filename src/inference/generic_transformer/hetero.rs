@@ -408,16 +408,12 @@ impl GenericHeteroTransformer {
         use crate::inference::load::lora::{AdapterReport, LoraFile};
         use crate::tensor::Error;
 
-        if !wanted.is_empty() {
-            if let Some(why) = self.adapter_refusal() {
-                return Err(Error(format!("adapters refused: {why}")));
-            }
-        }
         if !wanted.is_empty() || !self.adapters.is_empty() {
             self.note_adapters_changed();
         }
         self.each_adapted_projection(|p| p.clear_lora());
         self.adapters.clear();
+        self.attach_on_accelerators()?;
         if wanted.is_empty() {
             return Ok(AdapterReport::default());
         }
@@ -464,6 +460,7 @@ impl GenericHeteroTransformer {
             .map(|(_, _, f)| f.entry_count())
             .sum::<usize>()
             .saturating_sub(matched_entries);
+        self.attach_on_accelerators()?;
         Ok(report)
     }
 

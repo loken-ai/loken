@@ -6,6 +6,7 @@
 //! host-mapped step buffer, so a replay needs no recording. A longer prompt runs in chunks.
 
 use super::{f32_bytes, Buffer, Context};
+use crate::inference::kernel::low_rank::{self, LowRank};
 use crate::tensor::quantized::GgmlDType;
 use ash::vk;
 use std::borrow::Cow;
@@ -371,6 +372,19 @@ struct Op {
     barrier: bool,
 }
 
+/// One pair of an adapter on a projection of a layer, on the device.
+struct LowRankPair {
+    layer: usize,
+    site: usize,
+    rank: usize,
+    cols: usize,
+    rows: usize,
+    /// `[rank, cols]`.
+    down: Buffer,
+    /// `[rows, rank]`.
+    up: Buffer,
+}
+
 /// A recorded step: its command buffer and the descriptor sets it binds.
 struct Program {
     pool: vk::CommandPool,
@@ -414,6 +428,16 @@ pub struct VulkanStack {
     io: Buffer,
     step: Buffer,
     dummy: Buffer,
+    /// The pairs of the adapters attached to the model, added at strength 1.
+    attached: Vec<LowRankPair>,
+    /// The pairs of each adapter a request selected once, by name.
+    held: Vec<(String, Vec<LowRankPair>)>,
+    /// The held adapters the running request selected: their place in `held` and strength.
+    selected: Vec<(usize, f32)>,
+    /// The activations against a pair's `down`: [`MAX_TOKENS`] rows of the largest rank held.
+    low_rank: Buffer,
+    /// The steps recorded for the adapters in use, by rows, layer range and head.
+    /// A change of the adapters in use forgets them.
     programs: HashMap<(usize, usize, usize, bool), Program>,
     /// Dispatches a step stops after, where a test wants the rows partway through.
     #[cfg(test)]
@@ -563,6 +587,10 @@ impl VulkanStack {
             io: ctx.buffer((t * s.hidden * 4) as u64, true)?,
             step: ctx.buffer(16, true)?,
             dummy: ctx.buffer(16, false)?,
+            attached: Vec::new(),
+            held: Vec::new(),
+            selected: Vec::new(),
+            low_rank: ctx.buffer(16, false)?,
             programs: HashMap::new(),
             #[cfg(test)]
             stop_after: None,
@@ -585,8 +613,184 @@ impl VulkanStack {
             out: self.ctx.buffer((rows * 4) as u64, true)?,
             proj,
         });
-        self.programs.clear();
+        self.forget_programs();
         Ok(())
+    }
+
+    /// Destroys every recorded step, so the next step of each shape records again.
+    fn forget_programs(&mut self) {
+        if self.programs.is_empty() {
+            return;
+        }
+        let dev = self.ctx.device();
+        unsafe {
+            let _ = dev.device_wait_idle();
+            for (_, p) in self.programs.drain() {
+                dev.destroy_command_pool(p.pool, None);
+                dev.destroy_descriptor_pool(p.descriptors, None);
+            }
+        }
+    }
+
+    /// The pairs `pairs` on the device, each checked against the projection it names.
+    fn upload_pairs(&mut self, pairs: &[LowRank]) -> anyhow::Result<Vec<LowRankPair>> {
+        let mut out = Vec::with_capacity(pairs.len());
+        let mut widest = 0;
+        for p in pairs {
+            let shape = self
+                .layers
+                .get(p.layer)
+                .and_then(|l| Self::projection(l, p.site))
+                .map(|w| (w.rows, w.cols));
+            if shape != Some((p.rows, p.cols)) || !p.is_whole() {
+                anyhow::bail!(
+                    "vulkan: an adapter pair of {}x{} rank {} on projection {} of layer {}, which is {shape:?}",
+                    p.rows,
+                    p.cols,
+                    p.rank,
+                    p.site,
+                    p.layer
+                );
+            }
+            out.push(LowRankPair {
+                layer: p.layer,
+                site: p.site,
+                rank: p.rank,
+                cols: p.cols,
+                rows: p.rows,
+                down: self.ctx.upload(&f32_bytes(&p.down))?,
+                up: self.ctx.upload(&f32_bytes(&p.up))?,
+            });
+            widest = widest.max(p.rank);
+        }
+        let need = (MAX_TOKENS * widest * 4) as u64;
+        if need > self.low_rank.size {
+            self.forget_programs();
+            self.low_rank = self.ctx.buffer(need, false)?;
+        }
+        Ok(out)
+    }
+
+    /// The matrix of projection `site` of layer `l`: none for the projections of routed
+    /// experts.
+    fn projection(l: &Layer, site: usize) -> Option<&Matrix> {
+        match (site, &l.ffn) {
+            (low_rank::Q, _) => Some(&l.q),
+            (low_rank::K, _) => Some(&l.k),
+            (low_rank::V, _) => Some(&l.v),
+            (low_rank::O, _) => Some(&l.o),
+            (low_rank::GATE, Ffn::Dense { gate, .. }) => Some(gate),
+            (low_rank::UP, Ffn::Dense { up, .. }) => Some(up),
+            (low_rank::DOWN, Ffn::Dense { down, .. }) => Some(down),
+            _ => None,
+        }
+    }
+
+    /// Keeps the pairs of adapter `name` on the device for the requests that select it.
+    ///
+    /// Returns the bytes they take there.
+    /// An adapter already held is not uploaded again.
+    pub fn hold_adapter(&mut self, name: &str, pairs: &[LowRank]) -> anyhow::Result<u64> {
+        if !self.holds_adapter(name) {
+            let held = self.upload_pairs(pairs)?;
+            self.held.push((name.to_string(), held));
+        }
+        Ok(pairs.iter().map(LowRank::bytes).sum())
+    }
+
+    /// Whether the pairs of adapter `name` are on the device.
+    pub fn holds_adapter(&self, name: &str) -> bool {
+        self.held.iter().any(|(n, _)| n == name)
+    }
+
+    /// Replaces the pairs of the adapters attached to the model, which every step adds.
+    /// An empty list attaches none.
+    pub fn set_attached(&mut self, pairs: &[LowRank]) -> anyhow::Result<()> {
+        if self.attached.is_empty() && pairs.is_empty() {
+            return Ok(());
+        }
+        self.forget_programs();
+        self.attached = self.upload_pairs(pairs)?;
+        Ok(())
+    }
+
+    /// Selects the held adapters the next steps add, each at its strength.
+    /// An empty list adds none.
+    pub fn select_adapters(&mut self, wanted: &[(String, f32)]) -> anyhow::Result<()> {
+        let mut selected = Vec::with_capacity(wanted.len());
+        for (name, strength) in wanted {
+            let at = self
+                .held
+                .iter()
+                .position(|(n, _)| n == name)
+                .ok_or_else(|| anyhow::anyhow!("vulkan: adapter {name} is not on the device"))?;
+            selected.push((at, *strength));
+        }
+        if selected != self.selected {
+            self.forget_programs();
+            self.selected = selected;
+        }
+        Ok(())
+    }
+
+    /// The pairs the steps add, each with its strength.
+    fn active(&self) -> impl Iterator<Item = (&LowRankPair, f32)> {
+        self.attached.iter().map(|p| (p, 1.0)).chain(
+            self.selected
+                .iter()
+                .flat_map(|&(at, s)| self.held[at].1.iter().map(move |p| (p, s))),
+        )
+    }
+
+    /// The quantiser's flag that writes the f32 activations, when a pair in use reads them for
+    /// one of the projections `sites` of layer `layer`.
+    fn low_rank_flag(&self, layer: usize, sites: &[usize]) -> u32 {
+        u32::from(
+            self.active()
+                .any(|(p, _)| p.layer == layer && sites.contains(&p.site)),
+        )
+    }
+
+    /// Adds `scale` times the pairs in use on projection `site` of layer `layer` to its output
+    /// `y`, from the f32 activations the quantiser left in `xn`.
+    fn low_rank_ops(
+        &self,
+        ops: &mut Vec<Op>,
+        layer: usize,
+        site: usize,
+        y: &Buffer,
+        scale: f32,
+        tokens: usize,
+    ) {
+        for (p, strength) in self.active() {
+            if p.layer != layer || p.site != site {
+                continue;
+            }
+            let mut a = [0u32; 16];
+            a[..2].copy_from_slice(&[p.cols as u32, p.rank as u32]);
+            ops.push(self.op(
+                "low_rank_down",
+                &[&self.xn, &p.down, &self.low_rank],
+                a,
+                [p.rank as u32, tokens as u32, 1],
+                true,
+            ));
+            let mut a = [0u32; 16];
+            a[..5].copy_from_slice(&[
+                p.rows as u32,
+                p.rank as u32,
+                0,
+                p.rows as u32,
+                (strength * scale).to_bits(),
+            ]);
+            ops.push(self.op(
+                "low_rank_up",
+                &[&self.low_rank, &p.up, y],
+                a,
+                [(p.rows as u32).div_ceil(64), tokens as u32, 1],
+                true,
+            ));
+        }
     }
 
     /// Whether the stack holds the output head.
@@ -915,6 +1119,8 @@ impl VulkanStack {
 
     /// The product that ends a block, with its bias when it has one: scaled by the residual
     /// scale, then added to the residual, or with a post norm, normed first.
+    /// The pairs in use on projection `site` of layer `layer` join the product before the
+    /// scale and the norm.
     fn closing_product(
         &self,
         ops: &mut Vec<Op>,
@@ -922,13 +1128,16 @@ impl VulkanStack {
         w: &Matrix,
         bias: Option<&Buffer>,
         norm: Option<&Buffer>,
+        (layer, site): (usize, usize),
     ) {
         let scale = self.spec.residual_scale;
         let Some(norm) = norm else {
             self.matvec(ops, w, &self.x, bias, true, scale, tokens, true);
+            self.low_rank_ops(ops, layer, site, &self.x, scale.unwrap_or(1.0), tokens);
             return;
         };
         self.matvec(ops, w, &self.block, bias, false, scale, tokens, true);
+        self.low_rank_ops(ops, layer, site, &self.block, scale.unwrap_or(1.0), tokens);
         let mut args = [0u32; 16];
         args[..4].copy_from_slice(&[
             tokens as u32,
@@ -1025,11 +1234,12 @@ impl VulkanStack {
         let s = &self.spec;
         let t = tokens as u32;
         let mut ops = Vec::new();
-        for l in &self.layers[from..to] {
+        for (li, l) in self.layers.iter().enumerate().take(to).skip(from) {
+            let qkv = [low_rank::Q, low_rank::K, low_rank::V];
             ops.push(self.opening_quant(
                 l.attn_norm.as_ref(),
                 tokens,
-                quant_flags(&[&l.q, &l.k, &l.v], tokens),
+                quant_flags(&[&l.q, &l.k, &l.v], tokens) | self.low_rank_flag(li, &qkv),
             ));
             self.products(
                 &mut ops,
@@ -1040,6 +1250,9 @@ impl VulkanStack {
                     (&l.v, &self.v_raw, l.v_bias.as_ref(), false),
                 ],
             );
+            for (site, y) in qkv.into_iter().zip([&self.q_raw, &self.k_raw, &self.v_raw]) {
+                self.low_rank_ops(&mut ops, li, site, y, 1.0, tokens);
+            }
             if l.qk_full {
                 for (raw, norm, width) in [
                     (&self.q_raw, l.q_norm.as_ref(), s.n_head * s.head_dim),
@@ -1178,7 +1391,7 @@ impl VulkanStack {
                 tokens,
                 s.n_head * s.head_dim,
                 0,
-                quant_flags(&[&l.o], tokens),
+                quant_flags(&[&l.o], tokens) | self.low_rank_flag(li, &[low_rank::O]),
             ));
             self.closing_product(
                 &mut ops,
@@ -1186,19 +1399,24 @@ impl VulkanStack {
                 &l.o,
                 l.o_bias.as_ref(),
                 l.post_attn_norm.as_ref(),
+                (li, low_rank::O),
             );
             match &l.ffn {
                 Ffn::Dense { gate, up, down } => {
+                    let gate_up = [low_rank::GATE, low_rank::UP];
                     ops.push(self.opening_quant(
                         l.ffn_norm.as_ref(),
                         tokens,
-                        quant_flags(&[gate, up], tokens),
+                        quant_flags(&[gate, up], tokens) | self.low_rank_flag(li, &gate_up),
                     ));
                     self.products(
                         &mut ops,
                         tokens,
                         &[(gate, &self.gate, None, false), (up, &self.up, None, false)],
                     );
+                    for (site, y) in gate_up.into_iter().zip([&self.gate, &self.up]) {
+                        self.low_rank_ops(&mut ops, li, site, y, 1.0, tokens);
+                    }
                     ops.push(self.quant(
                         if s.gelu { 3 } else { 2 },
                         &self.gate,
@@ -1206,9 +1424,16 @@ impl VulkanStack {
                         tokens,
                         s.ffn,
                         0,
-                        quant_flags(&[down], tokens),
+                        quant_flags(&[down], tokens) | self.low_rank_flag(li, &[low_rank::DOWN]),
                     ));
-                    self.closing_product(&mut ops, tokens, down, None, l.post_ffn_norm.as_ref());
+                    self.closing_product(
+                        &mut ops,
+                        tokens,
+                        down,
+                        None,
+                        l.post_ffn_norm.as_ref(),
+                        (li, low_rank::DOWN),
+                    );
                 }
                 Ffn::Experts { .. } => self.expert_ops(&mut ops, tokens, l),
             }
