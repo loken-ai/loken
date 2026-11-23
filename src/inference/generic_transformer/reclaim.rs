@@ -128,4 +128,27 @@ impl GenericHeteroTransformer {
     pub fn lend_extra_slots_on(&self, _card: usize, _bytes: u64) -> bool {
         false
     }
+
+    /// Lends the extra expert slots of each of the model's cards that has less than `need` bytes
+    /// free, the coldest first, until the card has `need` or none is left. True when a layer
+    /// lent its slots.
+    /// The slots come back as the prefill ends.
+    pub fn lend_extra_slots_for(&self, need: u64) -> bool {
+        let mut lent = false;
+        for card in self.card_ordinals() {
+            let free = crate::inference::place::reclaim::free_on_card(card);
+            if free >= need || !self.lend_extra_slots_on(card, need - free) {
+                continue;
+            }
+            lent = true;
+            tracing::info!(
+                "expert tier on card {card}: extra slots lent to a prefill, {} MB free of the {} \
+                 MB it needs, {} MB now",
+                free >> 20,
+                need >> 20,
+                crate::inference::place::reclaim::free_on_card(card) >> 20
+            );
+        }
+        lent
+    }
 }

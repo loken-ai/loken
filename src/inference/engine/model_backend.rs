@@ -147,6 +147,93 @@ fn halved_chunk(chunk: usize) -> Option<usize> {
     (chunk > PREFILL_CHUNK_TOKENS_MIN).then(|| (chunk / 2).max(PREFILL_CHUNK_TOKENS_MIN))
 }
 
+/// What a prefill takes card memory from, in the order it is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefillRoom {
+    /// What the other models on the cards keep and make again at no cost to a conversation:
+    /// their pools, their recorded graphs and their extra expert slots.
+    OthersSpare,
+    /// This model's extra expert slots.
+    /// They come back as the prefill ends.
+    ExpertSlots,
+    /// The conversation states the other models keep.
+    OthersStates,
+    /// This model's conversation states.
+    KeptStates,
+}
+
+/// The kinds of [`PrefillRoom`], the cheapest to lose first.
+pub(crate) const PREFILL_ROOM_ORDER: [PrefillRoom; 4] = [
+    PrefillRoom::OthersSpare,
+    PrefillRoom::ExpertSlots,
+    PrefillRoom::OthersStates,
+    PrefillRoom::KeptStates,
+];
+
+/// Card memory a prefill can be given, read and given back by kind.
+pub(crate) trait PrefillRoomSource {
+    /// What the tightest card of the model has free.
+    fn free(&self) -> u64;
+    /// Gives back memory of `kind` for `bytes` more free bytes; true when anything was given.
+    fn give(&mut self, kind: PrefillRoom, bytes: u64) -> bool;
+}
+
+/// Asks `room` for card memory for a prefill, one kind of [`PREFILL_ROOM_ORDER`] at a time,
+/// until it reads what that kind is asked for; the kinds that gave anything, in order.
+///
+/// A kind that costs no conversation is asked for `need`, what the chunk the model wants needs.
+/// A conversation state is asked only for `least`, what the smallest chunk needs.
+/// A smaller chunk costs this prompt more passes.
+/// A dropped state costs its conversation a read of all its tokens.
+pub(crate) fn take_prefill_room(
+    need: u64,
+    least: u64,
+    room: &mut impl PrefillRoomSource,
+) -> Vec<PrefillRoom> {
+    let mut gave = Vec::new();
+    for kind in PREFILL_ROOM_ORDER {
+        let want = match kind {
+            PrefillRoom::OthersSpare | PrefillRoom::ExpertSlots => need,
+            PrefillRoom::OthersStates | PrefillRoom::KeptStates => least.min(need),
+        };
+        let have = room.free();
+        if have >= want {
+            continue;
+        }
+        if room.give(kind, want - have) {
+            gave.push(kind);
+        }
+    }
+    gave
+}
+
+/// The memory of a backend's cards, as [`take_prefill_room`] asks it.
+struct BackendRoom<'a>(&'a mut GenericBackend);
+
+impl PrefillRoomSource for BackendRoom<'_> {
+    fn free(&self) -> u64 {
+        self.0 .0.free_device_memory().unwrap_or(0)
+    }
+
+    fn give(&mut self, kind: PrefillRoom, bytes: u64) -> bool {
+        let want = self.free().saturating_add(bytes);
+        match kind {
+            PrefillRoom::OthersSpare => self.0.others_make_room(want, false),
+            PrefillRoom::ExpertSlots => self.0 .0.lend_extra_slots_for(want),
+            PrefillRoom::OthersStates => self.0.others_make_room(want, true),
+            PrefillRoom::KeptStates => {
+                let held = self.0 .0.kv_snapshot_bytes();
+                if held == 0 {
+                    return false;
+                }
+                self.0 .0.drop_kv_snapshots_for(bytes);
+                crate::inference::place::vram_manager::residency_changed();
+                self.0 .0.kv_snapshot_bytes() < held
+            }
+        }
+    }
+}
+
 /// The chunk a prefill starts at: `chunk` unless an earlier prefill had to shrink to a smaller
 /// one, which stands until the cards hold more than when it shrank by what the larger chunk
 /// needs on top of it, at `per_token` bytes a row.
@@ -260,6 +347,9 @@ thread_local! {
     /// Whether the cards have room for a kept state's recurrent states but not for a copy of its
     /// attention rows, for a test.
     pub(crate) static SNAPSHOT_ROOM_FOR_STATES_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the cards have no room for the rows a kept state sets aside before another prompt
+    /// is read over them, for a test.
+    pub(crate) static NO_ROOM_FOR_ROWS_ASIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Rows of a chunk that `free` card bytes afford a model of `shape`: a share of the free memory,
@@ -1909,16 +1999,16 @@ impl GenericBackend {
     }
 
     /// Before a prefill is sized: when the cards have less free than one chunk of the size the
-    /// model wants needs, the conversation states kept for later turns are given back, oldest
-    /// first, until it fits or none is left; then what the other models on the same cards keep
-    /// for their later requests. A kept state is a convenience; a prefill that runs out of
-    /// memory costs a reload.
+    /// model wants needs, the pools are handed back, then card memory that only serves later
+    /// requests is given back, the cheapest to lose first (see [`take_prefill_room`]).
+    /// A conversation state is given back only when the cards lack room even for the smallest
+    /// chunk.
     fn make_room_for_prefill(&mut self, from: usize, tokens: usize) {
         let shape = self.prefill_shape();
         let rows = tokens.min(shape.target_chunk.max(2048));
-        let need = ((rows * shape.bytes_per_token + shape.fixed_bytes) as u64)
-            .saturating_mul(shape.share.max(1) as u64)
-            .saturating_add(self.prefill_history_bytes(from + tokens));
+        let history = self.prefill_history_bytes(from + tokens);
+        let need = self.chunk_need(rows, history);
+        let least = self.chunk_need(rows.min(PREFILL_CHUNK_TOKENS), history);
         // The prompt's rows join the cache beside the chunk's work.
         self.give_back_kept_pool(need.saturating_add(self.kv_rows_bytes(tokens)));
         // Without a card the kept states sit in host memory, which a prefill does not take.
@@ -1927,64 +2017,89 @@ impl GenericBackend {
         }
         // The tightest free memory of the model's own cards, read from the driver, again after
         // the pools are handed back, without enumerating every card of the machine.
-        let mut free = self.0.free_device_memory().unwrap_or(0);
-        if free < need {
+        if self.0.free_device_memory().unwrap_or(0) < need {
             self.0.hand_back_pools();
-            free = self.0.free_device_memory().unwrap_or(0);
         }
-        if free >= need {
-            return;
+        self.free_room_for_chunk(need, least);
+    }
+
+    /// Card bytes a chunk of `rows` rows takes beside the `history` its layers read back.
+    fn chunk_need(&self, rows: usize, history: u64) -> u64 {
+        let shape = self.prefill_shape();
+        ((rows * shape.bytes_per_token + shape.fixed_bytes) as u64)
+            .saturating_mul(shape.share.max(1) as u64)
+            .saturating_add(history)
+    }
+
+    /// Gives back card memory that only serves later requests, in the order of
+    /// [`take_prefill_room`], until the model's cards have `need` bytes free, or `least` for the
+    /// conversation states. True when anything was given back.
+    fn free_room_for_chunk(&mut self, need: u64, least: u64) -> bool {
+        let before = self.0.free_device_memory().unwrap_or(0);
+        if before >= need {
+            return false;
         }
         let held = self.0.kv_snapshot_bytes();
-        if held > 0 {
-            self.0.drop_kv_snapshots_for(need - free);
-            crate::inference::place::vram_manager::residency_changed();
-            tracing::info!(
-                "prefill: {} MB free of the {} MB a chunk needs; kept states went from {} MB to {} MB",
-                free >> 20,
-                need >> 20,
-                held >> 20,
-                self.0.kv_snapshot_bytes() >> 20
-            );
+        let gave = take_prefill_room(need, least, &mut BackendRoom(self));
+        if gave.is_empty() {
+            return false;
         }
-        self.others_make_room(need);
+        tracing::info!(
+            "prefill: {} MB free of the {} MB a chunk needs ({} MB for the smallest chunk); \
+             given back: {gave:?}; free now {} MB, kept states went from {} MB to {} MB",
+            before >> 20,
+            need >> 20,
+            least.min(need) >> 20,
+            self.0.free_device_memory().unwrap_or(0) >> 20,
+            held >> 20,
+            self.0.kv_snapshot_bytes() >> 20
+        );
+        true
     }
 
     /// Has the other models on this model's cards give back what they keep for their later
-    /// requests until each card has `need` bytes free. True when any gave anything back.
-    fn others_make_room(&self, need: u64) -> bool {
+    /// requests until each card has `need` bytes free: their conversation states when `states`,
+    /// what they make again at no cost to a conversation otherwise.
+    /// True when any gave anything back.
+    fn others_make_room(&self, need: u64, states: bool) -> bool {
+        use crate::inference::place::reclaim::{Kind, KINDS};
+        let kinds: Vec<Kind> = KINDS
+            .into_iter()
+            .filter(|&k| (k == Kind::Snapshots) == states)
+            .collect();
         // This model holds its own state while it runs, so it gives back nothing it uses.
         let me = "";
         let mut given = false;
         for card in self.0.card_ordinals() {
-            given |= crate::inference::place::reclaim::make_room(card, need, me, || {
-                crate::inference::place::reclaim::free_on_card(card)
-            });
+            given |= crate::inference::place::reclaim::make_room_of(
+                card,
+                need,
+                me,
+                || crate::inference::place::reclaim::free_on_card(card),
+                &kinds,
+            );
         }
         given
     }
 
-    /// Gives back card memory that only serves later requests - the kept conversation states,
-    /// then what the other models on the same cards keep - until `need` bytes are free or none
-    /// is left; true when anything was given back.
+    /// Gives back card memory that only serves later requests until `need` bytes are free or
+    /// none is left; true when anything was given back.
+    /// A pass that ran out of memory at its chunk has no smaller chunk to count on: every kind
+    /// is asked for `need`.
     fn reclaim_for_chunk(&mut self, need: u64) -> bool {
         // A pass that ran out of memory takes the kept pool first, whatever the cards read.
         if self.give_back_kept_pool(u64::MAX) {
             return true;
         }
+        if self.0.free_device_memory().is_none() {
+            return false;
+        }
         let free = crate::inference::place::vram_manager::tightest_free_on_cards(
             self.prefill_shape().cards,
         );
-        let before = self.0.kv_snapshot_bytes();
-        if before > 0 && self.0.free_device_memory().is_some() {
-            self.0
-                .drop_kv_snapshots_for(need.saturating_sub(free).max(1));
-            crate::inference::place::vram_manager::residency_changed();
-            if self.0.kv_snapshot_bytes() < before {
-                return true;
-            }
-        }
-        self.others_make_room(need)
+        // The pass failed with this much free: the next one needs more than the cards read.
+        let need = need.max(free.saturating_add(1));
+        self.free_room_for_chunk(need, need)
     }
 
     /// The bytes `rows` rows of this model's cache take at full width, K and V of every layer.
@@ -3502,6 +3617,98 @@ mod capabilities_tests {
                 speculative: false,
                 native_draft: false,
             }
+        );
+    }
+}
+
+#[cfg(test)]
+mod prefill_room_tests {
+    use super::{take_prefill_room, PrefillRoom, PrefillRoomSource};
+
+    const MB: u64 = 1 << 20;
+
+    /// A card with `free` bytes and what each kind would give back, asked in turn.
+    struct Card {
+        free: u64,
+        kept: Vec<(PrefillRoom, u64)>,
+        asked: Vec<PrefillRoom>,
+    }
+
+    impl PrefillRoomSource for Card {
+        fn free(&self) -> u64 {
+            self.free
+        }
+        fn give(&mut self, kind: PrefillRoom, _bytes: u64) -> bool {
+            self.asked.push(kind);
+            let Some(i) = self.kept.iter().position(|(k, _)| *k == kind) else {
+                return false;
+            };
+            self.free += self.kept.remove(i).1;
+            true
+        }
+    }
+
+    /// The short request between two turns of the replay: 1060 MB free on the tightest card,
+    /// 1064 MB for the chunk the model wants, less for the smallest chunk.
+    /// The conversation state of 70967 tokens held 1775 MB, the extra expert slots 800 MB.
+    /// The slots give the chunk its room and the state is kept.
+    #[test]
+    fn a_short_request_takes_the_expert_slots_before_a_conversation() {
+        let mut card = Card {
+            free: 1060 * MB,
+            kept: vec![
+                (PrefillRoom::ExpertSlots, 800 * MB),
+                (PrefillRoom::KeptStates, 1775 * MB),
+            ],
+            asked: Vec::new(),
+        };
+        let gave = take_prefill_room(1064 * MB, 990 * MB, &mut card);
+        assert_eq!(gave, vec![PrefillRoom::ExpertSlots]);
+        assert_eq!(
+            card.asked,
+            vec![PrefillRoom::OthersSpare, PrefillRoom::ExpertSlots]
+        );
+        assert!(card.kept.contains(&(PrefillRoom::KeptStates, 1775 * MB)));
+    }
+
+    /// Without slots, a card that holds the smallest chunk keeps the conversation: the prompt
+    /// reads in smaller chunks.
+    #[test]
+    fn a_card_that_holds_the_smallest_chunk_keeps_the_conversation() {
+        let mut card = Card {
+            free: 1060 * MB,
+            kept: vec![(PrefillRoom::KeptStates, 1775 * MB)],
+            asked: Vec::new(),
+        };
+        assert!(take_prefill_room(1064 * MB, 990 * MB, &mut card).is_empty());
+        assert!(!card.asked.contains(&PrefillRoom::KeptStates));
+    }
+
+    /// A card short of the smallest chunk once everything else is given asks the other models'
+    /// states, then its own.
+    #[test]
+    fn the_states_go_last_and_only_for_the_smallest_chunk() {
+        let mut card = Card {
+            free: 500 * MB,
+            kept: vec![
+                (PrefillRoom::ExpertSlots, 100 * MB),
+                (PrefillRoom::KeptStates, 1775 * MB),
+            ],
+            asked: Vec::new(),
+        };
+        let gave = take_prefill_room(1064 * MB, 990 * MB, &mut card);
+        assert_eq!(
+            gave,
+            vec![PrefillRoom::ExpertSlots, PrefillRoom::KeptStates]
+        );
+        assert_eq!(
+            card.asked,
+            vec![
+                PrefillRoom::OthersSpare,
+                PrefillRoom::ExpertSlots,
+                PrefillRoom::OthersStates,
+                PrefillRoom::KeptStates,
+            ]
         );
     }
 }

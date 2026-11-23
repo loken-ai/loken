@@ -21,10 +21,12 @@ pub enum Kind {
     IdlePool,
     /// Decode graphs recorded by an earlier request, kept for the next one.
     KeptGraphs,
-    /// Conversation states copied aside for a later turn.
-    Snapshots,
     /// Expert cache slots past the ones the load placed.
+    /// The model's next prefill fills them again.
     ExpertSlots,
+    /// Conversation states copied aside for a later turn.
+    /// A state given back costs its conversation a read of all its tokens.
+    Snapshots,
 }
 
 /// Every kind, in the order they are asked for.
@@ -32,8 +34,8 @@ pub const KINDS: [Kind; 5] = [
     Kind::ParkedPool,
     Kind::IdlePool,
     Kind::KeptGraphs,
-    Kind::Snapshots,
     Kind::ExpertSlots,
+    Kind::Snapshots,
 ];
 
 /// A model that keeps card memory for its later requests.
@@ -163,8 +165,19 @@ fn on_card(card: usize, except: &str) -> Vec<Arc<dyn Holder>> {
 /// `free` reads the card as the caller plans against it.
 /// True when anything was given back.
 pub fn make_room(card: usize, need: u64, except: &str, free: impl Fn() -> u64) -> bool {
+    make_room_of(card, need, except, free, &KINDS)
+}
+
+/// [`make_room`] asking only for `kinds`, in their order.
+pub fn make_room_of(
+    card: usize,
+    need: u64,
+    except: &str,
+    free: impl Fn() -> u64,
+    kinds: &[Kind],
+) -> bool {
     let mut given = false;
-    for kind in KINDS {
+    for &kind in kinds {
         for holder in on_card(card, except) {
             // A kind is asked again while it gives: what a card reads freed can fall short of
             // what the holder counted.

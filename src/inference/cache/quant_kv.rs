@@ -206,6 +206,15 @@ impl QuantKv {
         }
     }
 
+    /// Lengthens to `len` over the positions the buffers still hold.
+    /// False for a Q4 cache, whose cut requantises the block it lands in.
+    pub fn stretch_to(&mut self, len: usize) -> bool {
+        match self {
+            QuantKv::Q8(c) => c.stretch_to(len),
+            QuantKv::Q4(_) => false,
+        }
+    }
+
     pub fn update_graph_state(&mut self, pos: usize) -> Result<()> {
         match self {
             QuantKv::Q8(c) => c.update_graph_state(pos),

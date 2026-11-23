@@ -168,6 +168,19 @@ impl KvCore {
         self.trim_to(0);
     }
 
+    /// Lengthens to `len` over positions the buffers already hold, with the bookkeeping a trim
+    /// sets: the device position unprimed and the capture released.
+    /// False, with nothing changed, when `len` is shorter than the length or past the capacity.
+    pub fn stretch_to(&mut self, len: usize) -> bool {
+        if len < self.len || len > self.cap {
+            return false;
+        }
+        self.len = len;
+        self.primed = None;
+        self.suspend_captured();
+        true
+    }
+
     pub fn is_primed(&self) -> bool {
         self.primed.is_some()
     }
@@ -334,6 +347,25 @@ mod tests {
         assert!(!v_scatter_words_ok(0));
         assert!(!v_scatter_words_ok(3 * 18));
         assert!(!v_scatter_words_ok(5 * 34));
+    }
+
+    /// A stretch lengthens within the capacity only, and releases the device position and the
+    /// capture as a trim does.
+    #[test]
+    fn a_stretch_stays_within_the_capacity() {
+        let mut c = KvCore::new(16, 64);
+        c.commit(10);
+        c.prime(9);
+        c.mark_captured();
+        c.trim_to(3);
+        assert!(!c.stretch_to(2));
+        assert!(!c.stretch_to(17));
+        c.prime(2);
+        c.resume_captured();
+        assert!(c.stretch_to(10));
+        assert_eq!(c.len(), 10);
+        assert!(!c.is_primed());
+        assert!(!c.is_captured());
     }
 
     /// A growth that does not fit tries the halfway capacities down to the smallest that holds

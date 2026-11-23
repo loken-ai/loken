@@ -110,6 +110,8 @@ pub struct SpecKvCache {
     dropped: usize,
     /// The buffers were made whole by [`Self::preallocate`] and stay when the sequence restarts.
     resident: bool,
+    /// The buffers stay when the sequence restarts: rows past the restart wait in them.
+    held: bool,
     /// Times the buffers were made, grown or dropped: a graph recorded against them is stale
     /// once this moves.
     moves: u64,
@@ -136,6 +138,7 @@ impl Clone for SpecKvCache {
             window: self.window,
             dropped: self.dropped,
             resident: self.resident,
+            held: self.held,
             moves: self.moves,
             // seq_kv_dev is per-instance device state; clone resets it
             // since the new clone shouldn't share the same captured-graph
@@ -160,6 +163,7 @@ impl SpecKvCache {
             window: None,
             dropped: 0,
             resident: false,
+            held: false,
             moves: 0,
             #[cfg(feature = "gpu")]
             seq_kv_dev: None,
@@ -207,8 +211,9 @@ impl SpecKvCache {
     }
 
     /// Reset the KV cache (clears all entries).
+    /// The buffers stay when they were made whole or are held.
     pub fn reset(&mut self) {
-        if !self.resident && self.k.is_some() {
+        if !self.resident && !self.held && self.k.is_some() {
             self.k = None;
             self.v = None;
             self.moves += 1;
@@ -438,6 +443,38 @@ impl SpecKvCache {
         let rows = position.saturating_sub(self.dropped);
         self.current_seq_len = rows.min(self.current_seq_len);
         self.dropped = self.dropped.min(position);
+    }
+
+    /// Keeps the buffers, or lets them go again, when the sequence restarts.
+    /// A restart writes from the first row and the rows past what it writes stay.
+    pub fn hold_buffers(&mut self, hold: bool) {
+        self.held = hold;
+    }
+
+    /// Lengthens to `len` over the rows the buffers still hold past the length.
+    /// False, with nothing changed, for a windowed cache, a cache without buffers, a `len`
+    /// shorter than the length or one past the buffers.
+    pub fn stretch_to(&mut self, len: usize) -> bool {
+        if self.window.is_some()
+            || self.k.is_none()
+            || len < self.current_seq_len
+            || len > self.max_seq_len
+        {
+            return false;
+        }
+        self.current_seq_len = len;
+        true
+    }
+
+    /// Bytes the K and V buffers take per position, and whether they are on a card; `None`
+    /// before they are made.
+    pub fn position_bytes(&self) -> Option<(u64, bool)> {
+        let (k, v) = (self.k.as_ref()?, self.v.as_ref()?);
+        let per = |t: &Tensor| {
+            let rows = t.dims()[self.dim].max(1);
+            (t.elem_count() / rows * t.dtype().size_in_bytes()) as u64
+        };
+        Some((per(k) + per(v), k.device().is_cuda()))
     }
 
     /// EAGLE-2 tree-KV COMPACTION. After a tree verify writes M+1 tokens
@@ -866,6 +903,51 @@ mod tests {
         // Cap stays at the pre-reset size - reset doesn't shrink the
         // allocator's growth state. (max_seq_len_padded grows on
         // append; reset only clears the data, not the size hint.)
+    }
+
+    /// A held cache keeps its buffers across a restart: a write from the first row leaves the
+    /// rows past it, and a stretch over them gives them back.
+    #[test]
+    fn a_held_cache_gives_back_the_rows_past_a_restart() {
+        let mut c = SpecKvCache::new(64);
+        c.append(
+            &make_4d_pos(&Device::Cpu, 0, 10),
+            &make_4d_pos(&Device::Cpu, 0, 10),
+        )
+        .unwrap();
+        c.hold_buffers(true);
+        let moves = c.buffer_moves();
+        c.reset();
+        c.append(
+            &make_4d_pos(&Device::Cpu, 100, 3),
+            &make_4d_pos(&Device::Cpu, 100, 3),
+        )
+        .unwrap();
+        assert_eq!(c.buffer_moves(), moves, "the buffers stay");
+        assert!(!c.stretch_to(2), "a stretch never shortens");
+        assert!(!c.stretch_to(65), "nor passes the buffers");
+        assert!(c.stretch_to(10));
+        let (k, _) = c.current_kv().unwrap();
+        let rows: Vec<f32> = k
+            .narrow(1, 0, 1)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap()
+            .chunks(4)
+            .map(|r| r[0])
+            .collect();
+        assert_eq!(
+            rows,
+            [100.0, 101.0, 102.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+        );
+        c.hold_buffers(false);
+        c.reset();
+        assert!(
+            c.k_buffer().is_none(),
+            "let go, the buffers go at a restart"
+        );
     }
 
     #[test]

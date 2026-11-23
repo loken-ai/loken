@@ -170,7 +170,8 @@ The next turn of a conversation keeps the rows it shares with the turn before, u
 - A prompt with no turn marker keeps what a cold read of it would have produced, in whole blocks.
 - A model with recurrent layers keeps their states at the point the next turn shares.
 - When the cards have no room for a copy of its attention rows, it keeps the states alone and leaves the rows in the cache: the next turn cuts them back to that point.
-- Rows left in the cache serve only the next prompt of their conversation: another prompt read in between writes over them, and the turn after it reads its prompt whole.
+- Before another prompt is read over rows left in the cache, the model copies aside the rows that prompt and its answer write over, and puts them back after it.
+- The rows are dropped, and the next turn reads its prompt whole, when the cards have no room for that copy or the answer writes past it.
 
 ### Prompts read by another instance
 

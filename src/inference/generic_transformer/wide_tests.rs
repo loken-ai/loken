@@ -583,6 +583,111 @@ fn the_next_turn_resumes_from_the_quantised_rows_in_place_on_a_card() {
     resume_from_rows_in_place(Some(0), KvQuant::Q8);
 }
 
+/// [`resume_from_rows_in_place`] with a short request that shares nothing with the conversation
+/// read and answered between its 2 turns.
+/// The short request reads as it would read cold.
+/// The second turn still reads only its new tokens, and its logits are those of a cold read.
+fn side_request_between_turns(ordinal: Option<usize>, kv: KvQuant) {
+    use crate::inference::engine::model_backend::{
+        GenericBackend, ModelBackend, SNAPSHOT_ROOM_FOR_STATES_ONLY,
+    };
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(false));
+        }
+    }
+    let bytes = vectors();
+    let v = SafeTensors::deserialize(&bytes).unwrap();
+    let tokens = ids(&v, "b.ids");
+    let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    let b1 = tokens.len() / 2;
+    let first = tokens.clone();
+    let mut second = tokens[..b1].to_vec();
+    second.extend(tokens[b1..].iter().rev());
+    let side: Vec<u32> = tokens[1..10].iter().rev().copied().collect();
+    assert_ne!(
+        side[0], first[0],
+        "the short request shares nothing with the conversation"
+    );
+    let answer = 4;
+
+    let mut b = GenericBackend(toy_with(ordinal, kv));
+    let dev = b.0.layers[0].cos.device();
+    SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(true));
+    let _held = Held;
+    let turn = |b: &mut GenericBackend, t: &[u32], boundary: usize| {
+        crate::inference::engine::llm_engine::honest_reuse_start(b, 0, t);
+        b.set_prefix_boundary(Some(boundary));
+        let logits = b.try_restore_prefix(t).unwrap().expect("the turn is read");
+        (flat(&logits), b.prefix_covered())
+    };
+    // A decode of `n` tokens after `t`, whose read ended on `logits`.
+    let decode = |b: &mut GenericBackend, t: &[u32], logits: &[f32], n: usize| {
+        let mut logits = logits.to_vec();
+        for i in 0..n {
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap();
+            let x = Tensor::from_vec(vec![next], (1, 1), &Device::Cpu)
+                .unwrap()
+                .to_device(&dev)
+                .unwrap();
+            logits = flat(&b.0.forward(&x, t.len() + i).unwrap());
+        }
+    };
+    let (logits, covered) = turn(&mut b, &first, b1);
+    assert_eq!(covered, 0, "a first turn is read whole");
+    decode(&mut b, &first, &logits, answer);
+    b.set_answer_tokens(answer);
+    let (warm_side, covered) = turn(&mut b, &side, side.len() - 1);
+    assert_eq!(covered, 0, "the short request is read whole");
+    decode(&mut b, &side, &warm_side, answer);
+    b.set_answer_tokens(0);
+    let (warm2, covered) = turn(&mut b, &second, second.len() - 1);
+    assert_eq!(covered, b1, "the second turn reads only its new tokens");
+
+    let cold = |t: &[u32], cuts: &[usize]| {
+        let mut m = toy_with(ordinal, kv);
+        let dev = m.layers[0].cos.device();
+        let mut at = 0;
+        let mut out = Vec::new();
+        for end in cuts.iter().copied().chain([t.len()]) {
+            let x = Tensor::from_vec(t[at..end].to_vec(), (1, end - at), &Device::Cpu)
+                .unwrap()
+                .to_device(&dev)
+                .unwrap();
+            out = flat(&m.forward(&x, at).unwrap());
+            at = end;
+        }
+        out
+    };
+    for (warm, cold) in [
+        (warm_side, cold(&side, &[side.len() - 1])),
+        (warm2, cold(&second, &[b1, second.len() - 1])),
+    ] {
+        let worst = max_diff(&warm, &cold);
+        assert!(worst < 1e-3, "logits differ by {worst}");
+    }
+}
+
+#[test]
+fn a_short_request_between_turns_keeps_the_rows_in_place() {
+    side_request_between_turns(None, KvQuant::Off);
+}
+
+/// [`a_short_request_between_turns_keeps_the_rows_in_place`] on a card with the quantised cache
+/// a served model gets.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "needs an idle CUDA card"]
+fn a_short_request_between_turns_keeps_the_quantised_rows_in_place_on_a_card() {
+    side_request_between_turns(Some(0), KvQuant::Q8);
+}
+
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "needs an idle CUDA card"]

@@ -4,8 +4,8 @@
 use super::state_cache_tests::{argmax, floats, prompt, Fixture, VOCAB};
 use super::*;
 use crate::inference::engine::model_backend::{
-    GenericBackend, ModelBackend, FORCED_CHUNK_ROWS, FORCED_LATE_OOM, PREFILL_ROWS_READ,
-    SNAPSHOT_ROOM_FOR_STATES_ONLY, SNAPSHOT_ROOM_HELD_BY_PREFILL,
+    GenericBackend, ModelBackend, FORCED_CHUNK_ROWS, FORCED_LATE_OOM, NO_ROOM_FOR_ROWS_ASIDE,
+    PREFILL_ROWS_READ, SNAPSHOT_ROOM_FOR_STATES_ONLY, SNAPSHOT_ROOM_HELD_BY_PREFILL,
 };
 
 /// `n` tokens that begin with `first`, so two conversations share nothing.
@@ -179,6 +179,22 @@ fn a_turn_without_room_for_a_copy_of_its_rows_resumes_from_the_rows_in_place() {
     assert_close(&logits, &cold(&f, &third, &[50, 80, 95]));
 }
 
+/// Makes the cards hold no room for the rows a kept state sets aside, until dropped.
+struct NoRoomForRowsAside;
+
+impl NoRoomForRowsAside {
+    fn new() -> Self {
+        NO_ROOM_FOR_ROWS_ASIDE.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for NoRoomForRowsAside {
+    fn drop(&mut self) {
+        NO_ROOM_FOR_ROWS_ASIDE.with(|c| c.set(false));
+    }
+}
+
 /// A state kept without a copy of its rows is not resumed once another prompt wrote over the
 /// rows: the turn is read whole and gives the logits of a cold read.
 #[test]
@@ -189,9 +205,12 @@ fn a_state_whose_rows_were_written_over_is_not_resumed() {
 
     let first = prompt(60);
     request(&mut b, &first, 50);
-    // Another conversation's request cuts the cache before it reads.
+    // Another conversation's request cuts the cache before it reads, with no room to set aside
+    // the rows it writes over.
     let other = conversation(9, 70);
+    let aside = NoRoomForRowsAside::new();
     assert_eq!(request(&mut b, &other, 60).1, 70);
+    drop(aside);
     let second = next_turn(&first, 50, 20, 3);
     let (logits, n) = request(&mut b, &second, 60);
     assert_eq!(n, 70, "the rows of the first turn are gone");
@@ -207,6 +226,106 @@ fn a_state_whose_rows_were_written_over_is_not_resumed() {
     let (logits, n) = request(&mut b, &third, 70);
     assert_eq!(n, 75, "the rows of the second turn are gone");
     assert_close(&logits, &cold(&f, &third, &[70]));
+}
+
+/// Writes `n` tokens of answer after `prompt`, whose read ended on `logits`, one forward each,
+/// as a decode does.
+fn answer(b: &mut GenericBackend, prompt: &[u32], logits: &[f32], n: usize) {
+    let mut next = argmax(logits) as u32;
+    for i in 0..n {
+        let x = Tensor::new(&[next], &Device::Cpu)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        next = argmax(&floats(&b.0.forward(&x, prompt.len() + i).unwrap())) as u32;
+    }
+}
+
+/// A short request that shares nothing with a conversation whose rows the cards have no room to
+/// copy, read and answered between 2 turns: the next turn still reads only its new tokens.
+/// The short request reads as it would read cold, and so does the next turn.
+#[test]
+fn a_short_unrelated_request_between_turns_keeps_the_conversation() {
+    let f = Fixture::new("conv-side-request");
+    let mut b = GenericBackend(f.model());
+    let _room = RoomForStatesOnly::new();
+
+    let first = prompt(60);
+    let (logits, _) = request(&mut b, &first, 50);
+    answer(&mut b, &first, &logits, 6);
+
+    let side = conversation(9, 12);
+    b.set_answer_tokens(5);
+    let (logits, n) = request(&mut b, &side, 11);
+    assert_eq!(n, 12, "the short request is read whole");
+    assert_close(&logits, &cold(&f, &side, &[11]));
+    answer(&mut b, &side, &logits, 5);
+
+    b.set_answer_tokens(0);
+    let second = next_turn(&first, 50, 20, 3);
+    let (logits, n) = request(&mut b, &second, 60);
+    assert_eq!(n, 20, "the next turn reads only its 20 new tokens");
+    assert_close(&logits, &cold(&f, &second, &[50, 60]));
+
+    // Two short requests in a row, then the next turn.
+    for first in [4, 7] {
+        let side = conversation(first, 9);
+        b.set_answer_tokens(3);
+        let (logits, n) = request(&mut b, &side, 8);
+        assert_eq!(n, 9);
+        assert_close(&logits, &cold(&f, &side, &[8]));
+        answer(&mut b, &side, &logits, 3);
+    }
+    b.set_answer_tokens(0);
+    let third = next_turn(&second, 60, 15, 5);
+    let (logits, n) = request(&mut b, &third, 70);
+    assert_eq!(n, 15, "and the turn after 2 short requests its own");
+    assert_close(&logits, &cold(&f, &third, &[50, 60, 70]));
+}
+
+/// A short request whose answer runs past the room it announced writes over rows that were not
+/// set aside: the next turn is read whole and gives the logits of a cold read.
+#[test]
+fn a_short_request_that_writes_past_its_room_drops_the_conversation() {
+    let f = Fixture::new("conv-side-past-room");
+    let mut b = GenericBackend(f.model());
+    let _room = RoomForStatesOnly::new();
+
+    let first = prompt(60);
+    request(&mut b, &first, 50);
+    let side = conversation(9, 12);
+    b.set_answer_tokens(2);
+    let (logits, _) = request(&mut b, &side, 11);
+    answer(&mut b, &side, &logits, 8);
+
+    b.set_answer_tokens(0);
+    let second = next_turn(&first, 50, 20, 3);
+    let (logits, n) = request(&mut b, &second, 60);
+    assert_eq!(n, 70, "the rows past the room were written over");
+    assert_close(&logits, &cold(&f, &second, &[60]));
+}
+
+/// Without room to set aside the rows a short request writes over, the conversation's state is
+/// dropped as before: the next turn is read whole and gives the logits of a cold read.
+#[test]
+fn without_room_for_the_rows_a_short_request_drops_the_conversation() {
+    let f = Fixture::new("conv-side-no-room");
+    let mut b = GenericBackend(f.model());
+    let _room = RoomForStatesOnly::new();
+
+    let first = prompt(60);
+    request(&mut b, &first, 50);
+    let side = conversation(9, 12);
+    let aside = NoRoomForRowsAside::new();
+    let (logits, n) = request(&mut b, &side, 11);
+    drop(aside);
+    assert_eq!(n, 12);
+    assert_close(&logits, &cold(&f, &side, &[11]));
+
+    let second = next_turn(&first, 50, 20, 3);
+    let (logits, n) = request(&mut b, &second, 60);
+    assert_eq!(n, 70, "the state was dropped");
+    assert_close(&logits, &cold(&f, &second, &[60]));
 }
 
 /// Two conversations that take turns each keep their own state: the second does not evict the

@@ -1996,6 +1996,7 @@ impl GenericHeteroTransformer {
             layer,
             k,
             v,
+            aside: None,
         })
     }
 
@@ -2005,6 +2006,9 @@ impl GenericHeteroTransformer {
         let Some(mark) = snap.resident.as_ref() else {
             return true;
         };
+        if mark.aside.is_some() {
+            return false;
+        }
         let still = mark.left.len() == self.layers.len()
             && self
                 .layers
@@ -2039,10 +2043,248 @@ impl GenericHeteroTransformer {
     /// Starts the model cold for `prompt`, as `trim_kv(0)` does, except for the rows a state
     /// kept for `prompt` left in the resident cache: the layers that hold them cut their cache
     /// back to that state's length.
+    /// The rows a state set aside for an earlier prompt are put back first.
+    /// A `prompt` that resumes no such state has the rows it writes over set aside.
     pub fn cut_for_prompt(&mut self, prompt: &[u32]) {
         self.expire_snapshots();
+        self.put_rows_back();
         let held = self.resident_prefix_for(prompt);
+        if held == 0 {
+            self.set_rows_aside(prompt);
+        }
         self.cut_kv(0, held);
+        // The layers whose rows wait past the prompt keep their buffers when it restarts them.
+        let aside = self
+            .kv_snapshots
+            .iter()
+            .any(|s| s.resident.as_ref().is_some_and(|r| r.aside.is_some()));
+        for l in &mut self.layers {
+            let hold = aside && rows_cut_back(l);
+            hold_buffers(l, hold);
+        }
+    }
+
+    /// Copies aside the rows `prompt` writes over in the longest state that left its rows in the
+    /// cache: its first positions, as many as the prompt and the answer's tokens.
+    /// The rows past them stay in the cache buffers, which the cut that follows holds, so that
+    /// state outlives the prompt.
+    /// Without room for the copy, or with a layer whose cache cannot take rows back, the state
+    /// is left to the cut that follows, which drops it.
+    fn set_rows_aside(&mut self, prompt: &[u32]) {
+        let Some(index) = self
+            .kv_snapshots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.resident.as_ref().is_some_and(|r| r.aside.is_none()))
+            .filter(|(_, s)| self.holds_resident(s))
+            .max_by_key(|(_, s)| s.kv_len)
+            .map(|(i, _)| i)
+        else {
+            return;
+        };
+        let snap = &self.kv_snapshots[index];
+        let (kv_len, tick) = (snap.kv_len, snap.tick);
+        let resident = snap.resident.as_ref().expect("a state with rows left");
+        let (left, mark) = (resident.left.clone(), resident.layer);
+        let rows = prompt.len().saturating_add(self.answer_tokens).min(kv_len);
+        let takes_back = self
+            .layers
+            .iter()
+            .zip(&left)
+            .all(|(l, &left)| !left || rows_put_back(l));
+        if !takes_back {
+            tracing::info!(
+                "conversation state at token {kv_len} dropped: a prompt of {} tokens writes over \
+                 rows a layer's cache cannot take back",
+                prompt.len()
+            );
+            return;
+        }
+        let (need, host_need) = self
+            .layers
+            .iter()
+            .zip(&left)
+            .filter(|(_, &left)| left)
+            .map(|(l, _)| rows_copy_bytes(l, rows))
+            .fold((0, 0), |(d, h), (ld, lh)| (d + ld, h + lh));
+        if !self.room_for_rows_aside(tick, need, host_need) {
+            tracing::info!(
+                "conversation state at token {kv_len} dropped: no room to set aside the {rows} \
+                 rows a prompt of {} tokens writes over ({need} card bytes, {host_need} host \
+                 bytes)",
+                prompt.len()
+            );
+            return;
+        }
+        let next = match rows < kv_len {
+            true => match super::state_cache::live_rows(&self.layers[mark], rows, rows + 1) {
+                Ok(r) => Some(r.into_kv()),
+                Err(e) => {
+                    tracing::info!(
+                        "conversation state at token {kv_len} dropped: its row {rows} cannot be \
+                         read: {e}"
+                    );
+                    return;
+                }
+            },
+            false => None,
+        };
+        let mut layers = Vec::with_capacity(self.layers.len());
+        let mut moves = Vec::with_capacity(self.layers.len());
+        for (l, &left) in self.layers.iter_mut().zip(&left) {
+            if !left {
+                layers.push(None);
+                moves.push(0);
+                continue;
+            }
+            l.trim_kv_to(rows);
+            match capture_rows(l) {
+                Ok(copy) => layers.push(Some(copy)),
+                Err(e) => {
+                    tracing::info!(
+                        "conversation state at token {kv_len} dropped: its first {rows} rows \
+                         were not copied: {e}"
+                    );
+                    return;
+                }
+            }
+            moves.push(buffer_moves(l));
+        }
+        let Some(snap) = self.kv_snapshots.iter_mut().find(|s| s.tick == tick) else {
+            return;
+        };
+        if let Some(resident) = snap.resident.as_mut() {
+            resident.aside = Some(super::RowsAside {
+                rows,
+                layers,
+                moves,
+                next,
+            });
+        }
+        tracing::debug!(
+            "conversation state at token {kv_len}: {rows} rows set aside for a prompt of {} tokens",
+            prompt.len()
+        );
+    }
+
+    /// Whether `need` card bytes and `host_need` host bytes fit for the rows state `keep` sets
+    /// aside, the other snapshots dropped as a new snapshot drops them.
+    fn room_for_rows_aside(&mut self, keep: u64, need: u64, host_need: u64) -> bool {
+        loop {
+            #[cfg(test)]
+            if crate::inference::engine::model_backend::NO_ROOM_FOR_ROWS_ASIDE.with(|c| c.get()) {
+                return false;
+            }
+            if self.snapshot_fits_now(need, host_need, true) {
+                return true;
+            }
+            let Some(tokens) = self
+                .kv_snapshots
+                .iter()
+                .find(|s| s.tick == keep)
+                .map(|s| s.tokens.clone())
+            else {
+                return false;
+            };
+            let others: Vec<usize> = (0..self.kv_snapshots.len())
+                .filter(|&i| self.kv_snapshots[i].tick != keep)
+                .collect();
+            let existing: Vec<(&[u32], u64)> = others
+                .iter()
+                .map(|&i| {
+                    let s = &self.kv_snapshots[i];
+                    (s.tokens.as_slice(), s.rank())
+                })
+                .collect();
+            let Some(victim) = snapshot_slot(&existing, &tokens, existing.len()) else {
+                return false;
+            };
+            self.kv_snapshots.swap_remove(others[victim]);
+            crate::inference::place::ladder::release_pools();
+        }
+    }
+
+    /// Puts back the rows a state set aside before another prompt was read over the cache, and
+    /// lengthens its layers' caches over the rows that prompt left in their buffers.
+    /// The state is dropped, and the cache cut to nothing, when its buffers were made anew or
+    /// the prompt wrote past the rows set aside.
+    fn put_rows_back(&mut self) {
+        let Some(index) = self
+            .kv_snapshots
+            .iter()
+            .position(|s| s.resident.as_ref().is_some_and(|r| r.aside.is_some()))
+        else {
+            return;
+        };
+        let (kv_len, tick) = (
+            self.kv_snapshots[index].kv_len,
+            self.kv_snapshots[index].tick,
+        );
+        let resident = self.kv_snapshots[index]
+            .resident
+            .as_mut()
+            .expect("a state with rows set aside");
+        let aside = resident.aside.take().expect("rows set aside");
+        let mark = resident.layer;
+        let why = match self.write_rows_back(&aside, kv_len, mark) {
+            Ok(None) => {
+                tracing::debug!(
+                    "conversation state at token {kv_len}: its {} rows set aside put back",
+                    aside.rows
+                );
+                return;
+            }
+            Ok(Some(why)) => why.to_string(),
+            Err(e) => format!("its rows were not put back: {e}"),
+        };
+        self.kv_snapshots.retain(|s| s.tick != tick);
+        tracing::info!("conversation state at token {kv_len} dropped: {why}");
+        self.cut_kv(0, 0);
+    }
+
+    /// Writes `aside` back into the layers it was copied from and lengthens their caches to
+    /// `kv_len`; `Some` with the reason when the rows past it are no longer the state's.
+    fn write_rows_back(
+        &mut self,
+        aside: &super::RowsAside,
+        kv_len: usize,
+        mark: usize,
+    ) -> crate::tensor::Result<Option<&'static str>> {
+        if aside.layers.len() != self.layers.len() {
+            return Ok(Some("the model's layers changed"));
+        }
+        if aside.rows < kv_len {
+            let moved = self
+                .layers
+                .iter()
+                .zip(aside.layers.iter().zip(&aside.moves))
+                .any(|(l, (copy, &moves))| copy.is_some() && buffer_moves(l) != moves);
+            if moved {
+                return Ok(Some("its cache buffers were made anew"));
+            }
+        }
+        for (l, copy) in self.layers.iter_mut().zip(&aside.layers) {
+            let Some(copy) = copy else {
+                continue;
+            };
+            if !rows_put_back(l) {
+                return Ok(Some("a layer's cache can no longer take rows back"));
+            }
+            restore_rows(l, copy)?;
+            if !stretch_rows(l, kv_len) {
+                return Ok(Some("a layer's cache no longer holds its rows"));
+            }
+            super::state_cache::rebuild_host_store(l);
+        }
+        if let Some((k, v)) = aside.next.as_ref() {
+            let (now_k, now_v) =
+                super::state_cache::live_rows(&self.layers[mark], aside.rows, aside.rows + 1)?
+                    .into_kv();
+            if !same_bits(&now_k, k) || !same_bits(&now_v, v) {
+                return Ok(Some("another prompt wrote past the rows set aside"));
+            }
+        }
+        Ok(None)
     }
 
     /// Every layer's states, and the KV of the layers that cannot cut their cache back, copied
@@ -2310,6 +2552,14 @@ impl GenericHeteroTransformer {
             else {
                 return Ok(None);
             };
+            let aside = self.kv_snapshots[index]
+                .resident
+                .as_ref()
+                .is_some_and(|r| r.aside.is_some());
+            if aside {
+                self.put_rows_back();
+                continue;
+            }
             if self.holds_resident(&self.kv_snapshots[index]) {
                 break index;
             }
@@ -2367,6 +2617,8 @@ impl GenericHeteroTransformer {
     /// the next prefill chunk works in, for a model that declares its chunk.
     /// Drop the least recently used snapshots until `bytes` of the cards are free of them, or
     /// none is left; what they held goes back to the cards.
+    /// A state that set rows aside for the prompt being read goes last: the cut before that
+    /// prompt kept it for the conversation's next turn.
     pub(crate) fn drop_kv_snapshots_for(&mut self, bytes: u64) {
         let mut freed = 0u64;
         while freed < bytes && !self.kv_snapshots.is_empty() {
@@ -2374,7 +2626,12 @@ impl GenericHeteroTransformer {
                 .kv_snapshots
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, s)| s.rank())
+                .min_by_key(|(_, s)| {
+                    (
+                        s.resident.as_ref().is_some_and(|r| r.aside.is_some()),
+                        s.rank(),
+                    )
+                })
                 .map(|(i, _)| i)
                 .unwrap();
             freed += self.kv_snapshots[i].device_bytes();
@@ -2554,7 +2811,15 @@ impl GenericHeteroTransformer {
         index: usize,
     ) -> crate::tensor::Result<(Vec<u32>, usize)> {
         let tick = self.kv_snapshots[index].tick;
-        if self.kv_snapshots[index].resident.is_some() {
+        if let Some(resident) = self.kv_snapshots[index].resident.as_ref() {
+            if resident.aside.is_some() {
+                self.put_rows_back();
+            }
+            let Some(index) = self.kv_snapshots.iter().position(|s| s.tick == tick) else {
+                return Err(crate::tensor::Error::msg(
+                    "kv snapshot: the rows it set aside could not be put back".to_string(),
+                ));
+            };
             if !self.holds_resident(&self.kv_snapshots[index]) {
                 return Err(crate::tensor::Error::msg(
                     "kv snapshot: the cache no longer holds the rows it left there".to_string(),
@@ -2781,14 +3046,18 @@ impl GenericHeteroTransformer {
 
     /// [`Self::trim_kv`] to `new_len`, except that the layers that can cut their cache back keep
     /// their rows up to `rows` when it is longer.
-    /// A state that left in the cache rows the cut takes is dropped.
+    /// A state that left in the cache rows the cut takes is dropped, unless its rows were set
+    /// aside.
     fn cut_kv(&mut self, new_len: usize, rows: usize) {
         let rows = rows.max(new_len);
         self.spec_settle(new_len);
         self.block_draft_trim(new_len);
         let before = self.kv_snapshots.len();
-        self.kv_snapshots
-            .retain(|s| s.resident.is_none() || s.kv_len <= rows);
+        self.kv_snapshots.retain(|s| {
+            s.resident
+                .as_ref()
+                .is_none_or(|r| r.aside.is_some() || s.kv_len <= rows)
+        });
         if self.kv_snapshots.len() < before {
             tracing::debug!(
                 "{} conversation states dropped: the cache is cut to {rows} rows",
@@ -2818,8 +3087,10 @@ impl GenericHeteroTransformer {
     }
 
     /// Drops the states that left rows in the resident cache, once other rows took their place.
+    /// A state whose rows were set aside stays: putting them back checks the rows past them.
     fn drop_resident_snapshots(&mut self) {
-        self.kv_snapshots.retain(|s| s.resident.is_none());
+        self.kv_snapshots
+            .retain(|s| s.resident.as_ref().is_none_or(|r| r.aside.is_some()));
     }
 
     /// Makes snapshot `index`, which left the rows of some layers in the resident cache, the
@@ -3412,6 +3683,118 @@ fn rows_cut_back(l: &GenericTransformerLayer) -> bool {
         && l.tp_shards
             .iter()
             .all(|s| !s.kv_cache.is_windowed() && !s.has_q4_cache() && s.kv_tier.is_none())
+}
+
+/// Whether `l` and its shares keep their rows in caches whose first rows can be written back
+/// over the rows past them: no cache cut over cards, no host F16 store, and no quantised cache
+/// other than a Q8 one that holds the layer's rows alone.
+fn rows_put_back(l: &GenericTransformerLayer) -> bool {
+    #[cfg(feature = "gpu")]
+    let quant = l
+        .quant_kv
+        .as_ref()
+        .is_none_or(|q| q.q8().is_some() && !l.populate_dual_kv);
+    #[cfg(not(feature = "gpu"))]
+    let quant = true;
+    quant && l.context.is_none() && l.cpu_f16_kv.is_none() && l.tp_shards.iter().all(rows_put_back)
+}
+
+/// `(card bytes, host bytes)` a copy of the first `rows` rows of `l` and its shares takes.
+fn rows_copy_bytes(l: &GenericTransformerLayer, rows: usize) -> (u64, u64) {
+    let shares = l
+        .tp_shards
+        .iter()
+        .map(|s| rows_copy_bytes(s, rows))
+        .fold((0, 0), |(d, h), (sd, sh)| (d + sd, h + sh));
+    #[cfg(feature = "gpu")]
+    if let Some(q) = l.quant_kv.as_ref() {
+        return (shares.0 + q.raw_bytes(rows) as u64, shares.1);
+    }
+    let own = match l.kv_cache.position_bytes() {
+        Some((per, true)) => (per * rows as u64, 0),
+        Some((per, false)) => (0, per * rows as u64),
+        None => (0, 0),
+    };
+    (shares.0 + own.0, shares.1 + own.1)
+}
+
+/// The rows `l` and its shares hold, copied: each cache's in the form its snapshot takes, with
+/// no recurrent state.
+fn capture_rows(l: &GenericTransformerLayer) -> crate::tensor::Result<super::LayerKvSnapshot> {
+    let mut snap = match quantised_layer_snapshot(l)? {
+        Some(snap) => snap,
+        None => super::LayerKvSnapshot {
+            spec: l.kv_cache.snapshot()?,
+            quant: None,
+            cpu_f16: None,
+            mixer: None,
+            shards: Vec::new(),
+        },
+    };
+    snap.shards = l
+        .tp_shards
+        .iter()
+        .map(capture_rows)
+        .collect::<crate::tensor::Result<_>>()?;
+    Ok(snap)
+}
+
+/// [`capture_rows`]'s copy `s` written back into the caches of `l` and its shares from position
+/// 0, which leaves the rows past it in their buffers.
+fn restore_rows(
+    l: &mut GenericTransformerLayer,
+    s: &super::LayerKvSnapshot,
+) -> crate::tensor::Result<()> {
+    for (shard, saved) in l.tp_shards.iter_mut().zip(&s.shards) {
+        restore_rows(shard, saved)?;
+    }
+    if restore_quantised_layer(l, s)? {
+        return Ok(());
+    }
+    match &s.spec {
+        Some(spec) => l.kv_cache.restore(spec),
+        None => {
+            l.kv_cache.trim_to(0);
+            Ok(())
+        }
+    }
+}
+
+/// Lengthens the caches of `l` and its shares that hold rows to `len`, over the rows their
+/// buffers still hold; false when one cannot.
+fn stretch_rows(l: &mut GenericTransformerLayer, len: usize) -> bool {
+    if !l.tp_shards.iter_mut().all(|s| stretch_rows(s, len)) {
+        return false;
+    }
+    #[cfg(feature = "gpu")]
+    if let Some(q) = l.quant_kv.as_mut() {
+        return q.stretch_to(len);
+    }
+    l.kv_cache.stretch_to(len)
+}
+
+/// Keeps the cache buffers of `l` and its shares when their sequence restarts, or lets them go
+/// again.
+fn hold_buffers(l: &mut GenericTransformerLayer, hold: bool) {
+    l.kv_cache.hold_buffers(hold);
+    for s in &mut l.tp_shards {
+        hold_buffers(s, hold);
+    }
+}
+
+/// Times the cache buffers of `l` and its shares were made anew.
+/// Each count only grows, so an equal sum means no buffer was made anew.
+fn buffer_moves(l: &GenericTransformerLayer) -> u64 {
+    #[cfg(feature = "gpu")]
+    let quant = l.quant_kv.as_ref().map_or(0, |q| q.buffer_moves());
+    #[cfg(not(feature = "gpu"))]
+    let quant = 0;
+    l.kv_cache.buffer_moves() + quant + l.tp_shards.iter().map(buffer_moves).sum::<u64>()
+}
+
+/// Whether `a` and `b` hold the same values, bit for bit.
+fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
 /// Whether `snap` is a state `prompt` resumes from: `prompt` begins with its tokens, and goes on

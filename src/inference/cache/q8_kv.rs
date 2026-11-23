@@ -485,6 +485,11 @@ impl Q8KvCache {
         self.core.trim_to(new_len);
     }
 
+    /// Lengthens to `len` over the positions the buffers still hold; false when they hold fewer.
+    pub fn stretch_to(&mut self, len: usize) -> bool {
+        self.core.stretch_to(len)
+    }
+
     /// Append `k_new` and `v_new` for one or more tokens.
     ///
     /// Expected shapes: `[1, n_kv_heads, n_new, head_dim]`. Both K and V

@@ -859,6 +859,24 @@ pub(crate) struct ResidentRows {
     /// A row of a deep layer depends on every token before it.
     pub(crate) k: Vec<f32>,
     pub(crate) v: Vec<f32>,
+    /// The first rows of the layers that left theirs, copied aside while another prompt is read
+    /// over the cache; `None` while the cache holds the state's rows.
+    pub(crate) aside: Option<RowsAside>,
+}
+
+/// The first rows of a state's left layers, copied aside before a prompt that does not resume the
+/// state writes over them.
+/// The rows past them stay in the cache buffers, which that prompt does not reach.
+pub(crate) struct RowsAside {
+    /// Positions copied: `[0, rows)`.
+    pub(crate) rows: usize,
+    /// Per layer, the copy of its rows, for each layer that left its rows in the cache.
+    pub(crate) layers: Vec<Option<LayerKvSnapshot>>,
+    /// Per layer, the times its cache buffers were made anew, when the rows were copied.
+    pub(crate) moves: Vec<u64>,
+    /// The K and V rows the mark layer held at position `rows`, host f32, when the state holds
+    /// more rows than were copied.
+    pub(crate) next: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 impl KvSnapshot {
@@ -870,8 +888,24 @@ impl KvSnapshot {
     }
 
     /// Device memory this snapshot holds across its layers (host copies are not counted).
+    /// The rows a state copied aside count.
     pub fn device_bytes(&self) -> u64 {
-        self.layers.iter().map(LayerKvSnapshot::device_bytes).sum()
+        let aside = self
+            .resident
+            .as_ref()
+            .and_then(|r| r.aside.as_ref())
+            .map_or(0, |a| {
+                a.layers
+                    .iter()
+                    .flatten()
+                    .map(LayerKvSnapshot::device_bytes)
+                    .sum::<u64>()
+            });
+        self.layers
+            .iter()
+            .map(LayerKvSnapshot::device_bytes)
+            .sum::<u64>()
+            + aside
     }
 }
 
