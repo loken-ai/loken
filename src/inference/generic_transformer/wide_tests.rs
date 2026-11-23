@@ -423,6 +423,166 @@ fn a_prefix_snapshot_resumes_to_the_same_logits() {
     assert_eq!(first, again);
 }
 
+/// The disk cache refuses the wide model and names what a stored state cannot hold.
+#[test]
+fn the_disk_cache_names_what_the_wide_model_cannot_store() {
+    let model = toy();
+    assert!(model.is_recurrent());
+    let reason = model
+        .state_cache_refusal()
+        .expect("the wide model is refused");
+    assert!(
+        reason.contains("indexer") && reason.contains("n-gram"),
+        "{reason}"
+    );
+}
+
+/// The next turn of a conversation restores the state kept at the boundary, indexer cache and
+/// n-gram rows included, when the cards had no room for it during the prefill.
+/// It reads only its new tokens and gives the logits of a cold read.
+#[test]
+fn the_next_turn_resumes_from_the_boundary_kept_after_the_prefill() {
+    use crate::inference::engine::model_backend::{
+        GenericBackend, ModelBackend, SNAPSHOT_ROOM_HELD_BY_PREFILL,
+    };
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            SNAPSHOT_ROOM_HELD_BY_PREFILL.with(|c| c.set(false));
+        }
+    }
+    let bytes = vectors();
+    let v = SafeTensors::deserialize(&bytes).unwrap();
+    let tokens = ids(&v, "b.ids");
+    let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    // The first turn ends one token past the boundary; the next turn goes on from the boundary
+    // with tokens of its own.
+    let boundary = tokens.len() / 2;
+    let first = tokens[..boundary + 1].to_vec();
+    let mut second = tokens[..boundary].to_vec();
+    second.extend(
+        tokens[boundary..]
+            .iter()
+            .rev()
+            .take(tokens.len() - boundary),
+    );
+    assert_ne!(first[boundary], second[boundary]);
+
+    let mut b = GenericBackend(toy());
+    SNAPSHOT_ROOM_HELD_BY_PREFILL.with(|c| c.set(true));
+    let _held = Held;
+    b.set_prefix_boundary(Some(boundary));
+    b.try_restore_prefix(&first)
+        .unwrap()
+        .expect("the first turn is read");
+    b.set_prefix_boundary(None);
+    let warm = b
+        .try_restore_prefix(&second)
+        .unwrap()
+        .expect("the second turn is read");
+    assert_eq!(
+        b.prefix_covered(),
+        boundary,
+        "the second turn reads only its new tokens"
+    );
+
+    let mut cold = toy();
+    let row = |t: &[u32]| Tensor::from_vec(t.to_vec(), (1, t.len()), &Device::Cpu).unwrap();
+    cold.forward(&row(&second[..boundary]), 0).unwrap();
+    let cold = cold.forward(&row(&second[boundary..]), boundary).unwrap();
+    let (warm, cold) = (flat(&warm), flat(&cold));
+    let worst = warm
+        .iter()
+        .zip(&cold)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(worst < 1e-3, "logits differ by {worst}");
+}
+
+/// A conversation on the toy whose cards have room for its recurrent states but not for a copy
+/// of its attention rows.
+/// Each turn after the first reads only its new tokens, from the states kept at the boundary
+/// with the indexer cache and the n-gram rows, and the rows cut back to it.
+/// Its logits are those of a cold read.
+fn resume_from_rows_in_place(ordinal: Option<usize>, kv: KvQuant) {
+    use crate::inference::engine::model_backend::{
+        GenericBackend, ModelBackend, SNAPSHOT_ROOM_FOR_STATES_ONLY,
+    };
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(false));
+        }
+    }
+    let bytes = vectors();
+    let v = SafeTensors::deserialize(&bytes).unwrap();
+    let tokens = ids(&v, "b.ids");
+    let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    // Each turn shares the previous one up to its boundary, past the indexer's budget, then goes
+    // on with tokens of its own.
+    let (b1, b2) = (tokens.len() / 2, tokens.len() / 2 + 6);
+    let first = tokens.clone();
+    let mut second = tokens[..b1].to_vec();
+    second.extend(tokens[b1..].iter().rev());
+    let mut third = second[..b2].to_vec();
+    third.extend(tokens[..9].iter());
+
+    let mut b = GenericBackend(toy_with(ordinal, kv));
+    assert!(b.0.layers.iter().any(|l| l.sparse.is_some()));
+    assert!(b.0.layers.iter().any(|l| l.ngram.is_some()));
+    SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(true));
+    let _held = Held;
+    let mut turn = |t: &[u32], boundary: usize| {
+        crate::inference::engine::llm_engine::honest_reuse_start(&mut b, 0, t);
+        b.set_prefix_boundary(Some(boundary));
+        let logits = b.try_restore_prefix(t).unwrap().expect("the turn is read");
+        (flat(&logits), b.prefix_covered())
+    };
+    let (_, covered) = turn(&first, b1);
+    assert_eq!(covered, 0, "a first turn is read whole");
+    let (warm2, covered) = turn(&second, b2);
+    assert_eq!(covered, b1, "the second turn reads only its new tokens");
+    let (warm3, covered) = turn(&third, third.len() - 1);
+    assert_eq!(covered, b2, "and the third its own");
+
+    let cold = |t: &[u32], cuts: &[usize]| {
+        let mut m = toy_with(ordinal, kv);
+        let dev = m.layers[0].cos.device();
+        let mut at = 0;
+        let mut out = Vec::new();
+        for end in cuts.iter().copied().chain([t.len()]) {
+            let x = Tensor::from_vec(t[at..end].to_vec(), (1, end - at), &Device::Cpu)
+                .unwrap()
+                .to_device(&dev)
+                .unwrap();
+            out = flat(&m.forward(&x, at).unwrap());
+            at = end;
+        }
+        out
+    };
+    for (warm, cold) in [
+        (warm2, cold(&second, &[b1, b2])),
+        (warm3, cold(&third, &[b1, b2, third.len() - 1])),
+    ] {
+        let worst = max_diff(&warm, &cold);
+        assert!(worst < 1e-3, "logits differ by {worst}");
+    }
+}
+
+#[test]
+fn the_next_turn_resumes_from_the_rows_in_place() {
+    resume_from_rows_in_place(None, KvQuant::Off);
+}
+
+/// [`the_next_turn_resumes_from_the_rows_in_place`] on a card with the quantised cache a served
+/// model gets.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "needs an idle CUDA card"]
+fn the_next_turn_resumes_from_the_quantised_rows_in_place_on_a_card() {
+    resume_from_rows_in_place(Some(0), KvQuant::Q8);
+}
+
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "needs an idle CUDA card"]

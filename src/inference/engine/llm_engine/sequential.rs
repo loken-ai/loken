@@ -185,7 +185,7 @@ fn decode_on_selection(
             config.fidelity.shifts_context(),
             scope,
         );
-        let start = honest_reuse_start(state.model.as_mut(), start);
+        let start = honest_reuse_start(state.model.as_mut(), start, &prompt_tokens);
         // The entry claims no row the trim removed, whatever becomes of this request.
         if let Some(sess) = resident
             .sessions

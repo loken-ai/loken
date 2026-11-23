@@ -1249,7 +1249,8 @@ impl LlmEngine {
                         }
                     }
                 };
-                let session_start = honest_reuse_start(state.model.as_mut(), session_start);
+                let session_start =
+                    honest_reuse_start(state.model.as_mut(), session_start, &prompt_tokens);
                 reused_prompt_tokens = session_start;
                 if session_start > 0 {
                     debug!(

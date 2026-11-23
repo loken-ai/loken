@@ -5,6 +5,7 @@ use super::state_cache_tests::{argmax, floats, prompt, Fixture, VOCAB};
 use super::*;
 use crate::inference::engine::model_backend::{
     GenericBackend, ModelBackend, FORCED_CHUNK_ROWS, FORCED_LATE_OOM, PREFILL_ROWS_READ,
+    SNAPSHOT_ROOM_FOR_STATES_ONLY, SNAPSHOT_ROOM_HELD_BY_PREFILL,
 };
 
 /// `n` tokens that begin with `first`, so two conversations share nothing.
@@ -86,6 +87,126 @@ fn the_next_turn_reads_only_the_tokens_it_adds() {
     let (logits, read_third) = read(&mut b, &third, 95);
     assert_eq!(read_third, 25, "and the third its own");
     assert_close(&logits, &cold(&f, &third, &[50, 80, 95]));
+}
+
+/// Makes the cards hold no room for a kept state while a prefill holds its memory, until dropped.
+struct RoomHeldByPrefill;
+
+impl RoomHeldByPrefill {
+    fn new() -> Self {
+        SNAPSHOT_ROOM_HELD_BY_PREFILL.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for RoomHeldByPrefill {
+    fn drop(&mut self) {
+        SNAPSHOT_ROOM_HELD_BY_PREFILL.with(|c| c.set(false));
+    }
+}
+
+/// A state the cards have no room for while the prefill holds its memory is kept once the
+/// prefill gives that memory back.
+/// The boundary is the prompt's last token but one, as under a template that opens a reasoning
+/// block the next turn closes: the end of the prompt is never shared.
+#[test]
+fn a_state_without_room_during_the_prefill_is_kept_after_it() {
+    let f = Fixture::new("conv-room-after-prefill");
+    let mut b = GenericBackend(f.model());
+    let _held = RoomHeldByPrefill::new();
+
+    let first = prompt(60);
+    let (logits, read_first) = read(&mut b, &first, 59);
+    assert_eq!(read_first, 60, "a first turn is read whole");
+    assert_close(&logits, &cold(&f, &first, &[59]));
+
+    let second = next_turn(&first, 59, 40, 3);
+    let (logits, read_second) = read(&mut b, &second, 98);
+    assert_eq!(read_second, 40, "the second turn reads only its new tokens");
+    assert_close(&logits, &cold(&f, &second, &[59, 98]));
+
+    let third = next_turn(&second, 98, 25, 5);
+    let (logits, read_third) = read(&mut b, &third, 122);
+    assert_eq!(read_third, 25, "and the third its own");
+    assert_close(&logits, &cold(&f, &third, &[59, 98, 122]));
+}
+
+/// Makes the cards hold room for a kept state's recurrent states but not for a copy of its
+/// attention rows, until dropped.
+pub(super) struct RoomForStatesOnly;
+
+impl RoomForStatesOnly {
+    pub(super) fn new() -> Self {
+        SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for RoomForStatesOnly {
+    fn drop(&mut self) {
+        SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(false));
+    }
+}
+
+/// [`read`] after the cut a request makes before its prompt is read.
+fn request(b: &mut GenericBackend, turn: &[u32], boundary: usize) -> (Vec<f32>, usize) {
+    crate::inference::engine::llm_engine::honest_reuse_start(b, 0, turn);
+    read(b, turn, boundary)
+}
+
+/// A turn whose attention rows the cards have no room to copy keeps the recurrent states at the
+/// boundary and leaves the rows in the cache.
+/// The next turn cuts the rows back to the boundary and reads only its new tokens.
+#[test]
+fn a_turn_without_room_for_a_copy_of_its_rows_resumes_from_the_rows_in_place() {
+    let f = Fixture::new("conv-rows-in-place");
+    let mut b = GenericBackend(f.model());
+    let _room = RoomForStatesOnly::new();
+
+    let first = prompt(60);
+    let (logits, n) = request(&mut b, &first, 50);
+    assert_eq!(n, 60, "a first turn is read whole");
+    assert_close(&logits, &cold(&f, &first, &[50]));
+
+    let second = next_turn(&first, 50, 40, 3);
+    let (logits, n) = request(&mut b, &second, 80);
+    assert_eq!(n, 40, "the second turn reads only its 40 new tokens");
+    assert_close(&logits, &cold(&f, &second, &[50, 80]));
+
+    let third = next_turn(&second, 80, 25, 5);
+    let (logits, n) = request(&mut b, &third, 95);
+    assert_eq!(n, 25, "and the third its own");
+    assert_close(&logits, &cold(&f, &third, &[50, 80, 95]));
+}
+
+/// A state kept without a copy of its rows is not resumed once another prompt wrote over the
+/// rows: the turn is read whole and gives the logits of a cold read.
+#[test]
+fn a_state_whose_rows_were_written_over_is_not_resumed() {
+    let f = Fixture::new("conv-rows-written-over");
+    let mut b = GenericBackend(f.model());
+    let _room = RoomForStatesOnly::new();
+
+    let first = prompt(60);
+    request(&mut b, &first, 50);
+    // Another conversation's request cuts the cache before it reads.
+    let other = conversation(9, 70);
+    assert_eq!(request(&mut b, &other, 60).1, 70);
+    let second = next_turn(&first, 50, 20, 3);
+    let (logits, n) = request(&mut b, &second, 60);
+    assert_eq!(n, 70, "the rows of the first turn are gone");
+    assert_close(&logits, &cold(&f, &second, &[60]));
+
+    // A forward from position 0 writes over the rows without a cut.
+    let x = Tensor::new(&other[..], &Device::Cpu)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap();
+    b.0.forward(&x, 0).unwrap();
+    let third = next_turn(&second, 60, 15, 5);
+    let (logits, n) = request(&mut b, &third, 70);
+    assert_eq!(n, 75, "the rows of the second turn are gone");
+    assert_close(&logits, &cold(&f, &third, &[70]));
 }
 
 /// Two conversations that take turns each keep their own state: the second does not evict the

@@ -168,6 +168,9 @@ The next turn of a conversation keeps the rows it shares with the turn before, u
 - Several conversations are kept side by side, each restored when its turn comes, as long as the lease holds.
 - The usage of a reply names the tokens a kept state served (`cached_tokens`), on the chat route and on the Responses route, where `previous_response_id` names the conversation.
 - A prompt with no turn marker keeps what a cold read of it would have produced, in whole blocks.
+- A model with recurrent layers keeps their states at the point the next turn shares.
+- When the cards have no room for a copy of its attention rows, it keeps the states alone and leaves the rows in the cache: the next turn cuts them back to that point.
+- Rows left in the cache serve only the next prompt of their conversation: another prompt read in between writes over them, and the turn after it reads its prompt whole.
 
 ### Prompts read by another instance
 

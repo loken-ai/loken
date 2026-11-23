@@ -423,7 +423,7 @@ impl LlmEngine {
                 state.model.reset_kv_from(0);
             }
             let cache_session_start =
-                honest_reuse_start(state.model.as_mut(), cache_session_start);
+                honest_reuse_start(state.model.as_mut(), cache_session_start, &prompt_tokens);
 
             // MAKE THE CACHE ENTRY HONEST NOW, NOT WHEN THE REQUEST FINISHES.
             //

@@ -143,7 +143,7 @@ fn gcd(a: usize, b: usize) -> usize {
 
 /// Rows of a layer's KV, token-major `[n, n_kv, head_dim]`.
 #[derive(Clone)]
-struct Rows {
+pub(super) struct Rows {
     dtype: u8,
     n_kv: usize,
     head_dim: usize,
@@ -227,6 +227,11 @@ pub(crate) struct DraftHeld {
 }
 
 impl Rows {
+    /// The K and V rows, host f32.
+    pub(super) fn into_kv(self) -> (Vec<f32>, Vec<f32>) {
+        (self.k, self.v)
+    }
+
     fn host_bytes(&self) -> u64 {
         ((self.k.len() + self.v.len()) * 4) as u64
     }
@@ -947,7 +952,7 @@ fn decode_block(bytes: &[u8], layout: &Layout) -> AnyResult<Vec<(Vec<f32>, Vec<f
 // --- The model's side ----------------------------------------------------------------------
 
 /// Rows resident in a layer's KV, whichever store holds them.
-fn resident_len(l: &GenericTransformerLayer) -> usize {
+pub(super) fn resident_len(l: &GenericTransformerLayer) -> usize {
     if let Some(c) = l.context.as_ref() {
         return c.len();
     }
@@ -988,7 +993,7 @@ thread_local! {
 
 /// Tokens `[from, to)` of a layer's resident KV as host f32 rows, with the element type the
 /// cache holds them in.
-fn live_rows(l: &GenericTransformerLayer, from: usize, to: usize) -> Result<Rows> {
+pub(super) fn live_rows(l: &GenericTransformerLayer, from: usize, to: usize) -> Result<Rows> {
     #[cfg(test)]
     LIVE_ROWS_READS.with(|c| c.set(c.get() + 1));
     let (n_kv, head_dim) = (l.n_kv_head, l.head_dim);
@@ -1111,6 +1116,28 @@ impl GenericHeteroTransformer {
         }
     }
 
+    /// Why the disk cache cannot hold this model's state, `None` when it can.
+    pub(crate) fn state_cache_refusal(&self) -> Option<&'static str> {
+        if !self.is_recurrent() {
+            return Some("the model keeps no recurrent state; its KV is reused by trimming");
+        }
+        // The token ids a Sinkhorn wide residual's engram layers hash are the restored prompt's.
+        // The gated wide residual's layers carry an indexer cache and n-gram rows beside their
+        // mixers, which a stored state does not hold.
+        if self.output_hyper.is_some() {
+            return Some(
+                "the wide-residual layers' indexer cache and n-gram rows have no stored form",
+            );
+        }
+        if self.has_kv_tier() {
+            return Some("a layer keeps its KV in the host tier");
+        }
+        if self.layers.iter().any(|l| l.cpu_q8_kv.is_some()) {
+            return Some("a layer keeps its KV in the host Q8 cache");
+        }
+        None
+    }
+
     /// Opens the disk cache over `store` for this model. `identity` names the model files and the
     /// numerics; the layers' kinds, geometry and placement are added to it. Refused, with `false`,
     /// for a model with no recurrent state (its KV is reused by trimming) or whose KV lives in a
@@ -1120,14 +1147,14 @@ impl GenericHeteroTransformer {
         store: Arc<StateStore>,
         identity: [u8; 32],
     ) -> bool {
-        // A residual that mixes through output hyper-connections has no stored form.
-        // The token ids a Sinkhorn wide residual's engram layers hash are the restored prompt's.
-        // A model with a host tier keeps no stored state.
-        if !self.is_recurrent()
-            || self.output_hyper.is_some()
-            || self.has_kv_tier()
-            || self.layers.iter().any(|l| l.cpu_q8_kv.is_some())
-        {
+        // A model with no recurrent state has no use for the cache: only a refusal of a recurrent
+        // model is told at info.
+        if let Some(reason) = self.state_cache_refusal() {
+            if self.is_recurrent() {
+                tracing::info!("state cache off: {reason}");
+            } else {
+                tracing::debug!("state cache off: {reason}");
+            }
             return false;
         }
         // The identity first: the block size is settled under it.
@@ -1461,17 +1488,7 @@ impl GenericHeteroTransformer {
     /// decode from. A snapshot restored in an instance that did not prefill the rows has none.
     pub(super) fn rebuild_host_stores(&mut self) {
         for l in &mut self.layers {
-            if !matches!(l.cos.device(), Device::Cpu) || !matches!(l.mixer, Mixer::Attention) {
-                continue;
-            }
-            let n = l.kv_cache.current_seq_len();
-            l.cpu_q8_kv = None;
-            l.cpu_f16_kv = None;
-            if n > 0 {
-                if let Some((k, v)) = l.kv_cache.current_kv() {
-                    l.cpu_q8_append(&k, &v, n, 0, false);
-                }
-            }
+            rebuild_host_store(l);
         }
     }
 
@@ -1587,7 +1604,7 @@ impl GenericHeteroTransformer {
         let layers = self
             .point_snapshots(&point, &[])
             .map_err(|e| anyhow!("{e}"))?;
-        self.store_snapshot(tokens, pos, layers, logits);
+        self.store_snapshot(tokens, pos, layers, logits, None);
         Ok(())
     }
 
@@ -1898,6 +1915,22 @@ fn snapshot_rows(l: &GenericTransformerLayer, s: &super::LayerKvSnapshot) -> Res
         k,
         v,
     })
+}
+
+/// Builds again, from the resident rows, the host store an attention layer on the host decodes
+/// from; a layer elsewhere is left as it is.
+pub(super) fn rebuild_host_store(l: &mut GenericTransformerLayer) {
+    if !matches!(l.cos.device(), Device::Cpu) || !matches!(l.mixer, Mixer::Attention) {
+        return;
+    }
+    let n = l.kv_cache.current_seq_len();
+    l.cpu_q8_kv = None;
+    l.cpu_f16_kv = None;
+    if n > 0 {
+        if let Some((k, v)) = l.kv_cache.current_kv() {
+            l.cpu_q8_append(&k, &v, n, 0, false);
+        }
+    }
 }
 
 /// A layer attending on the host reads its decode from a store beside the KV cache, built from

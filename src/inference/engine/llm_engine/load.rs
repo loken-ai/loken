@@ -1350,6 +1350,7 @@ impl SessionState {
 pub(crate) fn honest_reuse_start(
     model: &mut dyn crate::inference::engine::model_backend::ModelBackend,
     want: usize,
+    prompt: &[u32],
 ) -> usize {
     match reuse_verdict(model.kv_len(), want) {
         Reuse::AsAsked(n) => n,
@@ -1361,11 +1362,18 @@ pub(crate) fn honest_reuse_start(
             n
         }
         Reuse::Cold(held) => {
-            tracing::warn!(
-                "cache still holds {held} rows after a trim to {want}; starting cold \
-                 rather than reading rows this prompt does not share"
-            );
-            model.reset_kv_from(0);
+            // A model that cannot cut its cache back is never trimmed before this point.
+            // It starts cold here as its reuse decided, without a warning.
+            // It keeps the rows a state kept for the prompt left in the cache.
+            if model.capabilities().trim_kv {
+                tracing::warn!(
+                    "cache still holds {held} rows after a trim to {want}; starting cold \
+                     rather than reading rows this prompt does not share"
+                );
+                model.reset_kv_from(0);
+            } else {
+                model.reset_kv_for(prompt);
+            }
             0
         }
     }

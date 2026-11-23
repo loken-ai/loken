@@ -1861,7 +1861,7 @@ impl GenericHeteroTransformer {
             self.kv_snapshots.clear();
             return Ok(());
         }
-        if !self.room_for_snapshot(&tokens) {
+        if !self.room_for_snapshot(&tokens, false) {
             return Ok(());
         }
         let layers = match self.capture_layers() {
@@ -1871,7 +1871,7 @@ impl GenericHeteroTransformer {
                 return Err(e);
             }
         };
-        self.store_snapshot(tokens, kv_len, layers, None);
+        self.store_snapshot(tokens, kv_len, layers, None, None);
         Ok(())
     }
 
@@ -1881,32 +1881,11 @@ impl GenericHeteroTransformer {
     /// False, with nothing copied, when it still does not fit once none is left.
     /// The rows of a cache cut over cards are copied to the host: they must fit in what the
     /// host can spare.
-    fn room_for_snapshot(&mut self, tokens: &[u32]) -> bool {
-        let need: u64 = self.layers.iter().map(layer_snapshot_bytes).sum();
-        // The layers on the host copy their cache and states in host memory too.
-        let host_need: u64 = self
-            .layers
-            .iter()
-            .filter_map(|l| l.context.as_ref())
-            .map(|c| c.len() as u64 * c.position_bytes())
-            .sum::<u64>()
-            + self
-                .layers
-                .iter()
-                .zip(&self.layer_devs)
-                .filter(|(_, d)| matches!(d, super::LayerDevice::Cpu))
-                .map(|(l, _)| layer_snapshot_bytes(l) + l.mixer.state_host_bytes())
-                .sum::<u64>();
-        let reserve = self.snapshot_reserve();
+    /// With `leave_rows`, the layers that can cut their cache back copy their states alone.
+    fn room_for_snapshot(&mut self, tokens: &[u32], leave_rows: bool) -> bool {
+        let (need, host_need) = self.snapshot_need(leave_rows);
         loop {
-            let free = self.free_for_snapshots();
-            let host_fits = host_need == 0
-                || snapshot_fits(
-                    host_need,
-                    Some(crate::inference::place::layer_executor::host_spill_budget_bytes()),
-                    0,
-                );
-            if snapshot_fits(need, free, reserve) && host_fits {
+            if self.snapshot_fits_now(need, host_need, leave_rows) {
                 return true;
             }
             let existing: Vec<(&[u32], u64)> = self
@@ -1916,14 +1895,166 @@ impl GenericHeteroTransformer {
                 .collect();
             let Some(victim) = snapshot_slot(&existing, tokens, existing.len()) else {
                 tracing::debug!(
-                    "kv snapshot skipped: {need} bytes do not fit in {} free bytes less {reserve} kept aside, or {host_need} host bytes do not fit",
-                    free.unwrap_or(0)
+                    "kv snapshot skipped: {need} bytes do not fit in {} free bytes less {} kept aside, or {host_need} host bytes do not fit",
+                    self.free_for_snapshots().unwrap_or(0),
+                    self.snapshot_reserve()
                 );
                 return false;
             };
             self.kv_snapshots.swap_remove(victim);
             crate::inference::place::ladder::release_pools();
         }
+    }
+
+    /// `(card bytes, host bytes)` a snapshot of what the layers hold now copies.
+    /// With `leave_rows`, the layers that can cut their cache back count their states alone.
+    fn snapshot_need(&self, leave_rows: bool) -> (u64, u64) {
+        let copies_rows = |l: &GenericTransformerLayer| !(leave_rows && rows_cut_back(l));
+        let need: u64 = self
+            .layers
+            .iter()
+            .map(|l| layer_snapshot_bytes(l, copies_rows(l)))
+            .sum();
+        // The layers on the host copy their cache and states in host memory too.
+        let host_need: u64 = self
+            .layers
+            .iter()
+            .filter(|l| copies_rows(l))
+            .filter_map(|l| l.context.as_ref())
+            .map(|c| c.len() as u64 * c.position_bytes())
+            .sum::<u64>()
+            + self
+                .layers
+                .iter()
+                .zip(&self.layer_devs)
+                .filter(|(_, d)| matches!(d, super::LayerDevice::Cpu))
+                .map(|(l, _)| layer_snapshot_bytes(l, copies_rows(l)) + l.mixer.state_host_bytes())
+                .sum::<u64>();
+        (need, host_need)
+    }
+
+    /// Whether a copy of `need` card bytes and `host_need` host bytes fits now, beside what the
+    /// snapshot budget keeps aside, without dropping a snapshot.
+    fn snapshot_fits_now(&self, need: u64, host_need: u64, leave_rows: bool) -> bool {
+        #[cfg(test)]
+        {
+            use crate::inference::engine::model_backend::{
+                PREFILL_HOLDS_MEMORY, SNAPSHOT_ROOM_FOR_STATES_ONLY, SNAPSHOT_ROOM_HELD_BY_PREFILL,
+            };
+            if SNAPSHOT_ROOM_HELD_BY_PREFILL.with(|c| c.get())
+                && PREFILL_HOLDS_MEMORY.with(|c| c.get())
+            {
+                return false;
+            }
+            if SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.get())
+                && !leave_rows
+                && self.layers.iter().any(rows_cut_back)
+            {
+                return false;
+            }
+        }
+        #[cfg(not(test))]
+        let _ = leave_rows;
+        let host_fits = host_need == 0
+            || snapshot_fits(
+                host_need,
+                Some(crate::inference::place::layer_executor::host_spill_budget_bytes()),
+                0,
+            );
+        host_fits && snapshot_fits(need, self.free_for_snapshots(), self.snapshot_reserve())
+    }
+
+    /// Whether this model can keep a state with the rows of some layers left in the resident
+    /// cache: a recurrent model whose caches all live where a cut keeps the rows before it.
+    fn leaves_rows(&self) -> bool {
+        self.is_recurrent()
+            && self.vulkan.is_empty()
+            && self.opencl.is_empty()
+            && !self.has_kv_tier()
+            && self.layers.iter().any(rows_cut_back)
+    }
+
+    /// The mark of the rows the resident cache holds for a sequence of `len` tokens: the K and V
+    /// rows of its last position in the deepest layer that can cut its cache back.
+    /// `None` when that layer holds fewer rows or its rows cannot be read.
+    fn resident_mark(&self, len: usize) -> Option<super::ResidentRows> {
+        let layer = self.layers.iter().rposition(rows_cut_back)?;
+        let l = &self.layers[layer];
+        if len == 0 || super::state_cache::resident_len(l) < len {
+            return None;
+        }
+        let rows = match super::state_cache::live_rows(l, len - 1, len) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::debug!("kv snapshot: the resident rows cannot be marked: {e}");
+                return None;
+            }
+        };
+        let (k, v) = rows.into_kv();
+        Some(super::ResidentRows {
+            left: self.layers.iter().map(rows_cut_back).collect(),
+            layer,
+            k,
+            v,
+        })
+    }
+
+    /// Whether the resident cache still holds the rows `snap` left in it: every layer that left
+    /// them can still cut its cache back, and the marked row is the one the snapshot read.
+    fn holds_resident(&self, snap: &super::KvSnapshot) -> bool {
+        let Some(mark) = snap.resident.as_ref() else {
+            return true;
+        };
+        let still = mark.left.len() == self.layers.len()
+            && self
+                .layers
+                .iter()
+                .zip(&mark.left)
+                .all(|(l, &left)| !left || rows_cut_back(l));
+        if !still {
+            return false;
+        }
+        let Some(now) = self.resident_mark(snap.kv_len) else {
+            return false;
+        };
+        let same = |a: &[f32], b: &[f32]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        now.layer == mark.layer && same(&now.k, &mark.k) && same(&now.v, &mark.v)
+    }
+
+    /// The longest state kept for `prompt` with its rows left in the resident cache, which the
+    /// cache still holds; 0 when there is none.
+    fn resident_prefix_for(&self, prompt: &[u32]) -> usize {
+        self.kv_snapshots
+            .iter()
+            .filter(|s| s.resident.is_some() && s.scope == self.cache_scope)
+            .filter(|s| resumes(s, prompt, false))
+            .filter(|s| self.holds_resident(s))
+            .map(|s| s.kv_len)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Starts the model cold for `prompt`, as `trim_kv(0)` does, except for the rows a state
+    /// kept for `prompt` left in the resident cache: the layers that hold them cut their cache
+    /// back to that state's length.
+    pub fn cut_for_prompt(&mut self, prompt: &[u32]) {
+        self.expire_snapshots();
+        let held = self.resident_prefix_for(prompt);
+        self.cut_kv(0, held);
+    }
+
+    /// Every layer's states, and the KV of the layers that cannot cut their cache back, copied
+    /// aside; the rows of the others stay in the resident cache.
+    fn capture_layers_leaving_rows(&self) -> crate::tensor::Result<Vec<super::LayerKvSnapshot>> {
+        self.layers
+            .iter()
+            .map(|l| match rows_cut_back(l) {
+                true => capture_states(l),
+                false => capture_layer(l),
+            })
+            .collect()
     }
 
     /// Every layer's KV, and every recurrent mixer's state, copied aside.
@@ -1933,12 +2064,14 @@ impl GenericHeteroTransformer {
 
     /// Enters a snapshot in the table: the one this sequence extends is replaced, and the
     /// table is held to its memory budget.
+    /// `resident` is set for a snapshot that left the rows of some layers in the resident cache.
     pub(super) fn store_snapshot(
         &mut self,
         tokens: Vec<u32>,
         kv_len: usize,
         layers: Vec<super::LayerKvSnapshot>,
         logits: Option<crate::tensor::Tensor>,
+        resident: Option<super::ResidentRows>,
     ) {
         self.expire_snapshots();
         self.kv_snapshot_tick += 1;
@@ -1959,6 +2092,7 @@ impl GenericHeteroTransformer {
             used: std::time::Instant::now(),
             hits: 0,
             scope: self.cache_scope,
+            resident,
         };
         // Only this caller's snapshots can be replaced by this one.
         let own: Vec<usize> = (0..self.kv_snapshots.len())
@@ -2062,18 +2196,35 @@ impl GenericHeteroTransformer {
             return Ok(false);
         }
         self.expire_snapshots();
-        if !self.room_for_snapshot(prompt) {
+        // A copy of every row is taken while it fits beside the snapshots kept.
+        // Otherwise the rows that a later turn cuts back to are left in the resident cache.
+        let (need, host_need) = self.snapshot_need(false);
+        let resident = match self.leaves_rows() && !self.snapshot_fits_now(need, host_need, false) {
+            true => self.resident_mark(prompt.len()),
+            false => None,
+        };
+        if !self.room_for_snapshot(prompt, resident.is_some()) {
             return Ok(false);
         }
-        let layers = match self.capture_layers() {
+        let captured = match resident {
+            Some(_) => self.capture_layers_leaving_rows(),
+            None => self.capture_layers(),
+        };
+        let layers = match captured {
             Ok(layers) => layers,
             Err(e) => {
                 self.kv_snapshots.clear();
                 return Err(e);
             }
         };
+        if resident.is_some() {
+            tracing::debug!(
+                "conversation state at token {} kept with its attention rows left in the cache",
+                prompt.len()
+            );
+        }
         let logits = logits.map(|l| l.affine(1.0, 0.0)).transpose()?;
-        self.store_snapshot(prompt.to_vec(), prompt.len(), layers, logits);
+        self.store_snapshot(prompt.to_vec(), prompt.len(), layers, logits, resident);
         Ok(true)
     }
 
@@ -2147,29 +2298,51 @@ impl GenericHeteroTransformer {
             return Ok(None);
         }
         self.expire_snapshots();
-        let Some(index) = self
+        let index = loop {
+            let Some(index) = self
+                .kv_snapshots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.scope == self.cache_scope)
+                .filter(|(_, s)| resumes(s, prompt, logits_only))
+                .max_by_key(|(_, s)| s.tokens.len())
+                .map(|(i, _)| i)
+            else {
+                return Ok(None);
+            };
+            if self.holds_resident(&self.kv_snapshots[index]) {
+                break index;
+            }
+            // Another sequence wrote over the rows this state left in the cache.
+            let dropped = self.kv_snapshots.swap_remove(index);
+            tracing::info!(
+                "conversation state at token {} dropped: the cache no longer holds its rows",
+                dropped.kv_len
+            );
+        };
+        let tick = self.kv_snapshots[index].tick;
+        match self.kv_snapshots[index].resident.is_some() {
+            true => self.restore_leaving_rows(index)?,
+            false => {
+                self.reserve_context(self.kv_snapshots[index].kv_len);
+                let Self {
+                    layers,
+                    kv_snapshots,
+                    ..
+                } = self;
+                restore_layers(layers, &kv_snapshots[index].layers)?;
+                end_windows_at(layers, kv_snapshots[index].kv_len);
+                self.rebuild_host_stores();
+                // The rows other states left in the cache were written over.
+                self.drop_resident_snapshots();
+            }
+        }
+        // The cut and the drops above keep this snapshot, but not its place in the table.
+        let index = self
             .kv_snapshots
             .iter()
-            .enumerate()
-            .filter(|(_, s)| s.scope == self.cache_scope)
-            .filter(|(_, s)| {
-                prompt.starts_with(&s.tokens)
-                    && (s.logits.is_some() || (!logits_only && s.tokens.len() < prompt.len()))
-            })
-            .max_by_key(|(_, s)| s.tokens.len())
-            .map(|(i, _)| i)
-        else {
-            return Ok(None);
-        };
-        self.reserve_context(self.kv_snapshots[index].kv_len);
-        let Self {
-            layers,
-            kv_snapshots,
-            ..
-        } = self;
-        restore_layers(layers, &kv_snapshots[index].layers)?;
-        end_windows_at(layers, kv_snapshots[index].kv_len);
-        self.rebuild_host_stores();
+            .position(|s| s.tick == tick)
+            .expect("the restored snapshot stays in the table");
         let draft = self.kv_snapshots[index].draft.clone();
         self.restore_draft(draft.as_ref())?;
         let snap = &self.kv_snapshots[index];
@@ -2368,7 +2541,7 @@ impl GenericHeteroTransformer {
             .iter()
             .enumerate()
             .filter(|(_, s)| s.scope == self.cache_scope)
-            .filter(|(_, s)| s.logits.is_none())
+            .filter(|(_, s)| s.logits.is_none() && s.resident.is_none())
             .map(|(i, s)| (i, common_prefix(&s.tokens, prompt).min(s.kv_len)))
             .filter(|(_, c)| *c > 0)
             .max_by_key(|(_, c)| *c)
@@ -2380,16 +2553,34 @@ impl GenericHeteroTransformer {
         &mut self,
         index: usize,
     ) -> crate::tensor::Result<(Vec<u32>, usize)> {
-        // A cache cut over cards takes its blocks for the positions before the rows come back.
-        self.reserve_context(self.kv_snapshots[index].kv_len);
-        let Self {
-            layers,
-            kv_snapshots,
-            ..
-        } = self;
-        let snap = &kv_snapshots[index];
-        restore_layers(layers, &snap.layers)?;
-        end_windows_at(layers, snap.kv_len);
+        let tick = self.kv_snapshots[index].tick;
+        if self.kv_snapshots[index].resident.is_some() {
+            if !self.holds_resident(&self.kv_snapshots[index]) {
+                return Err(crate::tensor::Error::msg(
+                    "kv snapshot: the cache no longer holds the rows it left there".to_string(),
+                ));
+            }
+            self.restore_leaving_rows(index)?;
+        } else {
+            // A cache cut over cards takes its blocks for the positions before the rows come
+            // back.
+            self.reserve_context(self.kv_snapshots[index].kv_len);
+            let Self {
+                layers,
+                kv_snapshots,
+                ..
+            } = self;
+            let snap = &kv_snapshots[index];
+            restore_layers(layers, &snap.layers)?;
+            end_windows_at(layers, snap.kv_len);
+            self.drop_resident_snapshots();
+        }
+        let index = self
+            .kv_snapshots
+            .iter()
+            .position(|s| s.tick == tick)
+            .expect("the restored snapshot stays in the table");
+        let snap = &self.kv_snapshots[index];
         let out = (snap.tokens.clone(), snap.kv_len);
         // The engram layers hash the ids of the restored sequence.
         if let Some(tokens) = self.wide_sparse.as_ref().and_then(|ws| ws.tokens.as_ref()) {
@@ -2415,6 +2606,7 @@ impl GenericHeteroTransformer {
             .filter(|(_, s)| s.scope == self.cache_scope)
             .filter(|(_, s)| {
                 s.kv_len > 0
+                    && s.resident.is_none()
                     && s.tokens.len() >= s.kv_len
                     && prompt.starts_with(&s.tokens[..s.kv_len])
             })
@@ -2570,7 +2762,7 @@ impl GenericHeteroTransformer {
             };
             layers.push(layer_snapshot_from_whole_rows(l, &k, &v, kv_dtype)?);
         }
-        self.store_snapshot(tokens, kv_len, layers, None);
+        self.store_snapshot(tokens, kv_len, layers, None, None);
         Ok(())
     }
 
@@ -2584,8 +2776,25 @@ impl GenericHeteroTransformer {
     /// O(num_layers) - each layer's cache only updates its internal
     /// `current_seq_len` counter (see `SpecKvCache::trim_to`).
     pub fn trim_kv(&mut self, new_len: usize) {
+        self.cut_kv(new_len, new_len);
+    }
+
+    /// [`Self::trim_kv`] to `new_len`, except that the layers that can cut their cache back keep
+    /// their rows up to `rows` when it is longer.
+    /// A state that left in the cache rows the cut takes is dropped.
+    fn cut_kv(&mut self, new_len: usize, rows: usize) {
+        let rows = rows.max(new_len);
         self.spec_settle(new_len);
         self.block_draft_trim(new_len);
+        let before = self.kv_snapshots.len();
+        self.kv_snapshots
+            .retain(|s| s.resident.is_none() || s.kv_len <= rows);
+        if self.kv_snapshots.len() < before {
+            tracing::debug!(
+                "{} conversation states dropped: the cache is cut to {rows} rows",
+                before - self.kv_snapshots.len()
+            );
+        }
         for layer in &mut self.layers {
             // A recurrent state cannot be cut to a shorter length: it is dropped only when
             // nothing is kept.
@@ -2600,8 +2809,55 @@ impl GenericHeteroTransformer {
                     }
                 }
             }
-            layer.trim_kv_to(new_len);
+            let keep = match rows_cut_back(layer) {
+                true => rows,
+                false => new_len,
+            };
+            layer.trim_kv_to(keep);
         }
+    }
+
+    /// Drops the states that left rows in the resident cache, once other rows took their place.
+    fn drop_resident_snapshots(&mut self) {
+        self.kv_snapshots.retain(|s| s.resident.is_none());
+    }
+
+    /// Makes snapshot `index`, which left the rows of some layers in the resident cache, the
+    /// model's state.
+    /// Those layers cut their cache back to the snapshot's length and take its states.
+    /// The other layers take their copied caches and states.
+    fn restore_leaving_rows(&mut self, index: usize) -> crate::tensor::Result<()> {
+        let (kv_len, tick) = (
+            self.kv_snapshots[index].kv_len,
+            self.kv_snapshots[index].tick,
+        );
+        self.trim_kv(kv_len);
+        let index = self
+            .kv_snapshots
+            .iter()
+            .position(|s| s.tick == tick)
+            .expect("a cut to a snapshot's length keeps it");
+        let Self {
+            layers,
+            kv_snapshots,
+            ..
+        } = self;
+        let snap = &kv_snapshots[index];
+        let left = &snap
+            .resident
+            .as_ref()
+            .expect("the snapshot left rows in the cache")
+            .left;
+        for ((l, s), &left) in layers.iter_mut().zip(&snap.layers).zip(left) {
+            if left {
+                restore_states(l, s)?;
+            } else {
+                restore_layer(l, s)?;
+                super::state_cache::rebuild_host_store(l);
+            }
+        }
+        end_windows_at(layers, kv_len);
+        Ok(())
     }
 
     /// Get the CUDA stream used by this model's layers (for graph capture).
@@ -3125,7 +3381,8 @@ fn quantised_layer_snapshot(
 
 /// Device bytes [`capture_layer`] would copy from `l` and its shares as they hold now: each
 /// KV cache's bytes for its length in the form its snapshot takes, and each recurrent state.
-fn layer_snapshot_bytes(l: &GenericTransformerLayer) -> u64 {
+/// Without `rows`, the bytes of [`capture_states`]: the recurrent states alone.
+fn layer_snapshot_bytes(l: &GenericTransformerLayer, rows: bool) -> u64 {
     #[cfg(feature = "gpu")]
     let kv = match l.quant_kv.as_ref() {
         Some(q) => q.raw_bytes(q.current_seq_len()) as u64,
@@ -3133,7 +3390,70 @@ fn layer_snapshot_bytes(l: &GenericTransformerLayer) -> u64 {
     };
     #[cfg(not(feature = "gpu"))]
     let kv = l.kv_cache.snapshot_bytes();
-    kv + l.mixer.state_device_bytes() + l.tp_shards.iter().map(layer_snapshot_bytes).sum::<u64>()
+    let kv = if rows { kv } else { 0 };
+    kv + l.mixer.state_device_bytes()
+        + l.tp_shards
+            .iter()
+            .map(|s| layer_snapshot_bytes(s, rows))
+            .sum::<u64>()
+}
+
+/// Whether a cut of `l`'s caches to a shorter length leaves the rows before it as a read of the
+/// shorter sequence wrote them, in `l` and in its shares.
+/// Attention over every position does: its rows depend on their position alone.
+/// A sliding window has dropped rows a cut back would need.
+/// A Q4 cache requantises the block a cut lands in.
+/// The host tier holds rows the card cache does not.
+fn rows_cut_back(l: &GenericTransformerLayer) -> bool {
+    matches!(l.mixer, super::mixer::Mixer::Attention)
+        && !l.kv_cache.is_windowed()
+        && !l.has_q4_cache()
+        && l.kv_tier.is_none()
+        && l.tp_shards
+            .iter()
+            .all(|s| !s.kv_cache.is_windowed() && !s.has_q4_cache() && s.kv_tier.is_none())
+}
+
+/// Whether `snap` is a state `prompt` resumes from: `prompt` begins with its tokens, and goes on
+/// past them unless `snap` carries the logits of its last token.
+/// With `logits_only`, only a state with logits qualifies.
+fn resumes(snap: &super::KvSnapshot, prompt: &[u32], logits_only: bool) -> bool {
+    prompt.starts_with(&snap.tokens)
+        && (snap.logits.is_some() || (!logits_only && snap.tokens.len() < prompt.len()))
+}
+
+/// The states of `l` and its shares, copied: its recurrent mixer's and, on a wide layer, its
+/// indexer cache and n-gram rows. Its KV rows are not copied.
+fn capture_states(l: &GenericTransformerLayer) -> crate::tensor::Result<super::LayerKvSnapshot> {
+    Ok(super::LayerKvSnapshot {
+        spec: None,
+        quant: None,
+        cpu_f16: None,
+        mixer: l.state_snapshot()?,
+        shards: l
+            .tp_shards
+            .iter()
+            .map(capture_states)
+            .collect::<crate::tensor::Result<_>>()?,
+    })
+}
+
+/// [`capture_states`]'s snapshot `s` made the states of `l` and its shares again; their KV rows
+/// stay as they are.
+fn restore_states(
+    l: &mut GenericTransformerLayer,
+    s: &super::LayerKvSnapshot,
+) -> crate::tensor::Result<()> {
+    for (shard, saved) in l.tp_shards.iter_mut().zip(&s.shards) {
+        restore_states(shard, saved)?;
+    }
+    match &s.mixer {
+        Some(state) => l.state_restore(state),
+        None => {
+            l.state_reset();
+            Ok(())
+        }
+    }
 }
 
 /// Whether a snapshot copy of `need` bytes fits in `free` device bytes once `reserve` is

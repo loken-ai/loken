@@ -842,6 +842,23 @@ pub struct KvSnapshot {
     pub(crate) hits: u32,
     /// The caller whose prompt this snapshot holds. No other caller reuses it.
     pub(crate) scope: crate::inference::engine::cache_scope::CacheScope,
+    /// Set when the rows of the layers that can cut their cache back were left in the resident
+    /// cache: those layers keep their states alone here.
+    /// A restore cuts their rows back to `kv_len` once the mark shows the rows are still this
+    /// sequence's.
+    pub(crate) resident: Option<ResidentRows>,
+}
+
+/// What a snapshot that left attention rows in the resident cache knows of them.
+pub(crate) struct ResidentRows {
+    /// Per layer, whether its rows were left in the cache.
+    pub(crate) left: Vec<bool>,
+    /// The layer the mark was read from: the deepest whose rows were left.
+    pub(crate) layer: usize,
+    /// The K and V rows that layer held at the snapshot's last position, host f32.
+    /// A row of a deep layer depends on every token before it.
+    pub(crate) k: Vec<f32>,
+    pub(crate) v: Vec<f32>,
 }
 
 impl KvSnapshot {

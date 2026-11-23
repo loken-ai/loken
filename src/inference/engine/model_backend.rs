@@ -252,6 +252,14 @@ thread_local! {
     pub(crate) static FORCED_LATE_OOM: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((usize::MAX, usize::MAX)) };
     /// Rows the chunked prefill passes have read, for a test.
     pub(crate) static PREFILL_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether the cards have no room for a kept state while a prefill holds its memory, for a
+    /// test.
+    pub(crate) static SNAPSHOT_ROOM_HELD_BY_PREFILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a prefill holds its memory, from its preparation to its end, for a test.
+    pub(crate) static PREFILL_HOLDS_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the cards have room for a kept state's recurrent states but not for a copy of its
+    /// attention rows, for a test.
+    pub(crate) static SNAPSHOT_ROOM_FOR_STATES_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Rows of a chunk that `free` card bytes afford a model of `shape`: a share of the free memory,
@@ -831,6 +839,13 @@ pub(crate) trait ModelBackend: Send {
     /// at `keep == 0`; for TP, which only ever prefills at pos 0 and resets there, it is a
     /// no-op.
     fn reset_kv_from(&mut self, _keep: usize) {}
+
+    /// Starts the cache cold before `prompt` is read, as `reset_kv_from(0)` does.
+    /// A backend that keeps a conversation's state with its attention rows left in the cache
+    /// leaves the rows that state shares with `prompt`.
+    fn reset_kv_for(&mut self, _prompt: &[u32]) {
+        self.reset_kv_from(0);
+    }
 
     /// Whether [`Self::reset_kv_from`] leaves exactly the decode state of the shorter sequence:
     /// the KV cache is the whole state and keeps every position written to it. False unless the
@@ -1757,13 +1772,23 @@ impl GenericBackend {
                     walk = self.prefill_span(prompt, at, b, chunk).map(Some);
                     if walk.is_ok() {
                         at = b;
-                        kept = match self.0.snapshot_boundary(&prompt[..b]) {
-                            Ok(kept) => kept,
-                            Err(e) => {
-                                tracing::warn!("conversation state not kept: {e}");
-                                false
+                        kept = self.keep_boundary(&prompt[..b]);
+                        // The prefill holds card memory until it ends: the lent expert slots
+                        // and a wide batch's room.
+                        // A state the cards have no room for beside them is kept once the
+                        // prefill gives that memory back.
+                        // The rest of the prompt is then read without it.
+                        if !kept {
+                            self.finish_prefill();
+                            self.0.hand_back_pools();
+                            kept = self.keep_boundary(&prompt[..b]);
+                            if !kept {
+                                tracing::info!(
+                                    "conversation state at token {b} not kept: the cards have \
+                                     no room for it; the next turn reads its prompt whole"
+                                );
                             }
-                        };
+                        }
                     }
                 }
                 if walk.is_ok() {
@@ -1796,6 +1821,18 @@ impl GenericBackend {
             }
         };
         Ok(Some((logits, !kept)))
+    }
+
+    /// Keeps the state the model stands at after `prefix` for the conversation's next turn.
+    /// False when the cards have no room for it or the copy failed.
+    fn keep_boundary(&mut self, prefix: &[u32]) -> bool {
+        match self.0.snapshot_boundary(prefix) {
+            Ok(kept) => kept,
+            Err(e) => {
+                tracing::warn!("conversation state not kept: {e}");
+                false
+            }
+        }
     }
 
     /// Reads `prompt[from..to]` at position `from` in chunks, smaller after a card runs out of
@@ -2044,6 +2081,8 @@ impl ModelBackend for GenericBackend {
     }
 
     fn prepare_prefill(&mut self, from: usize, tokens: usize) {
+        #[cfg(test)]
+        PREFILL_HOLDS_MEMORY.with(|c| c.set(true));
         self.make_room_for_prefill(from, tokens);
         self.0.reserve_context(from + tokens);
         let t = std::time::Instant::now();
@@ -2059,6 +2098,8 @@ impl ModelBackend for GenericBackend {
     }
 
     fn finish_prefill(&mut self) {
+        #[cfg(test)]
+        PREFILL_HOLDS_MEMORY.with(|c| c.set(false));
         let t = std::time::Instant::now();
         match self.0.return_expert_cache() {
             Ok(0) => {}
@@ -2364,6 +2405,10 @@ impl ModelBackend for GenericBackend {
 
     fn reset_kv_from(&mut self, keep: usize) {
         self.0.trim_kv(keep)
+    }
+
+    fn reset_kv_for(&mut self, prompt: &[u32]) {
+        self.0.cut_for_prompt(prompt)
     }
 
     fn kv_rolls_back(&self) -> bool {
