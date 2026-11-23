@@ -33,6 +33,9 @@ pub(crate) struct Ask {
     pub(crate) given_back: Vec<(usize, u64)>,
     /// Every card takes a range of each attention layer's cache.
     pub(crate) context_parallel: bool,
+    /// The most positions a request of this model asked the cache to hold, 0 before any.
+    /// A window nobody asked for is not cut below it for speed while the cards hold it.
+    pub(crate) longest_context: u64,
 }
 
 impl LlmEngine {
@@ -53,6 +56,11 @@ impl LlmEngine {
                 .load(std::sync::atomic::Ordering::Relaxed),
             given_back: Vec::new(),
             context_parallel: self.config.context_parallel,
+            longest_context: self
+                .pace
+                .kept()
+                .longest_context
+                .max(pace::Pace::load(&self.config.model_id).map_or(0, |k| k.longest_context)),
         }
     }
 
@@ -1149,13 +1157,17 @@ pub(crate) fn plan(
         // The cache grows to the declared context while a long prompt prefills on cards that
         // hold the weights, so the plan keeps that room: a model that then does not fit takes
         // the ladder's rungs, not a prefill that runs out of memory part-way. A window nobody
-        // declared takes the else branch: it never pushes a layer off the cards.
+        // declared takes the else branch: it pushes no layer off the cards for itself.
+        // A quantised cache there keeps the room of the positions the model's prompts asked
+        // for: it grows to them whatever the window.
         user_context_length.min(context_length) as u64
     } else {
         let full = user_context_length as u64;
         crate::inference::place::llm::context_the_cards_hold(
             full,
             lazy_kv_initial_cap,
+            ask.longest_context,
+            matches!(kv_quant, KvQuant::Q4 | KvQuant::Q8),
             &cuda_devices,
             crate::inference::place::ladder::card_bandwidth,
             window_asked,
@@ -1292,8 +1304,11 @@ pub(crate) fn plan(
                 kv_bytes_per_layer: kv_bytes_at(ctx),
                 ..demand
             };
-            while !window_asked && ctx > lazy_kv_initial_cap && !holds(&at(ctx)) {
-                ctx = (ctx / 2).max(lazy_kv_initial_cap);
+            // The split does not cut the window below the positions the model's requests asked
+            // for.
+            let kept = lazy_kv_initial_cap.max(ask.longest_context.min(ctx));
+            while !window_asked && ctx > kept && !holds(&at(ctx)) {
+                ctx = (ctx / 2).max(kept);
             }
             let d = at(ctx);
             if !holds(&d) {

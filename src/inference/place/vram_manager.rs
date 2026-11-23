@@ -1677,7 +1677,39 @@ pub fn card_shortfall(card: usize) -> Option<u64> {
     s.iter().find(|(c, _)| *c == card).map(|(_, bytes)| *bytes)
 }
 
-/// Forgets the card that last ran out of memory and what each card lacked.
+/// What the work that last ran out of memory on each card needed there, in bytes.
+static CARD_NEED: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+
+/// Notes that work that ran out of memory on card `card` needed `bytes` there.
+pub fn note_card_need(card: usize, bytes: u64) {
+    let mut s = CARD_NEED.lock().unwrap_or_else(|e| e.into_inner());
+    s.retain(|(c, _)| *c != card);
+    s.push((card, bytes));
+}
+
+/// What the work that last ran out of memory on card `card` needed there.
+pub fn card_need(card: usize) -> Option<u64> {
+    let s = CARD_NEED.lock().unwrap_or_else(|e| e.into_inner());
+    s.iter().find(|(c, _)| *c == card).map(|(_, bytes)| *bytes)
+}
+
+/// Hands card `card`'s memory back to the driver: the scratch kept on the card goes, its
+/// stream is drained and its pool's free blocks return.
+/// The other cards keep theirs.
+pub fn reclaim_card(card: usize) {
+    #[cfg(feature = "gpu")]
+    if let Some(dev) = crate::tensor::cuda::CudaDevice::live()
+        .into_iter()
+        .find(|d| d.ordinal() == card)
+    {
+        crate::tensor::cuda::reclaim_pool(&dev);
+    }
+    #[cfg(not(feature = "gpu"))]
+    let _ = card;
+}
+
+/// Forgets the card that last ran out of memory, what each card lacked and what its work
+/// needed.
 /// A pass calls it before it runs, so a failure reads only the notes of its own run.
 pub fn forget_oom_notes() {
     LAST_OOM_CARD.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
@@ -1685,6 +1717,7 @@ pub fn forget_oom_notes() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    CARD_NEED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// What the last prefill that ran out on card `card` lacked there, once.

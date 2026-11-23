@@ -26,6 +26,9 @@ struct State {
     /// Answers finished, and the tokens they held.
     answers: u64,
     answer_tokens: u64,
+    /// The most positions a request asked the cache to hold: its prompt and the answer it was
+    /// expected to write.
+    longest_context: u64,
     /// The gaps between `begin` calls, for mean gap calculation.
     gaps: u64,
     gap_secs: f64,
@@ -178,6 +181,13 @@ impl Pace {
         } else {
             None
         }
+    }
+
+    /// Notes a request whose cache holds `positions`: its prompt and the answer it is expected
+    /// to write.
+    pub fn note_context(&self, positions: u64) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.longest_context = s.longest_context.max(positions);
     }
 
     /// Mean tokens per answer, or `None` when no answer has finished yet.
@@ -431,6 +441,9 @@ pub struct Kept {
     /// The decode measured on each plan.
     #[serde(default)]
     pub plans: Vec<PlanRate>,
+    /// The most positions a request asked the cache to hold.
+    #[serde(default)]
+    pub longest_context: u64,
 }
 
 impl Kept {
@@ -505,6 +518,7 @@ impl Pace {
             planned_tok_s: s.planned_tok_s,
             planned_on: s.plan.clone(),
             plans: s.plans.clone(),
+            longest_context: s.longest_context,
         }
     }
 
@@ -519,6 +533,7 @@ impl Pace {
         s.answer_tokens = kept.answer_tokens;
         s.gaps = kept.gaps;
         s.gap_secs = kept.gap_secs;
+        s.longest_context = s.longest_context.max(kept.longest_context);
         // The plans kept replace the plans measured, and the plan of this load keeps its prediction.
         let mut plans = kept.plans.clone();
         for rate in &s.plans {
@@ -541,11 +556,7 @@ impl Pace {
     /// Unique key for persisting pace measures of `model_id`.
     pub fn key(model_id: &str) -> String {
         let version = env!("LOKEN_VERSION");
-        let machine = crate::inference::place::device_probe::probe_cuda_gpus()
-            .into_iter()
-            .map(|g| format!("{}:{}", g.total, g.num_cores))
-            .collect::<Vec<_>>()
-            .join(",");
+        let machine = crate::inference::place::device_probe::cards_signature();
         format!("{}|{}|{}", model_id, version, machine)
     }
 
@@ -973,6 +984,21 @@ mod tests {
     }
 
     /// Test save and load through private helpers in a temp dir.
+    /// The longest context a request asked for is kept, across a restore, as the largest.
+    #[test]
+    fn the_longest_context_is_the_largest_asked_for() {
+        let pace = Pace::default();
+        pace.note_context(16_384);
+        pace.note_context(68_549);
+        pace.note_context(2_048);
+        assert_eq!(pace.kept().longest_context, 68_549);
+        pace.restore(&Kept {
+            longest_context: 32_768,
+            ..Default::default()
+        });
+        assert_eq!(pace.kept().longest_context, 68_549);
+    }
+
     #[test]
     fn save_and_load_in_temp_dir() {
         use tempfile::tempdir;
@@ -1022,6 +1048,7 @@ mod tests {
                 decoded: 200,
                 decode_secs: 20.0,
             }],
+            longest_context: 68_549,
         };
         Pace::save_to("model2", &kept2, Some(dir));
 

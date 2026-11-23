@@ -1682,6 +1682,8 @@ mod tower_offer_tests {
             crate::inference::place::llm::context_the_cards_hold(
                 65536,
                 1024,
+                0,
+                false,
                 cards,
                 |_| None,
                 false,

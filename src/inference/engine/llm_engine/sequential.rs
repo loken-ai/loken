@@ -23,6 +23,10 @@ struct Resident<'a> {
     sessions: &'a Arc<Mutex<HashMap<String, SessionState>>>,
     kv_disk: Option<&'a Arc<crate::inference::cache::kv_disk::KvDiskStore>>,
     model_state: &'a Arc<Mutex<Option<LoadedModelState>>>,
+    /// The measures of the engine, which keep the positions its requests ask for.
+    pace: &'a super::pace::Pace,
+    /// The tokens the request's answer is expected to write.
+    answer_tokens: usize,
 }
 
 /// The grammar a sequential decode holds its tokens to.
@@ -128,6 +132,10 @@ fn decode_on_selection(
         None,
     )
     .map_err(|e| anyhow!(e))?;
+    // The window of the next placement takes the prompts the model is asked for.
+    resident
+        .pace
+        .note_context((prompt_tokens.len() + resident.answer_tokens) as u64);
     let ResolvedGenParams {
         max_tokens,
         temperature,
@@ -481,6 +489,8 @@ impl LlmEngine {
         let sessions = self.sessions.clone();
         let kv_disk = self.kv_disk.clone();
         let config = self.config.clone();
+        let pace = self.pace.clone();
+        let answer_tokens = self.answer_tokens(params.max_tokens);
         let cancel = params.cancel.clone().unwrap_or_default();
         let probe = params.probe.clone();
         let arrived = std::time::Instant::now();
@@ -503,6 +513,8 @@ impl LlmEngine {
                     sessions: &sessions,
                     kv_disk: kv_disk.as_ref(),
                     model_state: &model_state,
+                    pace: &pace,
+                    answer_tokens,
                 },
                 Outlet {
                     text: &mut |_| true,
@@ -536,6 +548,8 @@ impl LlmEngine {
         let sessions = self.sessions.clone();
         let kv_disk = self.kv_disk.clone();
         let config = self.config.clone();
+        let pace = self.pace.clone();
+        let answer_tokens = self.answer_tokens(params.max_tokens);
         let drawn_logprobs = params.drawn_logprobs.clone();
         let stats_slot = self.stream_stats_slot();
         let cancel = params.cancel.clone().unwrap_or_default();
@@ -561,6 +575,8 @@ impl LlmEngine {
                     sessions: &sessions,
                     kv_disk: kv_disk.as_ref(),
                     model_state: &model_state,
+                    pace: &pace,
+                    answer_tokens,
                 },
                 Outlet {
                     text: &mut |piece| tx.blocking_send(Ok(piece)).is_ok(),

@@ -276,6 +276,16 @@ pub fn card_memory_report() -> String {
     String::new()
 }
 
+/// The cards of the machine as one line, each card's total bytes and cores, in ordinal order.
+/// It names the machine a measure was taken on; no card is chosen by it.
+pub fn cards_signature() -> String {
+    probe_cuda_gpus()
+        .into_iter()
+        .map(|g| format!("{}:{}", g.total, g.num_cores))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// How many cards this process can open: the ones NVML lists and the process sees on an
 /// NVIDIA runtime, the runtime's own count otherwise.
 pub fn card_count() -> usize {

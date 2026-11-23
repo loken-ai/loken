@@ -34,9 +34,64 @@ pub fn moves_off(total: u64, lacked: Option<u64>, other_free: u64) -> bool {
     other_free >= super::vram_manager::card_pressure_step(total, lacked)
 }
 
+/// What a card that ran out of memory lacks for work that needed `need` bytes there, once
+/// `reclaim` has handed the card's pool back and `free` reads the card; `None` when the card
+/// then holds the need.
+pub fn lacks_after_reclaim(
+    need: u64,
+    reclaim: impl FnOnce(),
+    free: impl FnOnce() -> u64,
+) -> Option<u64> {
+    reclaim();
+    let free = free();
+    (free < need).then(|| need - free)
+}
+
+/// The card among `others`, each with its free bytes, that takes the layers of card `short`,
+/// which ran out of memory, and its free bytes; `None` when a smaller size answers the failure.
+///
+/// Work that noted its `need` on the short card is judged with the card's pool handed back by
+/// `reclaim`, the card then read by `free`.
+/// A card that then holds the need had the room the work asked for: the work runs smaller.
+/// A card that lacks part of it notes that part through `note_lacked`.
+/// The layers move to the first other card that holds the step the short card keeps back at its
+/// next placement, sized from what it lacked, `lacked` without a need.
+#[allow(clippy::too_many_arguments)]
+pub fn placement_for_short_card(
+    short: usize,
+    total: u64,
+    need: Option<u64>,
+    lacked: Option<u64>,
+    others: &[(usize, u64)],
+    reclaim: impl FnOnce(),
+    free: impl FnOnce() -> u64,
+    note_lacked: impl FnOnce(u64),
+) -> Option<(usize, u64)> {
+    let lacked = match need {
+        Some(need) => {
+            let Some(lacked) = lacks_after_reclaim(need, reclaim, free) else {
+                tracing::info!(
+                    "card {short} holds the {} MB the work needed once its pool is handed back: \
+                     the work runs at a smaller size",
+                    need >> 20
+                );
+                return None;
+            };
+            note_lacked(lacked);
+            Some(lacked)
+        }
+        None => lacked,
+    };
+    others
+        .iter()
+        .copied()
+        .find(|&(card, free)| card != short && moves_off(total, lacked, free))
+}
+
 /// The error of `err`, an out-of-memory failure of a model on `cards` (one bit per ordinal),
-/// marked for a new placement when the card that ran out is one of them and another holds what
-/// it keeps back at its next placement; `None` otherwise.
+/// marked for a new placement when the card that ran out is one of them, lacks room with its
+/// pool handed back, and another card holds what it keeps back at its next placement; `None`
+/// otherwise.
 pub fn card_short_elsewhere(cards: u64, err: &dyn std::fmt::Display) -> Option<String> {
     if !is_out_of_memory(err) || needs_placement(err) {
         return None;
@@ -48,17 +103,25 @@ pub fn card_short_elsewhere(cards: u64, err: &dyn std::fmt::Display) -> Option<S
     }
     let gpus = super::device_probe::probe_cuda_gpus();
     let total = gpus.iter().find(|g| g.index == short)?.total;
-    let (other, free) = gpus
+    let others: Vec<(usize, u64)> = gpus
         .iter()
         .filter(|g| g.index != short && on(g.index))
         .filter_map(|g| super::vram_manager::free_on(g.index).map(|free| (g.index, free)))
-        .max_by_key(|&(_, free)| free)?;
-    moves_off(total, super::vram_manager::card_shortfall(short), free).then(|| {
-        format!(
-            "{err}; card {short} is short while card {other} has {} MB free: {CARD_SHORT}",
-            free >> 20
-        )
-    })
+        .collect();
+    let (other, free) = placement_for_short_card(
+        short,
+        total,
+        super::vram_manager::card_need(short),
+        super::vram_manager::card_shortfall(short),
+        &others,
+        || super::vram_manager::reclaim_card(short),
+        || super::vram_manager::free_on(short).unwrap_or(0),
+        |lacked| super::vram_manager::note_card_shortfall(short, lacked),
+    )?;
+    Some(format!(
+        "{err}; card {short} is short while card {other} has {} MB free: {CARD_SHORT}",
+        free >> 20
+    ))
 }
 
 /// Whether `err` is a forward's work that ran out of card memory: an out-of-memory error other
@@ -82,6 +145,67 @@ pub fn cache_growth_failed(card: usize, bytes: u64, err: &dyn std::fmt::Display)
         bytes >> 20,
         lacked >> 20
     )
+}
+
+/// The card a KV cache could not grow on, read from the error [`cache_growth_failed`] made.
+pub fn growth_card<E: std::fmt::Display + ?Sized>(err: &E) -> Option<usize> {
+    if !is_cache_growth(err) {
+        return None;
+    }
+    let s = err.to_string();
+    let at = s.find(CACHE_GROWTH)? + CACHE_GROWTH.len();
+    let rest = s[at..].strip_prefix(" on card ")?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits].parse().ok()
+}
+
+/// How many of the copies `held`, each its bytes in the order they are given back, cover
+/// `lack`: the fewest from the first, at least one.
+/// `None` when they all hold less than `lack`: none is given back.
+pub fn copies_covering(held: &[u64], lack: u64) -> Option<usize> {
+    let mut given = 0u64;
+    for (n, bytes) in held.iter().enumerate() {
+        given = given.saturating_add(*bytes);
+        if given >= lack.max(1) {
+            return Some(n + 1);
+        }
+    }
+    None
+}
+
+/// Runs `grow`, a KV cache growth of `state`, and each time the cache cannot grow on a card has
+/// `give_room` free card memory there that holds copies of host data, then runs it again.
+///
+/// `lacked(card)` is what the failed growth lacked on that card.
+/// `give_room(state, card, lacked)` frees at least `lacked` bytes there and answers true.
+/// It frees nothing and answers false when it holds less than that.
+/// Every true answer frees memory it held: the walk ends once it holds too little.
+/// The growth error then goes to the caller, whose model is placed again.
+pub fn grow_with_room<S: ?Sized, T, E: std::fmt::Display>(
+    state: &mut S,
+    mut grow: impl FnMut(&mut S) -> Result<T, E>,
+    mut lacked: impl FnMut(usize) -> u64,
+    mut give_room: impl FnMut(&mut S, usize, u64) -> bool,
+) -> Result<T, E> {
+    loop {
+        let err = match grow(state) {
+            Err(e) if is_cache_growth(&e) => e,
+            done => return done,
+        };
+        let Some(card) = growth_card(&err) else {
+            return Err(err);
+        };
+        let lack = lacked(card);
+        if !give_room(state, card, lack) {
+            return Err(err);
+        }
+        tracing::info!(
+            "{err}; card {card} gave back {} MB of its copies of host data, the cache grows again",
+            lack >> 20
+        );
+    }
 }
 
 /// Runs `attempt` at `first`, and each time it runs out of card memory at the next size
@@ -401,13 +525,22 @@ where
         message = {
             let outcome = attempt().await;
             match oom(&outcome) {
+                // The cards keep their margins whatever rung let the request finish.
+                None => {
+                    pressure.keep_cards();
+                    return outcome;
+                }
                 Some(message) if !pressure.spent() => message,
-                _ => return outcome,
+                Some(_) => return outcome,
             }
         };
     }
     release();
-    attempt().await
+    let outcome = attempt().await;
+    if oom(&outcome).is_none() {
+        pressure.keep_cards();
+    }
+    outcome
 }
 
 /// [`retry_on_oom`] for a request whose outcome is a `Result`: its error is the message.
@@ -628,6 +761,58 @@ mod tests {
         }
     }
 
+    /// The first shortage of the qwen4exp conversation: a forward of 512 rows needed 546 MB of
+    /// card 0, which read 50 MB free while its pool cached 2170 MB, and card 1 had 1696 MB free.
+    /// The pool is handed back before the card is judged: the card then holds the need, and the
+    /// forward runs smaller rather than the model being placed again.
+    /// A card that lacks the need with its pool handed back gives its layers away, and notes what
+    /// it lacked then.
+    #[test]
+    fn a_shortage_the_pool_covers_is_reclaimed_rather_than_placed_again() {
+        const MB: u64 = 1 << 20;
+        let total = 16 * 1024 * MB;
+        let others = [(1, 1696 * MB)];
+        for (cached, moves) in [(2170 * MB, false), (100 * MB, true)] {
+            let free = Cell::new(50 * MB);
+            let reclaimed = Cell::new(false);
+            let noted = Cell::new(None);
+            let got = placement_for_short_card(
+                0,
+                total,
+                Some(546 * MB),
+                Some(496 * MB),
+                &others,
+                || {
+                    reclaimed.set(true);
+                    free.set(free.get() + cached);
+                },
+                || free.get(),
+                |lacked| noted.set(Some(lacked)),
+            );
+            assert!(reclaimed.get(), "the pool is handed back first");
+            assert_eq!(got.is_some(), moves, "{} MB cached", cached >> 20);
+            match moves {
+                true => {
+                    assert_eq!(got, Some((1, 1696 * MB)));
+                    assert_eq!(noted.get(), Some(396 * MB));
+                }
+                false => assert_eq!(noted.get(), None),
+            }
+        }
+        // Without a noted need, the card is judged by what it lacked.
+        let got = placement_for_short_card(
+            0,
+            total,
+            None,
+            Some(496 * MB),
+            &others,
+            || panic!("nothing to judge the reclaim by"),
+            || 0,
+            |_| panic!("nothing to note"),
+        );
+        assert_eq!(got, Some((1, 1696 * MB)));
+    }
+
     /// A short card gives its layers away when another card holds the step its next placement
     /// keeps back: what it lacked, at least a sixteenth of the card.
     #[test]
@@ -671,12 +856,145 @@ mod tests {
         assert_eq!(replans, PRESSURE_RUNGS);
         assert_eq!(ended, 1 + PRESSURE_RUNGS as usize - 1);
     }
+
+    /// A card whose KV cache grows by `need` bytes beside `free` bytes, and the copies of host
+    /// experts its cache holds, each its bytes, the coldest first.
+    struct CardWithCopies {
+        free: u64,
+        need: u64,
+        copies: Vec<u64>,
+        grown: bool,
+    }
+
+    const MB: u64 = 1 << 20;
+
+    impl CardWithCopies {
+        fn grow(&mut self) -> Result<(), String> {
+            if self.free < self.need {
+                return Err(format!(
+                    "quantised KV append: {CACHE_GROWTH} on card 1: {} MB more needed, {} MB \
+                     short (alloc_zeros: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"))",
+                    self.need / MB,
+                    (self.need - self.free) / MB
+                ));
+            }
+            self.free -= self.need;
+            self.grown = true;
+            Ok(())
+        }
+
+        fn give_room(&mut self, card: usize, lack: u64) -> bool {
+            assert_eq!(
+                card, 1,
+                "the card the cache could not grow on gives the room"
+            );
+            let Some(n) = copies_covering(&self.copies, lack) else {
+                return false;
+            };
+            self.free += self.copies.drain(..n).sum::<u64>();
+            true
+        }
+
+        fn grow_with_room(&mut self) -> Result<(), String> {
+            let lack = self.need.saturating_sub(self.free);
+            grow_with_room(self, Self::grow, |_| lack, Self::give_room)
+        }
+    }
+
+    /// The card a growth error names is read back from it.
+    #[test]
+    fn a_growth_error_names_its_card() {
+        assert_eq!(growth_card(&growth_error()), Some(0));
+        assert_eq!(
+            growth_card(&format!("{CACHE_GROWTH}: shape mismatch")),
+            None
+        );
+        assert_eq!(growth_card(&short_error()), None);
+    }
+
+    /// The fewest copies from the coldest that cover the lack are given back, and none when all
+    /// of them cover less.
+    #[test]
+    fn the_coldest_copies_that_cover_the_lack_are_given_back() {
+        assert_eq!(copies_covering(&[64, 64, 64], 100), Some(2));
+        assert_eq!(copies_covering(&[64, 64, 64], 128), Some(2));
+        assert_eq!(copies_covering(&[64, 64, 64], 0), Some(1));
+        assert_eq!(copies_covering(&[64, 64, 64], 193), None);
+        assert_eq!(copies_covering(&[], 0), None);
+    }
+
+    /// A cache short by less than the expert copies on its card hold grows once the coldest of
+    /// them are given back, with no error a new placement answers.
+    #[test]
+    fn a_growth_short_by_less_than_the_copies_grows_after_they_are_given_back() {
+        let mut card = CardWithCopies {
+            free: 100 * MB,
+            need: 256 * MB,
+            copies: vec![64 * MB; 4],
+            grown: false,
+        };
+        assert_eq!(card.grow_with_room(), Ok(()));
+        assert!(card.grown);
+        assert_eq!(card.copies, vec![64 * MB], "the 3 coldest copies went");
+        assert_eq!(card.free, 100 * MB + 3 * 64 * MB - 256 * MB);
+    }
+
+    /// A cache short by more than the expert copies on its card hold keeps the growth error,
+    /// which a new placement answers, and the copies stay.
+    #[test]
+    fn a_growth_short_by_more_than_the_copies_still_needs_a_placement() {
+        let mut card = CardWithCopies {
+            free: 100 * MB,
+            need: 256 * MB,
+            copies: vec![64 * MB; 2],
+            grown: false,
+        };
+        let err = card.grow_with_room().unwrap_err();
+        assert!(needs_placement(&err));
+        assert!(!card.grown);
+        assert_eq!(
+            card.copies,
+            vec![64 * MB; 2],
+            "no copy was given for nothing"
+        );
+    }
+
+    /// A growth that still fails after the room was given asks for more, and ends with its
+    /// error once the copies cover too little.
+    #[test]
+    fn a_growth_asks_again_until_the_copies_cover_too_little() {
+        let mut card = CardWithCopies {
+            free: 100 * MB,
+            need: 256 * MB,
+            copies: vec![200 * MB, 64 * MB],
+            grown: false,
+        };
+        let mut lacks = vec![156 * MB, 100 * MB];
+        let err = grow_with_room(
+            &mut card,
+            |c| {
+                // The room given never reaches the allocation, as in a fragmented pool.
+                c.free = 100 * MB;
+                c.grow()
+            },
+            |_| lacks.remove(0),
+            CardWithCopies::give_room,
+        )
+        .unwrap_err();
+        assert!(needs_placement(&err));
+        assert_eq!(
+            card.copies,
+            vec![64 * MB],
+            "the second lack found too little"
+        );
+    }
 }
 
 #[cfg(test)]
 mod card_pressure_tests {
     use super::Pressure;
     use crate::inference::place::vram_manager as vm;
+    use std::cell::Cell;
 
     /// A card's own pressure is raised for it alone and taken back when the request ends.
     #[test]
@@ -763,6 +1081,54 @@ mod card_pressure_tests {
         assert!(kept > 0);
         assert_eq!(vm::card_pressure_for(owner, CARD), kept);
         vm::lower_card_pressure_for(owner, CARD, kept);
+    }
+
+    /// The qwen4exp conversation ran short on card 0, then on card 1 until card 1's rungs were
+    /// spent, and a rung on every card let the request finish.
+    /// Both cards keep their margins for the owner's later loads.
+    #[test]
+    fn a_shortage_on_the_other_card_keeps_the_first_cards_margin() {
+        const FIRST: usize = 7_200;
+        const OTHER: usize = 7_201;
+        let owner = "card-margins-on-two-cards";
+        let marked = "alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"); card \
+                      7200 is short while card 7201 has 4642 MB free: another card has room";
+        // The card each attempt runs out on, `None` for the attempt that finishes.
+        let script = [
+            Some(FIRST),
+            Some(OTHER),
+            Some(OTHER),
+            Some(OTHER),
+            Some(OTHER),
+            Some(OTHER),
+            None,
+        ];
+        let attempts = Cell::new(0usize);
+        let ended = futures::executor::block_on(super::retry_on_oom_for(
+            owner,
+            "test",
+            || {
+                let n = attempts.get();
+                attempts.set(n + 1);
+                let card = script.get(n).copied().flatten();
+                if let Some(card) = card {
+                    vm::note_card_oom(card);
+                }
+                std::future::ready(card)
+            },
+            |card| card.map(|_| marked.to_string()),
+            || {},
+            || std::future::ready(0),
+            |_, _| std::future::ready(None),
+        ));
+        assert_eq!(ended, None, "the request finished");
+        assert_eq!(attempts.get(), script.len());
+        let first = vm::card_pressure_for(owner, FIRST);
+        let other = vm::card_pressure_for(owner, OTHER);
+        assert!(first > 0, "the first card keeps its margin");
+        assert!(other > 0, "the other card keeps its margin");
+        vm::lower_card_pressure_for(owner, FIRST, first);
+        vm::lower_card_pressure_for(owner, OTHER, other);
     }
 
     /// The card that ran out is read once.

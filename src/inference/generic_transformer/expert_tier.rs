@@ -1794,6 +1794,18 @@ impl LayerTier {
         self.stage.is_some() || rows * used < self.n_experts
     }
 
+    /// Card bytes the extra slots hold now: none while they are lent.
+    pub fn extra_bytes(&self) -> u64 {
+        let extra = self.extra.lock().unwrap_or_else(|e| e.into_inner());
+        extra.as_ref().map_or(0, |stacks| {
+            stacks
+                .iter()
+                .zip(self.expert_bytes)
+                .map(|(s, eb)| (s.shape().dims()[0] * eb) as u64)
+                .sum()
+        })
+    }
+
     /// How many slots are past the base ones, lent or not.
     pub fn extra_slots(&self) -> usize {
         self.slots() - self.base_slots
@@ -3781,6 +3793,19 @@ impl CardStager {
     /// Bytes the rooms of a wide batch take on the card.
     pub fn full_bytes(&self) -> u64 {
         2 * self.widest.iter().sum::<usize>() as u64
+    }
+
+    /// Bytes the rooms of a wide batch hold on the card now: none while they are not made.
+    pub fn full_bytes_held(&self) -> u64 {
+        match self
+            .full
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            true => self.full_bytes(),
+            false => 0,
+        }
     }
 
     /// Make the rooms of a wide batch, each wide enough for a layer's whole stacks, from the

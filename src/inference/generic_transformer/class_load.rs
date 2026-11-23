@@ -80,6 +80,8 @@ impl ClassDemand {
             Rows::UpTo(full) => crate::inference::place::llm::context_the_cards_hold(
                 full as u64,
                 crate::inference::cache::KV_WORKING_WINDOW_TOKENS as u64,
+                0,
+                false,
                 cards,
                 bandwidth,
                 false,

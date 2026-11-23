@@ -1225,8 +1225,10 @@ impl GenericHeteroTransformer {
     }
 
     /// Notes, on the card that ran out of memory, what a prefill forward of `rows` rows reaching
-    /// position `upto` lacked there: its measured need less the room the card has.
-    /// The re-plan after it makes the card keep that much more back.
+    /// position `upto` needed there, and what it lacked: its measured need less the room the
+    /// card has.
+    /// The recovery judges the card by the need once the card's pool is handed back.
+    /// The re-plan after it makes the card keep what it lacked more back.
     pub fn note_prefill_shortfall(&self, rows: usize, upto: usize) {
         let Some(card) = crate::inference::place::vram_manager::last_oom_card() else {
             return;
@@ -1243,6 +1245,7 @@ impl GenericHeteroTransformer {
             need >> 20,
             lacked >> 20
         );
+        crate::inference::place::vram_manager::note_card_need(card, need);
         crate::inference::place::vram_manager::note_card_shortfall(card, lacked);
     }
 

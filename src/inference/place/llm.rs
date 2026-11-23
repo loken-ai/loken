@@ -151,12 +151,21 @@ fn cards_used(demand: &Demand, cards: &[(usize, u64)]) -> usize {
 ///
 /// A block on the host and a hop between two cards cost every token.
 /// An asked context is the request's to keep.
+/// The cards and the speed never cut it below `wanted`, the most positions the model's requests
+/// asked for: only a block on the host does.
+///
+/// A cache that `grows` past its window, up to `full`, reaches `wanted` positions whatever the
+/// window: its window is not cut below `wanted`, by a block on the host either.
+/// A plan at a smaller window would promise the cards room that such a prompt takes back.
 ///
 /// A model whose cards keep weights in the room the plan leaves lends that room back from its
 /// cache until a sequence needs it, so a wide window costs it no weights until a prompt fills it.
+#[allow(clippy::too_many_arguments)]
 pub fn context_the_cards_hold(
     full: u64,
     floor: u64,
+    wanted: u64,
+    grows: bool,
     cards: &[(usize, u64)],
     bandwidth: impl Fn(usize) -> Option<f64>,
     asked: bool,
@@ -166,6 +175,8 @@ pub fn context_the_cards_hold(
         return full;
     }
     let floor = floor.min(full);
+    let wanted = wanted.clamp(floor, full);
+    let floor = if grows { wanted } else { floor };
     let fewest = cards_used(&demand_at(floor), cards);
     // Seconds per token (bytes over GB/s) of the plan a token takes at `ctx`.
     let token = |ctx: u64| -> Option<f64> {
@@ -179,11 +190,17 @@ pub fn context_the_cards_hold(
         _ => false,
     };
     let mut chosen = full;
-    while chosen > floor
-        && (host_blocks(&demand_at(chosen), cards) > 0
-            || (!asked && (cards_used(&demand_at(chosen), cards) > fewest || slower(chosen))))
-    {
-        chosen = (chosen / 2).max(floor);
+    while chosen > floor {
+        if host_blocks(&demand_at(chosen), cards) > 0 {
+            chosen = (chosen / 2).max(floor);
+        } else if !asked
+            && chosen > wanted
+            && (cards_used(&demand_at(chosen), cards) > fewest || slower(chosen))
+        {
+            chosen = (chosen / 2).max(wanted);
+        } else {
+            break;
+        }
     }
     if chosen < full {
         let demand = demand_at(full);
@@ -285,15 +302,15 @@ mod tests {
             ..demand(8, 8)
         };
         assert_eq!(
-            context_the_cards_hold(32768, 4096, &cards, |_| None, false, at),
+            context_the_cards_hold(32768, 4096, 0, false, &cards, |_| None, false, at),
             8192
         );
         assert_eq!(
-            context_the_cards_hold(32768, 4096, &[], |_| None, false, at),
+            context_the_cards_hold(32768, 4096, 0, false, &[], |_| None, false, at),
             32768
         );
         assert_eq!(
-            context_the_cards_hold(32768, 32768, &cards, |_| None, false, at),
+            context_the_cards_hold(32768, 32768, 0, false, &cards, |_| None, false, at),
             32768
         );
     }
@@ -308,7 +325,7 @@ mod tests {
             ..demand(8, 8)
         };
         assert_eq!(
-            context_the_cards_hold(2048, 4096, &cards, |_| None, false, at),
+            context_the_cards_hold(2048, 4096, 0, false, &cards, |_| None, false, at),
             2048
         );
     }
@@ -324,7 +341,7 @@ mod tests {
         };
         // At 131072 the cache is 32 GB over the 8 blocks: two cards hold it, one does not.
         assert_eq!(cards_used(&at(131072), &cards), 2);
-        let held = context_the_cards_hold(131072, 4096, &cards, |_| None, false, at);
+        let held = context_the_cards_hold(131072, 4096, 0, false, &cards, |_| None, false, at);
         assert_eq!(cards_used(&at(held), &cards), 1);
         assert!(held >= 4096 && held < 131072);
         // A model that needs two cards at the floor keeps its context.
@@ -333,7 +350,7 @@ mod tests {
             ..demand(8, 20)
         };
         assert_eq!(
-            context_the_cards_hold(8192, 4096, &cards, |_| None, false, big),
+            context_the_cards_hold(8192, 4096, 0, false, &cards, |_| None, false, big),
             8192
         );
     }
@@ -353,7 +370,7 @@ mod tests {
             runtime_reserve: 549 * MB,
         };
         assert_eq!(cards_used(&at(65536), &cards), 2);
-        let held = context_the_cards_hold(131072, 4096, &cards, |_| None, false, at);
+        let held = context_the_cards_hold(131072, 4096, 0, false, &cards, |_| None, false, at);
         assert_eq!(held, 32768);
         assert_eq!(cards_used(&at(held), &cards), 1);
     }
@@ -382,7 +399,7 @@ mod tests {
                 .sum::<usize>()
         };
         assert!(on_fast(131072) < on_fast(4096));
-        let held = context_the_cards_hold(131072, 4096, &cards, bandwidth, false, at);
+        let held = context_the_cards_hold(131072, 4096, 0, false, &cards, bandwidth, false, at);
         assert!(held < 131072);
         let cost = |ctx: u64| {
             let d = at(ctx);
@@ -391,11 +408,75 @@ mod tests {
         };
         assert!(cost(held) <= cost(4096) * 1.03);
         // Without bandwidths the speeds are unknown: only the host and the card count give way.
-        assert!(context_the_cards_hold(131072, 4096, &cards, |_| None, false, at) >= held);
+        assert!(
+            context_the_cards_hold(131072, 4096, 0, false, &cards, |_| None, false, at) >= held
+        );
         // An asked context is kept while every block stays on a card.
-        let asked = context_the_cards_hold(131072, 4096, &cards, bandwidth, true, at);
+        let asked = context_the_cards_hold(131072, 4096, 0, false, &cards, bandwidth, true, at);
         assert!(asked >= held);
         assert_eq!(host_blocks(&at(asked), &cards), 0);
+    }
+
+    /// The qwen3-coder load: 48 blocks of 17 GB over a fast and a slow 16 GB card, a Q8 cache
+    /// of 1088 bytes a position per layer.
+    /// The speed rule cuts a window nobody asked for, but not below the 68549 positions the
+    /// model's prompts asked for: only a block on the host does.
+    #[test]
+    fn the_window_keeps_the_positions_the_prompts_asked_for() {
+        let cards = [(0, 15 * GB), (1, 15 * GB)];
+        let bandwidth = |idx: usize| Some(if idx == 0 { 900.0 } else { 450.0 });
+        let at = |ctx: u64| Demand {
+            layers: 48,
+            block_bytes: 17 * GB,
+            kv_bytes_per_layer: ctx * 1088,
+            runtime_reserve: GB / 2,
+            ..Demand::default()
+        };
+        let asked_for = 68_549;
+        let cut = context_the_cards_hold(262_144, 4096, 0, false, &cards, bandwidth, false, at);
+        assert!(cut < asked_for, "the speed rule alone cuts it to {cut}");
+        let kept = context_the_cards_hold(
+            262_144, 4096, asked_for, false, &cards, bandwidth, false, at,
+        );
+        assert!(kept >= asked_for, "{kept}");
+        assert_eq!(host_blocks(&at(kept), &cards), 0);
+        // Cards too small for the asked-for positions halve a cache allocated in full until no
+        // block is on the host.
+        let small = [(0, 10 * GB), (1, 10 * GB)];
+        let held = context_the_cards_hold(
+            262_144, 4096, asked_for, false, &small, bandwidth, false, at,
+        );
+        assert_eq!(host_blocks(&at(held), &small), 0);
+        assert!(held < asked_for);
+    }
+
+    /// The qwen4exp load: 48 blocks of 30 GB over 2 cards of 15 GB, its routed experts kept in
+    /// host memory, a Q8 cache that grows past its window.
+    /// Blocks go to the host at every window, so the host rule alone cuts the window to the
+    /// floor.
+    /// A cache that grows to the 66651 positions the prompts asked for keeps them in the plan.
+    #[test]
+    fn a_growing_cache_keeps_the_positions_the_prompts_asked_for() {
+        let cards = [(0, 15 * GB), (1, 15 * GB)];
+        let at = |ctx: u64| Demand {
+            layers: 48,
+            block_bytes: 30 * GB,
+            kv_bytes_per_layer: ctx * 272,
+            runtime_reserve: 2 * GB,
+            ..Demand::default()
+        };
+        let asked_for = 66_651;
+        assert!(host_blocks(&at(4096), &cards) > 0);
+        let full =
+            context_the_cards_hold(262_144, 4096, asked_for, false, &cards, |_| None, false, at);
+        assert_eq!(full, 4096, "a cache allocated in full");
+        let grows =
+            context_the_cards_hold(262_144, 4096, asked_for, true, &cards, |_| None, false, at);
+        assert!(grows >= asked_for, "{grows}");
+        assert!(grows < 262_144, "{grows}");
+        // Before any prompt, the floor stands.
+        let fresh = context_the_cards_hold(262_144, 4096, 0, true, &cards, |_| None, false, at);
+        assert_eq!(fresh, 4096);
     }
 
     #[test]

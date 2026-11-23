@@ -247,6 +247,7 @@ impl LlmEngine {
         let kv_disk = self.kv_disk.clone();
         let prompt = prompt.to_string();
         let answer_tokens = self.answer_tokens(params.max_tokens);
+        let context_pace = self.pace.clone();
         // Spec-decode: load the drafter, when one is configured, before the
         // blocking decode; capture a cheap Arc-clone engine for use inside. Output
         // correctness is guaranteed by the UNCHANGED target verify (it samples every
@@ -361,6 +362,8 @@ impl LlmEngine {
                 .map_err(|e| anyhow!(e))?,
             };
             state.model.set_answer_tokens(answer_tokens);
+            // The window of the next placement takes the prompts the model is asked for.
+            context_pace.note_context((prompt_tokens.len() + answer_tokens) as u64);
 
             // Request-start graph hygiene: the graphs kept from the last request stay, with
             // the buffers they read, while the model's graph generation is the one they were

@@ -318,6 +318,9 @@ impl LlmEngine {
         params = params.with_default_stops(&defaults.stop);
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, String>>(4096);
         let resolved = resolve_gen_params(&params, &defaults, ctx_len, tokens.len());
+        // The window of the next placement takes the prompts the model is asked for.
+        self.pace
+            .note_context((tokens.len() + self.answer_tokens(params.max_tokens)) as u64);
         let max_new = resume
             .as_ref()
             .map_or(resolved.max_tokens, |r| r.max_new)
@@ -622,6 +625,14 @@ impl LlmEngine {
         )
         .await;
         let (first, rx) = started?;
+        if let Some(Err(e)) = first.as_ref().filter(|_| !params.cancelled()) {
+            if is_out_of_memory(e) {
+                error!(
+                    "{}: the out-of-memory ladder ended without room for the request: {e}",
+                    self.config.model_id
+                );
+            }
+        }
         // A step that runs out of card memory once the answer began places the model again,
         // and the answer goes on from the text it wrote: no out-of-memory error reaches the
         // client.
@@ -782,6 +793,7 @@ impl LlmEngine {
         // lokprof computes comparable tok/s in stream mode.
         let stream_stats_slot = self.stream_stats_slot();
         let answer_tokens = self.answer_tokens(params.max_tokens);
+        let context_pace = self.pace.clone();
         // Spec-decode: capture the drafter engine + a runtime Handle. The stream
         // decode runs on a raw std::thread with NO tokio context, so the lazy drafter
         // load (async, !Send) needs an explicit Handle::block_on. Off unless
@@ -945,6 +957,8 @@ impl LlmEngine {
                     }
                 };
                 state.model.set_answer_tokens(answer_tokens);
+                // The window of the next placement takes the prompts the model is asked for.
+                context_pace.note_context((prompt_tokens.len() + answer_tokens) as u64);
 
                 // Token ids decode back to the prompt, so only the count is logged.
                 debug!("Prompt tokens: {}", prompt_tokens.len());
@@ -4186,6 +4200,9 @@ fn lone_rate(tokens: usize, seconds: f64) -> Option<f64> {
 fn log_prefill_failure(message: &str) {
     if crate::request_metrics::prefill_cancelled() {
         info!("{message}");
+    } else if is_out_of_memory(message) {
+        // The request's out-of-memory ladder places the model again and reads the prompt anew.
+        warn!("{message}; the request goes to its out-of-memory ladder");
     } else {
         error!("{message}");
     }
@@ -4195,8 +4212,6 @@ fn opens_out_of_memory(first: &Option<Result<String, String>>) -> bool {
     matches!(first, Some(Err(e)) if is_out_of_memory(e))
 }
 
-/// A receiver that yields `first`, then every message of `rest`, with the
-/// capacity of `rest`. Dropping it closes `rest` on the next message.
 /// Forwards the answer `rx` that began with `said`.
 ///
 /// A message that is an out-of-memory error, unless `cancelled`, is not forwarded: `resume` gets
@@ -4219,8 +4234,10 @@ where
     let (tx, out) = tokio::sync::mpsc::channel(rx.max_capacity());
     tokio::spawn(async move {
         let mut pieces = usize::from(!said.is_empty());
-        // Pieces written since the last resume: a resume that writes none ends the answer.
-        let mut since = pieces;
+        // Messages since the answer began or was resumed: a resume that writes none ends the
+        // answer.
+        // The answer began with a message, whatever its text.
+        let mut since = 1;
         while let Some(message) = rx.recv().await {
             let error = match message {
                 Ok(text) => {
@@ -4257,6 +4274,8 @@ where
     out
 }
 
+/// A receiver that yields `first`, then every message of `rest`, with the
+/// capacity of `rest`. Dropping it closes `rest` on the next message.
 fn prepend_message(
     first: Result<String, String>,
     mut rest: tokio::sync::mpsc::Receiver<Result<String, String>>,
@@ -4457,6 +4476,22 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert_eq!((asked[0].0.as_str(), asked[0].1), ("ab", 2));
         assert!(asked[0].2.contains("KV cache growth"));
+    }
+
+    /// An answer whose first message held no text still goes on after it runs out.
+    #[tokio::test]
+    async fn an_answer_that_began_without_text_goes_on() {
+        let first = stream_of(vec![Err(GROWTH.into())]).await;
+        let rx = forward_through_oom(
+            first,
+            String::new(),
+            || false,
+            |said, pieces, _| {
+                assert_eq!((said.as_str(), pieces), ("", 0));
+                async { Ok(stream_of(vec![Ok("c".into())]).await) }
+            },
+        );
+        assert_eq!(all(rx).await, vec![Ok("c".into())]);
     }
 
     /// Any other error, a cancelled answer, a resume that fails and a resume that runs out
