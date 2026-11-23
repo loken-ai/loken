@@ -48,6 +48,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Build: compile with a CUDA 13.5 toolkit.
 - API: keep in the prompt the reasoning a client sends back with a message.
 - API: pass the reasoning effort of a request to a chat template that reads it.
+- Serving: keep a conversation in host memory when the cards have no room for it.
 
 ## [0.5.3] - 2026-11-20
 

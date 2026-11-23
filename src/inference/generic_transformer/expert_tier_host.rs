@@ -156,6 +156,11 @@ impl super::GenericHeteroTransformer {
         Ok(0)
     }
 
+    /// No card holds a cache of the experts: the pools alone are handed back.
+    pub fn drop_wide_room(&mut self) {
+        self.hand_back_pools();
+    }
+
     /// No card holds a cache of the experts: the step runs as it is.
     pub fn step_within_card_room<T>(
         &mut self,

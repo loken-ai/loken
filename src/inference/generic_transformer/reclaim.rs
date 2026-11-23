@@ -236,6 +236,25 @@ impl GenericHeteroTransformer {
         Ok(())
     }
 
+    /// Card bytes the extra expert slots of the layers on card `card` hold now: what they can
+    /// lend.
+    #[cfg(feature = "gpu")]
+    pub fn extra_slot_bytes_on(&self, card: usize) -> u64 {
+        self.layers
+            .iter()
+            .zip(&self.layer_devs)
+            .filter(|(_, d)| **d == LayerDevice::Cuda(card))
+            .filter_map(|(l, _)| l.moe.as_ref().and_then(|m| m.tier.as_ref()))
+            .map(|t| t.extra_bytes())
+            .sum()
+    }
+
+    /// Without a card no layer keeps expert slots on one.
+    #[cfg(not(feature = "gpu"))]
+    pub fn extra_slot_bytes_on(&self, _card: usize) -> u64 {
+        0
+    }
+
     /// Gives back the extra expert slots of the layers on card `card`, the coldest first, until
     /// `bytes` of them are freed or none is left. True when a layer gave its slots back.
     /// The next request's prefill decides again what they hold.

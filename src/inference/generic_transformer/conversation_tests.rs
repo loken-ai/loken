@@ -4,8 +4,9 @@
 use super::state_cache_tests::{argmax, floats, prompt, Fixture, VOCAB};
 use super::*;
 use crate::inference::engine::model_backend::{
-    GenericBackend, ModelBackend, FORCED_CHUNK_ROWS, FORCED_LATE_OOM, NO_ROOM_FOR_ROWS_ASIDE,
-    PREFILL_ROWS_READ, SNAPSHOT_ROOM_FOR_STATES_ONLY, SNAPSHOT_ROOM_HELD_BY_PREFILL,
+    GenericBackend, ModelBackend, FORCED_CHUNK_ROWS, FORCED_LATE_OOM, NO_CARD_ROOM_FOR_STATES,
+    NO_HOST_ROOM_FOR_STATES, NO_ROOM_FOR_ROWS_ASIDE, PREFILL_ROWS_READ, PREFILL_TAKES_KEPT_STATES,
+    SNAPSHOT_ROOM_FOR_STATES_ONLY, SNAPSHOT_ROOM_HELD_BY_PREFILL,
 };
 
 /// `n` tokens that begin with `first`, so two conversations share nothing.
@@ -281,6 +282,204 @@ fn a_short_unrelated_request_between_turns_keeps_the_conversation() {
     let (logits, n) = request(&mut b, &third, 70);
     assert_eq!(n, 15, "and the turn after 2 short requests its own");
     assert_close(&logits, &cold(&f, &third, &[50, 60, 70]));
+}
+
+/// Makes the cards hold no room for a conversation state, until dropped.
+struct NoCardRoomForStates;
+
+impl NoCardRoomForStates {
+    fn new() -> Self {
+        NO_CARD_ROOM_FOR_STATES.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for NoCardRoomForStates {
+    fn drop(&mut self) {
+        NO_CARD_ROOM_FOR_STATES.with(|c| c.set(false));
+    }
+}
+
+/// Makes the host hold no room for a conversation state, until dropped.
+struct NoHostRoomForStates;
+
+impl NoHostRoomForStates {
+    fn new() -> Self {
+        NO_HOST_ROOM_FOR_STATES.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for NoHostRoomForStates {
+    fn drop(&mut self) {
+        NO_HOST_ROOM_FOR_STATES.with(|c| c.set(false));
+    }
+}
+
+/// A state the cards have no room for goes to host memory, its attention rows left in the cache.
+/// The next turn takes it back from there and reads only its new tokens, with a short request
+/// read between the 2 turns.
+#[test]
+fn a_state_the_cards_cannot_hold_goes_to_the_host_and_comes_back() {
+    let f = Fixture::new("conv-state-on-host");
+    let mut b = GenericBackend(f.model());
+    let _cards = NoCardRoomForStates::new();
+
+    let first = prompt(60);
+    let (logits, n) = request(&mut b, &first, 50);
+    assert_eq!(n, 60, "a first turn is read whole");
+    assert_close(&logits, &cold(&f, &first, &[50]));
+    let held: Vec<(usize, bool)> =
+        b.0.kv_snapshots
+            .iter()
+            .map(|s| (s.kv_len, s.on_host))
+            .collect();
+    assert_eq!(held, vec![(50, true)], "the state is kept in host memory");
+    assert_eq!(b.0.kv_snapshot_bytes(), 0, "it holds no card memory");
+    answer(&mut b, &first, &logits, 6);
+
+    let side = conversation(9, 12);
+    b.set_answer_tokens(5);
+    let (logits, n) = request(&mut b, &side, 11);
+    assert_eq!(n, 12, "the short request is read whole");
+    assert_close(&logits, &cold(&f, &side, &[11]));
+    answer(&mut b, &side, &logits, 5);
+
+    b.set_answer_tokens(0);
+    let second = next_turn(&first, 50, 20, 3);
+    let (logits, n) = request(&mut b, &second, 60);
+    assert_eq!(n, 20, "the next turn reads only its 20 new tokens");
+    assert_close(&logits, &cold(&f, &second, &[50, 60]));
+}
+
+/// The replay of a coding agent: a long conversation kept on the cards, then a short request
+/// whose prefill needs the card memory the conversation's state holds.
+/// The state moves to host memory, with the rows it set aside, and the conversation's next turn
+/// reads only its new tokens.
+/// Run with the state's rows copied, and with its rows left in the cache.
+#[test]
+fn a_state_a_prefill_needs_the_room_of_goes_to_the_host_and_comes_back() {
+    for states_only in [false, true] {
+        let f = Fixture::new(match states_only {
+            false => "conv-evicted-copy",
+            true => "conv-evicted-states",
+        });
+        let mut b = GenericBackend(f.model());
+        let room = states_only.then(RoomForStatesOnly::new);
+
+        let first = prompt(60);
+        let (logits, _) = request(&mut b, &first, 50);
+        answer(&mut b, &first, &logits, 6);
+        let held: Vec<(usize, bool)> =
+            b.0.kv_snapshots
+                .iter()
+                .map(|s| (s.kv_len, s.on_host))
+                .collect();
+        assert_eq!(held, vec![(50, false)], "the state is kept on the cards");
+
+        let side = conversation(9, 12);
+        b.set_answer_tokens(5);
+        PREFILL_TAKES_KEPT_STATES.with(|c| c.set(true));
+        let (logits, n) = request(&mut b, &side, 11);
+        PREFILL_TAKES_KEPT_STATES.with(|c| c.set(false));
+        assert_eq!(n, 12, "the short request is read whole");
+        assert_close(&logits, &cold(&f, &side, &[11]));
+        answer(&mut b, &side, &logits, 5);
+        let conversation_state = b.0.kv_snapshots.iter().find(|s| s.kv_len == 50);
+        assert!(
+            conversation_state.is_some_and(|s| s.on_host),
+            "the prefill moved the conversation's state to host memory"
+        );
+
+        b.set_answer_tokens(0);
+        let second = next_turn(&first, 50, 20, 3);
+        let (logits, n) = request(&mut b, &second, 60);
+        assert_eq!(
+            n, 20,
+            "the next turn reads only its 20 new tokens (rows left: {states_only})"
+        );
+        assert_close(&logits, &cold(&f, &second, &[50, 60]));
+        drop(room);
+    }
+}
+
+/// The replay after an agent compacts its history: the old conversation's rows are set aside
+/// while the compacted one is read, then a short request comes, then the compacted
+/// conversation's next turn.
+/// Putting the old conversation's rows back before the short request writes over the rows of
+/// the compacted one: those go to host memory first, and its next turn reads only its new
+/// tokens.
+/// Run with every state kept on the cards, and with the cards holding none, as on full cards.
+#[test]
+fn a_compacted_conversation_survives_the_rows_of_the_old_one_coming_back() {
+    for no_card in [false, true] {
+        let f = Fixture::new(match no_card {
+            false => "conv-compacted-cards",
+            true => "conv-compacted-host",
+        });
+        let mut b = GenericBackend(f.model());
+        let _rows = RoomForStatesOnly::new();
+        let cards = no_card.then(NoCardRoomForStates::new);
+
+        let old = prompt(80);
+        let (logits, _) = request(&mut b, &old, 70);
+        answer(&mut b, &old, &logits, 6);
+
+        let compacted = conversation(9, 50);
+        b.set_answer_tokens(6);
+        let (logits, n) = request(&mut b, &compacted, 49);
+        assert_eq!(n, 50, "the compacted conversation is read whole");
+        answer(&mut b, &compacted, &logits, 6);
+
+        let side = conversation(5, 12);
+        b.set_answer_tokens(5);
+        let (logits, n) = request(&mut b, &side, 11);
+        assert_eq!(n, 12);
+        assert_close(&logits, &cold(&f, &side, &[11]));
+        answer(&mut b, &side, &logits, 5);
+
+        b.set_answer_tokens(6);
+        let second = next_turn(&compacted, 49, 20, 3);
+        let (logits, n) = request(&mut b, &second, 68);
+        assert_eq!(
+            n, 20,
+            "the compacted conversation's next turn reads only its new tokens (no card: {no_card})"
+        );
+        assert_close(&logits, &cold(&f, &second, &[49, 68]));
+        answer(&mut b, &second, &logits, 6);
+
+        let side = conversation(4, 9);
+        b.set_answer_tokens(3);
+        let (logits, _) = request(&mut b, &side, 8);
+        answer(&mut b, &side, &logits, 3);
+
+        b.set_answer_tokens(0);
+        let third = next_turn(&second, 68, 15, 5);
+        let (logits, n) = request(&mut b, &third, 82);
+        assert_eq!(n, 15, "and the turn after it its own (no card: {no_card})");
+        assert_close(&logits, &cold(&f, &third, &[49, 68, 82]));
+        drop(cards);
+    }
+}
+
+/// A state neither the cards nor the host have room for is dropped: the next turn is read whole
+/// and gives the logits of a cold read.
+#[test]
+fn a_state_neither_the_cards_nor_the_host_hold_is_dropped() {
+    let f = Fixture::new("conv-state-nowhere");
+    let mut b = GenericBackend(f.model());
+    let cards = NoCardRoomForStates::new();
+    let host = NoHostRoomForStates::new();
+
+    let first = prompt(60);
+    request(&mut b, &first, 50);
+    assert!(b.0.kv_snapshots.is_empty(), "no state is kept");
+    drop((cards, host));
+
+    let second = next_turn(&first, 50, 20, 3);
+    let (logits, n) = request(&mut b, &second, 60);
+    assert_eq!(n, 70, "the state was dropped");
+    assert_close(&logits, &cold(&f, &second, &[60]));
 }
 
 /// A short request whose answer runs past the room it announced writes over rows that were not

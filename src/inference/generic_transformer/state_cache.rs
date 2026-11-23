@@ -143,7 +143,7 @@ fn gcd(a: usize, b: usize) -> usize {
 
 /// Rows of a layer's KV, token-major `[n, n_kv, head_dim]`.
 #[derive(Clone)]
-pub(super) struct Rows {
+pub(crate) struct Rows {
     dtype: u8,
     n_kv: usize,
     head_dim: usize,
@@ -232,8 +232,43 @@ impl Rows {
         (self.k, self.v)
     }
 
-    fn host_bytes(&self) -> u64 {
+    pub(super) fn host_bytes(&self) -> u64 {
         ((self.k.len() + self.v.len()) * 4) as u64
+    }
+
+    /// The rows, at most `len`, a copy `s` of the cache of `l` holds on a card, read to the
+    /// host.
+    /// `None` when `s` holds no rows on a card.
+    pub(super) fn of_card_copy(
+        l: &GenericTransformerLayer,
+        s: &super::LayerKvSnapshot,
+        len: usize,
+    ) -> Result<Option<Rows>> {
+        let dtype = match (&s.spec, &s.quant) {
+            (Some(spec), _) => dtype_code(spec.dtype())?,
+            (None, Some(_)) => dtype_code(DType::F32)?,
+            (None, None) => return Ok(None),
+        };
+        let n = match s.kv_len() {
+            Some(n) if n > 0 => n.min(len),
+            _ => return Ok(None),
+        };
+        let Some((k, v)) = s.host_rows(0, n)? else {
+            return Ok(None);
+        };
+        Ok(Some(Rows {
+            dtype,
+            n_kv: l.n_kv_head,
+            head_dim: l.head_dim,
+            n,
+            k,
+            v,
+        }))
+    }
+
+    /// The rows made a copy of the cache of `l` again, in the form its own snapshots take.
+    pub(super) fn card_copy(&self, l: &GenericTransformerLayer) -> Result<super::LayerKvSnapshot> {
+        rows_snapshot(l, &self.k, &self.v, self.dtype)
     }
 }
 
@@ -1604,7 +1639,7 @@ impl GenericHeteroTransformer {
         let layers = self
             .point_snapshots(&point, &[])
             .map_err(|e| anyhow!("{e}"))?;
-        self.store_snapshot(tokens, pos, layers, logits, None);
+        self.store_snapshot(tokens, pos, layers, logits, None, false);
         Ok(())
     }
 

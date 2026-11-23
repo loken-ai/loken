@@ -1120,6 +1120,22 @@ impl super::GenericHeteroTransformer {
         lent
     }
 
+    /// Gives back the room of a wide batch a prefill holds, and the pools' cached blocks.
+    /// The extra slots stay as they are: lent slots come back as the prefill ends.
+    pub fn drop_wide_room(&mut self) {
+        for tier in self
+            .layers
+            .iter()
+            .filter_map(|l| l.moe.as_ref().and_then(|m| m.tier.as_ref()))
+        {
+            tier.detach_full();
+        }
+        for stager in self.card_stagers() {
+            stager.drop_full();
+        }
+        self.hand_back_pools();
+    }
+
     /// The stagers of the cards the layers' caches are on, each once.
     fn card_stagers(&self) -> Vec<Arc<CardStager>> {
         let mut out: Vec<Arc<CardStager>> = Vec::new();

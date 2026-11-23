@@ -154,6 +154,53 @@ impl MixerState {
             }
         }
     }
+
+    /// The copy with its tensors on `device`.
+    /// A tensor already there and a state held as host values stay as they are.
+    /// A latent attention layer's cache has no such form.
+    pub fn on_device(&self, device: &Device) -> Result<MixerState> {
+        let conv = |c: &ConvState| -> Result<ConvState> {
+            Ok(match c {
+                ConvState::Card(t) => ConvState::Card(tensor_on(t, device)?),
+                ConvState::Host(v) => ConvState::Host(v.clone()),
+            })
+        };
+        let ssm = |s: &SsmState| -> Result<SsmState> {
+            Ok(match s {
+                SsmState::Card { conv, h } => SsmState::Card {
+                    conv: tensor_on(conv, device)?,
+                    h: tensor_on(h, device)?,
+                },
+                SsmState::Host { conv, h } => SsmState::Host {
+                    conv: conv.clone(),
+                    h: h.clone(),
+                },
+            })
+        };
+        Ok(match self {
+            MixerState::ShortConv(s) => MixerState::ShortConv(s.as_ref().map(conv).transpose()?),
+            MixerState::Ssm(s) => MixerState::Ssm(s.as_ref().map(ssm).transpose()?),
+            MixerState::DeltaNet(s) => MixerState::DeltaNet(s.as_ref().map(ssm).transpose()?),
+            MixerState::Wide(w) => MixerState::Wide(Box::new(WideState {
+                mixer: w.mixer.as_ref().map(|m| m.on_device(device)).transpose()?,
+                index: w.index.clone(),
+                ngram: w.ngram.as_ref().map(|n| n.on_device(device)).transpose()?,
+            })),
+            MixerState::Mla(_) | MixerState::LatentMqa(_) | MixerState::CompressedBand(_) => {
+                return Err(crate::tensor::Error::msg(
+                    "a latent attention layer's cache has no form on another device",
+                ))
+            }
+        })
+    }
+}
+
+/// `t` on `device`: itself when it is there, else a copy.
+pub(super) fn tensor_on(t: &Tensor, device: &Device) -> Result<Tensor> {
+    match t.device().same_device(device) {
+        true => Ok(t.clone()),
+        false => t.to_device(device),
+    }
 }
 
 /// `src` written into `dst`'s card buffers where they lie; an error when the two differ in

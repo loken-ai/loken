@@ -308,6 +308,18 @@ impl PleState {
             .filter(|t| t.device().is_cuda())
             .map_or(0, |t| (t.elem_count() * t.dtype().size_in_bytes()) as u64)
     }
+
+    /// The state with its rows on `device`.
+    pub fn on_device(&self, device: &Device) -> Result<PleState> {
+        Ok(PleState {
+            conv: self
+                .conv
+                .as_ref()
+                .map(|t| super::mixer::tensor_on(t, device))
+                .transpose()?,
+            history: self.history.clone(),
+        })
+    }
 }
 
 impl PleBlock {

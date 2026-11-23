@@ -850,6 +850,13 @@ pub struct KvSnapshot {
     /// A restore cuts their rows back to `kv_len` once the mark shows the rows are still this
     /// sequence's.
     pub(crate) resident: Option<ResidentRows>,
+    /// Set when the copies are in host memory: the cards had no room for them.
+    /// `layers` then hold the states on the host and the rows a host cache keeps.
+    /// A restore puts them back on the cards their layers run on.
+    pub(crate) on_host: bool,
+    /// Per layer, the rows a copy held in host memory took off a card; empty while the copies
+    /// are on the cards.
+    pub(crate) host_rows: Vec<Option<state_cache::Rows>>,
 }
 
 /// What a snapshot that left attention rows in the resident cache knows of them.
@@ -877,6 +884,9 @@ pub(crate) struct RowsAside {
     pub(crate) layers: Vec<Option<LayerKvSnapshot>>,
     /// Per layer, the times its cache buffers were made anew, when the rows were copied.
     pub(crate) moves: Vec<u64>,
+    /// Per layer, its rows copied to host memory in place of `layers`, when the cards had no
+    /// room for them; empty otherwise.
+    pub(crate) host: Vec<Option<state_cache::Rows>>,
     /// The K and V rows the mark layer held at position `rows`, host f32, when the state holds
     /// more rows than were copied.
     pub(crate) next: Option<(Vec<f32>, Vec<f32>)>,
@@ -892,6 +902,7 @@ impl KvSnapshot {
 
     /// Device memory this snapshot holds across its layers (host copies are not counted).
     /// The rows a state copied aside count.
+    /// A snapshot held in host memory holds none but those rows.
     pub fn device_bytes(&self) -> u64 {
         let aside = self
             .resident
@@ -904,11 +915,15 @@ impl KvSnapshot {
                     .map(LayerKvSnapshot::device_bytes)
                     .sum::<u64>()
             });
-        self.layers
-            .iter()
-            .map(LayerKvSnapshot::device_bytes)
-            .sum::<u64>()
-            + aside
+        let layers = match self.on_host {
+            true => 0,
+            false => self
+                .layers
+                .iter()
+                .map(LayerKvSnapshot::device_bytes)
+                .sum::<u64>(),
+        };
+        layers + aside
     }
 }
 
@@ -922,6 +937,9 @@ pub(crate) enum QuantSnap {}
 #[cfg(not(feature = "gpu"))]
 impl QuantSnap {
     pub fn len(&self) -> usize {
+        match *self {}
+    }
+    pub fn is_empty(&self) -> bool {
         match *self {}
     }
     pub fn device_bytes(&self) -> u64 {

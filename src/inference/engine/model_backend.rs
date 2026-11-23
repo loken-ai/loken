@@ -147,6 +147,19 @@ fn halved_chunk(chunk: usize) -> Option<usize> {
     (chunk > PREFILL_CHUNK_TOKENS_MIN).then(|| (chunk / 2).max(PREFILL_CHUNK_TOKENS_MIN))
 }
 
+/// Card bytes a prefill chunk of `rows` rows of a model of `shape` takes, beside the `history`
+/// its layers read back.
+pub(crate) fn chunk_bytes(shape: &PrefillShape, rows: usize, history: u64) -> u64 {
+    ((rows * shape.bytes_per_token + shape.fixed_bytes) as u64)
+        .saturating_mul(shape.share.max(1) as u64)
+        .saturating_add(history)
+}
+
+/// Rows of the chunk a prefill of a long prompt by a model of `shape` wants.
+pub(crate) fn wanted_chunk_rows(shape: &PrefillShape) -> usize {
+    shape.target_chunk.max(2048)
+}
+
 /// What a prefill takes card memory from, in the order it is asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrefillRoom {
@@ -205,6 +218,115 @@ pub(crate) fn take_prefill_room(
         }
     }
     gave
+}
+
+/// What a conversation state is given card room from, in the order it is asked, before it goes
+/// to host memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateRoom {
+    /// The memory a prefill holds until it ends beside the expert slots: a wide batch's room
+    /// and the pools' cached blocks.
+    PrefillMemory,
+    /// This model's extra expert slots.
+    /// They come back as the prefill ends, within what a decode leaves free.
+    ExpertSlots,
+}
+
+/// The kinds of [`StateRoom`], in the order a conversation state asks them.
+pub(crate) const STATE_ROOM_ORDER: [StateRoom; 2] =
+    [StateRoom::PrefillMemory, StateRoom::ExpertSlots];
+
+/// Where a conversation state was kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateKept {
+    Cards,
+    Host,
+    /// Neither the cards nor the host hold it: the next turn reads its prompt whole.
+    Dropped,
+}
+
+/// Keeps a conversation state, as [`keep_state`] asks.
+pub(crate) trait StateKeeper {
+    /// Keeps the state on the cards; true when kept.
+    fn on_cards(&mut self) -> bool;
+    /// Gives card memory of `kind` for the state; true when anything was given.
+    fn give(&mut self, kind: StateRoom) -> bool;
+    /// Keeps the state in host memory; true when kept.
+    fn on_host(&mut self) -> bool;
+}
+
+/// Keeps a conversation state where it costs the next turn least.
+///
+/// The cards come first.
+/// Without room there, the kinds of [`STATE_ROOM_ORDER`] are given in turn, the state tried
+/// again after each.
+/// The extra expert slots give way to the state: a dropped state costs its conversation a read
+/// of all its tokens, a lent slot comes back after the prefill.
+/// A state the cards still have no room for goes to host memory.
+/// It is dropped only when the host has no room for it either.
+pub(crate) fn keep_state(k: &mut impl StateKeeper) -> StateKept {
+    if k.on_cards() {
+        return StateKept::Cards;
+    }
+    for kind in STATE_ROOM_ORDER {
+        if k.give(kind) && k.on_cards() {
+            return StateKept::Cards;
+        }
+    }
+    match k.on_host() {
+        true => StateKept::Host,
+        false => StateKept::Dropped,
+    }
+}
+
+/// The state a backend stands at after `prefix`, as [`keep_state`] keeps it.
+struct BoundaryKeeper<'a> {
+    backend: &'a mut GenericBackend,
+    prefix: &'a [u32],
+    /// Why the host did not take the state.
+    refused: Option<&'static str>,
+}
+
+impl StateKeeper for BoundaryKeeper<'_> {
+    fn on_cards(&mut self) -> bool {
+        self.backend.keep_boundary(self.prefix)
+    }
+
+    fn give(&mut self, kind: StateRoom) -> bool {
+        match kind {
+            StateRoom::PrefillMemory => {
+                #[cfg(test)]
+                PREFILL_HOLDS_MEMORY.with(|c| c.set(false));
+                self.backend.0.drop_wide_room();
+                true
+            }
+            StateRoom::ExpertSlots => {
+                let mut lent = false;
+                for (card, bytes) in self.backend.0.state_cards_short() {
+                    lent |= self.backend.0.lend_extra_slots_on(card, bytes);
+                }
+                if lent {
+                    crate::inference::place::vram_manager::residency_changed();
+                }
+                lent
+            }
+        }
+    }
+
+    fn on_host(&mut self) -> bool {
+        match self.backend.0.snapshot_boundary_on_host(self.prefix) {
+            Ok(None) => true,
+            Ok(Some(why)) => {
+                self.refused = Some(why);
+                false
+            }
+            Err(e) => {
+                tracing::warn!("conversation state not kept in host memory: {e}");
+                self.refused = Some("its copy to the host failed");
+                false
+            }
+        }
+    }
 }
 
 /// The memory of a backend's cards, as [`take_prefill_room`] asks it.
@@ -350,6 +472,12 @@ thread_local! {
     /// Whether the cards have no room for the rows a kept state sets aside before another prompt
     /// is read over them, for a test.
     pub(crate) static NO_ROOM_FOR_ROWS_ASIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the cards have no room for a conversation state, for a test.
+    pub(crate) static NO_CARD_ROOM_FOR_STATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the host has no room for a conversation state, for a test.
+    pub(crate) static NO_HOST_ROOM_FOR_STATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a prefill takes the card memory of every kept state as it starts, for a test.
+    pub(crate) static PREFILL_TAKES_KEPT_STATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Rows of a chunk that `free` card bytes afford a model of `shape`: a share of the free memory,
@@ -1862,22 +1990,28 @@ impl GenericBackend {
                     walk = self.prefill_span(prompt, at, b, chunk).map(Some);
                     if walk.is_ok() {
                         at = b;
-                        kept = self.keep_boundary(&prompt[..b]);
-                        // The prefill holds card memory until it ends: the lent expert slots
-                        // and a wide batch's room.
-                        // A state the cards have no room for beside them is kept once the
-                        // prefill gives that memory back.
-                        // The rest of the prompt is then read without it.
-                        if !kept {
-                            self.finish_prefill();
-                            self.0.hand_back_pools();
-                            kept = self.keep_boundary(&prompt[..b]);
-                            if !kept {
-                                tracing::info!(
-                                    "conversation state at token {b} not kept: the cards have \
-                                     no room for it; the next turn reads its prompt whole"
-                                );
-                            }
+                        // The state goes on the cards, before the extra expert slots, else to
+                        // host memory (see [`keep_state`]).
+                        // The rest of the prompt is then read beside it.
+                        let mut keeper = BoundaryKeeper {
+                            backend: self,
+                            prefix: &prompt[..b],
+                            refused: None,
+                        };
+                        let place = keep_state(&mut keeper);
+                        let refused = keeper.refused;
+                        kept = place != StateKept::Dropped;
+                        match place {
+                            StateKept::Cards => {}
+                            StateKept::Host => tracing::info!(
+                                "conversation state at token {b} kept in host memory: the cards \
+                                 have no room for it; the next turn takes it back from there"
+                            ),
+                            StateKept::Dropped => tracing::info!(
+                                "conversation state at token {b} not kept: the cards have no \
+                                 room for it and {}; the next turn reads its prompt whole",
+                                refused.unwrap_or("the host does not take it")
+                            ),
                         }
                     }
                 }
@@ -2005,7 +2139,7 @@ impl GenericBackend {
     /// chunk.
     fn make_room_for_prefill(&mut self, from: usize, tokens: usize) {
         let shape = self.prefill_shape();
-        let rows = tokens.min(shape.target_chunk.max(2048));
+        let rows = tokens.min(wanted_chunk_rows(&shape));
         let history = self.prefill_history_bytes(from + tokens);
         let need = self.chunk_need(rows, history);
         let least = self.chunk_need(rows.min(PREFILL_CHUNK_TOKENS), history);
@@ -2025,10 +2159,7 @@ impl GenericBackend {
 
     /// Card bytes a chunk of `rows` rows takes beside the `history` its layers read back.
     fn chunk_need(&self, rows: usize, history: u64) -> u64 {
-        let shape = self.prefill_shape();
-        ((rows * shape.bytes_per_token + shape.fixed_bytes) as u64)
-            .saturating_mul(shape.share.max(1) as u64)
-            .saturating_add(history)
+        chunk_bytes(&self.prefill_shape(), rows, history)
     }
 
     /// Gives back card memory that only serves later requests, in the order of
@@ -2198,6 +2329,10 @@ impl ModelBackend for GenericBackend {
     fn prepare_prefill(&mut self, from: usize, tokens: usize) {
         #[cfg(test)]
         PREFILL_HOLDS_MEMORY.with(|c| c.set(true));
+        #[cfg(test)]
+        if PREFILL_TAKES_KEPT_STATES.with(|c| c.get()) {
+            self.0.drop_kv_snapshots_for(u64::MAX);
+        }
         self.make_room_for_prefill(from, tokens);
         self.0.reserve_context(from + tokens);
         let t = std::time::Instant::now();
@@ -3710,5 +3845,100 @@ mod prefill_room_tests {
                 PrefillRoom::KeptStates,
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod state_room_tests {
+    use super::{keep_state, StateKeeper, StateKept, StateRoom};
+
+    /// A model whose cards hold the state once the kinds in `frees` are given, and whose host
+    /// holds it when `host` is set.
+    struct Model {
+        frees: Vec<StateRoom>,
+        given: Vec<StateRoom>,
+        host: bool,
+        asked_host: bool,
+    }
+
+    impl Model {
+        fn new(frees: &[StateRoom], host: bool) -> Self {
+            Self {
+                frees: frees.to_vec(),
+                given: Vec::new(),
+                host,
+                asked_host: false,
+            }
+        }
+    }
+
+    impl StateKeeper for Model {
+        fn on_cards(&mut self) -> bool {
+            self.frees.iter().all(|k| self.given.contains(k))
+        }
+        fn give(&mut self, kind: StateRoom) -> bool {
+            self.given.push(kind);
+            true
+        }
+        fn on_host(&mut self) -> bool {
+            self.asked_host = true;
+            self.host
+        }
+    }
+
+    /// The step of the replay at 62164 tokens: the cards had room for the state once the extra
+    /// expert slots gave theirs, and the slots were back before it was asked.
+    /// The slots give way: the state is kept on the cards and the host is not asked.
+    #[test]
+    fn the_extra_slots_give_way_to_a_kept_state() {
+        let mut m = Model::new(&[StateRoom::ExpertSlots], true);
+        assert_eq!(keep_state(&mut m), StateKept::Cards);
+        assert_eq!(
+            m.given,
+            vec![StateRoom::PrefillMemory, StateRoom::ExpertSlots]
+        );
+        assert!(!m.asked_host);
+    }
+
+    /// A state the cards hold as they are gives nothing back.
+    #[test]
+    fn a_state_with_room_takes_nothing() {
+        let mut m = Model::new(&[], true);
+        assert_eq!(keep_state(&mut m), StateKept::Cards);
+        assert!(m.given.is_empty());
+    }
+
+    /// A state the cards cannot hold once everything is given goes to host memory.
+    #[test]
+    fn a_state_the_cards_cannot_hold_goes_to_the_host() {
+        let mut never = NeverOnCards(Model::new(&[], true));
+        assert_eq!(keep_state(&mut never), StateKept::Host);
+        assert_eq!(
+            never.0.given,
+            vec![StateRoom::PrefillMemory, StateRoom::ExpertSlots]
+        );
+    }
+
+    /// A state dropped is one neither the cards nor the host hold.
+    #[test]
+    fn a_state_is_dropped_only_when_neither_holds_it() {
+        let mut never = NeverOnCards(Model::new(&[], false));
+        assert_eq!(keep_state(&mut never), StateKept::Dropped);
+        assert!(never.0.asked_host);
+    }
+
+    /// [`Model`] whose cards never hold the state.
+    struct NeverOnCards(Model);
+
+    impl StateKeeper for NeverOnCards {
+        fn on_cards(&mut self) -> bool {
+            false
+        }
+        fn give(&mut self, kind: StateRoom) -> bool {
+            self.0.give(kind)
+        }
+        fn on_host(&mut self) -> bool {
+            self.0.on_host()
+        }
     }
 }
