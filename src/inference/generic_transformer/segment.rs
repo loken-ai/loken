@@ -441,4 +441,195 @@ mod layer_major_tests {
         }
         tiny_model::remove(&path);
     }
+
+    /// Sets the rows of residual the cards hold between layers until dropped.
+    struct ResidualRoom;
+
+    impl ResidualRoom {
+        fn rows(rows: usize) -> Self {
+            Self::sized(rows, rows)
+        }
+
+        /// Spans sized for `sized` rows on cards that hold `held`.
+        fn sized(sized: usize, held: usize) -> Self {
+            crate::inference::generic_transformer::hetero::LAYER_MAJOR_ROOM_ROWS
+                .with(|r| r.set(Some((sized, held, false))));
+            Self
+        }
+
+        /// [`Self::sized`] on cards where a pass that holds more than `held` fails as a KV cache
+        /// that could not grow.
+        fn growth(sized: usize, held: usize) -> Self {
+            crate::inference::generic_transformer::hetero::LAYER_MAJOR_ROOM_ROWS
+                .with(|r| r.set(Some((sized, held, true))));
+            Self
+        }
+    }
+
+    impl Drop for ResidualRoom {
+        fn drop(&mut self) {
+            crate::inference::generic_transformer::hetero::LAYER_MAJOR_ROOM_ROWS
+                .with(|r| r.set(None));
+        }
+    }
+
+    /// A prompt whose residuals the cards cannot hold between layers all at once goes through
+    /// the layers in spans they hold: it runs out of no memory, and its logits and the state it
+    /// leaves are those of the chunk-by-chunk pass.
+    #[test]
+    fn a_prompt_the_cards_cannot_hold_whole_goes_layer_by_layer_in_spans() {
+        let path = tiny_model::write_moe("layer-major-spans", 3);
+        let prompt: Vec<u32> = (0..13u32).map(|i| (i * 7 + 3) % 11).collect();
+        for (chunk, room) in [(2usize, 5usize), (2, 2), (5, 6)] {
+            let mut by_chunk = tiny_model::load(&path, 3);
+            let mut by_layer = tiny_model::load(&path, 3);
+            let mut want = None;
+            let mut off = 0;
+            while off < prompt.len() {
+                let n = chunk.min(prompt.len() - off);
+                want = Some(row(&by_chunk
+                    .forward(&ids(&prompt[off..off + n]), off)
+                    .unwrap()));
+                off += n;
+            }
+            let got = {
+                let _room = ResidualRoom::rows(room);
+                by_layer.forward_prefill_layer_major(&ids(&prompt), 0, chunk)
+            };
+            let got = row(&got.unwrap_or_else(|e| panic!("chunk {chunk}, room {room}: {e}")));
+            assert_eq!(got, want.unwrap(), "chunk {chunk}, room {room}");
+            let a = row(&by_chunk.forward(&ids(&[4]), 13).unwrap());
+            let b = row(&by_layer.forward(&ids(&[4]), 13).unwrap());
+            assert_eq!(a, b, "chunk {chunk}, room {room}, decode step");
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// The second load of the replay: card 1 had 2762 MB once its pools were handed back, a
+    /// chunk of 1024 rows took 1046 MB of work, a row kept 40960 B between layers, and 6
+    /// attention layers there kept their history in F16 caches made at 4096 positions, 2048 B a
+    /// position.
+    /// The span of 44032 rows that ran out does not fit beside what its rows grow the caches by.
+    /// The span taken fits, and one more chunk does not.
+    #[test]
+    fn a_span_holds_what_the_card_has_beside_a_chunk_and_its_caches() {
+        use crate::inference::generic_transformer::hetero::{card_holds_span, most_chunks};
+        use crate::inference::serve::spec_kv_cache::SpecKvCache;
+        const MB: u64 = 1 << 20;
+        let chunk = 1024usize;
+        let left = 66_651usize.div_ceil(chunk);
+        let growth = |end: usize| {
+            let (held, peak) = SpecKvCache::new(4096).growth_bytes(end, 2048);
+            6 * held + (peak - held)
+        };
+        let fits = |k: usize| {
+            card_holds_span(
+                2762 * MB,
+                1046 * MB,
+                growth(k * chunk),
+                ((k - 1) * chunk) as u64,
+                40960,
+            )
+        };
+        let k = most_chunks(left, fits);
+        assert!(!fits(44_032 / chunk), "the span that ran out");
+        assert!(k * chunk < 44_032);
+        assert!(fits(k) && !fits(k + 1), "{k} chunks");
+        assert_eq!(k, 32, "the caches double past 32768 positions");
+        assert_eq!(most_chunks(left, |_| false), 1);
+        assert_eq!(most_chunks(left, |_| true), left);
+    }
+
+    /// A pass whose spans the cards cannot hold runs out of memory, and the passes after it hold
+    /// half the rows the failed one held, then half again, until a span fits.
+    /// A smaller chunk never makes the span longer.
+    #[test]
+    fn a_pass_that_ran_out_of_memory_takes_shorter_spans_after_it() {
+        let path = tiny_model::write_moe("layer-major-retry", 3);
+        let prompt: Vec<u32> = (0..13u32).map(|i| (i * 7 + 3) % 11).collect();
+        let mut by_chunk = tiny_model::load(&path, 3);
+        let mut want = None;
+        for off in 0..prompt.len() {
+            want = Some(row(&by_chunk
+                .forward(&ids(&prompt[off..off + 1]), off)
+                .unwrap()));
+        }
+        let mut m = tiny_model::load(&path, 3);
+        // The spans are sized for the whole prompt, the cards hold 5 rows.
+        let _room = ResidualRoom::sized(13, 5);
+        let mut bounds = Vec::new();
+        let mut got = None;
+        for chunk in [2usize, 1, 1, 1] {
+            m.trim_kv(0);
+            match m.forward_prefill_layer_major(&ids(&prompt), 0, chunk) {
+                Ok(logits) => {
+                    got = Some((chunk, row(&logits)));
+                    break;
+                }
+                Err(e) => {
+                    assert!(crate::inference::place::ladder::is_out_of_memory(&e), "{e}");
+                    bounds.push(m.layer_major_span_bound());
+                }
+            }
+        }
+        assert_eq!(
+            bounds,
+            vec![6, 3],
+            "each failure halves the rows a span holds"
+        );
+        let (chunk, got) = got.expect("a pass fits once its spans are short enough");
+        assert_eq!(chunk, 1);
+        assert_eq!(got, want.unwrap());
+        tiny_model::remove(&path);
+    }
+
+    /// A KV cache that cannot grow beside a span of several chunks is answered by a shorter
+    /// span, not a new placement: the passes go on until a span fits.
+    /// A span of one chunk that still leaves the cache no room asks for the new placement.
+    #[test]
+    fn a_cache_that_cannot_grow_beside_a_span_takes_a_shorter_span() {
+        use crate::inference::place::recover::needs_placement;
+        let path = tiny_model::write_moe("layer-major-growth", 3);
+        let prompt: Vec<u32> = (0..13u32).map(|i| (i * 7 + 3) % 11).collect();
+        let mut want = None;
+        let mut by_chunk = tiny_model::load(&path, 3);
+        for off in 0..prompt.len() {
+            want = Some(row(&by_chunk
+                .forward(&ids(&prompt[off..off + 1]), off)
+                .unwrap()));
+        }
+        let mut m = tiny_model::load(&path, 3);
+        let room = ResidualRoom::growth(13, 5);
+        let mut got = None;
+        for chunk in [2usize, 1, 1, 1] {
+            m.trim_kv(0);
+            match m.forward_prefill_layer_major(&ids(&prompt), 0, chunk) {
+                Ok(logits) => {
+                    got = Some(row(&logits));
+                    break;
+                }
+                Err(e) => assert!(
+                    crate::inference::place::ladder::is_out_of_memory(&e) && !needs_placement(&e),
+                    "{e}"
+                ),
+            }
+        }
+        assert_eq!(got.expect("a shorter span fits"), want.unwrap());
+        drop(room);
+
+        let mut tight = tiny_model::load(&path, 3);
+        let _room = ResidualRoom::growth(13, 1);
+        for chunk in [2usize, 2, 2, 2] {
+            tight.trim_kv(0);
+            let e = tight
+                .forward_prefill_layer_major(&ids(&prompt), 0, chunk)
+                .unwrap_err();
+            if needs_placement(&e) {
+                assert_eq!(tight.layer_major_span_bound(), 1, "{e}");
+                tiny_model::remove(&path);
+                return;
+            }
+        }
+        panic!("a span of one chunk that leaves no room asks for a new placement");
+    }
 }

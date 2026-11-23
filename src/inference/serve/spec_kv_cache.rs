@@ -585,13 +585,22 @@ impl SpecKvCache {
 
     /// Grow the buffers by their own size, or by `step` when that is more, until they hold
     /// `total` positions.
+    /// A growth the card cannot hold is made again to `total` positions exactly.
     /// A card that runs out of memory ends the growth with a KV cache growth error.
     fn grow_to(&mut self, total: usize, step: usize) -> Result<()> {
         let dim = self.dim;
         while total > self.max_seq_len {
             let grow = self.max_seq_len.max(step);
-            if let Err(e) = self.grow_by(grow, dim) {
+            let Err(e) = self.grow_by(grow, dim) else {
+                continue;
+            };
+            // A doubling the card cannot hold falls back to the positions asked for.
+            let least = total - self.max_seq_len;
+            if grow <= least || !crate::inference::place::ladder::is_out_of_memory(&e) {
                 return Err(self.growth_error(grow, e));
+            }
+            if let Err(e) = self.grow_by(least, dim) {
+                return Err(self.growth_error(least, e));
             }
         }
         Ok(())
@@ -637,6 +646,38 @@ impl SpecKvCache {
         self.max_seq_len += grow;
         self.moves += 1;
         Ok(())
+    }
+
+    /// What the buffers take more than now as appends make them hold `total` positions, as
+    /// `(held, peak)`: what they hold more once grown, and the most they hold more at once while
+    /// a growth copies the old buffers into the new.
+    /// A cache with no buffers yet makes them at its allocation size first, at `per_position`
+    /// bytes of K and V a position.
+    /// A windowed cache slides in its first buffers and grows no further.
+    pub fn growth_bytes(&self, total: usize, per_position: u64) -> (u64, u64) {
+        let per = match (self.k.as_ref(), self.v.as_ref()) {
+            (Some(k), Some(v)) => {
+                let bytes = |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes()) as u64;
+                (bytes(k) + bytes(v)) / self.max_seq_len.max(1) as u64
+            }
+            _ => per_position,
+        };
+        let mut cap = self.max_seq_len as u64;
+        let mut held = match self.k {
+            Some(_) => 0,
+            None => cap * per,
+        };
+        let mut peak = held;
+        if self.window.is_some() {
+            return (held, peak);
+        }
+        while (total as u64) > cap && cap > 0 {
+            // The grown buffers and the zeros they extend by live beside the old ones.
+            peak = peak.max(held + per * (2 * cap + cap));
+            held += per * cap;
+            cap *= 2;
+        }
+        (held, peak)
     }
 
     /// Make the buffers hold `total` positions, which moves them when they grow. A cache that
@@ -747,6 +788,38 @@ mod tests {
             }
         }
         Tensor::from_vec(data, (1, 2, n, 4), dev).unwrap()
+    }
+
+    /// The growth a cache counts is what its appends then take: the buffers it makes, the
+    /// doublings, and the old buffers beside the new ones while the last doubling copies them.
+    #[test]
+    fn a_cache_counts_the_growth_its_appends_take() {
+        let dev = Device::Cpu;
+        // K and V of 2 heads of 4 floats: 64 bytes a position.
+        let per = 64u64;
+        let mut c = SpecKvCache::new(4);
+        assert_eq!(
+            c.growth_bytes(3, per),
+            (4 * per, 4 * per),
+            "the first buffers"
+        );
+        assert_eq!(c.growth_bytes(13, per), (16 * per, 32 * per));
+        c.append(&make_4d(&dev, 3), &make_4d(&dev, 3)).unwrap();
+        // 4 -> 8 -> 16 positions: 12 more held.
+        // The second doubling holds the 4 the first added, then 8 zeros and 16 new at once.
+        let (held, peak) = c.growth_bytes(13, per);
+        assert_eq!(held, 12 * per);
+        assert_eq!(peak, 4 * per + 3 * 8 * per);
+        let before = c.max_seq_len_padded();
+        for _ in 0..5 {
+            c.append(&make_4d(&dev, 2), &make_4d(&dev, 2)).unwrap();
+        }
+        assert_eq!((c.max_seq_len_padded() - before) as u64 * per, held);
+        assert_eq!(
+            c.growth_bytes(13, per),
+            (0, 0),
+            "a cache that holds them grows no more"
+        );
     }
 
     #[test]

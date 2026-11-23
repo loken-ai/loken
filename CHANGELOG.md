@@ -44,6 +44,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Serving: evict an idle model rather than run a new one on the host.
 - Serving: stay within a cgroup memory limit, sleeping models giving way first.
 - Serving: resume a long conversation of a recurrent model without copying its cache.
+- Serving: read a long prompt layer by layer without reloading the model.
 
 ## [0.5.3] - 2026-11-20
 

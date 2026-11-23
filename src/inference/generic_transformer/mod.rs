@@ -784,6 +784,9 @@ pub struct GenericHeteroTransformer {
     /// The most card bytes a prefill forward was measured to keep live per row, beside the
     /// model's state and the history its layers read back.
     prefill_row_bytes: std::sync::atomic::AtomicU64,
+    /// The most rows a span of a layer-major prefill holds on the cards: half the span of the
+    /// last pass that ran out of memory; 0 before any did.
+    layer_major_rows: std::sync::atomic::AtomicUsize,
     /// The card bytes the prefill forwards kept live, fitted to their rows and the position they
     /// reached.
     prefill_fit: std::sync::Mutex<hetero::PrefillFit>,

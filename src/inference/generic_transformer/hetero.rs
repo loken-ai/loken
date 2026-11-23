@@ -349,6 +349,59 @@ impl PrefillFit {
 /// counts every live buffer itself: a wide residual's, a tiered mixture's or a measured one.
 pub(crate) const COUNTED_SHARE: usize = 2;
 
+/// The most chunks, from 1 to `left`, a span holds when `fits(k)` says whether a span of `k`
+/// chunks fits; `fits` holds for fewer chunks whenever it holds for more.
+/// A span of 1 chunk is taken whether it fits or not.
+pub(crate) fn most_chunks(left: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let mut k = 1;
+    while k < left && fits(k + 1) {
+        k += 1;
+    }
+    k
+}
+
+/// Whether a card with `free` bytes holds a span: `work` for its chunk's forward, `growth` for
+/// its caches to hold the span's last row, and `rows` more rows of residual at `row_bytes` each.
+pub(crate) fn card_holds_span(
+    free: u64,
+    work: u64,
+    growth: u64,
+    rows: u64,
+    row_bytes: u64,
+) -> bool {
+    free >= work
+        .saturating_add(growth)
+        .saturating_add(rows.saturating_mul(row_bytes))
+}
+
+/// `chunks` chunks of `chunk` rows, at most as many as fit in `cap` rows and at least one; `cap`
+/// 0 holds no bound.
+pub(crate) fn span_within(chunks: usize, chunk: usize, cap: usize) -> usize {
+    match cap {
+        0 => chunks,
+        cap => chunks.min(cap / chunk.max(1)).max(1),
+    }
+}
+
+/// Whether a residual a layer left counts against a card's room: one on a card, or, for a test
+/// that sets a room, any.
+fn residual_on_card(cuda: bool) -> bool {
+    #[cfg(test)]
+    if LAYER_MAJOR_ROOM_ROWS.with(|r| r.get()).is_some() {
+        return true;
+    }
+    cuda
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `(sized, held, growth)`: the rows of residual a layer-major pass sizes its spans for, the
+    /// rows the cards hold between its layers, and whether a pass that holds more fails as a KV
+    /// cache that could not grow, for a test.
+    /// A pass that holds more than `held` runs out of memory.
+    pub(crate) static LAYER_MAJOR_ROOM_ROWS: std::cell::Cell<Option<(usize, usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+
 impl GenericHeteroTransformer {
     /// Keeps the paged pool of the batch worker while the model serves serially.
     #[cfg(feature = "gpu")]
@@ -590,6 +643,11 @@ impl GenericHeteroTransformer {
     /// layer whose experts live on the host has them brought to the card once for the whole
     /// prompt, where a chunk at a time brings them once per chunk. The chunks' residuals are
     /// kept between layers; the logits of the last row come back, as from `forward`.
+    ///
+    /// The residuals a card keeps between layers grow with the rows, whatever the chunk.
+    /// The prompt goes in spans of chunks the cards hold beside a chunk's work, each span
+    /// through every layer before the next span starts (see [`Self::layer_major_span`]).
+    /// A span is sized once the first chunk's residual is on a card.
     pub fn forward_prefill_layer_major(
         &mut self,
         ids: &Tensor,
@@ -614,72 +672,147 @@ impl GenericHeteroTransformer {
             spans.push((off, n));
             off += n;
         }
+        let n_layers = self.layers.len();
+        // The layer each chunk goes through next.
+        let mut next = vec![0usize; spans.len()];
+        // Whether the span being read was sized, once its first chunk's residual was on a card.
+        let mut sized = false;
         let mut on_cuda = true;
-        for layer in 0..self.layers.len() {
-            let tier = self.layers[layer].moe.as_ref().and_then(|m| m.tier.clone());
-            if let Some(tier) = &tier {
-                tier.hold_stacks(true)?;
-            }
-            let mut outcome = Ok(());
-            for (c, &(off, n)) in spans.iter().enumerate() {
-                if let (Some(ng), Some(rows)) = (self.ngram.as_mut(), ngram_rows[c].clone()) {
-                    ng.pending = Some(rows);
+        let mut probe_rows: Vec<Tensor> = Vec::new();
+        let mut probe_ids: Vec<u32> = Vec::new();
+        let mut first = 0;
+        while first < spans.len() {
+            let mut end = spans.len();
+            sized = false;
+            let from = next[first..end].iter().copied().min().unwrap_or(n_layers);
+            // The rows of the earlier spans have run every layer.
+            let rows_before = spans[first].0;
+            for layer in from..n_layers {
+                let tier = self.layers[layer].moe.as_ref().and_then(|m| m.tier.clone());
+                if let Some(tier) = &tier {
+                    tier.hold_stacks(true)?;
                 }
-                let h = hidden[c]
-                    .take()
-                    .expect("a chunk's residual is held between layers");
-                match self.run_layers_in(h, ple[c].clone(), index_pos + off, n, layer, layer + 1) {
-                    Ok((h, cuda)) => {
-                        if index_pos + off == 0 {
-                            if let Some(dir) = super::draft_head::probe_dir() {
-                                super::draft_head::dump_rows(dir, &format!("layer{layer}"), &h);
+                let mut outcome = Ok(());
+                let mut c = first;
+                while c < end {
+                    if next[c] > layer {
+                        c += 1;
+                        continue;
+                    }
+                    let (off, n) = spans[c];
+                    if let (Some(ng), Some(rows)) = (self.ngram.as_mut(), ngram_rows[c].clone()) {
+                        ng.pending = Some(rows);
+                    }
+                    let h = hidden[c]
+                        .take()
+                        .expect("a chunk's residual is held between layers");
+                    match self.run_layers_in(
+                        h,
+                        ple[c].clone(),
+                        index_pos + off,
+                        n,
+                        layer,
+                        layer + 1,
+                    ) {
+                        Ok((h, cuda)) => {
+                            if index_pos + off == 0 {
+                                if let Some(dir) = super::draft_head::probe_dir() {
+                                    super::draft_head::dump_rows(dir, &format!("layer{layer}"), &h);
+                                }
                             }
+                            if !sized && residual_on_card(cuda) {
+                                let k = self.layer_major_span(
+                                    &h,
+                                    n,
+                                    chunk,
+                                    index_pos + spans[first].0,
+                                    index_pos + seq_len,
+                                    spans.len() - first,
+                                );
+                                sized = true;
+                                end = (first + k).min(spans.len()).max(c + 1);
+                            }
+                            hidden[c] = Some(h);
+                            next[c] = layer + 1;
+                            on_cuda = cuda;
                         }
-                        hidden[c] = Some(h);
-                        on_cuda = cuda;
+                        Err(e) => {
+                            outcome = Err(e);
+                            break;
+                        }
                     }
-                    Err(e) => {
-                        outcome = Err(e);
-                        break;
+                    #[cfg(test)]
+                    if let Some((_, room, growth)) = LAYER_MAJOR_ROOM_ROWS.with(|r| r.get()) {
+                        let held: usize = (0..spans.len())
+                            .filter(|&i| next[i] > 0 && hidden[i].is_some())
+                            .map(|i| spans[i].1)
+                            .sum();
+                        if held > room {
+                            let oom = format!(
+                                "alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\") \
+                                 ({held} rows held between layers, room for {room})"
+                            );
+                            outcome = Err(crate::tensor::Error::msg(match growth {
+                                true => format!(
+                                    "{} on card 0: 256 MB more needed, 256 MB short ({oom})",
+                                    crate::inference::place::recover::CACHE_GROWTH
+                                ),
+                                false => oom,
+                            }));
+                            break;
+                        }
                     }
+                    c += 1;
+                }
+                if let Some(tier) = &tier {
+                    tier.hold_stacks(false)?;
+                }
+                let span_rows = spans[end - 1].0 + spans[end - 1].1 - rows_before;
+                if let Err(e) = outcome {
+                    return Err(self.layer_major_failure(e, span_rows, end - first));
+                }
+                crate::request_metrics::note_layers(
+                    seq_len,
+                    rows_before * n_layers + span_rows * (layer + 1),
+                    seq_len * n_layers,
+                );
+            }
+            // The draft head reads the prompt chunk by chunk, in order, from the last layer's
+            // rows.
+            if self.capture_feature && self.draft.is_some() {
+                // The fit probe reads the prompt's first rows whatever the chunking: the chunks
+                // within them are gathered, then read once.
+                let span = PROMPT_FIT_SPAN;
+                for c in first..end {
+                    let (off, n) = spans[c];
+                    let chunk_ids = ids
+                        .narrow(1, off, n)?
+                        .flatten_all()?
+                        .to_dtype(crate::tensor::DType::U32)?
+                        .to_vec1::<u32>()?;
+                    let rows = hidden[c]
+                        .as_ref()
+                        .expect("a chunk's residual is held after the last layer");
+                    if index_pos + off < span {
+                        probe_rows.push(rows.clone());
+                        probe_ids.extend_from_slice(&chunk_ids);
+                    }
+                    self.draft_ingest(&chunk_ids, rows, index_pos + off)?;
                 }
             }
-            if let Some(tier) = &tier {
-                tier.hold_stacks(false)?;
+            // A span's residuals go once it has run every layer, but for the prompt's last row.
+            for h in &mut hidden[first..end.min(spans.len() - 1)] {
+                *h = None;
             }
-            outcome?;
-            crate::request_metrics::note_layers(seq_len, layer + 1, self.layers.len());
+            first = end;
         }
-        // The draft head reads the prompt chunk by chunk, in order, from the last layer's rows.
-        if self.capture_feature && self.draft.is_some() {
-            // The fit probe reads the prompt's first rows whatever the chunking: the chunks
-            // within them are gathered, then read once.
-            let mut probe_rows: Vec<Tensor> = Vec::new();
-            let mut probe_ids: Vec<u32> = Vec::new();
-            let span = PROMPT_FIT_SPAN;
-            for (c, &(off, n)) in spans.iter().enumerate() {
-                let chunk_ids = ids
-                    .narrow(1, off, n)?
-                    .flatten_all()?
-                    .to_dtype(crate::tensor::DType::U32)?
-                    .to_vec1::<u32>()?;
-                let rows = hidden[c]
-                    .as_ref()
-                    .expect("a chunk's residual is held after the last layer");
-                if index_pos + off < span {
-                    probe_rows.push(rows.clone());
-                    probe_ids.extend_from_slice(&chunk_ids);
-                }
-                self.draft_ingest(&chunk_ids, rows, index_pos + off)?;
-            }
-            if index_pos == 0 && !probe_rows.is_empty() {
-                let rows = Tensor::cat(&probe_rows.iter().collect::<Vec<_>>(), 1)?;
-                let n = probe_ids.len().min(span);
-                self.prompt_fit_probe(
-                    &probe_ids[..n],
-                    &rows.narrow(1, 0, n.saturating_sub(1).max(1))?,
-                )?;
-            }
+        if index_pos == 0 && !probe_rows.is_empty() {
+            let rows = Tensor::cat(&probe_rows.iter().collect::<Vec<_>>(), 1)?;
+            let n = probe_ids.len().min(PROMPT_FIT_SPAN);
+            self.prompt_fit_probe(
+                &probe_ids[..n],
+                &rows.narrow(1, 0, n.saturating_sub(1).max(1))?,
+            )?;
         }
         let last = hidden
             .pop()
@@ -687,6 +820,154 @@ impl GenericHeteroTransformer {
             .ok_or_else(|| crate::tensor::Error::msg("empty prefill".to_string()))?;
         let rows = spans.last().map_or(1, |s| s.1);
         self.output_stage(last, on_cuda, rows, false)
+    }
+
+    /// The chunks of a layer-major span from position `from` the model's cards hold at once,
+    /// out of the `left` still to read: `residual`, a chunk of `rows` rows that went through a
+    /// layer on a card, measures what a row keeps there between layers.
+    /// Each card holds the span's residuals beside the work of one chunk of `chunk` rows, the
+    /// history a layer reads back at `upto`, and what its caches grow by to hold the span's last
+    /// row (see [`Self::history_growth_by_card`]).
+    /// The room is measured at each span's start: the caches the earlier spans grew count as
+    /// used.
+    /// A span holds no more rows than the bound an earlier pass that ran out of memory set (see
+    /// [`Self::note_layer_major_short`]).
+    pub(crate) fn layer_major_span(
+        &self,
+        residual: &Tensor,
+        rows: usize,
+        chunk: usize,
+        from: usize,
+        upto: usize,
+        left: usize,
+    ) -> usize {
+        let cap = self
+            .layer_major_rows
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if let Some((sized, _, _)) = LAYER_MAJOR_ROOM_ROWS.with(|r| r.get()) {
+            let _ = (residual, rows, from, upto);
+            let k = (sized / chunk.max(1)).clamp(1, left.max(1));
+            return span_within(k, chunk, cap);
+        }
+        let row_bytes =
+            (residual.elem_count() * residual.dtype().size_in_bytes() / rows.max(1)) as u64;
+        let shape = self.prefill_shape();
+        let work = ((chunk * shape.bytes_per_token + shape.fixed_bytes) as u64)
+            .saturating_add(self.prefill_history_bytes(upto));
+        let rooms = self.layer_major_rooms();
+        if rooms.is_empty() {
+            return span_within(left, chunk, cap);
+        }
+        let end_of = |k: usize| (from + k * chunk).min(upto);
+        let fits = |k: usize| {
+            let growth = self.history_growth_by_card(end_of(k));
+            rooms.iter().all(|&(card, free)| {
+                let grows = growth
+                    .iter()
+                    .find(|(c, _)| *c == card)
+                    .map_or(0, |(_, g)| *g);
+                // The measured chunk's residual is on the card already.
+                card_holds_span(free, work, grows, ((k - 1) * chunk) as u64, row_bytes)
+            })
+        };
+        let k = span_within(most_chunks(left, fits), chunk, cap);
+        if k < left {
+            let tightest = rooms.iter().map(|&(_, free)| free).min().unwrap_or(0);
+            let growth = self
+                .history_growth_by_card(end_of(k))
+                .iter()
+                .map(|&(_, g)| g)
+                .max()
+                .unwrap_or(0);
+            tracing::info!(
+                "prefill from position {from} layer by layer in a span of {} rows: a row keeps \
+                 {row_bytes} B between layers on a card, the tightest card has {} MB beside a \
+                 chunk's {} MB of work and {} MB its caches grow by to position {}, spans bound \
+                 to {cap} rows",
+                k * chunk,
+                tightest >> 20,
+                work >> 20,
+                growth >> 20,
+                end_of(k)
+            );
+        }
+        k
+    }
+
+    /// Takes in that a layer-major pass ran out of memory holding spans of `rows` rows: the
+    /// spans of the passes after it hold at most half of them.
+    /// A span already one chunk long runs as the chunk-by-chunk pass.
+    pub(crate) fn note_layer_major_short(&self, rows: usize) {
+        let half = (rows / 2).max(1);
+        let cap = self.layer_major_span_bound();
+        if cap == 0 || half < cap {
+            self.layer_major_rows
+                .store(half, std::sync::atomic::Ordering::Relaxed);
+        }
+        tracing::info!(
+            "prefill layer by layer ran out of memory holding spans of {rows} rows: the next \
+             passes hold at most {} rows",
+            self.layer_major_span_bound()
+        );
+    }
+
+    /// The error a layer-major pass that failed with `e` while it held a span of `rows` rows in
+    /// `chunks` chunks gives its caller.
+    /// A pass that ran out of memory bounds the spans of the passes after it.
+    /// A KV cache that could not grow beside a span of several chunks gets its room from a
+    /// shorter span: the error becomes the work's, which the caller answers with a smaller pass
+    /// rather than a new placement.
+    fn layer_major_failure(
+        &self,
+        e: crate::tensor::Error,
+        rows: usize,
+        chunks: usize,
+    ) -> crate::tensor::Error {
+        if !crate::inference::place::ladder::is_out_of_memory(&e) {
+            return e;
+        }
+        self.note_layer_major_short(rows);
+        let Some(card) = crate::inference::place::recover::growth_card(&e) else {
+            return e;
+        };
+        if chunks < 2 {
+            return e;
+        }
+        tracing::info!(
+            "prefill layer by layer: a cache on card {card} could not grow beside a span of \
+             {rows} rows; the next pass holds a shorter span rather than the model being placed \
+             again"
+        );
+        crate::tensor::Error::msg(format!(
+            "[oom] a span of {rows} rows held the room a cache on card {card} needed to grow"
+        ))
+    }
+
+    /// The most rows a span of a layer-major pass holds; 0 while no pass ran out of memory.
+    pub(crate) fn layer_major_span_bound(&self) -> usize {
+        self.layer_major_rows
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What each card of the model has free once the pools are handed back, as `(ordinal,
+    /// bytes)`; empty for a model on no card.
+    /// A pool's free blocks are not counted: a block that shares its reservation with a live
+    /// buffer stays with the pool, and a large allocation does not fit in the pieces.
+    fn layer_major_rooms(&self) -> Vec<(usize, u64)> {
+        #[cfg(feature = "gpu")]
+        {
+            self.hand_back_pools();
+            self.cuda_devices
+                .values()
+                .filter_map(|d| {
+                    let free = crate::inference::place::room::free_now(d)?;
+                    Some((d.as_cuda_device().ok()?.0.ordinal(), free))
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "gpu"))]
+        Vec::new()
     }
 
     /// EAGLE: enable/disable stashing the pre-final-norm feature on forward.

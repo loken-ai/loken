@@ -42,6 +42,58 @@ impl GenericHeteroTransformer {
         out
     }
 
+    /// The card memory each card of the model takes as its caches grow to hold `total`
+    /// positions: the quantised caches, and the F-dtype caches of the attention layers that keep
+    /// their history there.
+    /// A growth copies the old buffers into new ones: a card also holds, once, the most one of
+    /// its caches holds more while it grows.
+    #[cfg(feature = "gpu")]
+    pub fn history_growth_by_card(&self, total: usize) -> Vec<(usize, u64)> {
+        let mut out = self.kv_growth_by_card(total);
+        let mut transient: Vec<(usize, u64)> = Vec::new();
+        for (layer, dev) in self.layers.iter().zip(&self.layer_devs) {
+            let LayerDevice::Cuda(card) = *dev else {
+                continue;
+            };
+            let keeps_history = matches!(layer.mixer, super::mixer::Mixer::Attention)
+                && (layer.quant_kv.is_none() || layer.populate_dual_kv)
+                && layer.context.is_none()
+                && layer.kv_tier.is_none();
+            if !keeps_history {
+                continue;
+            }
+            let dtype = match layer.kv_f16 {
+                true => crate::tensor::DType::F16,
+                false => crate::tensor::DType::F32,
+            };
+            let per_position =
+                (2 * layer.n_kv_head * layer.head_dim * dtype.size_in_bytes()) as u64;
+            let (held, peak) = layer.kv_cache.growth_bytes(total, per_position);
+            match out.iter_mut().find(|(c, _)| *c == card) {
+                Some(entry) => entry.1 += held,
+                None => out.push((card, held)),
+            }
+            let extra = peak.saturating_sub(held);
+            match transient.iter_mut().find(|(c, _)| *c == card) {
+                Some(entry) => entry.1 = entry.1.max(extra),
+                None => transient.push((card, extra)),
+            }
+        }
+        for (card, extra) in transient {
+            if let Some(entry) = out.iter_mut().find(|(c, _)| *c == card) {
+                entry.1 += extra;
+            }
+        }
+        out
+    }
+
+    /// The card memory each card of the model takes as its caches grow: none without a card
+    /// runtime.
+    #[cfg(not(feature = "gpu"))]
+    pub fn history_growth_by_card(&self, _total: usize) -> Vec<(usize, u64)> {
+        Vec::new()
+    }
+
     /// The card memory each card of the model takes as its quantised caches grow: none without a
     /// card runtime.
     #[cfg(not(feature = "gpu"))]
