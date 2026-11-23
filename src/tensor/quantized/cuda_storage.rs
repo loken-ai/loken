@@ -331,7 +331,7 @@ fn lent_pool(ordinal: usize) -> Result<crate::tensor::gpu_runtime::driver::sys::
     let mut props: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
     props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
     props.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
-    props.location.__bindgen_anon_1.id = ordinal as i32;
+    props.location.id = ordinal as i32;
     let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
     let r = unsafe { sys::cuMemPoolCreate(&mut pool, &props) };
     if r != sys::CUresult::CUDA_SUCCESS {

@@ -90,11 +90,12 @@ nvml-wrapper = "0.12"
 # all models implemented in-crate (inference/native_* + generic_transformer +
 # native_sampling/native_ops); quantized GGUF + safetensors loaders included.
 # cudarc backs the CUDA device, stream and NCCL layer.
+# Its bindings target CUDA 13.0: any 13.x toolkit builds them and any 13.x driver runs them.
 # The HIP runtime and libraries, opened at run time by the rocm feature.
 libloading = { version = "0.9", optional = true }
 cudarc = { version = "0.19.10", package = "cudarc", optional = true, default-features = false, features = [
     "std", "cublas", "cublaslt", "curand", "driver", "nvrtc", "f16", "f8",
-    "cuda-version-from-build-system", "dynamic-loading", "nccl",
+    "cuda-13000", "dynamic-loading", "nccl",
 ] }
 tokenizers = "0.21"
 # The blocking client only: it carries its own TLS stack and certificate roots, so the binary

@@ -689,7 +689,7 @@ impl CudaDevice {
         let mut prop: sys::CUmemAllocationProp = unsafe { std::mem::zeroed() };
         prop.type_ = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
-        prop.location.__bindgen_anon_1.id = self.ordinal as i32;
+        prop.location.id = self.ordinal as i32;
         let mut page: usize = 0;
         let ok = unsafe {
             sys::cuMemGetAllocationGranularity(

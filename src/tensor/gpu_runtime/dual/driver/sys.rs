@@ -21,7 +21,7 @@ pub use hs::{
     CUmemAllocationGranularity_flags_enum, CUmemAllocationProp, CUmemAllocationProp_st,
     CUmemAllocationProp_st__bindgen_ty_1, CUmemAllocationType, CUmemAllocationType_enum,
     CUmemLocation, CUmemLocationType, CUmemLocationType_enum, CUmemLocation_st,
-    CUmemLocation_st__bindgen_ty_1, CUmemPoolHandle_st, CUmemPoolProps, CUmemPoolProps_st,
+    CUmemPoolHandle_st, CUmemPoolProps, CUmemPoolProps_st,
     CUmemPool_attribute, CUmemPool_attribute_enum, CUmemoryPool, CUmemorytype, CUmemorytype_enum,
     CUmod_st, CUmodule, CUresult, CUstream, CUstreamCaptureMode, CUstreamCaptureMode_enum,
     CUstreamCaptureStatus, CUstreamCaptureStatus_enum, CUstream_st, CUDA_KERNEL_NODE_PARAMS,
@@ -594,13 +594,12 @@ fn locate(l: CUmemLocation) -> Option<(Option<Runtime>, CUmemLocation)> {
     if l.type_ != CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE {
         return Some((None, l));
     }
-    // SAFETY: the union's only member is the identifier.
-    let (rt, local) = device(unsafe { l.__bindgen_anon_1.id })?;
+    let (rt, local) = device(l.id)?;
     Some((
         Some(rt),
         CUmemLocation {
             type_: l.type_,
-            __bindgen_anon_1: CUmemLocation_st__bindgen_ty_1 { id: local },
+            id: local,
         },
     ))
 }
@@ -609,8 +608,7 @@ fn cuda_location(l: CUmemLocation) -> cu::CUmemLocation {
     // SAFETY: an all-zero location is a valid one; both fields are set below.
     let mut c: cu::CUmemLocation = unsafe { std::mem::zeroed() };
     c.type_ = unsafe { same(l.type_) };
-    // SAFETY: the union's only member is the identifier.
-    c.__bindgen_anon_1.id = unsafe { l.__bindgen_anon_1.id };
+    c.id = l.id;
     c
 }
 

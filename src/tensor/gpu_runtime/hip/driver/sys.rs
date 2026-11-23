@@ -559,19 +559,12 @@ pub enum CUmemAllocationGranularity_flags_enum {
 }
 pub use self::CUmemAllocationGranularity_flags_enum as CUmemAllocationGranularity_flags;
 
-/// The identifier of a memory location.
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union CUmemLocation_st__bindgen_ty_1 {
-    pub id: c_int,
-}
-
 /// A memory location: a kind and an identifier.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct CUmemLocation_st {
     pub type_: CUmemLocationType,
-    pub __bindgen_anon_1: CUmemLocation_st__bindgen_ty_1,
+    pub id: c_int,
 }
 pub type CUmemLocation = CUmemLocation_st;
 
@@ -579,8 +572,7 @@ impl CUmemLocation_st {
     fn to_hip(self) -> HipMemLocation {
         HipMemLocation {
             type_: self.type_ as c_int,
-            // SAFETY: the union's only member is the identifier.
-            id: unsafe { self.__bindgen_anon_1.id },
+            id: self.id,
         }
     }
 }
