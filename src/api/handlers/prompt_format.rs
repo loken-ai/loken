@@ -623,6 +623,16 @@ fn render_jinja(
             if let Some(n) = m.name.as_ref() {
                 obj["name"] = serde_json::json!(n);
             }
+            // A template that keeps the model's reasoning reads it off the message.
+            // The OpenAI surface sends it as `reasoning_content`, the Ollama one as `thinking`.
+            if let Some(r) = m
+                .reasoning_content
+                .as_ref()
+                .or(m.thinking.as_ref())
+                .filter(|r| !r.is_empty())
+            {
+                obj["reasoning_content"] = serde_json::json!(r);
+            }
             Value::from_serialize(obj)
         })
         .collect();
@@ -1610,6 +1620,26 @@ mod tests {
 
     fn msg(role: &str, content: &str) -> crate::api::types::Message {
         crate::api::types::Message::new(role.to_string(), content.to_string())
+    }
+
+    #[test]
+    fn a_template_reads_the_reasoning_a_client_sends_back() {
+        let tmpl = "{% for m in messages %}{{ m.role }}:\
+                    {% if m.reasoning_content %}[{{ m.reasoning_content }}]{% endif %}\
+                    {{ m.content }}|{% endfor %}";
+        let mut openai = msg("assistant", "A1");
+        openai.reasoning_content = Some("plan one".into());
+        let mut ollama = msg("assistant", "A2");
+        ollama.thinking = Some("plan two".into());
+        let out = render_jinja_template(
+            tmpl,
+            &[msg("user", "Q"), openai, ollama, msg("assistant", "A3")],
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out, "user:Q|assistant:[plan one]A1|assistant:[plan two]A2|assistant:A3|");
     }
 
     #[test]
