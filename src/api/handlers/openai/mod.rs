@@ -237,9 +237,17 @@ fn fim_wrapped(body: &serde_json::Value, prompt: String) -> String {
 /// output imposes, and the template options. The vLLM fields are validated by the handler
 /// before this reads them.
 fn chat_prompt_spec(request: &ChatCompletionRequest) -> super::chat_prompt::PromptSpec<'_> {
-    let template = request.vllm.template_options().unwrap_or_default();
+    let mut template = request.vllm.template_options().unwrap_or_default();
     let thinking = super::chat_prompt::thinking_from_effort(request.reasoning_effort.as_deref())
         .or_else(|| super::chat_prompt::thinking_from_variables(&template.variables));
+    // A template that reads `reasoning_effort` gets the level the request names.
+    // A level the request hands the template itself stays.
+    if let Some(level @ ("low" | "medium" | "high")) = thinking {
+        template
+            .variables
+            .entry("reasoning_effort")
+            .or_insert_with(|| serde_json::json!(level));
+    }
     super::chat_prompt::PromptSpec {
         messages: &request.messages,
         tools: request.tools.as_ref(),
