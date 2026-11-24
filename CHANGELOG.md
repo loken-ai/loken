@@ -33,6 +33,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- API: report the window of a Hugging Face model as max_model_len on /v1/models.
 - API: answer success when a pull of a safetensors repository ends.
 - API: show the format and capabilities of a model in any listed directory.
 - API: ask for the key on the audio, image, video and metrics routes.

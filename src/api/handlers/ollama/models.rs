@@ -699,7 +699,7 @@ pub(crate) fn checkpoint_parameters(dir: &std::path::Path) -> Option<u64> {
 /// which for a split set is its first part. A safetensors checkpoint answers `None`.
 ///
 /// `hf` is read first, then every other Hugging Face directory of this process, in read order.
-fn hf_gguf(hf: &str, model_id: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn hf_gguf(hf: &str, model_id: &str) -> Option<std::path::PathBuf> {
     let mut dirs = vec![std::path::PathBuf::from(hf)];
     dirs.extend(crate::inference::load::model_dirs::read_order(
         &crate::config::hf_models_dirs(),
@@ -1511,6 +1511,52 @@ mod catalogue_tests {
             .capabilities
             .unwrap()
             .contains(&"completion".to_string()));
+    }
+
+    /// A model held only in the Hugging Face store declares its window: a GGUF in its header,
+    /// a checkpoint in its configuration.
+    /// `/v1/models` reports it as `max_model_len`.
+    #[test]
+    fn a_model_in_the_hub_store_declares_its_window() {
+        let dir = scratch("hubwindow");
+        let snap = dir.join("hub/models--org--quant/snapshots/abc");
+        std::fs::create_dir_all(&snap).unwrap();
+        let entry = GgufEntry {
+            name: "blk.0.attn_norm.weight".to_string(),
+            dims: vec![4, 4],
+            dtype: GgmlDType::F32,
+            data: [0f32.to_le_bytes(); 16].concat(),
+        };
+        let md = vec![
+            (
+                "general.architecture".to_string(),
+                Value::String("llama".into()),
+            ),
+            ("llama.context_length".to_string(), Value::U32(8192)),
+        ];
+        write_gguf_with_metadata(&snap.join("quant-q4.gguf"), &md, &[entry]).unwrap();
+        let repo = dir.join("hub/models--org--plain");
+        let checkpoint = repo.join("snapshots/abc");
+        std::fs::create_dir_all(&checkpoint).unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs/main"), "abc").unwrap();
+        std::fs::write(
+            checkpoint.join("config.json"),
+            r#"{"architectures": ["LlamaForCausalLM"], "max_position_embeddings": 4096}"#,
+        )
+        .unwrap();
+        std::fs::write(checkpoint.join("model.safetensors"), b"").unwrap();
+        let state = APIServer::new(
+            "/nonexistent-ollama-models".to_string(),
+            dir.to_string_lossy().to_string(),
+        );
+        let windows = [
+            state.declared_context("org/quant"),
+            state.declared_context("org/plain"),
+            state.declared_context("org/absent"),
+        ];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(windows, [Some(8192), Some(4096), None]);
     }
 
     /// An Ollama store holding `a:t` and its draft companion at `a:t-dspark`.

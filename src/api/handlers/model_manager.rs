@@ -1428,11 +1428,26 @@ impl APIServer {
     /// unload and reload with the new mode. No-op if the engine already
     /// matches, or if it's not currently loaded (caller gets the usual
     /// "not loaded" error from `get_engine` afterward).
-    /// The context length a model's GGUF header declares, read without loading it.
-    /// Read once per file: a request asking past the loaded window would otherwise parse
-    /// the whole header, vocabulary included, on every call.
+    /// The context length a model declares, read without loading it.
+    /// A GGUF declares it in its header, from the Ollama store or a Hugging Face repository.
+    /// A Hugging Face checkpoint declares it in its configuration.
+    /// A header is read once per file: a request asking past the loaded window would otherwise
+    /// parse the whole header, vocabulary included, on every call.
     pub(crate) fn declared_context(&self, model_id: &str) -> Option<usize> {
-        let path = self.manifest_layer_path(model_id, "model")?;
+        let hf = self.huggingface_models_dir.as_str();
+        let path = match self.manifest_layer_path(model_id, "model") {
+            Some(path) => path,
+            None => match super::ollama::hf_gguf(hf, model_id) {
+                Some(path) => path,
+                None => {
+                    let dir = crate::inference::load::huggingface_manager::HuggingFaceManager::new(
+                        std::path::PathBuf::from(hf),
+                    )
+                    .get_model_path(model_id)?;
+                    return crate::inference::engine::llm_engine::checkpoint_context(&dir);
+                }
+            },
+        };
         let stamp = FileStamp::of(&path)?;
         self.declared_contexts.get_or_read(&path, stamp, || {
             let (meta, _, _, _) = super::ollama::gguf_facts(&path);
