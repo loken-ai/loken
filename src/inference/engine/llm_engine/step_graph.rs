@@ -65,6 +65,8 @@ pub(super) struct StepGraph {
     mismatches: usize,
     /// The step's buffers were made and run once eagerly.
     pub(super) warmed: bool,
+    /// The caches outgrew the recorded step, and the step has not been recorded again since.
+    regrown: bool,
     /// The step was recorded, or its recording failed, since the last warm-up.
     pub(super) capture_attempted: bool,
     /// Replays that matched the eager step.
@@ -169,6 +171,7 @@ impl StepGraph {
             kept,
             mismatches: 0,
             warmed: kept,
+            regrown: false,
             capture_attempted: kept,
             validations: if kept {
                 validations_needed.saturating_sub(1)
@@ -230,9 +233,16 @@ impl StepGraph {
         // ceiling) is dropped and a new one recorded from here: warmup at this token, capture at
         // the next. When the state cannot be prepared even without a graph, the rest of the
         // request runs eagerly.
+        // Caches that outgrow the step again before it is recorded anew grew by less than the
+        // recording needs: the rest of the request runs eagerly.
         let t_prepare = std::time::Instant::now();
         if let Err(e) = model.update_graph_state(*pos) {
             self.drop_recording(model);
+            if self.regrown {
+                info!("the caches outgrew the step again at pos={pos} before it was recorded anew ({e}); eager decode for rest of request");
+                self.disabled = true;
+                return Ok(Stepped::Eager);
+            }
             if let Err(again) = model.update_graph_state(*pos) {
                 warn!("update_graph_state failed at pos={pos}: {again}. Disabling graph for rest of request.");
                 self.disabled = true;
@@ -241,6 +251,7 @@ impl StepGraph {
                 return Ok(Stepped::Eager);
             }
             info!("graph replay ended at pos={pos} ({e}); recording a new graph from here");
+            self.regrown = true;
             self.warmed = false;
             self.capture_attempted = false;
         }
@@ -540,6 +551,7 @@ impl StepGraph {
                             model.mark_graph_captured();
                             self.logits = Some(logits.clone());
                             self.at.note(model.graph_generation());
+                            self.regrown = false;
                             self.graph = Some(g);
                             return Ok(Stepped::Logits(logits));
                         }
@@ -584,6 +596,7 @@ impl StepGraph {
                         model.mark_graph_captured();
                         self.logits = Some(logits.clone());
                         self.at.note(model.graph_generation());
+                        self.regrown = false;
                         self.graph = Some(g);
                         Ok(Stepped::Logits(logits))
                     }

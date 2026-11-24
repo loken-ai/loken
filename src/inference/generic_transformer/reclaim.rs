@@ -55,11 +55,7 @@ impl GenericHeteroTransformer {
             let LayerDevice::Cuda(card) = *dev else {
                 continue;
             };
-            let keeps_history = matches!(layer.mixer, super::mixer::Mixer::Attention)
-                && (layer.quant_kv.is_none() || layer.populate_dual_kv)
-                && layer.context.is_none()
-                && layer.kv_tier.is_none();
-            if !keeps_history {
+            if !keeps_history(layer) {
                 continue;
             }
             let dtype = match layer.kv_f16 {
@@ -206,6 +202,10 @@ impl GenericHeteroTransformer {
         for (_, _, tier) in &slots[..lent] {
             tier.lend_extra();
         }
+        // What the card holds from here to the next return is not a decode's to measure.
+        for stager in tiers.iter().filter_map(|t| t.stager()) {
+            stager.note_lend();
+        }
         let dropped = n - lent;
         // Every layer that reads a room lets go of its view before the room is freed.
         for room in &rooms[..dropped] {
@@ -229,6 +229,214 @@ impl GenericHeteroTransformer {
         );
         true
     }
+
+    /// Grows the caches of the layers on the cards to hold the `rows` rows a step writes from
+    /// position `pos`, before the step runs (see [`Self::grow_layer_with_room`]).
+    #[cfg(feature = "gpu")]
+    pub fn grow_caches_with_room(&mut self, pos: usize, rows: usize) -> crate::tensor::Result<()> {
+        for i in 0..self.layers.len() {
+            if self.layer_cache_grows(i, pos, rows) {
+                self.grow_layer_with_room(i, pos, rows)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Grows the caches of the layers on the cards to hold the tokens the running request's
+    /// answer is expected to write after position `pos`, from the room the card has and the
+    /// memory the pools and the expert tier's copies give back.
+    /// A cache that cannot take them stays as it is: the steps grow it as they write.
+    #[cfg(feature = "gpu")]
+    pub fn grow_caches_ahead(&mut self, pos: usize) {
+        let ahead = self.answer_tokens;
+        if ahead == 0 || self.capturing() {
+            return;
+        }
+        let mut short = false;
+        for i in 0..self.layers.len() {
+            if self.layer_cache_grows(i, pos, ahead) {
+                short |= self
+                    .grow_layer_within(i, pos, ahead, GrowthRoom::Kept)
+                    .is_err_and(|e| crate::inference::place::ladder::is_out_of_memory(&e));
+            }
+        }
+        // No row needed the room yet: the shortage is no card's.
+        if short {
+            crate::inference::place::vram_manager::forget_oom_notes();
+        }
+    }
+
+    /// Grows the caches of layer `i` to hold the `rows` rows a step writes from position `pos`.
+    ///
+    /// The caches first grow to hold the tokens the running request's answer is expected to
+    /// write after the step too, from the room the card has and the memory the pools and the
+    /// expert tier's copies give back.
+    /// A cache then grows once for those tokens, not at every step.
+    ///
+    /// A cache that cannot take them grows to the sizes the step's own writes grow it to.
+    /// A card short for that growth makes room from what is kept there only for later requests
+    /// (see [`Self::room_for_growth`]), and the cache grows again.
+    /// A growth that still lacks room ends with its KV cache growth error.
+    /// Any other refusal leaves the cache to grow as the step writes its rows.
+    #[cfg(feature = "gpu")]
+    pub(super) fn grow_layer_with_room(
+        &mut self,
+        i: usize,
+        pos: usize,
+        rows: usize,
+    ) -> crate::tensor::Result<()> {
+        if self.capturing() {
+            return Ok(());
+        }
+        let ahead = rows.saturating_add(self.answer_tokens);
+        let short_ahead = match ahead > rows {
+            true => match self.grow_layer_within(i, pos, ahead, GrowthRoom::Kept) {
+                Ok(()) => return Ok(()),
+                Err(e) => crate::inference::place::ladder::is_out_of_memory(&e),
+            },
+            false => false,
+        };
+        match self.grow_layer_within(i, pos, rows, GrowthRoom::All) {
+            Err(e) if crate::inference::place::ladder::is_out_of_memory(&e) => Err(e),
+            Err(e) => {
+                tracing::debug!("cache of layer {i} not grown ahead of the step: {e}");
+                Ok(())
+            }
+            Ok(()) => {
+                // The step's rows fit: the shortage of the larger growth is no card's.
+                if short_ahead {
+                    crate::inference::place::vram_manager::forget_oom_notes();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether a recording is in progress on a card of the model: it takes no new buffer.
+    #[cfg(feature = "gpu")]
+    fn capturing(&self) -> bool {
+        self.cuda_devices
+            .values()
+            .any(crate::tensor::cuda_ext::capture_active)
+    }
+
+    /// Grows the caches of layer `i` to hold `rows` rows from position `pos`, the card making
+    /// the room `room` names when it is short (see [`Self::room_for_growth`]).
+    #[cfg(feature = "gpu")]
+    fn grow_layer_within(
+        &mut self,
+        i: usize,
+        pos: usize,
+        rows: usize,
+        room: GrowthRoom,
+    ) -> crate::tensor::Result<()> {
+        let total = pos.saturating_add(rows);
+        let mut gave = false;
+        let mut pools_given = false;
+        let grown = crate::inference::place::recover::grow_with_room(
+            self,
+            |m| {
+                let layer = &mut m.layers[i];
+                if let Some(cache) = layer.quant_kv.as_mut() {
+                    cache
+                        .reserve(total)
+                        .map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
+                }
+                if keeps_history(layer) {
+                    layer.kv_cache.grow_for(pos, rows)?;
+                }
+                Ok::<(), crate::tensor::Error>(())
+            },
+            |card| crate::inference::place::vram_manager::card_shortfall(card).unwrap_or(0),
+            |m, card, lack| {
+                let given = m.room_for_growth(card, lack, !pools_given, room);
+                pools_given = true;
+                gave |= given;
+                given
+            },
+        );
+        // A growth the room answered leaves no shortage for a re-plan to read.
+        if gave && grown.is_ok() {
+            crate::inference::place::vram_manager::forget_oom_notes();
+        }
+        grown
+    }
+
+    /// Whether a cache of layer `i`, on a card, grows as a step writes `rows` rows from
+    /// position `pos`.
+    #[cfg(feature = "gpu")]
+    fn layer_cache_grows(&self, i: usize, pos: usize, rows: usize) -> bool {
+        if !matches!(self.layer_devs[i], LayerDevice::Cuda(_)) {
+            return false;
+        }
+        let layer = &self.layers[i];
+        let quant = layer
+            .quant_kv
+            .as_ref()
+            .is_some_and(|c| c.growth_bytes(pos.saturating_add(rows)) > 0);
+        quant || keeps_history(layer) && layer.kv_cache.growth_for(pos, rows).is_some()
+    }
+
+    /// Makes room on card `card` for a cache growth that lacked `lack` bytes there, from what
+    /// is kept on the card only for later requests, in this order:
+    /// - the free blocks the memory pools hold, when `pools` is set;
+    /// - the copies of host experts this model's expert tier holds there, the coldest first;
+    /// - what the other models on the card keep, the cheapest kind first;
+    /// - the conversation states this model keeps on its cards, which go to host memory or are
+    ///   dropped.
+    ///
+    /// [`GrowthRoom::Kept`] stops after the copies.
+    /// True when the copies cover `lack`, or when what was given back leaves the card `lack`
+    /// bytes more free.
+    #[cfg(feature = "gpu")]
+    fn room_for_growth(&mut self, card: usize, lack: u64, pools: bool, room: GrowthRoom) -> bool {
+        use crate::inference::place::reclaim;
+        let free = || reclaim::free_on_card(card);
+        if pools {
+            let before = free();
+            self.hand_back_pools();
+            if free() >= before.saturating_add(lack.max(1)) {
+                return true;
+            }
+        }
+        if self.give_expert_copies_on(card, lack) {
+            return true;
+        }
+        if room == GrowthRoom::Kept {
+            return false;
+        }
+        let need = free().saturating_add(lack.max(1));
+        // This model holds its state while the step runs: its own entry gives nothing.
+        let mut given = reclaim::make_room(card, need, "", free);
+        if given && free() >= need {
+            return true;
+        }
+        let kept = self.kv_snapshot_bytes();
+        if kept > 0 {
+            self.drop_kv_snapshots_for(need.saturating_sub(free()));
+            crate::inference::place::vram_manager::residency_changed();
+            given |= self.kv_snapshot_bytes() < kept;
+            if given && free() >= need {
+                return true;
+            }
+        }
+        // The copies cover what the rest left short.
+        self.give_expert_copies_on(card, need.saturating_sub(free()))
+    }
+
+    /// Grows the caches ahead of a step: none without a card runtime.
+    #[cfg(not(feature = "gpu"))]
+    pub fn grow_caches_with_room(
+        &mut self,
+        _pos: usize,
+        _rows: usize,
+    ) -> crate::tensor::Result<()> {
+        Ok(())
+    }
+
+    /// Grows the caches ahead of an answer: none without a card runtime.
+    #[cfg(not(feature = "gpu"))]
+    pub fn grow_caches_ahead(&mut self, _pos: usize) {}
 
     /// Grows every quantised cache ahead of a prefill: none without a card runtime.
     #[cfg(not(feature = "gpu"))]
@@ -315,4 +523,26 @@ impl GenericHeteroTransformer {
         }
         lent
     }
+}
+
+/// Whether `layer` keeps its attention history in its own cache, which grows as rows arrive:
+/// an attention layer without a quantised cache, or one that fills both, whose rows no context
+/// shards or host tier hold.
+#[cfg(feature = "gpu")]
+fn keeps_history(layer: &super::GenericTransformerLayer) -> bool {
+    matches!(layer.mixer, super::mixer::Mixer::Attention)
+        && (layer.quant_kv.is_none() || layer.populate_dual_kv)
+        && layer.context.is_none()
+        && layer.kv_tier.is_none()
+}
+
+/// What a card short for a cache growth gives back.
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrowthRoom {
+    /// The free blocks of the pools and the expert tier's copies: what the next return of the
+    /// expert slots measures again.
+    Kept,
+    /// Everything kept on the card for later requests, the conversation states included.
+    All,
 }

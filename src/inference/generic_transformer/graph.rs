@@ -938,9 +938,8 @@ impl GenericHeteroTransformer {
             if !self.layer_captured(i) || self.layers[i].sparse.is_none() {
                 continue;
             }
-            let layer = &mut self.layers[i];
-            let cap = layer.kv_cache.max_seq_len_padded();
-            if let Some(recorded) = layer.graph_kv_cap {
+            let cap = self.layers[i].kv_cache.max_seq_len_padded();
+            if let Some(recorded) = self.layers[i].graph_kv_cap {
                 if recorded != cap || pos >= recorded {
                     return Err(crate::tensor::Error::msg(format!(
                         "graph_state: pos {pos} outgrew the cache a recorded step reads, {recorded} \
@@ -948,6 +947,11 @@ impl GenericHeteroTransformer {
                     )));
                 }
             } else if pos >= cap {
+                self.grow_layer_with_room(i, pos, 1)?;
+            }
+            let layer = &mut self.layers[i];
+            // A cache the growth above left short grows here, without room made for it.
+            if pos >= layer.kv_cache.max_seq_len_padded() {
                 layer.kv_cache.reserve(pos + 1)?;
             }
             let room = layer.kv_cache.max_seq_len_padded();

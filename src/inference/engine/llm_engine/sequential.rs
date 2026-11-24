@@ -134,6 +134,8 @@ fn decode_on_selection(
         None,
     )
     .map_err(|e| anyhow!(e))?;
+    // The caches take the answer's tokens beside the prompt, as on the streaming path.
+    state.model.set_answer_tokens(resident.answer_tokens);
     // The window of the next placement takes the prompts the model is asked for.
     resident
         .pace
@@ -1059,6 +1061,92 @@ mod tests {
         assert!(
             still.shares_storage(&kept),
             "the sequential request replayed the kept step rather than recording its own"
+        );
+    }
+
+    /// On a card, a decode that outgrows the caches its recorded step reads records the step
+    /// again for the grown caches and goes on replaying it, with the tokens of the eager decode.
+    #[cfg(feature = "gpu")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs an idle CUDA card"]
+    async fn on_a_card_a_decode_past_the_caches_growth_records_its_step_again() {
+        use super::super::multi_model_card_tests::{model_on_disk, NARROW};
+        use super::super::step_graph::{hold_kept_graphs, StepGraph, Stepped};
+        // Past the positions a quantised cache holds before its first growth.
+        const NEW: usize = crate::inference::cache::KV_WORKING_WINDOW_TOKENS + 200;
+        let dir = model_on_disk(NARROW);
+        let model = CardModel::dense(dir.clone());
+        let want = model.eager_tokens(&CARD_PROMPT, NEW, model.no_token(), 0);
+        let engine = model.engine(model.no_token()).await;
+        let mut guard = engine.model_state.lock().await;
+        let state = guard.as_mut().unwrap();
+        hold_kept_graphs(state);
+        let x = Tensor::new(&CARD_PROMPT[..], &Device::Cpu)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        let mut logits = state.model.forward_prefill_chunked(&x, 0).unwrap();
+        let mut step = StepGraph::open(state, &Device::Cpu, None);
+        assert!(step.replays(), "the dense model records its step");
+        let mut pos = CARD_PROMPT.len();
+        let mut got = Vec::new();
+        // The replays before and after each move of the buffers the step reads.
+        let mut replays_at_moves = Vec::new();
+        let mut generation = state.model.graph_generation();
+        while got.len() < NEW {
+            let row = logits
+                .to_device(&Device::Cpu)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_dtype(crate::tensor::DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let token = row
+                .iter()
+                .enumerate()
+                .fold(
+                    (0, f32::NEG_INFINITY),
+                    |m, (i, &v)| if v > m.1 { (i, v) } else { m },
+                )
+                .0 as u32;
+            got.push(token);
+            let x = Tensor::new(&[token], &Device::Cpu)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap();
+            logits = match step.step(&mut state.model, &x, &mut pos).unwrap() {
+                Stepped::Logits(l) => l,
+                Stepped::Eager => {
+                    step.before_eager(&mut state.model, pos);
+                    let l = state.forward(&x, pos).unwrap();
+                    pos += 1;
+                    l
+                }
+            };
+            let now = state.model.graph_generation();
+            if now != generation {
+                replays_at_moves.push((pos, step.replays));
+                generation = now;
+            }
+        }
+        let replays = step.replays;
+        let disabled = !step.replays();
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("moves at (pos, replays so far): {replays_at_moves:?}; replays {replays}");
+        assert_eq!(got, want, "the eager tokens");
+        assert!(
+            !disabled,
+            "the step is recorded again after the caches grew"
+        );
+        let (moved_at, replays_then) = *replays_at_moves
+            .last()
+            .expect("the decode outgrows the caches");
+        assert!(
+            replays > replays_then + ((NEW + CARD_PROMPT.len() - moved_at) / 2) as u64,
+            "the decode goes on replaying after the caches grew at {moved_at}"
         );
     }
 }

@@ -836,6 +836,8 @@ impl LlmEngine {
             // Set after warmup forward succeeds; checked in capture branch.
             let mut graph_warmed: bool = graph_kept;
             let mut graph_capture_attempted: bool = graph_kept;
+            // The caches outgrew the recorded step, and the step has not been recorded again since.
+            let mut graph_regrown = false;
             // Probation counter (gptoss-style): the captured graph stays on
             // probation - each of the first replays re-validated against an
             // eager forward - until GRAPH_VALIDATIONS consecutive matches.
@@ -1140,8 +1142,11 @@ impl LlmEngine {
                         // here: warmup at this token, capture at the next. When the state
                         // cannot be prepared even without a graph (the F-dtype cache
                         // outgrew the graph buffers), the rest of the request runs eagerly.
+                        // Caches that outgrow the step again before it is recorded anew grew by
+                        // less than the recording needs: the rest of the request runs eagerly.
                         let prepared = match state.model.update_graph_state(pos) {
                             Ok(()) => Ok(()),
+                            Err(e) if graph_regrown => Err(e),
                             Err(e) => {
                                 #[cfg(feature = "gpu")]
                                 { cuda_graph = None; }
@@ -1152,6 +1157,7 @@ impl LlmEngine {
                                 match state.model.update_graph_state(pos) {
                                     Ok(()) => {
                                         info!("graph replay ended at pos={pos} ({e}); recording a new graph from here");
+                                        graph_regrown = true;
                                         graph_warmed = false;
                                         graph_capture_attempted = false;
                                         Ok(())
@@ -1698,6 +1704,7 @@ impl LlmEngine {
                                                         }
                                                         graph_logits = Some(logits);
                                                         graphs_at.note(state.model.graph_generation());
+                                                        graph_regrown = false;
                                                         cuda_graph = Some(g);
                                                         continue;
                                                     }
@@ -1772,6 +1779,7 @@ impl LlmEngine {
                                                         }
                                                         graph_logits = Some(logits);
                                                     graphs_at.note(state.model.graph_generation());
+                                                    graph_regrown = false;
                                                     cuda_graph = Some(g);
                                                     continue;
                                                 }

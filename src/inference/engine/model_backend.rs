@@ -2354,6 +2354,10 @@ impl ModelBackend for GenericBackend {
     fn finish_prefill(&mut self) {
         #[cfg(test)]
         PREFILL_HOLDS_MEMORY.with(|c| c.set(false));
+        // The caches take the room of the answer while the expert slots are still lent.
+        if let Some(pos) = self.0.kv_len() {
+            self.0.grow_caches_ahead(pos);
+        }
         let t = std::time::Instant::now();
         match self.0.return_expert_cache() {
             Ok(0) => {}

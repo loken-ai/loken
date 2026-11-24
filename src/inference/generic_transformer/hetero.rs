@@ -3310,6 +3310,8 @@ impl GenericHeteroTransformer {
     ) -> Result<Tensor> {
         let (_, seq_len) = input_ids.dims2()?;
         self.spec_clear();
+        // The caches take the room for the step's rows before any layer writes them.
+        self.grow_caches_with_room(index_pos, seq_len)?;
         let mut since = std::time::Instant::now();
         let (hidden, ple_inputs) = self.embed_stage(input_ids, index_pos)?;
         forward_mark("forward: embedding", &mut since);

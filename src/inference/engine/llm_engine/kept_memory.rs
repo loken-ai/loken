@@ -4,7 +4,7 @@
 //! The model is listed in `place::reclaim` as a holder: another component short of room on one
 //! of its cards has it give back its batch worker's pool, its recorded graphs, its conversation
 //! states or its extra expert slots, the cheapest first.
-//! The growth its quantised caches were planned for and have not taken is declared on each
+//! The growth its caches were planned for and have not taken is declared on each
 //! card, so no other placement takes it.
 //! A request declares the memory its prompt reads in while it runs.
 //! On a card another model is resident on, or is loading onto, that memory stays declared
@@ -29,7 +29,7 @@ pub(super) struct ModelHolder {
     /// The slot the model keeps its stopped batch worker's pool in.
     #[cfg(feature = "gpu")]
     kept: Option<crate::inference::generic_transformer::hetero::KeptPool>,
-    /// The growth of the quantised caches still to come, declared on each card.
+    /// The growth of the caches still to come, declared on each card.
     growth: std::sync::Mutex<Vec<(usize, DemandLease)>>,
     /// The context the load planned the caches at, in positions; 0 when it planned none.
     planned: Arc<AtomicUsize>,
@@ -126,7 +126,7 @@ impl ModelHolder {
         let Some(model) = guard.as_mut().and_then(|s| s.model.generic_mut()) else {
             return;
         };
-        let growth = model.kv_growth_by_card(self.planned.load(Ordering::Relaxed));
+        let growth = model.history_growth_by_card(self.planned.load(Ordering::Relaxed));
         drop(guard);
         let mut leases = self.growth.lock().unwrap_or_else(|e| e.into_inner());
         for (card, bytes) in growth {

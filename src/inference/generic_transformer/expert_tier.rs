@@ -5531,7 +5531,19 @@ mod tests {
         base: usize,
         extra: usize,
     ) -> (Vec<Arc<LayerTier>>, Arc<CardStager>) {
-        let (experts, used, hidden, ffn) = (32usize, 4usize, 512usize, 512usize);
+        attach_tiers_of(model, card, base, extra, (512, 512))
+    }
+
+    /// [`attach_tiers`] with mixtures of `hidden` and `ffn` widths: a model of that hidden width
+    /// runs its layers' feed-forwards through them.
+    fn attach_tiers_of(
+        model: &mut super::super::GenericHeteroTransformer,
+        card: &Device,
+        base: usize,
+        extra: usize,
+        (hidden, ffn): (usize, usize),
+    ) -> (Vec<Arc<LayerTier>>, Arc<CardStager>) {
+        let (experts, used) = (32usize, 4usize);
         let mut stager: Option<Arc<CardStager>> = None;
         let mut tiers = Vec::new();
         for i in 0..model.layers.len() {
@@ -5717,6 +5729,278 @@ mod tests {
             held[first_held..].iter().all(|h| *h),
             "a warmer layer lent before a colder one: {held:?}"
         );
+    }
+
+    /// A decode on a card whose cache must grow while the expert tier's extra slots hold the
+    /// card's room: the card has room for the growth only once slots are given back.
+    /// The cache grows by taking the slots of the coldest layers back, and the decode goes on.
+    /// Its tokens and logits are those of the same decode on a card with room, which keeps every
+    /// slot.
+    #[test]
+    fn a_cache_growth_short_of_room_takes_extra_slots_back_and_the_decode_goes_on() {
+        use crate::inference::generic_transformer::state_cache_tests::{prompt, write_hybrid};
+        use crate::inference::serve::spec_kv_cache::{SpecKvCache, CARD_GROWTH_ROOM};
+        let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("skipping: no usable CUDA device");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("loken-tier-growth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hybrid.gguf");
+        write_hybrid(&path);
+        // Positions a cache holds before the decode makes it grow: more than the prompt.
+        let (first_cap, prompt_len, decoded) = (16usize, 12usize, 40usize);
+        let row = |t: u32| {
+            Tensor::new(&[t], &Device::Cpu)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap()
+        };
+        // The decode of `decoded` tokens after the prompt, greedy, on the hybrid with an expert
+        // tier in every layer; `short` makes the card's room for a cache growth what the extra
+        // slots gave back.
+        let run = |short: bool| {
+            let g = crate::tensor::quantized::gguf_file::open_mapped(&path).unwrap();
+            let bytes = g.mmap.clone();
+            let blocks = 4usize;
+            let mut model = super::super::GenericHeteroTransformer::from_gguf_with_kv_quant(
+                g.content,
+                &bytes[..],
+                &std::collections::HashMap::from([(0, card.clone())]),
+                &crate::inference::place::layer_executor::HeteroPlan::forced_gpu(blocks, blocks, 0),
+                crate::inference::engine::llm_engine::KvQuant::Off,
+                None,
+            )
+            .unwrap();
+            let hidden = model.config.embedding_length;
+            let (tiers, stager) = attach_tiers_of(&mut model, &card, 4, 8, (hidden, 64));
+            let mut grown = Vec::new();
+            for (i, layer) in model.layers.iter_mut().enumerate() {
+                if matches!(layer.mixer, super::super::mixer::Mixer::Attention)
+                    && !layer.kv_cache.is_windowed()
+                {
+                    layer.kv_cache = SpecKvCache::new(first_cap);
+                    grown.push(i);
+                }
+            }
+            assert!(
+                !grown.is_empty(),
+                "no attention layer keeps a growing cache"
+            );
+            let tokens = prompt(prompt_len);
+            let x = Tensor::new(&tokens[..], &Device::Cpu)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap();
+            let mut logits = model.forward(&x, 0).unwrap();
+            stager.plan_decode_need(0);
+            model.return_expert_cache().unwrap();
+            tiers.iter().for_each(|t| t.settle());
+            assert!(tiers.iter().all(|t| t.has_extra()), "a slot stayed lent");
+            if short {
+                let held: Vec<u64> = tiers.iter().map(|t| t.extra_bytes()).collect();
+                let given = tiers.clone();
+                CARD_GROWTH_ROOM.with(|r| {
+                    *r.borrow_mut() = Some(Box::new(move || {
+                        given
+                            .iter()
+                            .zip(&held)
+                            .filter(|(t, _)| !t.has_extra())
+                            .map(|(_, b)| *b)
+                            .sum()
+                    }))
+                });
+            }
+            let mut out: Vec<(u32, Vec<f32>)> = Vec::new();
+            for step in 0..decoded {
+                let values = logits
+                    .flatten_all()
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let next = values
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap();
+                out.push((next, values));
+                logits = model
+                    .forward(&row(next), prompt_len + step)
+                    .unwrap_or_else(|e| panic!("step {step}: the decode stopped: {e}"));
+            }
+            CARD_GROWTH_ROOM.with(|r| *r.borrow_mut() = None);
+            let caps: Vec<usize> = grown
+                .iter()
+                .map(|&i| model.layers[i].kv_cache.max_seq_len_padded())
+                .collect();
+            let lent = tiers.iter().filter(|t| !t.has_extra()).count();
+            (out, caps, lent, tiers.len())
+        };
+        let (with_room, caps, lent, layers) = run(false);
+        assert!(
+            caps.iter().all(|&c| c >= prompt_len + decoded),
+            "a cache did not grow: {caps:?}"
+        );
+        assert_eq!(lent, 0, "a card with room gave slots back");
+        let (short, caps, lent, _) = run(true);
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!(
+            "short of room: caches at {caps:?}, {lent} of {layers} layers gave their slots back"
+        );
+        assert!(
+            caps.iter().all(|&c| c >= prompt_len + decoded),
+            "a cache did not grow: {caps:?}"
+        );
+        assert!(lent > 0, "the growths took no slot back");
+        assert!(lent < layers, "every layer gave its slots back");
+        for (step, (a, b)) in with_room.iter().zip(&short).enumerate() {
+            assert_eq!(a.0, b.0, "step {step}: the tokens differ");
+            assert!(a.1 == b.1, "step {step}: the logits differ");
+        }
+    }
+
+    /// A decode whose cache cannot double on a card near its limit, with room for the tokens
+    /// the answer is expected to write: the caches take those tokens as the prompt's read ends,
+    /// then grow once for each answer's worth of tokens, not at every step.
+    /// Each growth is refused once, its doubling, and never retried row by row.
+    /// The tokens are those of the same decode on a card with room.
+    #[test]
+    fn a_cache_short_of_room_grows_for_the_answer_not_at_every_step() {
+        use crate::inference::generic_transformer::state_cache_tests::{prompt, write_hybrid};
+        use crate::inference::serve::spec_kv_cache::{SpecKvCache, CARD_GROWTH_ROOM};
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("skipping: no usable CUDA device");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("loken-answer-growth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hybrid.gguf");
+        write_hybrid(&path);
+        // The cache holds 64 positions; the card holds buffers of 112, short of the doubling.
+        let (first_cap, room_rows, prompt_len, decoded, answer) =
+            (64usize, 112usize, 60usize, 40usize, 8usize);
+        let row = |t: u32| {
+            Tensor::new(&[t], &Device::Cpu)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap()
+        };
+        // The greedy tokens, the growths of the attention caches during the decode, their
+        // capacity once the prompt is read, and the growths the card was asked for.
+        let run = |short: bool| {
+            let g = crate::tensor::quantized::gguf_file::open_mapped(&path).unwrap();
+            let bytes = g.mmap.clone();
+            let blocks = 4usize;
+            let mut model = super::super::GenericHeteroTransformer::from_gguf_with_kv_quant(
+                g.content,
+                &bytes[..],
+                &std::collections::HashMap::from([(0, card.clone())]),
+                &crate::inference::place::layer_executor::HeteroPlan::forced_gpu(blocks, blocks, 0),
+                crate::inference::engine::llm_engine::KvQuant::Off,
+                None,
+            )
+            .unwrap();
+            let mut grown = Vec::new();
+            for (i, layer) in model.layers.iter_mut().enumerate() {
+                if matches!(layer.mixer, super::super::mixer::Mixer::Attention)
+                    && !layer.kv_cache.is_windowed()
+                {
+                    layer.kv_cache = SpecKvCache::new(first_cap);
+                    grown.push(i);
+                }
+            }
+            assert!(
+                !grown.is_empty(),
+                "no attention layer keeps a growing cache"
+            );
+            model.set_answer_tokens(answer);
+            let tokens = prompt(prompt_len);
+            let x = Tensor::new(&tokens[..], &Device::Cpu)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap();
+            let mut logits = model.forward(&x, 0).unwrap();
+            let asked = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            if short {
+                let per = model.layers[grown[0]]
+                    .kv_cache
+                    .position_bytes()
+                    .expect("the prompt made the buffers")
+                    .0;
+                let counted = asked.clone();
+                CARD_GROWTH_ROOM.with(|r| {
+                    *r.borrow_mut() = Some(Box::new(move || {
+                        counted.set(counted.get() + 1);
+                        per * room_rows as u64
+                    }))
+                });
+            }
+            model.grow_caches_ahead(prompt_len);
+            let cap = model.layers[grown[0]].kv_cache.max_seq_len_padded();
+            let moves = |m: &super::super::GenericHeteroTransformer| -> u64 {
+                grown
+                    .iter()
+                    .map(|&i| m.layers[i].kv_cache.buffer_moves())
+                    .sum()
+            };
+            let before = moves(&model);
+            let mut out = Vec::new();
+            for step in 0..decoded {
+                let values = logits
+                    .flatten_all()
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let next = values
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap();
+                out.push(next);
+                logits = model
+                    .forward(&row(next), prompt_len + step)
+                    .unwrap_or_else(|e| panic!("step {step}: the decode stopped: {e}"));
+            }
+            CARD_GROWTH_ROOM.with(|r| *r.borrow_mut() = None);
+            (
+                out,
+                moves(&model) - before,
+                cap,
+                asked.get(),
+                grown.len() as u64,
+            )
+        };
+        let (with_room, _, _, _, _) = run(false);
+        let (short, growths, cap, asked, layers) = run(true);
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!(
+            "short of room: capacity {cap} after the prompt, {growths} growths and {asked} \
+             growths asked over {decoded} steps"
+        );
+        assert!(
+            cap >= prompt_len + answer,
+            "the prompt's read left {cap} positions for an answer of {answer}"
+        );
+        assert!(growths > 0, "the decode never grew the cache");
+        let most = layers * (decoded.div_ceil(answer + 1) as u64 + 1);
+        assert!(
+            growths <= most,
+            "{growths} growths over {decoded} steps, at most {most} for an answer of {answer}"
+        );
+        assert!(
+            asked as u64 <= 2 * (growths + layers),
+            "{asked} growths asked for {growths} made"
+        );
+        assert_eq!(short, with_room, "the tokens differ");
     }
 
     /// The values of every recurrent state of `model`, layer by layer.

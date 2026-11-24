@@ -92,6 +92,15 @@ impl SpecKvSnapshot {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes a cache growing on a card finds there, for a test standing for a card short of
+    /// room: a growth whose buffers take more fails as out of memory.
+    /// `None` leaves the card to answer.
+    pub(crate) static CARD_GROWTH_ROOM: std::cell::RefCell<Option<Box<dyn Fn() -> u64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub struct SpecKvCache {
     k: Option<Tensor>,      // Pre-allocated [1, n_kv_heads, max_seq_len, head_dim]
     v: Option<Tensor>,      // Pre-allocated [1, n_kv_heads, max_seq_len, head_dim]
@@ -635,6 +644,17 @@ impl SpecKvCache {
         let (Some(k_old), Some(v_old)) = (self.k.as_ref(), self.v.as_ref()) else {
             return Err(crate::tensor::Error::msg("KvCache: no buffers to grow"));
         };
+        #[cfg(test)]
+        if k_old.device().is_cuda() {
+            let per = (k_old.elem_count() / self.max_seq_len.max(1)) as u64
+                * k_old.dtype().size_in_bytes() as u64;
+            let bytes = 2 * per * (self.max_seq_len + grow) as u64;
+            if CARD_GROWTH_ROOM.with(|r| r.borrow().as_ref().is_some_and(|room| room() < bytes)) {
+                return Err(crate::tensor::Error::msg(
+                    "alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")",
+                ));
+            }
+        }
         let mut shape = k_old.dims().to_vec();
         shape[dim] = grow;
         let k_ext = Tensor::zeros_on(&shape[..], k_old.dtype(), &k_old.device())?;
@@ -689,6 +709,27 @@ impl SpecKvCache {
             ));
         }
         self.grow_to(total, 0)
+    }
+
+    /// The rows the buffers hold once `rows` rows are written from position `pos`, when that
+    /// write grows them; `None` when it does not.
+    /// A cache without buffers makes them at its allocation size, and a windowed one slides:
+    /// neither grows.
+    pub fn growth_for(&self, pos: usize, rows: usize) -> Option<usize> {
+        if self.k.is_none() || self.window.is_some() {
+            return None;
+        }
+        let total = pos.saturating_sub(self.dropped).saturating_add(rows);
+        (total > self.max_seq_len).then_some(total)
+    }
+
+    /// Grows the buffers as the write of `rows` rows from position `pos` grows them, before the
+    /// write: the same sizes, so the write then finds its room.
+    pub fn grow_for(&mut self, pos: usize, rows: usize) -> Result<()> {
+        match self.growth_for(pos, rows) {
+            Some(total) => self.grow_to(total, rows),
+            None => Ok(()),
+        }
     }
 
     /// Get the full K buffer (for graph mode - fixed pointer).
@@ -820,6 +861,57 @@ mod tests {
             (0, 0),
             "a cache that holds them grows no more"
         );
+    }
+
+    /// A cache grown ahead of a write takes the sizes the write alone would grow it to, and the
+    /// write then finds its room.
+    /// A cache without buffers and a windowed one do not grow ahead.
+    #[test]
+    fn a_cache_grown_ahead_of_a_write_takes_the_sizes_the_write_takes() {
+        let dev = Device::Cpu;
+        let fresh = SpecKvCache::new(4);
+        assert_eq!(fresh.growth_for(0, 9), None, "a cache without buffers grew");
+        let mut windowed = SpecKvCache::new(100);
+        windowed.set_window(4, 2);
+        windowed
+            .append(&make_4d(&dev, 6), &make_4d(&dev, 6))
+            .unwrap();
+        assert_eq!(windowed.growth_for(6, 2), None, "a windowed cache grew");
+        for rows in [1usize, 3, 9] {
+            let mut ahead = SpecKvCache::new(4);
+            let mut alone = SpecKvCache::new(4);
+            for c in [&mut ahead, &mut alone] {
+                c.append(&make_4d(&dev, 3), &make_4d(&dev, 3)).unwrap();
+            }
+            assert_eq!(ahead.growth_for(3, 1), None, "the buffers hold 1 more row");
+            assert_eq!(
+                ahead.growth_for(3, rows),
+                (3 + rows > 4).then_some(3 + rows)
+            );
+            ahead.grow_for(3, rows).unwrap();
+            let moves = ahead.buffer_moves();
+            assert_eq!(ahead.growth_for(3, rows), None, "{rows} rows: still short");
+            let new = make_4d_pos(&dev, 3, rows);
+            ahead.append(&new, &new).unwrap();
+            alone.append(&new, &new).unwrap();
+            assert_eq!(
+                ahead.buffer_moves(),
+                moves,
+                "{rows} rows: the write grew again"
+            );
+            assert_eq!(
+                ahead.max_seq_len_padded(),
+                alone.max_seq_len_padded(),
+                "{rows} rows: the sizes differ"
+            );
+            let (k, _) = ahead.current_kv().unwrap();
+            let (want, _) = alone.current_kv().unwrap();
+            assert_eq!(
+                k.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                want.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                "{rows} rows: the rows differ"
+            );
+        }
     }
 
     #[test]
