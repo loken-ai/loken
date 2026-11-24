@@ -25,13 +25,21 @@ fn next_turn(previous: &[u32], shared: usize, added: usize, salt: usize) -> Vec<
 
 /// The logits of `tokens` read cold, in one forward per span between the `cuts`.
 fn cold(f: &Fixture, tokens: &[u32], cuts: &[usize]) -> Vec<f32> {
-    let mut m = f.model();
+    cold_on(f, None, tokens, cuts)
+}
+
+/// [`cold`] with the model on card `ordinal`, or on the host.
+fn cold_on(f: &Fixture, ordinal: Option<usize>, tokens: &[u32], cuts: &[usize]) -> Vec<f32> {
+    let mut m = f.model_on(ordinal);
+    let dev = m.layers[0].cos.device().clone();
     let mut at = 0;
     let mut logits = None;
     for end in cuts.iter().copied().chain([tokens.len()]) {
         let x = Tensor::new(&tokens[at..end], &Device::Cpu)
             .unwrap()
             .unsqueeze(0)
+            .unwrap()
+            .to_device(&dev)
             .unwrap();
         logits = Some(floats(&m.forward(&x, at).unwrap()));
         at = end;
@@ -232,11 +240,14 @@ fn a_state_whose_rows_were_written_over_is_not_resumed() {
 /// Writes `n` tokens of answer after `prompt`, whose read ended on `logits`, one forward each,
 /// as a decode does.
 fn answer(b: &mut GenericBackend, prompt: &[u32], logits: &[f32], n: usize) {
+    let dev = b.0.layers[0].cos.device().clone();
     let mut next = argmax(logits) as u32;
     for i in 0..n {
         let x = Tensor::new(&[next], &Device::Cpu)
             .unwrap()
             .unsqueeze(0)
+            .unwrap()
+            .to_device(&dev)
             .unwrap();
         next = argmax(&floats(&b.0.forward(&x, prompt.len() + i).unwrap())) as u32;
     }
@@ -742,4 +753,88 @@ fn an_abandoned_next_turn_ends_with_its_cancellation() {
         "{e}"
     );
     assert!(rows <= 40, "{rows} rows read, more than the turn added");
+}
+
+/// Where a conversation's states are kept in [`answer_past_the_boundary`].
+#[derive(Clone, Copy, Debug)]
+enum Kept {
+    /// Copied whole beside the model's layers.
+    Copied,
+    /// Their recurrent states copied, their attention rows left in the cache.
+    RowsInPlace,
+    /// In host memory, their attention rows left in the cache.
+    Host,
+}
+
+/// A reasoning budget's second generation, then the conversation's next turn.
+/// The first turn keeps the state at its boundary.
+/// The second generation reads the first prompt, the reasoning written so far and the closing
+/// tag, from the state at the boundary, and the state at its end is kept beside it.
+/// The next turn renders the answer otherwise: it extends the boundary and not the end of the
+/// second generation.
+/// It reads only its new tokens, and its logits are those of a cold read.
+/// With `side`, a short unrelated request is read and answered before the next turn.
+fn answer_past_the_boundary(ordinal: Option<usize>, kept: Kept, side: bool) {
+    let f = Fixture::new(&format!("conv-answer-past-{ordinal:?}-{kept:?}-{side}"));
+    let mut b = GenericBackend(f.model_on(ordinal));
+    assert_eq!(b.0.free_device_memory().is_some(), ordinal.is_some());
+    let rows = matches!(kept, Kept::RowsInPlace).then(RoomForStatesOnly::new);
+    let host = matches!(kept, Kept::Host).then(NoCardRoomForStates::new);
+
+    let first = prompt(60);
+    let (logits, n) = request(&mut b, &first, 50);
+    assert_eq!(n, 60, "a first turn is read whole");
+    answer(&mut b, &first, &logits, 6);
+
+    let mut reasoned = first.clone();
+    reasoned.extend((0..8).map(|i| ((i * 13 + 1) % VOCAB) as u32));
+    let (logits, n) = request(&mut b, &reasoned, 50);
+    assert_eq!(n, 18, "the second generation reads past the boundary state");
+    answer(&mut b, &reasoned, &logits, 6);
+    let mut held: Vec<usize> = b.0.kv_snapshots.iter().map(|s| s.kv_len).collect();
+    held.sort_unstable();
+    assert_eq!(held, vec![50, 68], "both states are kept ({kept:?})");
+    if matches!(kept, Kept::Host) {
+        assert!(b.0.kv_snapshots.iter().all(|s| s.on_host));
+    }
+
+    if side {
+        let side = conversation(9, 12);
+        b.set_answer_tokens(5);
+        let (logits, n) = request(&mut b, &side, 11);
+        assert_eq!(n, 12, "the short request is read whole");
+        assert_close(&logits, &cold_on(&f, ordinal, &side, &[11]));
+        answer(&mut b, &side, &logits, 5);
+        b.set_answer_tokens(0);
+    }
+
+    let second = next_turn(&first, 50, 20, 3);
+    let (logits, n) = request(&mut b, &second, 60);
+    assert_eq!(
+        n, 20,
+        "the next turn reads only its 20 new tokens ({kept:?}, side request: {side})"
+    );
+    assert_close(&logits, &cold_on(&f, ordinal, &second, &[50, 60]));
+    drop((rows, host));
+}
+
+#[test]
+fn a_kept_answer_leaves_the_next_turn_its_boundary_state() {
+    for kept in [Kept::Copied, Kept::RowsInPlace, Kept::Host] {
+        for side in [false, true] {
+            answer_past_the_boundary(None, kept, side);
+        }
+    }
+}
+
+/// [`a_kept_answer_leaves_the_next_turn_its_boundary_state`] with the model on a card.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "needs an idle CUDA card"]
+fn a_kept_answer_leaves_the_next_turn_its_boundary_state_on_a_card() {
+    for kept in [Kept::Copied, Kept::RowsInPlace, Kept::Host] {
+        for side in [false, true] {
+            answer_past_the_boundary(Some(0), kept, side);
+        }
+    }
 }

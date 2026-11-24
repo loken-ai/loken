@@ -157,13 +157,31 @@ pub(crate) fn write_hybrid(path: &std::path::Path) {
 }
 
 pub(super) fn load(path: &std::path::Path) -> GenericHeteroTransformer {
+    load_on(path, None)
+}
+
+/// The model of `path` with every layer on card `ordinal`, or on the host.
+fn load_on(path: &std::path::Path, ordinal: Option<usize>) -> GenericHeteroTransformer {
     let file = std::fs::File::open(path).unwrap();
     let mmap = Arc::new(unsafe { memmap2::Mmap::map(&file).unwrap() });
     let content =
         gguf_file::Content::read_mapped(&mut std::io::Cursor::new(&mmap[..]), mmap.clone())
             .unwrap();
-    let plan = crate::inference::place::layer_executor::HeteroPlan::forced_gpu(4, 0, 0);
-    GenericHeteroTransformer::from_gguf(content, &mmap[..], &HashMap::new(), &plan).unwrap()
+    let cards: HashMap<usize, Device> = match ordinal {
+        #[cfg(feature = "gpu")]
+        Some(o) => [(o, Device::new_cuda(o).expect("a card for the card test"))]
+            .into_iter()
+            .collect(),
+        _ => HashMap::new(),
+    };
+    let layers = content.metadata["lfm2.block_count"].to_u32().unwrap() as usize;
+    let on_card = if ordinal.is_some() { layers } else { 0 };
+    let plan = crate::inference::place::layer_executor::HeteroPlan::forced_gpu(
+        layers,
+        on_card,
+        ordinal.unwrap_or(0),
+    );
+    GenericHeteroTransformer::from_gguf(content, &mmap[..], &cards, &plan).unwrap()
 }
 
 fn open_store(dir: &std::path::Path) -> Arc<StateStore> {
@@ -276,6 +294,10 @@ impl Fixture {
     }
     pub(super) fn model(&self) -> GenericHeteroTransformer {
         load(&self.file)
+    }
+    /// The model with every layer on card `ordinal`, or on the host.
+    pub(super) fn model_on(&self, ordinal: Option<usize>) -> GenericHeteroTransformer {
+        load_on(&self.file, ordinal)
     }
 }
 

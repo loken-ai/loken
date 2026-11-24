@@ -1861,7 +1861,7 @@ impl GenericHeteroTransformer {
             self.kv_snapshots.clear();
             return Ok(());
         }
-        if !self.room_for_snapshot(&tokens, false) {
+        if !self.room_for_snapshot(&tokens, false, false) {
             return Ok(());
         }
         let layers = match self.capture_layers() {
@@ -1875,16 +1875,29 @@ impl GenericHeteroTransformer {
         Ok(())
     }
 
+    /// The entries [`snapshot_slot`] weighs for the snapshots at `indices`: their tokens, rank and
+    /// whether they hold the logits of their last token.
+    fn slot_entries(&self, indices: &[usize]) -> Vec<(&[u32], u64, bool)> {
+        indices
+            .iter()
+            .map(|&i| {
+                let s = &self.kv_snapshots[i];
+                (s.tokens.as_slice(), s.rank(), s.logits.is_some())
+            })
+            .collect()
+    }
+
     /// Makes room on the cards for a snapshot of what the layers hold now, before it is
     /// copied: while the copy does not fit, on each card it takes memory on, in the free memory
-    /// less what stays free there, drops the snapshot `tokens` would replace, then the least
-    /// recently used.
+    /// less what stays free there, drops the snapshot `tokens` would replace, then gives up the
+    /// card copy of the least recently used.
+    /// `logits` says whether the new snapshot holds the logits of its last token.
     /// Only a snapshot held on the cards is dropped for that room.
     /// False, with nothing copied, when it still does not fit once none is left.
     /// The rows of a cache cut over cards are copied to the host: they must fit in what the
     /// host can spare.
     /// With `leave_rows`, the layers that can cut their cache back copy their states alone.
-    fn room_for_snapshot(&mut self, tokens: &[u32], leave_rows: bool) -> bool {
+    fn room_for_snapshot(&mut self, tokens: &[u32], logits: bool, leave_rows: bool) -> bool {
         #[cfg(test)]
         if crate::inference::engine::model_backend::NO_CARD_ROOM_FOR_STATES.with(|c| c.get()) {
             return false;
@@ -1897,16 +1910,9 @@ impl GenericHeteroTransformer {
             let held: Vec<usize> = (0..self.kv_snapshots.len())
                 .filter(|&i| !self.kv_snapshots[i].on_host)
                 .collect();
-            let existing: Vec<(&[u32], u64)> = held
-                .iter()
-                .map(|&i| {
-                    (
-                        self.kv_snapshots[i].tokens.as_slice(),
-                        self.kv_snapshots[i].rank(),
-                    )
-                })
-                .collect();
-            let Some(victim) = snapshot_slot(&existing, tokens, existing.len()).map(|i| held[i])
+            let existing = self.slot_entries(&held);
+            let Some(victim) =
+                snapshot_slot(&existing, tokens, logits, existing.len()).map(|i| held[i])
             else {
                 tracing::debug!(
                     "kv snapshot skipped: the cards lack {:?} (ordinal, bytes) for a copy of {:?}, \
@@ -1917,8 +1923,11 @@ impl GenericHeteroTransformer {
                 );
                 return false;
             };
-            // The state `tokens` extends is replaced by the new one: it is dropped.
-            match tokens.starts_with(&self.kv_snapshots[victim].tokens) {
+            // The state the new one replaces is dropped.
+            let v = &self.kv_snapshots[victim];
+            match tokens.starts_with(&v.tokens)
+                && replaces(&v.tokens, v.logits.is_some(), tokens, logits)
+            {
                 true => drop(self.kv_snapshots.swap_remove(victim)),
                 false => self.give_up_card_copy(victim, "a newer state needs it"),
             }
@@ -2180,7 +2189,7 @@ impl GenericHeteroTransformer {
         };
         let snap = &self.kv_snapshots[index];
         let (kv_len, tick) = (snap.kv_len, snap.tick);
-        let tokens = snap.tokens.clone();
+        let (tokens, logits) = (snap.tokens.clone(), snap.logits.is_some());
         let resident = snap.resident.as_ref().expect("a state with rows left");
         let (left, mark) = (resident.left.clone(), resident.layer);
         let rows = prompt.len().saturating_add(self.answer_tokens).min(kv_len);
@@ -2227,7 +2236,7 @@ impl GenericHeteroTransformer {
             .zip(&left)
             .all(|(l, &left)| !left || (l.tp_shards.is_empty() && l.context.is_none()));
         let on_cards = self.room_for_rows_aside(tick, &need);
-        if !on_cards && !(host_form && self.room_on_host(&tokens, host_bytes, Some(tick))) {
+        if !on_cards && !(host_form && self.room_on_host(&tokens, logits, host_bytes, Some(tick))) {
             tracing::info!(
                 "conversation state at token {kv_len} dropped: neither the cards nor the host \
                  have room to set aside the {rows} rows a prompt of {} tokens writes over \
@@ -2317,11 +2326,11 @@ impl GenericHeteroTransformer {
             if self.snapshot_fits_now(need, true) {
                 return true;
             }
-            let Some(tokens) = self
+            let Some((tokens, logits)) = self
                 .kv_snapshots
                 .iter()
                 .find(|s| s.tick == keep)
-                .map(|s| s.tokens.clone())
+                .map(|s| (s.tokens.clone(), s.logits.is_some()))
             else {
                 return false;
             };
@@ -2329,14 +2338,8 @@ impl GenericHeteroTransformer {
             let others: Vec<usize> = (0..self.kv_snapshots.len())
                 .filter(|&i| self.kv_snapshots[i].tick != keep && !self.kv_snapshots[i].on_host)
                 .collect();
-            let existing: Vec<(&[u32], u64)> = others
-                .iter()
-                .map(|&i| {
-                    let s = &self.kv_snapshots[i];
-                    (s.tokens.as_slice(), s.rank())
-                })
-                .collect();
-            let Some(victim) = snapshot_slot(&existing, &tokens, existing.len()) else {
+            let existing = self.slot_entries(&others);
+            let Some(victim) = snapshot_slot(&existing, &tokens, logits, existing.len()) else {
                 return false;
             };
             self.give_up_card_copy(others[victim], "the rows another state sets aside need it");
@@ -2487,6 +2490,7 @@ impl GenericHeteroTransformer {
 
     /// The state whose rows set aside come back before `prompt` is read, by tick.
     /// The longest state `prompt` resumes comes back.
+    /// Else the state that brings back the rows of the longest state `prompt` resumes comes back.
     /// For a prompt that resumes none, the state ranked highest comes back, unless a state
     /// ranked higher holds its rows in the cache: that one is then the one set aside.
     fn rows_to_put_back(&self, prompt: &[u32]) -> Option<u64> {
@@ -2499,6 +2503,16 @@ impl GenericHeteroTransformer {
             .max_by_key(|s| s.kv_len)
         {
             return Some(s.tick);
+        }
+        if let Some(tick) = self
+            .kv_snapshots
+            .iter()
+            .filter(|s| s.scope == self.cache_scope && resumes(s, prompt, false))
+            .filter_map(|s| Some((s.kv_len, aside_covering(&self.kv_snapshots, s)?)))
+            .max_by_key(|&(kv_len, _)| kv_len)
+            .map(|(_, tick)| tick)
+        {
+            return Some(tick);
         }
         let best = self
             .kv_snapshots
@@ -2585,8 +2599,10 @@ impl GenericHeteroTransformer {
         self.layers.iter().map(capture_layer).collect()
     }
 
-    /// Enters a snapshot in the table: the one this sequence extends is replaced, and the
-    /// table is held to its memory budget.
+    /// Enters a snapshot in the table: the one it [`replaces`] goes, and the table is held to
+    /// its memory budget.
+    /// A state with logits past a state kept for the conversation's next turn is entered beside
+    /// it.
     /// `resident` is set for a snapshot that left the rows of some layers in the resident cache.
     pub(super) fn store_snapshot(
         &mut self,
@@ -2624,16 +2640,11 @@ impl GenericHeteroTransformer {
         let own: Vec<usize> = (0..self.kv_snapshots.len())
             .filter(|&i| self.kv_snapshots[i].scope == snap.scope)
             .collect();
-        let existing: Vec<(&[u32], u64)> = own
-            .iter()
-            .map(|&i| {
-                (
-                    self.kv_snapshots[i].tokens.as_slice(),
-                    self.kv_snapshots[i].rank(),
-                )
-            })
-            .collect();
-        match snapshot_slot(&existing, &snap.tokens, SNAPSHOT_COUNT_UNBOUNDED).map(|i| own[i]) {
+        let existing = self.slot_entries(&own);
+        let logits = snap.logits.is_some();
+        match snapshot_slot(&existing, &snap.tokens, logits, SNAPSHOT_COUNT_UNBOUNDED)
+            .map(|i| own[i])
+        {
             Some(i) => {
                 // The conversation goes on in the snapshot that replaces its earlier turn.
                 snap.hits = self.kv_snapshots[i].hits;
@@ -2767,7 +2778,7 @@ impl GenericHeteroTransformer {
             true => self.resident_mark(prompt.len()),
             false => None,
         };
-        if !self.room_for_snapshot(prompt, resident.is_some()) {
+        if !self.room_for_snapshot(prompt, logits.is_some(), resident.is_some()) {
             return Ok(false);
         }
         let captured = match resident {
@@ -2853,7 +2864,7 @@ impl GenericHeteroTransformer {
                 rows + layer_snapshot_bytes(l, false) + l.mixer.state_host_bytes()
             })
             .sum::<u64>();
-        if !self.room_on_host(prefix, need, None) {
+        if !self.room_on_host(prefix, logits.is_some(), need, None) {
             return Ok(Some("the host has no room for it"));
         }
         let host = crate::tensor::Device::Cpu;
@@ -2901,7 +2912,13 @@ impl GenericHeteroTransformer {
     /// state held in host memory that `tokens` would replace is dropped, then the least recently
     /// used.
     /// The state of tick `keep` is never dropped for it.
-    fn room_on_host(&mut self, tokens: &[u32], bytes: u64, keep: Option<u64>) -> bool {
+    fn room_on_host(
+        &mut self,
+        tokens: &[u32],
+        logits: bool,
+        bytes: u64,
+        keep: Option<u64>,
+    ) -> bool {
         loop {
             #[cfg(test)]
             {
@@ -2925,16 +2942,9 @@ impl GenericHeteroTransformer {
                 .filter(|&i| self.kv_snapshots[i].on_host)
                 .filter(|&i| Some(self.kv_snapshots[i].tick) != keep)
                 .collect();
-            let existing: Vec<(&[u32], u64)> = held
-                .iter()
-                .map(|&i| {
-                    (
-                        self.kv_snapshots[i].tokens.as_slice(),
-                        self.kv_snapshots[i].rank(),
-                    )
-                })
-                .collect();
-            let Some(victim) = snapshot_slot(&existing, tokens, existing.len()).map(|i| held[i])
+            let existing = self.slot_entries(&held);
+            let Some(victim) =
+                snapshot_slot(&existing, tokens, logits, existing.len()).map(|i| held[i])
             else {
                 return false;
             };
@@ -3028,8 +3038,8 @@ impl GenericHeteroTransformer {
                 bytes += s.as_ref().map_or(0, |s| rows_bytes(l, s));
             }
         }
-        let (tokens, tick) = (snap.tokens.clone(), snap.tick);
-        if !self.room_on_host(&tokens, bytes, Some(tick)) {
+        let (tokens, tick, logits) = (snap.tokens.clone(), snap.tick, snap.logits.is_some());
+        if !self.room_on_host(&tokens, logits, bytes, Some(tick)) {
             return Ok(Some("the host has no room for it"));
         }
         let index = self
@@ -3097,6 +3107,7 @@ impl GenericHeteroTransformer {
         };
         let left = resident.left.clone();
         let (kv_len, tick, tokens) = (snap.kv_len, snap.tick, snap.tokens.clone());
+        let logits = snap.logits.is_some();
         let split = self
             .layers
             .iter()
@@ -3116,7 +3127,7 @@ impl GenericHeteroTransformer {
             }
             bytes += s.mixer.as_ref().map_or(0, |m| m.device_bytes());
         }
-        if !self.room_on_host(&tokens, bytes, Some(tick)) {
+        if !self.room_on_host(&tokens, logits, bytes, Some(tick)) {
             return Ok(Some("the host has no room for its rows"));
         }
         let index = self
@@ -3239,6 +3250,11 @@ impl GenericHeteroTransformer {
             }
             if self.holds_resident(&self.kv_snapshots[index]) {
                 break index;
+            }
+            // The rows of a state that set its rows aside begin with this state's rows.
+            if let Some(tick) = aside_covering(&self.kv_snapshots, &self.kv_snapshots[index]) {
+                self.put_rows_back(tick);
+                continue;
             }
             // Another sequence wrote over the rows this state left in the cache.
             let dropped = self.kv_snapshots.swap_remove(index);
@@ -3720,16 +3736,18 @@ impl GenericHeteroTransformer {
     /// [`Self::trim_kv`] to `new_len`, except that the layers that can cut their cache back keep
     /// their rows up to `rows` when it is longer.
     /// A state that left in the cache rows the cut takes is dropped, unless its rows were set
-    /// aside.
+    /// aside, or are the first rows of a state that set its rows aside.
     fn cut_kv(&mut self, new_len: usize, rows: usize) {
         let rows = rows.max(new_len);
         self.spec_settle(new_len);
         self.block_draft_trim(new_len);
         let before = self.kv_snapshots.len();
+        let covered = self.covered_by_asides();
         self.kv_snapshots.retain(|s| {
-            s.resident
-                .as_ref()
-                .is_none_or(|r| r.aside.is_some() || s.kv_len <= rows)
+            covered.contains(&s.tick)
+                || s.resident
+                    .as_ref()
+                    .is_none_or(|r| r.aside.is_some() || s.kv_len <= rows)
         });
         if self.kv_snapshots.len() < before {
             tracing::debug!(
@@ -3761,9 +3779,22 @@ impl GenericHeteroTransformer {
 
     /// Drops the states that left rows in the resident cache, once other rows took their place.
     /// A state whose rows were set aside stays: putting them back checks the rows past them.
+    /// So does a state whose rows are the first rows of a state that set its rows aside.
     fn drop_resident_snapshots(&mut self) {
+        let covered = self.covered_by_asides();
+        self.kv_snapshots.retain(|s| {
+            covered.contains(&s.tick) || s.resident.as_ref().is_none_or(|r| r.aside.is_some())
+        });
+    }
+
+    /// The ticks of the states whose rows left in the cache are the first rows of a state that
+    /// set its rows aside.
+    fn covered_by_asides(&self) -> Vec<u64> {
         self.kv_snapshots
-            .retain(|s| s.resident.as_ref().is_none_or(|r| r.aside.is_some()));
+            .iter()
+            .filter(|s| aside_covering(&self.kv_snapshots, s).is_some())
+            .map(|s| s.tick)
+            .collect()
     }
 
     /// Makes snapshot `index`, which left the rows of some layers in the resident cache, the
@@ -4112,18 +4143,20 @@ impl GenericHeteroTransformer {
 /// by a count.
 const SNAPSHOT_COUNT_UNBOUNDED: usize = usize::MAX;
 
-/// Which snapshot a new one replaces: the one whose tokens it extends or shortens (the
-/// same conversation, one turn on), else, at capacity, the least recently used; `None`
-/// appends.
+/// Which snapshot a new one of `tokens` replaces: the one it [`replaces`], else, at capacity,
+/// the least recently used; `None` appends.
+/// Each entry is a kept snapshot's tokens, rank and whether it holds the logits of its last
+/// token; `logits` says the same of the new one.
 pub(crate) fn snapshot_slot(
-    existing: &[(&[u32], u64)],
+    existing: &[(&[u32], u64, bool)],
     tokens: &[u32],
+    logits: bool,
     cap: usize,
 ) -> Option<usize> {
     if let Some((i, _)) = existing
         .iter()
         .enumerate()
-        .find(|(_, (t, _))| tokens.starts_with(t) || t.starts_with(tokens))
+        .find(|(_, (t, _, l))| replaces(t, *l, tokens, logits))
     {
         return Some(i);
     }
@@ -4133,8 +4166,19 @@ pub(crate) fn snapshot_slot(
     existing
         .iter()
         .enumerate()
-        .min_by_key(|(_, (_, tick))| *tick)
+        .min_by_key(|(_, (_, tick, _))| *tick)
         .map(|(i, _)| i)
+}
+
+/// Whether a state of `tokens` takes the place of the kept state of `kept`: one extends the
+/// other, as the same conversation one turn on.
+/// A state with the logits of its last token serves a repeat of its prompt.
+/// A state without them serves the conversation's next turn, which rewrites what follows it.
+/// So a state with logits does not take the place of a state of another length without them.
+/// `kept_logits` and `logits` say whether each holds those logits.
+fn replaces(kept: &[u32], kept_logits: bool, tokens: &[u32], logits: bool) -> bool {
+    let same = tokens.starts_with(kept) || kept.starts_with(tokens);
+    same && (kept_logits || !logits || kept.len() == tokens.len())
 }
 
 fn common_prefix(a: &[u32], b: &[u32]) -> usize {
@@ -4282,9 +4326,26 @@ mod kv_snapshot_tests {
     fn a_grown_conversation_replaces_its_own_snapshot() {
         let a = [1u32, 2, 3];
         let b = [9u32, 8];
-        let existing = [(&a[..], 1u64), (&b[..], 2u64)];
-        assert_eq!(snapshot_slot(&existing, &[1, 2, 3, 4, 5], 2), Some(0));
-        assert_eq!(snapshot_slot(&existing, &[9], 2), Some(1));
+        let existing = [(&a[..], 1u64, false), (&b[..], 2u64, true)];
+        assert_eq!(
+            snapshot_slot(&existing, &[1, 2, 3, 4, 5], false, 2),
+            Some(0)
+        );
+        assert_eq!(snapshot_slot(&existing, &[9], false, 2), Some(1));
+        assert_eq!(snapshot_slot(&existing, &[9, 8, 7], true, 2), Some(1));
+    }
+
+    /// The state of a prompt that goes past a state kept for the conversation's next turn, read
+    /// with its logits, is entered beside it: the next turn rewrites what follows that state.
+    #[test]
+    fn a_prompt_past_a_next_turn_state_does_not_replace_it() {
+        let a = [1u32, 2, 3];
+        let existing = [(&a[..], 1u64, false)];
+        assert_eq!(snapshot_slot(&existing, &[1, 2, 3, 4, 5], true, 2), None);
+        assert_eq!(snapshot_slot(&existing, &[1, 2], true, 2), None);
+        assert_eq!(snapshot_slot(&existing, &[1, 2, 3], true, 2), Some(0));
+        // At capacity it is the least recently used, as any other.
+        assert_eq!(snapshot_slot(&existing, &[1, 2, 3, 4, 5], true, 1), Some(0));
     }
 
     #[test]
@@ -4406,9 +4467,9 @@ mod kv_snapshot_tests {
     fn a_new_conversation_appends_then_evicts_the_least_recent() {
         let a = [1u32, 2, 3];
         let b = [9u32, 8];
-        let existing = [(&a[..], 5u64), (&b[..], 2u64)];
-        assert_eq!(snapshot_slot(&existing, &[7, 7], 3), None);
-        assert_eq!(snapshot_slot(&existing, &[7, 7], 2), Some(1));
+        let existing = [(&a[..], 5u64, false), (&b[..], 2u64, false)];
+        assert_eq!(snapshot_slot(&existing, &[7, 7], false, 3), None);
+        assert_eq!(snapshot_slot(&existing, &[7, 7], false, 2), Some(1));
     }
 }
 
@@ -4653,6 +4714,24 @@ fn states_on(
             .map(|x| states_on(x, device))
             .collect::<crate::tensor::Result<_>>()?,
     })
+}
+
+/// The tick of the longest state in `table` that set its rows aside and whose rows begin with
+/// the rows `snap` left in the cache: putting them back puts the rows of `snap` back.
+/// `None` when `snap` left no rows in the cache or set its own aside.
+fn aside_covering(table: &[super::KvSnapshot], snap: &super::KvSnapshot) -> Option<u64> {
+    let mark = snap.resident.as_ref().filter(|r| r.aside.is_none())?;
+    table
+        .iter()
+        .filter(|o| o.tick != snap.tick && o.kv_len >= snap.kv_len)
+        .filter(|o| o.tokens.starts_with(&snap.tokens))
+        .filter(|o| {
+            o.resident
+                .as_ref()
+                .is_some_and(|r| r.aside.is_some() && r.left == mark.left)
+        })
+        .max_by_key(|o| o.kv_len)
+        .map(|o| o.tick)
 }
 
 /// The rows a state set aside, when it did.
