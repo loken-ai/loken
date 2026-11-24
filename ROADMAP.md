@@ -159,6 +159,7 @@ Major, by state then by priority:
 | A native Windows server | Packaging | The server runs as a Windows service with CUDA, as fast as on Linux. | Planned |
 | Typed answers on the language route | API | A request with a schema always gets an answer that fits it, or an explicit error, never a malformed one. | Planned |
 | Quantisation from the command line | Quantisation | One command quantises a checkpoint, and its quality is scored against the original. | Planned |
+| Older and newer NVIDIA cards in one archive | Packaging | One archive serves a Pascal card (sm_61) through CUDA 12 and a current card through the latest CUDA 13, choosing at start from the driver and each card's compute capability. Every kernel family has a path on cards without tensor cores. | Planned |
 
 Smaller, by state then by priority:
 
