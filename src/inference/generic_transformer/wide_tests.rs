@@ -1996,3 +1996,129 @@ fn drafting_with_a_recurrent_drafter_gives_the_tokens_of_plain_decoding() {
     assert!(rejected > 0, "the wrong proposals were rejected");
     assert_eq!(out[..wanted], plain[..wanted]);
 }
+
+/// The logits bits of token `t` decoded at `at`.
+fn step_bits(m: &mut GenericHeteroTransformer, t: u32, at: usize) -> Vec<u32> {
+    let dev = m.layers[0].cos.device();
+    let input = Tensor::from_vec(vec![t], (1, 1), &dev).unwrap();
+    m.forward(&input, at)
+        .unwrap()
+        .to_device(&Device::Cpu)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect()
+}
+
+/// The host floats the indexers' part of a checkpoint holds, over every layer.
+fn index_floats(states: &[Option<mixer::MixerState>]) -> usize {
+    states
+        .iter()
+        .flatten()
+        .map(|s| match s {
+            mixer::MixerState::Wide(w) => match &w.index {
+                Some(mixer::IndexState::Mark(m)) => m.host_floats(),
+                Some(mixer::IndexState::Whole(c)) => {
+                    let (raw, pooled, lanes, _) = c.parts();
+                    raw.len() + pooled.len() + lanes.len()
+                }
+                None => 0,
+            },
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Each decode step run a second time from the states copied before it gives the bits of the
+/// first run and of a model that ran it once, as a step out of card memory runs again.
+/// The copies are written into the buffers of the copy before, and the indexers' part of a
+/// copy holds at most the rows of one block each, whatever the context.
+fn a_step_run_again_from_its_kept_states_gives_the_same_bits(ordinal: Option<usize>) {
+    let bytes = vectors();
+    let v = SafeTensors::deserialize(&bytes).unwrap();
+    let tokens = ids(&v, "b.ids");
+    let mut model = toy_on(ordinal);
+    let mut once = toy_on(ordinal);
+    let bound: usize = model
+        .layers
+        .iter()
+        .filter_map(|l| l.sparse.as_ref())
+        .map(|s| s.meta.block * s.meta.head_dim)
+        .sum();
+    assert!(bound > 0, "the toy has an indexed layer");
+    let mut kept = Vec::new();
+    for (i, &t) in tokens.iter().enumerate() {
+        let want = step_bits(&mut once, t, i);
+        model.recurrent_checkpoint_into(&mut kept).unwrap();
+        assert!(
+            index_floats(&kept) < bound,
+            "position {i}: the indexers' copy holds {} floats",
+            index_floats(&kept)
+        );
+        let first = step_bits(&mut model, t, i);
+        // The caches are cut back to the step's position, as for a step out of card memory.
+        model.trim_kv(i);
+        model.recurrent_restore(&kept).unwrap();
+        let again = step_bits(&mut model, t, i);
+        assert_eq!(first, want, "position {i}: the first run");
+        assert_eq!(again, want, "position {i}: the run from the kept states");
+    }
+}
+
+#[test]
+fn a_step_run_again_from_its_kept_states_on_the_host_gives_the_same_bits() {
+    a_step_run_again_from_its_kept_states_gives_the_same_bits(None);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "needs an idle CUDA card"]
+fn a_step_run_again_from_its_kept_states_on_a_card_gives_the_same_bits() {
+    a_step_run_again_from_its_kept_states_gives_the_same_bits(Some(0));
+}
+
+/// Several steps cut back to the checkpoint taken before them give the bits of their first
+/// run again, the block being filled of the indexers on a card included.
+fn steps_cut_back_to_their_checkpoint_run_again_to_the_same_bits(ordinal: Option<usize>) {
+    let bytes = vectors();
+    let v = SafeTensors::deserialize(&bytes).unwrap();
+    let tokens = ids(&v, "b.ids");
+    let block = toy().layers.iter().find_map(|l| l.sparse.as_ref().map(|s| s.meta.block));
+    let block = block.expect("the toy has an indexed layer");
+    // Every start within a block, each run crossing into the next block.
+    let span = block + 2;
+    for start in tokens.len() - span - block..tokens.len() - span {
+        let mut model = toy_on(ordinal);
+        for (i, &t) in tokens[..start].iter().enumerate() {
+            step_bits(&mut model, t, i);
+        }
+        let checkpoint = model.recurrent_checkpoint().unwrap();
+        let run = |m: &mut GenericHeteroTransformer| -> Vec<Vec<u32>> {
+            (start..start + span)
+                .map(|i| step_bits(m, tokens[i], i))
+                .collect()
+        };
+        let first = run(&mut model);
+        model.recurrent_rewind(&checkpoint).unwrap();
+        model.trim_kv(start);
+        assert_eq!(run(&mut model), first, "cut back to {start}");
+    }
+}
+
+#[test]
+fn steps_cut_back_to_their_checkpoint_on_the_host_run_again_to_the_same_bits() {
+    steps_cut_back_to_their_checkpoint_run_again_to_the_same_bits(None);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "needs an idle CUDA card"]
+fn steps_cut_back_to_their_checkpoint_on_a_card_run_again_to_the_same_bits() {
+    steps_cut_back_to_their_checkpoint_run_again_to_the_same_bits(Some(0));
+}

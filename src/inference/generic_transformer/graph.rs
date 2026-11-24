@@ -2650,6 +2650,30 @@ impl GenericHeteroTransformer {
         if !self.is_recurrent() {
             return Ok(Vec::new());
         }
+        self.fail_checkpoint_for_test()?;
+        self.layers.iter().map(|l| l.state_checkpoint()).collect()
+    }
+
+    /// [`Self::recurrent_checkpoint`] into `kept`, an earlier one of this model: each state is
+    /// copied into the buffers `kept` holds it in, and copied whole where they differ.
+    pub fn recurrent_checkpoint_into(
+        &self,
+        kept: &mut Vec<Option<super::mixer::MixerState>>,
+    ) -> Result<()> {
+        if !self.is_recurrent() {
+            kept.clear();
+            return Ok(());
+        }
+        self.fail_checkpoint_for_test()?;
+        kept.resize_with(self.layers.len(), || None);
+        for (l, k) in self.layers.iter().zip(kept.iter_mut()) {
+            l.state_checkpoint_into(k)?;
+        }
+        Ok(())
+    }
+
+    /// Fails a copy of the recurrent states while a test asks for failures.
+    fn fail_checkpoint_for_test(&self) -> Result<()> {
         #[cfg(test)]
         {
             use std::sync::atomic::Ordering;
@@ -2660,7 +2684,7 @@ impl GenericHeteroTransformer {
                 crate::tensor::bail!("the recurrent states were not copied, as the test asks");
             }
         }
-        self.layers.iter().map(|l| l.state_checkpoint()).collect()
+        Ok(())
     }
 
     /// Writes a checkpoint back into the buffers the states live in.

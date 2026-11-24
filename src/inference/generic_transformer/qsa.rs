@@ -102,7 +102,61 @@ pub struct IndexerCache {
 /// Blocks scored together.
 const LANES: usize = 8;
 
+/// Where an indexer cache stood: the lengths of its parts and the raw rows of the block being
+/// filled.
+/// A cache that only grew since is cut back to it.
+/// Its size does not grow with the tokens held.
+#[derive(Debug, Clone)]
+pub struct IndexerMark {
+    raw: Vec<f32>,
+    pooled: usize,
+    lanes: usize,
+    tokens: usize,
+}
+
+impl IndexerMark {
+    /// Tokens the cache held.
+    pub fn len(&self) -> usize {
+        self.tokens
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tokens == 0
+    }
+
+    /// Floats the mark holds.
+    pub fn floats(&self) -> usize {
+        self.raw.len()
+    }
+}
+
 impl IndexerCache {
+    /// Where the cache stands, for [`Self::cut_to`].
+    pub fn mark(&self) -> IndexerMark {
+        IndexerMark {
+            raw: self.raw.clone(),
+            pooled: self.pooled.len(),
+            lanes: self.lanes.len(),
+            tokens: self.tokens,
+        }
+    }
+
+    /// Cuts the cache back to `mark`, taken from this cache before it grew.
+    /// A cache shorter than the mark is left as it is, and false is returned.
+    pub fn cut_to(&mut self, mark: &IndexerMark) -> bool {
+        if self.tokens < mark.tokens
+            || self.pooled.len() < mark.pooled
+            || self.lanes.len() < mark.lanes
+        {
+            return false;
+        }
+        self.pooled.truncate(mark.pooled);
+        self.lanes.truncate(mark.lanes);
+        self.raw.clone_from(&mark.raw);
+        self.tokens = mark.tokens;
+        true
+    }
+
     /// Tokens held.
     pub fn len(&self) -> usize {
         self.tokens
@@ -316,6 +370,44 @@ impl IndexerCache {
     }
 }
 
+/// Where an indexer's caches stood, for [`SparseAttention::cut_back`].
+#[derive(Debug, Clone)]
+pub struct CacheMark {
+    host: IndexerMark,
+    /// The card's part, when the indexer had a cache on a card.
+    #[cfg(feature = "gpu")]
+    card: Option<CardMark>,
+}
+
+impl CacheMark {
+    /// Tokens the indexer held: what the host held, or the card beyond it.
+    pub fn len(&self) -> usize {
+        #[cfg(feature = "gpu")]
+        if let Some(card) = self.card.as_ref() {
+            return self.host.len().max(card.tokens);
+        }
+        self.host.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Floats the mark holds on the host.
+    pub fn host_floats(&self) -> usize {
+        self.host.floats()
+    }
+}
+
+/// Where the card's cache stood: the tokens it held, and a copy of the rows of the block being
+/// filled while it held tokens the host lacks.
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone)]
+pub struct CardMark {
+    tokens: usize,
+    tail: Option<Tensor>,
+}
+
 /// An attention layer's indexer: its projections, norms and cache.
 pub struct SparseAttention {
     pub meta: IndexerMeta,
@@ -396,6 +488,35 @@ impl SparseAttention {
         }
         #[cfg(not(feature = "gpu"))]
         let _ = in_place;
+    }
+
+    /// Where the host's cache and the card's stand, for [`Self::cut_back`].
+    /// Nothing of the cache is copied whole.
+    pub fn mark(&self) -> Result<CacheMark> {
+        Ok(CacheMark {
+            host: self.cache.mark(),
+            #[cfg(feature = "gpu")]
+            card: self.card_mark()?,
+        })
+    }
+
+    /// Cuts the host's cache and the card's back to `mark`, taken from this indexer before the
+    /// sequence grew.
+    /// An indexer that no longer holds the tokens of the mark is an error.
+    pub fn cut_back(&mut self, mark: &CacheMark) -> Result<()> {
+        let host_cut = self.cache.cut_to(&mark.host);
+        #[cfg(feature = "gpu")]
+        let card_held = self.card_cut_back(mark.card.as_ref(), mark.host.len())?;
+        #[cfg(not(feature = "gpu"))]
+        let card_held = 0;
+        let held = self.cache.len().max(card_held);
+        if !host_cut || held != mark.len() {
+            crate::tensor::bail!(
+                "the indexer holds {held} tokens, the mark it is cut back to {}",
+                mark.len()
+            );
+        }
+        Ok(())
     }
 
     /// Forget the sequence.
@@ -627,6 +748,54 @@ mod tests {
                 assert_eq!(a.to_bits(), b.to_bits(), "pos {pos}");
             }
         }
+    }
+
+    /// A cache that grew past its mark, across blocks and groups of lanes, is cut back to the
+    /// cache it was, part for part.
+    /// The mark holds no more than the rows of one block, whatever the tokens held.
+    #[test]
+    fn a_cache_cut_back_to_its_mark_is_the_cache_it_was() {
+        let m = IndexerMeta {
+            heads: 1,
+            head_dim: 4,
+            top_k: 16,
+            block: 4,
+        };
+        let rope = HostRope::new(4, 10000.0);
+        let rows = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n * 4)
+                .map(|i| (((i * 31 + seed * 7) % 97) as f32 - 48.0) * 0.02)
+                .collect()
+        };
+        let mut floats = Vec::new();
+        for tokens in [3usize, 41, 4 * LANES * 9 + 2] {
+            let mut cache = IndexerCache::default();
+            cache.append(&rows(tokens, 1), &m, &[1.0; 4], 1e-6, &rope);
+            let before = cache.clone();
+            let mark = cache.mark();
+            assert_eq!(mark.len(), tokens);
+            floats.push(mark.floats());
+            cache.append(&rows(4 * LANES + 3, 2), &m, &[1.0; 4], 1e-6, &rope);
+            assert!(cache.cut_to(&mark), "{tokens} tokens: the cut was refused");
+            assert_eq!(cache.parts(), before.parts(), "{tokens} tokens");
+            // The cache grows again from the mark as it grew from the copy.
+            let mut again = before.clone();
+            cache.append(&rows(5, 3), &m, &[1.0; 4], 1e-6, &rope);
+            again.append(&rows(5, 3), &m, &[1.0; 4], 1e-6, &rope);
+            assert_eq!(cache.parts(), again.parts(), "{tokens} tokens, grown again");
+        }
+        assert!(
+            floats.iter().all(|&f| f < m.block * m.head_dim),
+            "a mark holds more than a block's rows: {floats:?}"
+        );
+        // A cache shorter than the mark is left as it is.
+        let mut short = IndexerCache::default();
+        short.append(&rows(2, 1), &m, &[1.0; 4], 1e-6, &rope);
+        let mut long = short.clone();
+        long.append(&rows(6, 1), &m, &[1.0; 4], 1e-6, &rope);
+        let mark = long.mark();
+        assert!(!short.cut_to(&mark));
+        assert_eq!(short.len(), 2);
     }
 
     #[test]

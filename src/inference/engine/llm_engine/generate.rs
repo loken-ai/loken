@@ -2179,6 +2179,8 @@ impl LlmEngine {
             // impossible, and is what made it visible: a client cannot receive tokens faster
             // than the server makes them.
             let decode_elapsed = gen_start.elapsed();
+            // The decode's last step has run: the model reads what it took of the cards.
+            state.model.finish_decode();
 
             // End-of-request graph teardown. The captured graph and the
             // transients it references must not outlive the request: the next

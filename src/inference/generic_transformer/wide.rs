@@ -1163,31 +1163,46 @@ impl GenericTransformerLayer {
     /// indexer and n-gram block carry. `None` for a layer with no state.
     pub(super) fn state_snapshot(&self) -> Result<Option<mixer::MixerState>> {
         let mixer = self.mixer.snapshot()?;
-        self.with_wide_state(mixer, |p| p.snapshot())
+        self.with_wide_state(mixer, |s| Ok(mixer::IndexState::Whole(s.snapshot_cache()?)))
     }
 
     /// [`Self::state_snapshot`] for a checkpoint a step may be run twice from.
+    /// The indexer's caches are marked where they stand, not copied.
     pub(super) fn state_checkpoint(&self) -> Result<Option<mixer::MixerState>> {
         let mixer = self.mixer.checkpoint()?;
-        self.with_wide_state(mixer, |p| p.snapshot())
+        self.with_wide_state(mixer, |s| Ok(mixer::IndexState::Mark(s.mark()?)))
+    }
+
+    /// [`Self::state_checkpoint`] into `kept`, an earlier checkpoint of this layer: the mixer's
+    /// state is copied into the buffers `kept` holds it in, and copied whole when they differ.
+    pub(super) fn state_checkpoint_into(
+        &self,
+        kept: &mut Option<mixer::MixerState>,
+    ) -> Result<()> {
+        if self.sparse.is_none() && self.ngram.is_none() {
+            return self.mixer.checkpoint_into(kept);
+        }
+        let mut inner = match kept.take() {
+            Some(mixer::MixerState::Wide(w)) => w.mixer,
+            _ => None,
+        };
+        self.mixer.checkpoint_into(&mut inner)?;
+        *kept = self.with_wide_state(inner, |s| Ok(mixer::IndexState::Mark(s.mark()?)))?;
+        Ok(())
     }
 
     fn with_wide_state(
         &self,
         mixer: Option<mixer::MixerState>,
-        ple: impl Fn(&ngram::PleBlock) -> Result<ngram::PleState>,
+        index: impl Fn(&super::qsa::SparseAttention) -> Result<mixer::IndexState>,
     ) -> Result<Option<mixer::MixerState>> {
         if self.sparse.is_none() && self.ngram.is_none() {
             return Ok(mixer);
         }
         Ok(Some(mixer::MixerState::Wide(Box::new(mixer::WideState {
             mixer,
-            index: self
-                .sparse
-                .as_ref()
-                .map(|s| s.snapshot_cache())
-                .transpose()?,
-            ngram: self.ngram.as_ref().map(ple).transpose()?,
+            index: self.sparse.as_ref().map(index).transpose()?,
+            ngram: self.ngram.as_ref().map(|p| p.snapshot()).transpose()?,
         }))))
     }
 
@@ -1200,8 +1215,10 @@ impl GenericTransformerLayer {
                 } else {
                     self.mixer.reset();
                 }
-                if let (Some(sp), Some(c)) = (self.sparse.as_mut(), w.index.as_ref()) {
-                    sp.restore_cache(c, false);
+                match (self.sparse.as_mut(), w.index.as_ref()) {
+                    (Some(sp), Some(mixer::IndexState::Whole(c))) => sp.restore_cache(c, false),
+                    (Some(sp), Some(mixer::IndexState::Mark(m))) => sp.cut_back(m)?,
+                    _ => {}
                 }
                 if let (Some(p), Some(st)) = (self.ngram.as_mut(), w.ngram.as_ref()) {
                     p.restore(st)?;
@@ -1219,8 +1236,10 @@ impl GenericTransformerLayer {
                 if let Some(m) = &w.mixer {
                     self.mixer.restore_in_place(m)?;
                 }
-                if let (Some(sp), Some(c)) = (self.sparse.as_mut(), w.index.as_ref()) {
-                    sp.restore_cache(c, true);
+                match (self.sparse.as_mut(), w.index.as_ref()) {
+                    (Some(sp), Some(mixer::IndexState::Whole(c))) => sp.restore_cache(c, true),
+                    (Some(sp), Some(mixer::IndexState::Mark(m))) => sp.cut_back(m)?,
+                    _ => {}
                 }
                 if let (Some(p), Some(st)) = (self.ngram.as_mut(), w.ngram.as_ref()) {
                     p.restore(st)?;

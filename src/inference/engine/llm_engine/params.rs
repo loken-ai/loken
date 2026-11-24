@@ -669,13 +669,22 @@ impl RequestRules {
     /// the tokens already generated, or mask the whole row, or keep its prefix to itself, or
     /// it selects adapters.
     pub fn decodes_sequentially(&self) -> bool {
-        self.min_p.is_some()
-            || self.allowed_token_ids.is_some()
-            || !self.bad_words.is_empty()
-            || self.min_tokens > 0
-            || self.keep_special_tokens
-            || self.cache_salt.is_some()
-            || !self.adapters.is_empty()
+        self.sequential_cause().is_some()
+    }
+
+    /// The first rule that sends the request to the sequential path, `None` for none.
+    pub fn sequential_cause(&self) -> Option<&'static str> {
+        [
+            (self.min_p.is_some(), "a probability floor"),
+            (self.allowed_token_ids.is_some(), "a list of allowed tokens"),
+            (!self.bad_words.is_empty(), "banned words"),
+            (self.min_tokens > 0, "a minimum length"),
+            (self.keep_special_tokens, "special tokens kept in the text"),
+            (self.cache_salt.is_some(), "a prefix kept to itself"),
+            (!self.adapters.is_empty(), "adapters"),
+        ]
+        .into_iter()
+        .find_map(|(holds, cause)| holds.then_some(cause))
     }
 
     /// The tokens that end this request: the model's end tokens, unless the request ignores

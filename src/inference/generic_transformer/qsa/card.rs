@@ -608,6 +608,55 @@ impl SparseAttention {
         Ok(())
     }
 
+    /// Where the card's cache stands, `None` without a cache on a card.
+    /// The rows of the block being filled are copied on the card while the card holds tokens
+    /// the host lacks: a later step that starts the next block writes over them.
+    pub(super) fn card_mark(&self) -> Result<Option<CardMark>> {
+        let Some(card) = self.card.as_ref() else {
+            return Ok(None);
+        };
+        let ahead =
+            card.tokens > self.cache.len() && !card.tokens.is_multiple_of(self.meta.block);
+        let tail = match ahead {
+            true => Some(card.tail.force_contiguous()?),
+            false => None,
+        };
+        Ok(Some(CardMark {
+            tokens: card.tokens,
+            tail,
+        }))
+    }
+
+    /// Cuts the card's cache back to `mark`, or to the `host` tokens of the host's mark when the
+    /// card had no cache then.
+    /// The tokens the card holds afterwards.
+    ///
+    /// The rows of the block being filled come back from the mark's copy.
+    /// Without a copy the card keeps only its complete blocks: the host holds the rest, which
+    /// the card takes from it at its next step.
+    pub(super) fn card_cut_back(&mut self, mark: Option<&CardMark>, host: usize) -> Result<usize> {
+        let block = self.meta.block;
+        let Some(card) = self.card.as_mut() else {
+            return Ok(0);
+        };
+        match mark {
+            Some(CardMark {
+                tokens,
+                tail: Some(tail),
+            }) => {
+                card.tokens = card.tokens.min(*tokens);
+                if card.tokens == *tokens {
+                    card.tail.slice_set(tail, 0, 0)?;
+                }
+            }
+            Some(CardMark { tokens, tail: None }) => {
+                card.tokens = card.tokens.min(tokens - tokens % block);
+            }
+            None => card.tokens = card.tokens.min(host - host % block),
+        }
+        Ok(card.tokens)
+    }
+
     /// The host cache brought up to what the card holds: what a snapshot of the sequence reads.
     pub fn current_cache(&self) -> Result<IndexerCache> {
         let mut cache = self.cache.clone();

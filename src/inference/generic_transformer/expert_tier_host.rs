@@ -161,6 +161,9 @@ impl super::GenericHeteroTransformer {
         self.hand_back_pools();
     }
 
+    /// No card holds a cache of the experts: no decode to measure.
+    pub fn note_decode_end(&mut self) {}
+
     /// No card holds a cache of the experts: the step runs as it is.
     pub fn step_within_card_room<T>(
         &mut self,

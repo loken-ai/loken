@@ -29,6 +29,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Loading: parse the header of each safetensors file once.
 - Serving: run 2 models at once when that costs less than waiting.
 - Serving: load a model again in full once its neighbour leaves, when that pays.
+- Serving: decode a model with recurrent layers faster after a long prompt.
 
 ### Fixed
 

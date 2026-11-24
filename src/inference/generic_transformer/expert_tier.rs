@@ -1203,11 +1203,16 @@ impl super::GenericHeteroTransformer {
             .cuda_devices
             .values()
             .any(crate::tensor::cuda_ext::capture_active);
-        if recording || !self.slots_on_planned_need() {
+        if recording {
+            return step(self);
+        }
+        if !self.slots_on_planned_need() {
+            self.step_states = None;
             return step(self);
         }
         let copying = std::time::Instant::now();
-        let copied = self.recurrent_checkpoint();
+        let copied = self.keep_step_states();
+        let kv_before = self.kv_len();
         // The stage profile times the copy once the cards have run it.
         if crate::inference::stage_prof::stage_prof_enabled() {
             for dev in self.cuda_devices.values() {
@@ -1220,8 +1225,8 @@ impl super::GenericHeteroTransformer {
                 copying.elapsed().as_nanos() as u64,
             );
         }
-        let states = match copied {
-            Ok(states) => states,
+        match copied {
+            Ok(()) => {}
             Err(e) => {
                 tracing::warn!(
                     "expert tier: the recurrent states were not copied ({e}); the extra slots are lent back before the step"
@@ -1249,11 +1254,38 @@ impl super::GenericHeteroTransformer {
                 {
                     tier.reset_stage()?;
                 }
+                // The slots stay lent from here on: the copy is not kept.
+                let Some(states) = self.step_states.take() else {
+                    return Err(e);
+                };
+                // The rows the cut step wrote into the caches go before it runs again.
+                if let Some(len) = kv_before {
+                    self.trim_kv(len);
+                }
                 self.recurrent_restore(&states)?;
                 step(self)
             }
             other => other,
         }
+    }
+
+    /// Copies the recurrent states into the buffers kept for the copy before a step.
+    /// The first copy makes them, and a state that moved to other buffers is copied whole.
+    fn keep_step_states(&mut self) -> Result<()> {
+        let mut kept = self.step_states.take().unwrap_or_default();
+        self.recurrent_checkpoint_into(&mut kept)?;
+        self.step_states = Some(kept);
+        Ok(())
+    }
+
+    /// A decode ends: each card records what the decode took of it since the slots came back,
+    /// before another request's prefill moves the card's memory.
+    /// The copies of the recurrent states kept for its steps go.
+    pub fn note_decode_end(&mut self) {
+        for stager in self.card_stagers() {
+            stager.note_decode(self.routed_on(&stager));
+        }
+        self.step_states = None;
     }
 
     /// Give the caches their extra slots again, filled with the experts the prefill found
@@ -1272,6 +1304,8 @@ impl super::GenericHeteroTransformer {
         for stager in &stagers {
             stager.note_decode(self.routed_on(stager));
         }
+        // The copies kept for a step go back to the card before the slots take their room.
+        self.step_states = None;
         let mut copied = 0;
         for tier in self
             .layers
@@ -3642,11 +3676,17 @@ impl CardStager {
     }
 
     /// Whether the reserve stands on the load's estimate, no decode measured yet.
+    /// A decode measured with or without a recorded graph ends it.
     fn on_planned_need(&self) -> bool {
         self.decode_need
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_none()
+            && self
+                .replay_need
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
             && self
                 .planned_need
                 .lock()
@@ -3702,7 +3742,7 @@ impl CardStager {
         if need.is_none_or(|n| took > n) {
             tracing::info!(
                 "expert tier: a decode {} took {:.2} GB of the card; the extra slots leave that free",
-                if recorded { "that recorded its graphs" } else { "that replayed kept graphs" },
+                if recorded { "that recorded its graphs" } else { "that recorded no graph" },
                 took as f64 / 1e9
             );
             *need = Some(took);
@@ -5799,6 +5839,175 @@ mod tests {
             tiers.iter().all(|t| !t.has_extra()),
             "the slots came back before a decode was measured"
         );
+    }
+
+    /// The states copied before each step of a decode on a card are written into the buffers of
+    /// the copy before: the step's copies take no new memory.
+    #[test]
+    fn the_states_copied_before_each_step_stay_in_their_buffers() {
+        use super::super::mixer::{ConvState, MixerState};
+        use crate::inference::generic_transformer::state_cache_tests::{prompt, write_hybrid};
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("skipping: no usable CUDA device");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("loken-tier-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hybrid.gguf");
+        write_hybrid(&path);
+        let g = crate::tensor::quantized::gguf_file::open_mapped(&path).unwrap();
+        let bytes = g.mmap.clone();
+        let blocks = 4usize;
+        let mut model = super::super::GenericHeteroTransformer::from_gguf_with_kv_quant(
+            g.content,
+            &bytes[..],
+            &std::collections::HashMap::from([(0, card.clone())]),
+            &crate::inference::place::layer_executor::HeteroPlan::forced_gpu(blocks, blocks, 0),
+            crate::inference::engine::llm_engine::KvQuant::Off,
+            None,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let tokens = prompt(12);
+        let row = |t: u32| {
+            Tensor::new(&[t], &Device::Cpu)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap()
+        };
+        let addresses = |states: &[Option<MixerState>]| -> Vec<u64> {
+            states
+                .iter()
+                .flatten()
+                .filter_map(|s| match s {
+                    MixerState::ShortConv(Some(ConvState::Card(t))) => {
+                        Some(crate::inference::moe_cuda::address_f32(t).unwrap())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut kept = Vec::new();
+        let mut first: Option<Vec<u64>> = None;
+        for (i, &t) in tokens.iter().enumerate() {
+            model.forward(&row(t), i).unwrap();
+            model.recurrent_checkpoint_into(&mut kept).unwrap();
+            let now = addresses(&kept);
+            match first.as_ref() {
+                None => {
+                    assert!(!now.is_empty(), "no recurrent state on the card");
+                    first = Some(now);
+                }
+                Some(was) => assert_eq!(&now, was, "position {i}: a kept buffer moved"),
+            }
+            assert_eq!(
+                recurrent_values(&model),
+                kept.iter()
+                    .flatten()
+                    .map(|s| match s {
+                        MixerState::ShortConv(Some(ConvState::Card(t))) => {
+                            t.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+                        }
+                        _ => panic!("a state that is not a convolution's on the card"),
+                    })
+                    .collect::<Vec<_>>(),
+                "position {i}: the kept states are not the model's"
+            );
+        }
+    }
+
+    /// A request reads its prompt, the extra slots coming back under the load's estimate, and
+    /// decodes without recording a graph: the steps copy the recurrent states before they run.
+    /// The decode is measured where it ends, so the next request admitted and its prompt read
+    /// leave the measure in place.
+    /// The reserve no longer stands on the estimate, and the next steps copy nothing.
+    #[test]
+    fn a_decode_measured_where_it_ends_stops_the_copies_before_the_steps() {
+        use crate::inference::engine::llm_engine::{requests_on, ActiveRequest};
+        use crate::inference::generic_transformer::state_cache_tests::{prompt, write_hybrid};
+        let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("skipping: no usable CUDA device");
+            return;
+        };
+        let ordinal = card.as_cuda_device().unwrap().0.ordinal();
+        let dir = std::env::temp_dir().join(format!("loken-tier-measure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hybrid.gguf");
+        write_hybrid(&path);
+        let g = crate::tensor::quantized::gguf_file::open_mapped(&path).unwrap();
+        let bytes = g.mmap.clone();
+        let blocks = 4usize;
+        let mut model = super::super::GenericHeteroTransformer::from_gguf_with_kv_quant(
+            g.content,
+            &bytes[..],
+            &std::collections::HashMap::from([(0, card.clone())]),
+            &crate::inference::place::layer_executor::HeteroPlan::forced_gpu(blocks, blocks, 0),
+            crate::inference::engine::llm_engine::KvQuant::Off,
+            None,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let tokens = prompt(12);
+        let x = Tensor::new(&tokens[..], &Device::Cpu)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        model.forward(&x, 0).unwrap();
+        let (tiers, stager) = attach_tiers(&mut model, &card, 4, 8);
+        stager.plan_decode_need(0);
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // A step that changes no state: the tiers' layers are not the hybrid's.
+        let step = |m: &mut super::super::GenericHeteroTransformer| {
+            m.step_within_card_room(|_| Ok(())).unwrap();
+            m.step_states.is_some()
+        };
+        // Another user of the card from the return to the decode's end leaves the decode
+        // unmeasured: such a window is tried again.
+        // The return starts 1 peak measure of its own.
+        let traffic = || (requests_on(Some(ordinal)), crate::tensor::cuda::pool_marks());
+        let mut measured = false;
+        for _ in 0..20 {
+            let request = ActiveRequest::enter_on(&active, vec![ordinal]);
+            model.lend_expert_cache(tokens.len(), 0);
+            let before = traffic();
+            model.return_expert_cache().unwrap();
+            tiers.iter().for_each(|t| t.settle());
+            assert!(tiers.iter().any(|t| t.has_extra()), "no extra slot came back");
+            assert!(step(&mut model), "a step on the estimate copied no state");
+            tiers[0].routed.fetch_add(1, Ordering::Relaxed);
+            model.note_decode_end();
+            let after = traffic();
+            let alone = after.0 == before.0 && after.0 .1 <= 1 && after.1 == before.1 + 1;
+            assert!(model.step_states.is_none(), "the copies outlived the decode");
+            drop(request);
+            // The next request is admitted and reads its prompt.
+            let _next = ActiveRequest::enter_on(&active, vec![ordinal]);
+            model.lend_expert_cache(tokens.len(), 0);
+            model.return_expert_cache().unwrap();
+            tiers.iter().for_each(|t| t.settle());
+            if !stager.on_planned_need() {
+                measured = true;
+                break;
+            }
+            assert!(!alone, "a decode alone on the card was not measured");
+        }
+        if !measured {
+            eprintln!("skipping: other users of the card ran through every decode");
+            return;
+        }
+        assert!(
+            stager
+                .replay_need
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "the decode was not measured"
+        );
+        assert!(!model.slots_on_planned_need(), "the reserve stands on the estimate");
+        assert!(!step(&mut model), "a step copied the states after the measure");
     }
 
     /// The rows of a draft verify as the kernels of the recorded decode, the host answering

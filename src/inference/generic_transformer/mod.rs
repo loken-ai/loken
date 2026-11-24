@@ -637,6 +637,10 @@ pub struct GenericHeteroTransformer {
     hot_locks: Option<Arc<expert_tier::HotLocks>>,
     /// The graph generation of the graphs the engine keeps for the next request.
     kept_graphs_at: Option<u64>,
+    /// The recurrent states copied before the last step run within the card's room, in buffers
+    /// the next copy writes into: kept while the extra slots stand on the load's estimate.
+    #[cfg(feature = "gpu")]
+    step_states: Option<Vec<Option<mixer::MixerState>>>,
     /// Copies of the recurrent states that fail before one succeeds, for a test.
     #[cfg(test)]
     pub(crate) failing_checkpoints: std::sync::atomic::AtomicUsize,

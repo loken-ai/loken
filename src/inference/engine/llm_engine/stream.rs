@@ -1735,6 +1735,25 @@ impl LlmEngine {
             // verify: that step runs eagerly over the draft, and the next one replays again.
             #[cfg(feature = "gpu")]
             let graph_ok = graph_eligible && graph_stream.is_some() && !rope_behind_cache;
+            // The request says once whether its decode replays a recorded graph, and why not.
+            #[cfg(feature = "gpu")]
+            if let Some(s) = model_state.blocking_lock().as_ref() {
+                if device_clone.is_cuda() || s.model.model_cuda_stream().is_some() {
+                    s.model.log_graph_capture_decision();
+                    let why = match (graph_eligible, graph_stream.is_some(), rope_behind_cache) {
+                        (true, false, _) => Some("no stream of the model's card to record on"),
+                        (true, true, true) => {
+                            Some("the image left the rotary position behind the cache")
+                        }
+                        _ => None,
+                    };
+                    if let Some(why) = why {
+                        info!("🎞️  CUDA graph capture: OFF for this request - {why}");
+                    }
+                } else {
+                    info!("🎞️  CUDA graph capture: OFF - the decode runs on no card");
+                }
+            }
             // The graphs kept from the last request are taken when the prefill moved none of
             // the buffers they read; stale ones are dropped with the graph state.
             #[cfg(feature = "gpu")]
@@ -3691,6 +3710,14 @@ impl LlmEngine {
                         pos = new_pos;
                         next_token_dev = new_next_dev;
                     }
+                }
+            }
+
+            // The decode's last step has run here: the model reads what it took of the cards.
+            // A decode the batch worker took over is not this request's alone.
+            if handed_over.is_none() {
+                if let Some(s) = model_state.blocking_lock().as_mut() {
+                    s.model.finish_decode();
                 }
             }
 

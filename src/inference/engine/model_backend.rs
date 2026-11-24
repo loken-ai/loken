@@ -734,6 +734,10 @@ pub(crate) trait ModelBackend: Send {
     /// back.
     fn finish_prefill(&mut self) {}
 
+    /// Called once a request's decode has run its last step, before the request's end moves the
+    /// card's memory: a backend that measures what a decode takes of its cards reads it here.
+    fn finish_decode(&mut self) {}
+
     /// The most rows a forward of a serial prefill of `rows` rows takes, before a card runs out
     /// of memory, from the prefill's `sizing`.
     fn serial_prefill_rows(&self, _rows: usize, sizing: PrefillSizing) -> usize {
@@ -2359,6 +2363,10 @@ impl ModelBackend for GenericBackend {
             ),
             Err(e) => tracing::warn!("the extra expert slots did not come back: {e}"),
         }
+    }
+
+    fn finish_decode(&mut self) {
+        self.0.note_decode_end();
     }
 
     fn forward_prefill_with_chunk(

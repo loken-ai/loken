@@ -167,6 +167,19 @@ fn decode_on_selection(
         .model
         .set_early_exit_threshold(params.early_exit_threshold);
 
+    // The request says once that its decode replays no recorded graph, and why.
+    let cause = match grammar.as_ref() {
+        Some(Grammar::Calls(_)) => "the call grammar of its tools",
+        Some(Grammar::Whole(_)) => "a grammar",
+        None => params
+            .rules
+            .sequential_cause()
+            .or(params.grammar.as_ref().map(|_| "a grammar"))
+            .unwrap_or("its rules"),
+    };
+    info!(
+        "🎞️  CUDA graph capture: OFF for this request - {cause} sends it to the sequential path, one eager forward per token"
+    );
     // The graphs kept from the last request go, with the buffers they read: this path's
     // single-token forwards would read their frozen rope values.
     #[cfg(feature = "gpu")]
@@ -359,6 +372,8 @@ fn decode_on_selection(
         logits = state.forward(&x, pos)?;
         pos += 1;
     }
+    // The decode's last step has run: the model reads what it took of the cards.
+    state.model.finish_decode();
     let tail = detok.finish(&state.tokenizer, &generated, skip_special);
     if !tail.is_empty() {
         (out.text)(tail);

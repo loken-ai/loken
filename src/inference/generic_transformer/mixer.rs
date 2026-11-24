@@ -126,8 +126,17 @@ pub enum MixerState {
 #[derive(Clone)]
 pub struct WideState {
     pub mixer: Option<MixerState>,
-    pub index: Option<super::qsa::IndexerCache>,
+    pub index: Option<IndexState>,
     pub ngram: Option<super::ngram::PleState>,
+}
+
+/// An indexer's part of a wide-residual layer's state.
+#[derive(Clone)]
+pub enum IndexState {
+    /// The cache copied whole: the sequence's state wherever it is restored.
+    Whole(super::qsa::IndexerCache),
+    /// Where the cache stood: a checkpoint the same indexer is cut back to.
+    Mark(super::qsa::CacheMark),
 }
 
 impl MixerState {
@@ -316,6 +325,16 @@ fn restart_ssm(slot: &mut Option<SsmState>, batch: Option<usize>, moves: &mut u6
         *slot = None;
         *moves += 1;
     }
+}
+
+/// Whether a convolution's or a state space's state is held in tensors on a card.
+fn held_on_card(state: &MixerState) -> bool {
+    matches!(
+        state,
+        MixerState::ShortConv(Some(ConvState::Card(_)))
+            | MixerState::Ssm(Some(SsmState::Card { .. }))
+            | MixerState::DeltaNet(Some(SsmState::Card { .. }))
+    )
 }
 
 fn copy_state_in_place(dst: &MixerState, src: &MixerState) -> Result<()> {
@@ -551,6 +570,19 @@ impl Mixer {
         self.snapshot()
     }
 
+    /// [`Self::checkpoint`] into `kept`, an earlier one: the state is copied into the buffers
+    /// of `kept` when they hold its shape on its card.
+    /// Any other state is copied whole into `kept`.
+    pub fn checkpoint_into(&self, kept: &mut Option<MixerState>) -> Result<()> {
+        if let Some(k) = kept.as_ref() {
+            if self.save_in_place(k).is_ok() {
+                return Ok(());
+            }
+        }
+        *kept = self.checkpoint()?;
+        Ok(())
+    }
+
     /// Copies the state as it stands into the buffers of `keep`, a copy taken earlier, without
     /// moving either: a recorded step can take it, and [`Self::restore_in_place`] put it back.
     pub fn save_in_place(&self, keep: &MixerState) -> Result<()> {
@@ -572,6 +604,8 @@ impl Mixer {
     }
 
     /// Writes `state` back into the buffers the state lives in, without moving them.
+    /// A state held on the host has no such buffers, and a `state` held on the host or empty
+    /// fits none: the state then takes the values of `state`.
     pub fn restore_in_place(&mut self, state: &MixerState) -> Result<()> {
         let current = match self {
             Mixer::Attention | Mixer::Absent => return Ok(()),
@@ -583,8 +617,10 @@ impl Mixer {
             }
         };
         match current {
-            Some(cur) => copy_state_in_place(&cur, state),
-            None => self.restore(state),
+            Some(cur) if held_on_card(&cur) && held_on_card(state) => {
+                copy_state_in_place(&cur, state)
+            }
+            _ => self.restore(state),
         }
     }
 
