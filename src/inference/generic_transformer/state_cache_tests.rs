@@ -945,6 +945,13 @@ impl Drop for ForcedLateOom {
     }
 }
 
+/// The tokens between 2 states a state-cache prefill by `b` keeps.
+/// It is the first chunk the machine gives the prefill, rounded up to whole blocks.
+fn kept_stride(b: &crate::inference::engine::model_backend::GenericBackend) -> usize {
+    use crate::inference::engine::model_backend::{adaptive_prefill_chunk, ModelBackend};
+    adaptive_prefill_chunk(b.prefill_shape()).next_multiple_of(BLOCK)
+}
+
 /// The logits of a cold prefill of `tokens` in chunks of 100, with no cache.
 fn cold_logits(fx: &Fixture, tokens: &[u32]) -> Vec<f32> {
     let mut cold = fx.model();
@@ -991,6 +998,9 @@ fn a_model_put_back_at_a_kept_state_reads_on_like_one_that_stopped_there() {
 /// A state-cache prefill that runs out of memory part way reads on from the last state it kept,
 /// in smaller chunks: no row before that state is read again, and the logits are a cold
 /// prefill's.
+///
+/// The failure falls at the second state the prefill keeps.
+/// It lands past the first chunk whatever size the machine gives the chunk.
 #[test]
 fn a_late_failure_reads_on_from_the_last_kept_state() {
     use crate::inference::engine::model_backend::{GenericBackend, ModelBackend};
@@ -999,8 +1009,9 @@ fn a_late_failure_reads_on_from_the_last_kept_state() {
     let mut m = fx.model();
     attach(&mut m, &store, b"");
     let mut b = GenericBackend(m);
-    let text = prompt(1100);
-    let forced = ForcedLateOom::set(1000, 300);
+    let stride = kept_stride(&b);
+    let text = prompt(2 * stride + 76);
+    let forced = ForcedLateOom::set(2 * stride, stride / 2);
     let logits = b.try_restore_prefix(&text).unwrap().unwrap();
     let rows = forced.rows();
     drop(forced);
@@ -1021,6 +1032,9 @@ fn a_late_failure_reads_on_from_the_last_kept_state() {
 
 /// A state-cache prefill that runs out of memory at every size stores the prompt it read up to
 /// its last kept state, so the read after a new placement starts there.
+///
+/// The failure falls at the second state the prefill keeps.
+/// It lands past the first chunk whatever size the machine gives the chunk.
 #[test]
 fn a_failed_read_stores_the_prompt_read_up_to_its_last_state() {
     use crate::inference::engine::model_backend::{GenericBackend, ModelBackend};
@@ -1029,8 +1043,9 @@ fn a_failed_read_stores_the_prompt_read_up_to_its_last_state() {
     let mut m = fx.model();
     attach(&mut m, &store, b"");
     let mut b = GenericBackend(m);
-    let text = prompt(1100);
-    let forced = ForcedLateOom::set(1000, 0);
+    let stride = kept_stride(&b);
+    let text = prompt(2 * stride + 76);
+    let forced = ForcedLateOom::set(2 * stride, 0);
     let read = b.try_restore_prefix(&text);
     let rows = forced.rows();
     drop(forced);

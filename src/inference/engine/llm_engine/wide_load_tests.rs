@@ -109,6 +109,47 @@ async fn is_wide_generic(engine: &LlmEngine) -> (bool, bool) {
     }
 }
 
+/// The runs of layers of the loaded wide model on each device, a layer counted on the card its
+/// token mixer runs on.
+///
+/// The layer map of the model places every layer on the host, where the residual mixing and the
+/// feed-forward run.
+/// A layer whose mixer runs on the host keeps the device of that map.
+fn mixer_runs(state: &mut super::load::LoadedModelState) -> super::placement_tests::Runs {
+    let mapped = state.model.device_layer_distribution();
+    let backend = std::mem::replace(
+        &mut state.model,
+        Box::new(crate::inference::engine::model_backend::TakenBackend),
+    );
+    let model = match backend.take_generic() {
+        Ok(model) => model,
+        Err(other) => {
+            state.model = other;
+            panic!("the generic arm took the model");
+        }
+    };
+    let mut runs: super::placement_tests::Runs = Vec::new();
+    for (i, layer) in model.layers().iter().enumerate() {
+        let i = i as u32;
+        let (device, ordinal) = match layer.mixer.card_ordinal() {
+            Some(card) => ("CUDA".to_string(), card),
+            None => mapped
+                .iter()
+                .find(|r| (r.2..=r.3).contains(&i))
+                .map(|r| (r.0.clone(), r.1))
+                .expect("the layer map holds every layer"),
+        };
+        match runs.last_mut() {
+            Some(last) if last.0 == device && last.1 == ordinal => last.3 = i,
+            _ => runs.push((device, ordinal, i, i)),
+        }
+    }
+    state.model = Box::new(crate::inference::engine::model_backend::GenericBackend(
+        model,
+    ));
+    runs
+}
+
 /// An engine that loads the file answers with the tokens and the text of the generic model
 /// built from the same file, and of the V4.1 backend as recorded: with and without the draft the
 /// file carries, on both band layouts.
@@ -513,16 +554,20 @@ async fn a_lone_serial_request_moves_into_the_worker_when_another_arrives() {
 }
 
 /// A wide-residual file is previewed with the layers and the window its load builds.
+/// A layer the preview puts on a card has its token mixer built on that card.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wide_file_is_previewed_with_the_layers_and_the_window_its_load_builds() {
     let path = toy_on_disk(LAYOUTS[0], false);
     let (previewed, previewed_window, loaded, loaded_window) =
-        super::placement_tests::previewed_and_loaded(InferenceConfig {
-            model_id: "toy".to_string(),
-            models_dir: Some(path.clone()),
-            context_length: 128,
-            ..InferenceConfig::default()
-        })
+        super::placement_tests::previewed_and_placed(
+            InferenceConfig {
+                model_id: "toy".to_string(),
+                models_dir: Some(path.clone()),
+                context_length: 128,
+                ..InferenceConfig::default()
+            },
+            mixer_runs,
+        )
         .await;
     assert!(!loaded.is_empty(), "the load reports its layers");
     assert_eq!(previewed, loaded);
@@ -532,6 +577,7 @@ async fn a_wide_file_is_previewed_with_the_layers_and_the_window_its_load_builds
 
 /// A wide-residual checkpoint directory is previewed from the placement its load runs: the
 /// same layers on the same devices, and the same window.
+/// A layer the preview puts on a card has its token mixer built on that card.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wide_checkpoint_is_previewed_with_the_layers_and_the_window_its_load_builds() {
     use crate::inference::generic_transformer::block_scaled_engram_tests::engram_checkpoint;
@@ -551,12 +597,15 @@ async fn a_wide_checkpoint_is_previewed_with_the_layers_and_the_window_its_load_
     std::fs::write(&listing, tokenizer_file.to_string()).unwrap();
     for context_length in [0, 128] {
         let (previewed, previewed_window, loaded, loaded_window) =
-            super::placement_tests::previewed_and_loaded(InferenceConfig {
-                model_id: "org/toy".to_string(),
-                models_dir: Some(root.clone()),
-                context_length,
-                ..InferenceConfig::default()
-            })
+            super::placement_tests::previewed_and_placed(
+                InferenceConfig {
+                    model_id: "org/toy".to_string(),
+                    models_dir: Some(root.clone()),
+                    context_length,
+                    ..InferenceConfig::default()
+                },
+                mixer_runs,
+            )
             .await;
         assert!(!loaded.is_empty(), "the load reports its layers");
         assert_eq!(previewed, loaded, "layers at window {context_length}");

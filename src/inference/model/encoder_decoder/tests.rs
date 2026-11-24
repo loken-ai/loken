@@ -5,6 +5,7 @@
 //! It shares no code with the module it checks.
 //! The BART layout has its own port, in `bart`.
 
+#[cfg(test)]
 mod bart;
 
 use super::*;

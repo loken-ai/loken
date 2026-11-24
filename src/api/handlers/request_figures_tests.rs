@@ -72,11 +72,13 @@ pub(super) async fn server_with_tiny_model() -> (APIServer, std::path::PathBuf, 
         "/nonexistent-ollama-models".to_string(),
         "/nonexistent-hf-models".to_string(),
     );
+    // The model stays loaded for the whole test.
+    // The server knows it by a name no store holds: a reload would find no file.
     state
         .engines
         .write()
         .await
-        .push(LoadedModelEntry::new(MODEL.to_string(), engine, Some(1)));
+        .push(LoadedModelEntry::new(MODEL.to_string(), engine, Some(-1)));
     (state, dir, vocab_size)
 }
 

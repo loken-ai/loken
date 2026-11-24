@@ -68,16 +68,20 @@ pub(crate) fn tiny_model(tag: &str) -> TinyModel {
     }
 }
 
+/// Runs of layers on one device: `(device, ordinal, first, last)`.
+pub(super) type Runs = Vec<(String, usize, u32, u32)>;
+
 /// The preview of the engine of `config`, then the placement its load builds: the runs of
-/// layers on each device, `(device, ordinal, first, last)`, and the window.
-pub(super) async fn previewed_and_loaded(
+/// layers on each device, and the window.
+pub(super) async fn previewed_and_loaded(config: InferenceConfig) -> (Runs, usize, Runs, usize) {
+    previewed_and_placed(config, |state| state.model.device_layer_distribution()).await
+}
+
+/// [`previewed_and_loaded`] with the runs of the loaded model read by `placed`.
+pub(super) async fn previewed_and_placed(
     config: InferenceConfig,
-) -> (
-    Vec<(String, usize, u32, u32)>,
-    usize,
-    Vec<(String, usize, u32, u32)>,
-    usize,
-) {
+    placed: impl FnOnce(&mut super::load::LoadedModelState) -> Runs,
+) -> (Runs, usize, Runs, usize) {
     let engine = LlmEngine::with_config(config);
     let preview = engine
         .placement_preview()
@@ -87,7 +91,7 @@ pub(super) async fn previewed_and_loaded(
         .load_model()
         .await
         .expect("the tiny checkpoint loads");
-    let mut previewed: Vec<(String, usize, u32, u32)> = preview
+    let mut previewed: Runs = preview
         .devices
         .iter()
         .flat_map(|d| {
@@ -97,9 +101,9 @@ pub(super) async fn previewed_and_loaded(
         })
         .collect();
     previewed.sort_by_key(|r| r.2);
-    let guard = engine.model_state.lock().await;
-    let state = guard.as_ref().expect("a loaded model");
-    let mut loaded = state.model.device_layer_distribution();
+    let mut guard = engine.model_state.lock().await;
+    let state = guard.as_mut().expect("a loaded model");
+    let mut loaded = placed(state);
     loaded.sort_by_key(|r| r.2);
     (
         previewed,

@@ -62,6 +62,7 @@ pub(super) fn read_classifier(
                     .ok()?
             }
         };
+        // CONVERSION: the head is a few small tensors read to host f32 once at load.
         values(q.dequantize(&Device::Cpu).ok()?)
     };
     let layers = head::read_layers(&head::GGUF_LAYERS, &fetch)?;
