@@ -471,6 +471,80 @@ async fn a_wide_checkpoint_loaded_by_the_engine_answers_as_the_v41_checkpoint_pa
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// What the listings report of the wide model `engine` holds, with the model size set to
+/// `file_size`: the bytes on the cards, where its layers run, and the bytes of each run.
+async fn listed(
+    engine: &LlmEngine,
+    file_size: u64,
+) -> (u64, Option<(bool, bool)>, Vec<(String, u64)>) {
+    if let Some(state) = engine.model_state.lock().await.as_mut() {
+        state.file_size = file_size;
+    }
+    let (_, spans) = engine
+        .get_layer_distribution()
+        .await
+        .expect("a loaded model");
+    (
+        engine.get_gpu_portion_size().await,
+        engine.layers_on_host_and_cards().await,
+        spans
+            .into_iter()
+            .map(|s| (s.device_type, s.memory_bytes))
+            .collect(),
+    )
+}
+
+/// A wide model whose token mixers run on the host reports no bytes on a card, and its layers
+/// on the host alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_model_on_the_host_reports_no_bytes_on_a_card() {
+    let path = toy_on_disk(LAYOUTS[0], false);
+    let file_size = std::fs::metadata(&path).unwrap().len();
+    let (engine, _) = engine_of(generic_of(toy_files(LAYOUTS[0], false).0)).await;
+    let (size_vram, places, spans) = listed(&engine, file_size).await;
+    assert_eq!(size_vram, 0, "size_vram");
+    assert_eq!(places, Some((true, false)), "on the host and on the cards");
+    assert!(spans.iter().all(|(device, _)| device == "CPU"), "{spans:?}");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A wide model whose token mixers run on a card reports the bytes its cards hold as its share
+/// on the cards, at most its size, and its layers on the host and on the cards.
+#[cfg(feature = "gpu")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_model_with_its_mixers_on_a_card_reports_the_bytes_its_cards_hold() {
+    use crate::inference::generic_transformer::card_mixer_tests::generic_on_card;
+
+    let (ratios, kv_src, index_src) = LAYOUTS[0];
+    let (engine, _) = engine_of(generic_on_card(ratios, kv_src, index_src)).await;
+    let held: u64 = {
+        let guard = engine.model_state.lock().await;
+        let cards = guard
+            .as_ref()
+            .and_then(|s| s.model.card_residency())
+            .expect("the mixers hold bytes on the card");
+        assert_eq!(
+            cards.iter().map(|&(card, _)| card).collect::<Vec<_>>(),
+            vec![0],
+            "the card of the mixers"
+        );
+        cards.iter().map(|&(_, bytes)| bytes).sum()
+    };
+    assert!(held > 0, "the mixers hold bytes on the card");
+
+    let (size_vram, places, spans) = listed(&engine, 2 * held).await;
+    assert_eq!(size_vram, held, "size_vram");
+    assert_eq!(places, Some((true, true)), "on the host and on the cards");
+    assert_eq!(
+        spans,
+        vec![("CUDA".to_string(), held)],
+        "the layer distribution"
+    );
+
+    let (size_vram, ..) = listed(&engine, held - 1).await;
+    assert_eq!(size_vram, held - 1, "size_vram is at most the model size");
+}
+
 /// A wide model whose mixers run on a card joins the batch server with a cap derived from its
 /// state, and the server streams the text the serial decode gives.
 #[cfg(feature = "gpu")]

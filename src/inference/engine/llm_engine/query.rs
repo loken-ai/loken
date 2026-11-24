@@ -443,7 +443,14 @@ impl ModelListing {
 }
 
 /// The portion of the model size whose layers run on a card.
+///
+/// A model that reports the bytes each card holds gives their sum, at most the model size.
+/// Its layer map keeps on the host the layers whose parts run on cards.
 fn gpu_portion(s: &LoadedModelState) -> u64 {
+    if let Some(cards) = s.model.card_residency().filter(|c| !c.is_empty()) {
+        let held: u64 = cards.iter().map(|&(_, bytes)| bytes).sum();
+        return held.min(s.file_size);
+    }
     // What a client reads as the split between card and host, so it has to come from
     // where the LAYERS are and not from the base device. A model spread over several
     // cards keeps a CPU base device - that is how the hetero placement addresses the
