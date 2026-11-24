@@ -153,7 +153,7 @@ done
 VERSION="$("$BIN_DIR/lokend" --version | awk '{print $2}')"
 COMMIT="$(git rev-parse --short=9 HEAD)"
 NAME="loken-$VERSION-linux-x86_64"
-STAGE="$(mktemp -d)"
+STAGE="$(mktemp -d "$DIST/.stage-XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$NAME"
 for bin in lokend loken; do
@@ -194,7 +194,7 @@ ls -l "$DIST/$NAME.tar.gz"
 # The CUDA-libraries archive: each library under its SONAME, which is the name the binary asks for,
 # and its unversioned name. The binaries look in lib/ beside themselves first (their RUNPATH).
 LIBS_NAME="$NAME-cuda-libs"
-LIBS_STAGE="$(mktemp -d)"
+LIBS_STAGE="$(mktemp -d "$DIST/.stage-XXXXXX")"
 trap 'rm -rf "$STAGE" "$LIBS_STAGE"' EXIT
 mkdir -p "$LIBS_STAGE/$NAME/lib"
 soname_of() { LC_ALL=C readelf -d "$1" | sed -n 's/.*Library soname: \[\(.*\)\]/\1/p'; }
