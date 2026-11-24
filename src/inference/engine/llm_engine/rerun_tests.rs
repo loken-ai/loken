@@ -18,13 +18,13 @@ const PROMPT: usize = 20;
 const NEW: usize = 12;
 
 /// The hybrid file, written into a directory of its own, removed on drop.
-struct File {
+pub(super) struct File {
     dir: std::path::PathBuf,
     path: std::path::PathBuf,
 }
 
 impl File {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("loken-rerun-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -35,6 +35,15 @@ impl File {
 
     /// The model on the host, or every block on card 0.
     fn load(&self, card: Option<Device>) -> GenericBackend {
+        self.load_with(card, crate::inference::engine::llm_engine::KvQuant::Off)
+    }
+
+    /// The model on the host, or every block on card 0, its caches in `kv`.
+    pub(super) fn load_with(
+        &self,
+        card: Option<Device>,
+        kv: crate::inference::engine::llm_engine::KvQuant,
+    ) -> GenericBackend {
         use crate::inference::place::layer_executor::HeteroPlan;
         let g = crate::tensor::quantized::gguf_file::open_mapped(&self.path).unwrap();
         let bytes = g.mmap.clone();
@@ -54,7 +63,7 @@ impl File {
                 &bytes[..],
                 &cards,
                 &plan,
-                crate::inference::engine::llm_engine::KvQuant::Off,
+                kv,
                 None,
             )
             .unwrap(),

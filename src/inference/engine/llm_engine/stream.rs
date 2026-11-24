@@ -828,9 +828,9 @@ impl LlmEngine {
             let mut loop_after_ns = 0u64;
             let mut cycle_end: Option<std::time::Instant> = None;
             let mut head_attempt_ns = 0u64;
-            // The plain step's parts in the drafting loop: the launch, the wait, the sample.
-            let (mut plain_launch_ns, mut plain_wait_ns, mut plain_sample_ns, mut plain_steps) =
-                (0u64, 0u64, 0u64, 0u64);
+            // The plain step's sampling time in the drafting loop.
+            // The recorded step counts its launches and waits.
+            let mut plain_sample_ns = 0u64;
             // A window's iteration besides its replay: before the verify (the draft's rows
             // staged), and from its commit to the cycle's end.
             let mut window_before_ns = 0u64;
@@ -1289,21 +1289,9 @@ impl LlmEngine {
                     }
                 }
 
-                // Request-start graph hygiene (mirror of the non-stream path): the graphs
-                // kept from the last request stay while the model's graph generation is the
-                // one they were recorded at, the quantised caches' capture flags released for
-                // the prefill; otherwise the stale per-layer graph buffers are dropped. Cheap;
-                // does not touch KV contents.
-                #[cfg(feature = "gpu")]
-                if state.kept_graphs.current(state.model.graph_generation()) {
-                    state.model.suspend_graph_captured();
-                } else {
-                    state.kept_graphs.clear();
-                    state.model.note_graphs_kept(None);
-                    state.model.invalidate_graph_state();
-                }
-                #[cfg(not(feature = "gpu"))]
-                state.model.invalidate_graph_state();
+                // The graphs kept from the last request wait for the decode while nothing they
+                // read moved.
+                super::step_graph::hold_kept_graphs(state);
                 decode_free_start = state.model.free_device_memory();
 
                 // Batched prefill - only the suffix beyond session_start.
@@ -1686,143 +1674,27 @@ impl LlmEngine {
             let mut recent_tokens: Vec<u32> = prompt_tokens.clone();
 
             // -- CUDA graph decode (streaming) --------------------------
-            // the graph capture/replay loop existed only in the
-            // non-streaming `generate` path; fair_bench (--stream) and every
-            // streaming client decoded eagerly - the whole per-token launch
-            // overhead ollama's graph replay avoids. Wire the same
-            // warmup -> capture (shared `capture_decode_graph`) -> replay +
-            // probation sequence into this loop. Non-split (Q4/Q8 dev-pos)
-            // models only - split-path models are gated off engine-wide.
+            // Each step replays the recorded step, unless the n-gram cache has a draft to
+            // verify: that step runs eagerly over the draft, and the next one replays again.
             #[cfg(feature = "gpu")]
-            let (graph_stream, graph_eligible) = {
-                let guard = model_state.blocking_lock();
-                match guard.as_ref() {
-                    Some(s)
-                        if (device_clone.is_cuda() || s.model.model_cuda_stream().is_some())
-                            && s.model.capabilities().graph_mode =>
-                    {
-                        let eligible = s.model.graph_capture_auto_on()
-                            && s.model.kv_state_graph_safe()
-                            && !s.model.needs_split_graph_path();
-                        // Capture MUST target the MODEL's compute stream
-                        // (same rule as the non-stream path).
-                        let stream = if eligible {
-                            s.model
-                                .model_cuda_stream()
-                                .or_else(|| crate::tensor::cuda_ext::stream_of(&device_clone).ok())
-                        } else {
-                            None
-                        };
-                        (stream, eligible)
-                    }
-                    _ => (None, false),
+            let mut step_graph = match model_state.blocking_lock().as_mut() {
+                Some(s) => super::step_graph::StepGraph::open(
+                    s,
+                    &device_clone,
+                    rope_behind_cache
+                        .then_some("the image left the rotary position behind the cache"),
+                ),
+                None => {
+                    let _ = tx.blocking_send(Err("Model unloaded".to_string()));
+                    return;
                 }
             };
-            #[cfg(not(feature = "gpu"))]
-            let graph_eligible = false;
-            #[cfg(not(feature = "gpu"))]
-            let graph_ok = false;
-            #[cfg(not(feature = "gpu"))]
-            let graph_disabled_this_request = false;
             let pld_capable = {
                 let guard = model_state.blocking_lock();
                 guard
                     .as_ref()
                     .map(|s| s.model.capabilities().pld)
                     .unwrap_or(false)
-            };
-            // Each step replays the captured graph, unless the n-gram cache has a draft to
-            // verify: that step runs eagerly over the draft, and the next one replays again.
-            #[cfg(feature = "gpu")]
-            let graph_ok = graph_eligible && graph_stream.is_some() && !rope_behind_cache;
-            // The request says once whether its decode replays a recorded graph, and why not.
-            #[cfg(feature = "gpu")]
-            if let Some(s) = model_state.blocking_lock().as_ref() {
-                if device_clone.is_cuda() || s.model.model_cuda_stream().is_some() {
-                    s.model.log_graph_capture_decision();
-                    let why = match (graph_eligible, graph_stream.is_some(), rope_behind_cache) {
-                        (true, false, _) => Some("no stream of the model's card to record on"),
-                        (true, true, true) => {
-                            Some("the image left the rotary position behind the cache")
-                        }
-                        _ => None,
-                    };
-                    if let Some(why) = why {
-                        info!("🎞️  CUDA graph capture: OFF for this request - {why}");
-                    }
-                } else {
-                    info!("🎞️  CUDA graph capture: OFF - the decode runs on no card");
-                }
-            }
-            // The graphs kept from the last request are taken when the prefill moved none of
-            // the buffers they read; stale ones are dropped with the graph state.
-            #[cfg(feature = "gpu")]
-            let kept = model_state.blocking_lock().as_mut().and_then(|s| {
-                let had = !s.kept_graphs.is_empty();
-                let current = s.kept_graphs.take_current(s.model.graph_generation());
-                match current.filter(|_| !rope_behind_cache) {
-                    Some((g, at)) => {
-                        s.model.resume_graph_captured();
-                        Some((g, at))
-                    }
-                    None => {
-                        if had {
-                            s.model.invalidate_graph_state();
-                        }
-                        None
-                    }
-                }
-            });
-            #[cfg(feature = "gpu")]
-            let (kept_step, mut verify_graphs, mut graphs_at) = match kept {
-                Some((g, at)) => {
-                    let mut verify = g.verify;
-                    verify.for_next_request();
-                    (g.step, verify, super::decode::RecordedAt::kept(at))
-                }
-                None => (
-                    None,
-                    super::decode::VerifyGraphs::default(),
-                    super::decode::RecordedAt::default(),
-                ),
-            };
-            // A step kept from the last request is replayed from the first token: its first
-            // replay is held against an eager step, as the last one of a fresh capture's is.
-            #[cfg(feature = "gpu")]
-            let mut graph_kept = kept_step.is_some();
-            #[cfg(feature = "gpu")]
-            let (mut cuda_graph, mut graph_logits): (
-                Option<super::decode::DecodeGraph>,
-                Option<Tensor>,
-            ) = match kept_step {
-                Some((g, l)) => (Some(g), Some(l)),
-                None => (None, None),
-            };
-            #[cfg(feature = "gpu")]
-            let mut graph_disabled_this_request: bool = false;
-            // Probations of the step graph that disagreed with the eager step, this request.
-            let mut graph_mismatches: usize = 0;
-            #[cfg(feature = "gpu")]
-            let mut graph_warmed: bool = graph_kept;
-            #[cfg(feature = "gpu")]
-            let mut graph_capture_attempted: bool = graph_kept;
-            // Replays held against an eager step before a replay is trusted: three the first time
-            // the model records its step, the capture's own once the step proved itself, one for
-            // a step kept from the last request.
-            let step_proven = model_state
-                .blocking_lock()
-                .as_ref()
-                .is_some_and(|s| s.model.graph_proven(0));
-            let graph_validations_needed: usize = if step_proven {
-                1
-            } else {
-                super::decode::GRAPH_VALIDATIONS
-            };
-            #[cfg(feature = "gpu")]
-            let mut graph_validations: usize = if graph_kept {
-                graph_validations_needed.saturating_sub(1)
-            } else {
-                0
             };
 
             // -- PLD (Prompt-Lookup Decoding) ---------------------------
@@ -2405,9 +2277,10 @@ impl LlmEngine {
                         && pld_cost.worth_trying()
                         && !super::decode::copy_draft(&pld_cache).is_empty();
                     #[cfg(feature = "gpu")]
-                    let step_recorded = cuda_graph.is_some();
+                    let (step_recorded, graph_disabled) =
+                        (step_graph.graph.is_some(), step_graph.disabled);
                     #[cfg(not(feature = "gpu"))]
-                    let step_recorded = false;
+                    let (step_recorded, graph_disabled) = (false, false);
                     let head_draft: Vec<u32> = if head_on && step_recorded && !copy_ready {
                         // The head drafts as far as the window carries, each guess while it is
                         // confident enough.
@@ -2435,11 +2308,7 @@ impl LlmEngine {
                     } else {
                         // Before the step is recorded the head drafts nothing, but reads the
                         // step's pair so that its history follows the sequence.
-                        if head_on
-                            && !step_recorded
-                            && !graph_disabled_this_request
-                            && !head_tokens.is_empty()
-                        {
+                        if head_on && !step_recorded && !graph_disabled && !head_tokens.is_empty() {
                             if let Some(s) = model_state.blocking_lock().as_mut() {
                                 let _ = s.model.draft_head_tokens(&head_tokens, 0, 0.0);
                             }
@@ -2456,12 +2325,9 @@ impl LlmEngine {
                     let graph_step: Option<(u32, Option<Tensor>)> = 'graph_blk: {
                         // A drafter's step, or a draft worth verifying, runs over its rows.
                         let verify_step = spec_on || !head_draft.is_empty() || copy_ready;
-                        if !graph_ok || graph_disabled_this_request || verify_step {
+                        if !step_graph.replays() || verify_step {
                             break 'graph_blk None;
                         }
-                        let Some(stream) = graph_stream.as_ref() else {
-                            break 'graph_blk None;
-                        };
                         let mut guard = model_state.blocking_lock();
                         let state = match guard.as_mut() {
                             Some(s) => s,
@@ -2471,10 +2337,11 @@ impl LlmEngine {
                             }
                         };
 
-                        // Per-token graph state refresh (rope/mask/cur_pos_dev)
-                        // + embedding into the stable hidden buffer. An error
-                        // here (e.g. seq outgrew the captured Q8 ceiling)
-                        // tears the graph down; the request continues eagerly.
+                        // The step's buffers take the position and the token's embedding.
+                        prof_record(
+                            "token: before prepare",
+                            step_start.elapsed().as_nanos() as u64,
+                        );
                         let x = match next_token_dev.take() {
                             Some(t) => t,
                             None => match Tensor::new(&[next_token], &Device::Cpu)
@@ -2487,42 +2354,6 @@ impl LlmEngine {
                                 }
                             },
                         };
-                        // A live graph that replays no further than this position (its
-                        // recorded sequence ceiling) is dropped and a new one recorded from
-                        // here: warmup at this token, capture at the next. When the state
-                        // cannot be prepared even without a graph, the rest of the request
-                        // runs eagerly.
-                        let t_prepare = Instant::now();
-                        prof_record(
-                            "token: before prepare",
-                            step_start.elapsed().as_nanos() as u64,
-                        );
-                        if let Err(e) = state.model.update_graph_state(pos) {
-                            cuda_graph = None;
-                            graph_logits = None;
-                            state.model.invalidate_graph_state();
-                            verify_graphs.clear();
-                            if let Err(again) = state.model.update_graph_state(pos) {
-                                warn!("update_graph_state failed at pos={pos}: {again}. Disabling graph for rest of request.");
-                                graph_disabled_this_request = true;
-                                state.model.invalidate_graph_state();
-                                verify_graphs.clear();
-                                break 'graph_blk None;
-                            }
-                            info!("graph replay ended at pos={pos} ({e}); recording a new graph from here");
-                            graph_warmed = false;
-                            graph_capture_attempted = false;
-                        }
-                        if let Err(e) = state.model.embed_for_graph(&x) {
-                            warn!("embed_for_graph failed at pos={pos}: {e}. Disabling graph for rest of request.");
-                            cuda_graph = None;
-                            graph_logits = None;
-                            graph_disabled_this_request = true;
-                            state.model.invalidate_graph_state();
-                            verify_graphs.clear();
-                            break 'graph_blk None;
-                        }
-                        prof_record("token: prepare", t_prepare.elapsed().as_nanos() as u64);
 
                         // Streaming greedy/temperature sampling from a graph
                         // logits tensor (parity with the eager branch below).
@@ -2594,458 +2425,18 @@ impl LlmEngine {
                             }};
                         }
 
-                        // -- Replay (tokens 3+) -------------------------
-                        // A recurrent state advances with the replay, so the probation below,
-                        // which runs the same step again, starts from a copy of it.
-                        // Without that copy the step runs once, eagerly, and the request
-                        // records no graph again.
-                        let rerun = if cuda_graph.is_some()
-                            && graph_logits.is_some()
-                            && graph_validations < graph_validations_needed
-                        {
-                            let rerun = super::decode::Rerun::take(&*state.model, pos);
-                            if !rerun.allows_rerun() {
-                                cuda_graph = None;
-                                graph_logits = None;
-                                graph_kept = false;
-                                graph_disabled_this_request = true;
-                                state.model.invalidate_graph_state();
-                                verify_graphs.clear();
-                                break 'graph_blk None;
+                        let stepped = step_graph.step(&mut state.model, &x, &mut pos);
+                        probation_step = step_graph.probation;
+                        match stepped {
+                            Ok(super::step_graph::Stepped::Logits(logits)) => {
+                                Some(sample_graph!(logits))
                             }
-                            rerun
-                        } else {
-                            super::decode::Rerun::From(Vec::new())
-                        };
-                        if let (Some(graph), Some(logits_ref)) =
-                            (cuda_graph.as_mut(), graph_logits.as_ref())
-                        {
-                            let _ = stream.synchronize();
-                            probation_step = graph_validations < graph_validations_needed;
-                            let t_launch = std::time::Instant::now();
-                            match graph.launch(&mut state.model) {
-                                Ok(()) => {
-                                    plain_launch_ns += t_launch.elapsed().as_nanos() as u64;
-                                    prof_record(
-                                        "token: launch",
-                                        t_launch.elapsed().as_nanos() as u64,
-                                    );
-                                    let t_wait = std::time::Instant::now();
-                                    let _ = crate::tensor::cuda_ext::synchronize_yielding(stream);
-                                    plain_wait_ns += t_wait.elapsed().as_nanos() as u64;
-                                    prof_record("token: wait", t_wait.elapsed().as_nanos() as u64);
-                                    plain_steps += 1;
-                                    if graph_validations < graph_validations_needed {
-                                        let rep_logits: Option<Vec<f32>> = logits_ref
-                                            .flatten_all()
-                                            .ok()
-                                            .and_then(|t| t.to_vec1::<f32>().ok());
-                                        let rep_argmax: Option<u32> = logits_ref
-                                            .flatten_all()
-                                            .ok()
-                                            .and_then(|t| t.argmax(0).ok())
-                                            .and_then(|t| t.to_scalar::<u32>().ok());
-                                        // The states the replay left, kept to go on from the
-                                        // replay when the eager step is not finite.
-                                        let replay_states =
-                                            super::decode::Rerun::take(&*state.model, pos);
-                                        // A step whose states cannot go back ends the request:
-                                        // no token comes from a state of unknown origin.
-                                        if let Err(e) = rerun.restore(&mut *state.model) {
-                                            let _ = tx.blocking_send(Err(format!(
-                                                "recurrent state restore before probation failed: {e}"
-                                            )));
-                                            return;
-                                        }
-                                        match state.model.forward_from_hidden() {
-                                            Ok(eag) => {
-                                                let _ = stream.synchronize();
-                                                let eag_argmax: Option<u32> = eag
-                                                    .flatten_all()
-                                                    .ok()
-                                                    .and_then(|t| t.argmax(0).ok())
-                                                    .and_then(|t| t.to_scalar::<u32>().ok());
-                                                let agrees = rep_argmax.is_some() && rep_argmax == eag_argmax
-                                                    || rep_logits.as_ref().is_some_and(|g| {
-                                                        eag.flatten_all()
-                                                            .and_then(|t| t.to_vec1::<f32>())
-                                                            .is_ok_and(|e| {
-                                                                crate::inference::engine::decode_step::replay_agrees(g, &e)
-                                                            })
-                                                    });
-                                                // An eager step that is not finite says nothing of the
-                                                // replay: a finite replay is kept and said.
-                                                let eag_finite = eag
-                                                    .flatten_all()
-                                                    .and_then(|t| t.to_vec1::<f32>())
-                                                    .is_ok_and(|v| v.iter().all(|x| x.is_finite()));
-                                                let rep_finite =
-                                                    rep_logits.as_ref().is_some_and(|g| {
-                                                        g.iter().all(|x| x.is_finite())
-                                                    });
-                                                if agrees {
-                                                    graph_validations += 1;
-                                                    graph_kept = false;
-                                                } else if !eag_finite && rep_finite {
-                                                    warn!("the eager probation step at pos={pos} is not finite; the finite replay is kept (argmax {:?})", rep_argmax);
-                                                    if let Err(e) =
-                                                        replay_states.restore(&mut *state.model)
-                                                    {
-                                                        let _ = tx.blocking_send(Err(format!(
-                                                            "recurrent state restore after probation failed: {e}"
-                                                        )));
-                                                        return;
-                                                    }
-                                                    graph_validations += 1;
-                                                } else {
-                                                    warn!("CUDA graph replay!=eager at pos={pos} (argmax {:?} vs {:?}); the step is recorded again, the request decodes eagerly after repeated disagreements",
-                                                        rep_argmax, eag_argmax);
-                                                    cuda_graph = None;
-                                                    graph_logits = None;
-                                                    // A step kept from the last request is
-                                                    // recorded again, as a fresh request records it.
-                                                    graph_mismatches += usize::from(!graph_kept);
-                                                    graph_disabled_this_request = graph_mismatches >= super::decode::REPLAY_MISMATCHES_TO_GIVE_UP;
-                                                    if !graph_disabled_this_request {
-                                                        // A near tie flips on the last bits of an expert computed on the host in one run and on
-                                                        // the card in the other: the step is recorded again before the request gives it up.
-                                                        graph_warmed = false;
-                                                        graph_capture_attempted = false;
-                                                    }
-                                                    if std::mem::take(&mut graph_kept) {
-                                                        graph_warmed = false;
-                                                        graph_capture_attempted = false;
-                                                        graph_validations = 0;
-                                                    }
-                                                    state.model.invalidate_graph_state();
-                                                    verify_graphs.clear();
-                                                    pos += 1;
-                                                    // The eager logits are the trusted ones.
-                                                    break 'graph_blk Some(sample_graph!(eag));
-                                                }
-                                            }
-                                            Err(e) if graph_kept => {
-                                                // The step runs eagerly below from the state the
-                                                // replay started from, and is recorded anew.
-                                                warn!("graph probation eager forward failed at pos={pos}: {e}; the kept graph is recorded again");
-                                                if rerun.holds_states() {
-                                                    if let Err(e) = rerun.restore(&mut *state.model)
-                                                    {
-                                                        let _ = tx.blocking_send(Err(format!(
-                                                            "recurrent state restore after probation failed: {e}"
-                                                        )));
-                                                        return;
-                                                    }
-                                                }
-                                                cuda_graph = None;
-                                                graph_logits = None;
-                                                if std::mem::take(&mut graph_kept) {
-                                                    graph_warmed = false;
-                                                    graph_capture_attempted = false;
-                                                    graph_validations = 0;
-                                                }
-                                                state.model.invalidate_graph_state();
-                                                verify_graphs.clear();
-                                                break 'graph_blk None;
-                                            }
-                                            // The failed eager step left the recurrent states
-                                            // neither before nor after the step.
-                                            // They become the states the replay left, and the
-                                            // replay is kept.
-                                            // Without those, they go back to before the step,
-                                            // which then runs eagerly.
-                                            Err(e) if rerun.holds_states() => {
-                                                let back = if replay_states.allows_rerun() {
-                                                    warn!("graph probation eager forward failed at pos={pos}: {e}; trusting replay");
-                                                    replay_states.restore(&mut *state.model)
-                                                } else {
-                                                    warn!("graph probation eager forward failed at pos={pos}: {e}; eager decode for rest of request");
-                                                    rerun.restore(&mut *state.model)
-                                                };
-                                                if let Err(e) = back {
-                                                    let _ = tx.blocking_send(Err(format!(
-                                                        "recurrent state restore after probation failed: {e}"
-                                                    )));
-                                                    return;
-                                                }
-                                                if !replay_states.allows_rerun() {
-                                                    cuda_graph = None;
-                                                    graph_logits = None;
-                                                    graph_kept = false;
-                                                    graph_disabled_this_request = true;
-                                                    state.model.invalidate_graph_state();
-                                                    verify_graphs.clear();
-                                                    break 'graph_blk None;
-                                                }
-                                                graph_validations += 1;
-                                            }
-                                            Err(e) => {
-                                                warn!("graph probation eager forward failed at pos={pos}: {e}; trusting replay");
-                                                graph_validations += 1;
-                                            }
-                                        }
-                                    }
-                                    pos += 1;
-                                    // Host KV bookkeeping for the device-side append.
-                                    state.model.sync_kv_len_for_graph(pos);
-                                    break 'graph_blk Some(sample_graph!(logits_ref));
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        "Graph replay failed: {e}, falling back to normal forward"
-                                    );
-                                    // A replay that failed part way goes back to the recurrent
-                                    // states the step started from.
-                                    if rerun.holds_states() {
-                                        if let Err(e) = rerun.restore(&mut *state.model) {
-                                            let _ = tx.blocking_send(Err(format!(
-                                                "recurrent state restore after a failed replay: {e}"
-                                            )));
-                                            return;
-                                        }
-                                    }
-                                    cuda_graph = None;
-                                    graph_logits = None;
-                                    graph_disabled_this_request = !graph_kept;
-                                    if std::mem::take(&mut graph_kept) {
-                                        graph_warmed = false;
-                                        graph_capture_attempted = false;
-                                        graph_validations = 0;
-                                    }
-                                    state.model.invalidate_graph_state();
-                                    verify_graphs.clear();
-                                    break 'graph_blk None;
-                                }
+                            Ok(super::step_graph::Stepped::Eager) => None,
+                            Err(e) => {
+                                let _ = tx.blocking_send(Err(e.to_string()));
+                                return;
                             }
                         }
-
-                        // -- Warmup (first decode iteration) ------------
-                        if !graph_warmed {
-                            match state.model.forward_from_hidden() {
-                                Ok(logits) => {
-                                    graph_warmed = true;
-                                    pos += 1;
-                                    break 'graph_blk Some(sample_graph!(logits));
-                                }
-                                Err(e) => {
-                                    warn!("graph warmup forward failed at pos={pos}: {e}; eager decode for rest of request");
-                                    graph_disabled_this_request = true;
-                                    state.model.invalidate_graph_state();
-                                    verify_graphs.clear();
-                                    break 'graph_blk None;
-                                }
-                            }
-                        }
-
-                        // -- Capture (iteration after warmup) -----------
-                        if !graph_capture_attempted {
-                            graph_capture_attempted = true;
-                            // KV safety is DYNAMIC (a failed Q8 append drops
-                            // the cache mid-request); re-check at capture.
-                            if !state.model.kv_state_graph_safe() {
-                                warn!("KV state no longer graph-safe at pos={pos}; skipping graph capture (eager decode for rest of request)");
-                                graph_disabled_this_request = true;
-                                state.model.invalidate_graph_state();
-                                verify_graphs.clear();
-                                break 'graph_blk None;
-                            }
-                            if let Err(e) = stream.synchronize() {
-                                warn!(
-                                    "sync before capture failed at pos={pos}: {e:?}; eager decode"
-                                );
-                                graph_disabled_this_request = true;
-                                state.model.invalidate_graph_state();
-                                verify_graphs.clear();
-                                break 'graph_blk None;
-                            }
-                            match capture_decode_graph(
-                                &mut state.model,
-                                stream,
-                                pos,
-                                /*needs_split=*/ false,
-                            ) {
-                                Some((g, logits)) => {
-                                    // A capture only RECORDS - launch once so
-                                    // this token's forward actually executes,
-                                    // then probation #1 vs an eager forward.
-                                    // The probation runs the step a second time from the
-                                    // recurrent states it started from.
-                                    // Without a copy of them the graph is not run and the
-                                    // step runs once, eagerly.
-                                    let rerun = super::decode::Rerun::take(&*state.model, pos);
-                                    let launched = if rerun.allows_rerun() {
-                                        g.launch(&mut state.model)
-                                    } else {
-                                        Err(crate::tensor::Error::msg(
-                                            "the recurrent states were not copied",
-                                        ))
-                                    };
-                                    match launched {
-                                        Ok(()) => {
-                                            let _ = stream.synchronize();
-                                            let rep_argmax: Option<u32> = logits
-                                                .flatten_all()
-                                                .ok()
-                                                .and_then(|t| t.argmax(0).ok())
-                                                .and_then(|t| t.to_scalar::<u32>().ok());
-                                            let rep_logits: Option<Vec<f32>> = logits
-                                                .flatten_all()
-                                                .ok()
-                                                .and_then(|t| t.to_vec1::<f32>().ok());
-                                            // A step whose states cannot go back ends the
-                                            // request: no token comes from a state of unknown
-                                            // origin.
-                                            if let Err(e) = rerun.restore(&mut *state.model) {
-                                                let _ = tx.blocking_send(Err(format!(
-                                                    "recurrent state restore before probation failed: {e}"
-                                                )));
-                                                return;
-                                            }
-                                            match state.model.forward_from_hidden() {
-                                                Ok(eag) => {
-                                                    let _ = stream.synchronize();
-                                                    let eag_argmax: Option<u32> = eag
-                                                        .flatten_all()
-                                                        .ok()
-                                                        .and_then(|t| t.argmax(0).ok())
-                                                        .and_then(|t| t.to_scalar::<u32>().ok());
-                                                    let agrees = (rep_argmax.is_some() && rep_argmax == eag_argmax)
-                                                        || rep_logits.as_ref().is_some_and(|g| {
-                                                            eag.flatten_all()
-                                                                .and_then(|t| t.to_vec1::<f32>())
-                                                                .is_ok_and(|e| crate::inference::engine::decode_step::replay_agrees(g, &e))
-                                                        });
-                                                    if agrees {
-                                                        graph_validations += 1;
-                                                        pos += 1;
-                                                        state.model.sync_kv_len_for_graph(pos);
-                                                        state.model.mark_graph_captured();
-                                                        let out = sample_graph!(logits);
-                                                        graph_logits = Some(logits);
-                                                        graphs_at
-                                                            .note(state.model.graph_generation());
-                                                        cuda_graph = Some(g);
-                                                        break 'graph_blk Some(out);
-                                                    }
-                                                    warn!("CUDA graph capture-launch!=eager at pos={pos} (argmax {:?} vs {:?}); the step is recorded again, the request decodes eagerly after repeated disagreements",
-                                                        rep_argmax, eag_argmax);
-                                                    drop(g);
-                                                    graph_mismatches += 1;
-                                                    graph_disabled_this_request = graph_mismatches >= super::decode::REPLAY_MISMATCHES_TO_GIVE_UP;
-                                                    if !graph_disabled_this_request {
-                                                        // A near tie flips on the last bits of an expert computed on the host in one run and on
-                                                        // the card in the other: the step is recorded again before the request gives it up.
-                                                        graph_warmed = false;
-                                                        graph_capture_attempted = false;
-                                                    }
-                                                    state.model.invalidate_graph_state();
-                                                    verify_graphs.clear();
-                                                    pos += 1;
-                                                    break 'graph_blk Some(sample_graph!(eag));
-                                                }
-                                                // The failed eager step left the recurrent
-                                                // states neither before nor after the step: they
-                                                // go back to before it, and the step runs once
-                                                // more, eagerly.
-                                                Err(e) if rerun.holds_states() => {
-                                                    warn!("graph probation eager forward failed at pos={pos}: {e}; eager decode for rest of request");
-                                                    if let Err(e) = rerun.restore(&mut *state.model)
-                                                    {
-                                                        let _ = tx.blocking_send(Err(format!(
-                                                            "recurrent state restore after probation failed: {e}"
-                                                        )));
-                                                        return;
-                                                    }
-                                                    drop(g);
-                                                    graph_disabled_this_request = true;
-                                                    state.model.invalidate_graph_state();
-                                                    verify_graphs.clear();
-                                                    break 'graph_blk None;
-                                                }
-                                                Err(e) => {
-                                                    warn!("graph probation eager forward failed at pos={pos}: {e}; trusting captured graph");
-                                                    graph_validations += 1;
-                                                    pos += 1;
-                                                    state.model.sync_kv_len_for_graph(pos);
-                                                    state.model.mark_graph_captured();
-                                                    let out = sample_graph!(logits);
-                                                    graph_logits = Some(logits);
-                                                    graphs_at.note(state.model.graph_generation());
-                                                    cuda_graph = Some(g);
-                                                    break 'graph_blk Some(out);
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            warn!("Captured graph not run at pos={pos}: {e}; eager decode for rest of request");
-                                            drop(g);
-                                            graph_disabled_this_request = true;
-                                            // A launch that failed part way goes back to the
-                                            // recurrent states the step started from.
-                                            if rerun.holds_states() {
-                                                if let Err(e) = rerun.restore(&mut *state.model) {
-                                                    let _ = tx.blocking_send(Err(format!(
-                                                        "recurrent state restore after a failed launch: {e}"
-                                                    )));
-                                                    return;
-                                                }
-                                            }
-                                            match state.model.forward_from_hidden() {
-                                                Ok(l) => {
-                                                    pos += 1;
-                                                    state.model.invalidate_graph_state();
-                                                    verify_graphs.clear();
-                                                    break 'graph_blk Some(sample_graph!(l));
-                                                }
-                                                Err(e2) => {
-                                                    warn!("eager forward after failed graph launch also failed: {e2}");
-                                                    // The eager path below starts from the states
-                                                    // the step started from.
-                                                    if rerun.holds_states() {
-                                                        if let Err(e) =
-                                                            rerun.restore(&mut *state.model)
-                                                        {
-                                                            let _ = tx.blocking_send(Err(format!(
-                                                                "recurrent state restore after a failed step: {e}"
-                                                            )));
-                                                            return;
-                                                        }
-                                                    }
-                                                    state.model.invalidate_graph_state();
-                                                    verify_graphs.clear();
-                                                    break 'graph_blk None;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                None => {
-                                    // Capture failed - a capture only RECORDS,
-                                    // so the forward never executed. Compute
-                                    // this token eagerly on the primed buffers,
-                                    // then decode the rest on the plain path.
-                                    graph_disabled_this_request = true;
-                                    match state.model.forward_from_hidden() {
-                                        Ok(l) => {
-                                            pos += 1;
-                                            state.model.invalidate_graph_state();
-                                            verify_graphs.clear();
-                                            break 'graph_blk Some(sample_graph!(l));
-                                        }
-                                        Err(e) => {
-                                            warn!("eager forward after failed capture also failed: {e}");
-                                            state.model.invalidate_graph_state();
-                                            verify_graphs.clear();
-                                            break 'graph_blk None;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Graph active but nothing produced (shouldn't be
-                        // reachable) - fall through to the eager path.
-                        break 'graph_blk None;
                     };
                     record_logprobs(&stream_tokenizer, &mut logits_processor, &mut logprob_buf);
                     #[cfg(feature = "gpu")]
@@ -3057,7 +2448,7 @@ impl LlmEngine {
                         // What a plain step costs is what the head's cycles are weighed against:
                         // a replayed step, not the step that recorded the graph nor one held
                         // against an eager step, which cost what they cost once.
-                        if head_capable && graph_validations >= graph_validations_needed {
+                        if head_capable && step_graph.trusted() {
                             spec_engine
                                 .draft_length
                                 .lock()
@@ -3078,9 +2469,9 @@ impl LlmEngine {
                     // The graph's forwards append to the cache on the card without advancing
                     // its host length; an eager step after them starts where they left it.
                     #[cfg(feature = "gpu")]
-                    if graph_warmed {
+                    if step_graph.warmed {
                         if let Some(s) = model_state.blocking_lock().as_mut() {
-                            s.model.sync_kv_len_for_graph(pos);
+                            step_graph.before_eager(&mut s.model, pos);
                         }
                     }
 
@@ -3214,8 +2605,10 @@ impl LlmEngine {
                             };
                             // A draft the recorded windows serve replays its window; any other
                             // runs eagerly.
-                            let windows_served =
-                                config.recorded_drafts && graph_ok && !graph_disabled_this_request;
+                            #[cfg(feature = "gpu")]
+                            let windows_served = config.recorded_drafts && step_graph.replays();
+                            #[cfg(not(feature = "gpu"))]
+                            let windows_served = false;
                             let replaying = std::time::Instant::now();
                             if head_on {
                                 window_iters += 1;
@@ -3226,11 +2619,11 @@ impl LlmEngine {
                                     as u64;
                             }
                             #[cfg(feature = "gpu")]
-                            let recorded = match (windows_served, graph_stream.as_ref()) {
+                            let recorded = match (windows_served, step_graph.stream.as_ref()) {
                                 (true, Some(s)) => super::decode::verify_recorded(
                                     &mut state.model,
                                     s,
-                                    &mut verify_graphs,
+                                    &mut step_graph.verify,
                                     pos,
                                     &input,
                                 ),
@@ -3244,24 +2637,25 @@ impl LlmEngine {
                             // A window dropped the step's buffers: the step's graph is recorded
                             // anew from here rather than replayed over them.
                             #[cfg(feature = "gpu")]
-                            if std::mem::take(&mut verify_graphs.step_stale) {
-                                cuda_graph = None;
-                                graph_logits = None;
-                                graph_warmed = false;
-                                graph_capture_attempted = false;
+                            if std::mem::take(&mut step_graph.verify.step_stale) {
+                                step_graph.graph = None;
+                                step_graph.logits = None;
+                                step_graph.warmed = false;
+                                step_graph.capture_attempted = false;
                             }
                             #[cfg(feature = "gpu")]
                             if recorded.as_ref().is_some_and(|r| r.1.is_some()) {
-                                graphs_at.note(state.model.graph_generation());
+                                step_graph.at.note(state.model.graph_generation());
                             }
                             let recorded_window = recorded.is_some();
                             #[cfg(feature = "gpu")]
-                            let windows_given_up = verify_graphs.disabled;
+                            let windows_given_up = step_graph.verify.disabled;
                             #[cfg(not(feature = "gpu"))]
                             let windows_given_up = false;
                             // The verify recorded or held its window, or gave the windows up.
                             #[cfg(feature = "gpu")]
-                            let window_recorded = std::mem::take(&mut verify_graphs.recorded_last);
+                            let window_recorded =
+                                std::mem::take(&mut step_graph.verify.recorded_last);
                             #[cfg(not(feature = "gpu"))]
                             let window_recorded = false;
                             if recorded_window {
@@ -3687,7 +3081,7 @@ impl LlmEngine {
                         // ran before the recording or instead of a replay: it is not what a
                         // plain step costs in the run.
                         #[cfg(feature = "gpu")]
-                        let replays = graph_ok && !graph_disabled_this_request;
+                        let replays = step_graph.replays();
                         #[cfg(not(feature = "gpu"))]
                         let replays = false;
                         if time_plain && !probation_step && !replays {
@@ -3770,10 +3164,17 @@ impl LlmEngine {
                 }
                 if spec_drafted > 0 || head_cycles > 0 || head_empty > 0 {
                     #[cfg(feature = "gpu")]
-                    let (verify_prepare_secs, verify_launch_secs) =
-                        (verify_graphs.prepare_secs, verify_graphs.launch_secs);
+                    let (verify_prepare_secs, verify_launch_secs) = (
+                        step_graph.verify.prepare_secs,
+                        step_graph.verify.launch_secs,
+                    );
                     #[cfg(not(feature = "gpu"))]
                     let (verify_prepare_secs, verify_launch_secs) = (0.0_f64, 0.0_f64);
+                    #[cfg(feature = "gpu")]
+                    let (plain_launch_ns, plain_wait_ns, plain_steps) =
+                        (step_graph.launch_ns, step_graph.wait_ns, step_graph.replays);
+                    #[cfg(not(feature = "gpu"))]
+                    let (plain_launch_ns, plain_wait_ns, plain_steps) = (0u64, 0u64, 0u64);
                     info!(
                         "Spec decode done: drafted={} accepted={} ({}%), next draft length {}; copies: {copy_windows} windows, {copy_accepted} of {copy_drafted} kept; plain step: {} launch, {} wait, {} sample ms over {plain_steps}; head: {head_cycles} verifies ({head_recorded} recorded: replayed in {:.1} ms of which {:.1} preparing and {:.1} launching, committed in {:.1} ms, settled in {:.1} ms each), {head_empty} steps without a guess; {}; loop {:.1} ms an iteration ({} iterations), before the cycle {:.1} ms, after it {:.1} ms, the head's attempt {:.1} ms; a window's iteration before the verify {:.1} ms, from its commit to the cycle's end {:.1} ms",
                         spec_drafted,
@@ -3799,43 +3200,11 @@ impl LlmEngine {
                     );
                 }
             }
-            // A step that went through every probation proved itself for this model.
-            #[cfg(feature = "gpu")]
-            if !step_proven
-                && graph_validations >= graph_validations_needed
-                && !graph_disabled_this_request
-            {
-                if let Some(s) = model_state.blocking_lock().as_mut() {
-                    s.model.mark_graph_proven(0);
-                }
-            }
-            // A step graph that every recording of the request shares the model's current graph
-            // generation with is kept on the loaded model, the windows with it, for the next
-            // request to replay; any other is dropped with the graph state.
+            // The recorded step is kept on the loaded model for the next request, or dropped.
+            // A decode the batch worker took over is not this request's alone.
             #[cfg(feature = "gpu")]
             if let Some(s) = model_state.blocking_lock().as_mut() {
-                let keep_at = graphs_at
-                    .keepable(s.model.graph_generation())
-                    .filter(|_| !graph_disabled_this_request && handed_over.is_none());
-                match (cuda_graph.take(), graph_logits.take(), keep_at) {
-                    (Some(g), Some(l), Some(at)) => {
-                        let graphs = super::decode::DecodeGraphs {
-                            step: Some((g, l)),
-                            verify: verify_graphs,
-                        };
-                        s.kept_graphs.keep(graphs, Some(at));
-                        s.model.note_graphs_kept(Some(at.1));
-                    }
-                    (g, l, _) => {
-                        let recorded = g.is_some() || !verify_graphs.is_empty();
-                        drop(g);
-                        drop(l);
-                        verify_graphs.clear();
-                        if recorded {
-                            s.model.invalidate_graph_state();
-                        }
-                    }
-                }
+                step_graph.finish(s, handed_over.is_none());
             }
             if pld_stats_drafted > 0 {
                 let accept_rate = pld_stats_accepted as f64 / pld_stats_drafted as f64;

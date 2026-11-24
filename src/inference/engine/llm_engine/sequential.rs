@@ -3,7 +3,9 @@
 //! A request decodes here when its draw reads more than one row of logits can tell the fast
 //! paths: a grammar, the tokens it already wrote (banned words, a minimum length), a mask over
 //! the whole row (an allowed list, a probability floor), the special tokens kept in its text,
-//! or a prefix it keeps to itself. No prompt-lookup drafts, no captured graphs.
+//! or a prefix it keeps to itself. No prompt-lookup drafts.
+//! Each step runs through the recorded step graph the stream path records, when the request
+//! may record it, and the row it leaves is masked and drawn on the host.
 //!
 //! A text prompt reuses the prefix the resident KV shares with it, as the other paths do, and
 //! leaves its own sequence resident for the next request.
@@ -167,7 +169,7 @@ fn decode_on_selection(
         .model
         .set_early_exit_threshold(params.early_exit_threshold);
 
-    // The request says once that its decode replays no recorded graph, and why.
+    // What sends the request to this path, said once with what the path does.
     let cause = match grammar.as_ref() {
         Some(Grammar::Calls(_)) => "the call grammar of its tools",
         Some(Grammar::Whole(_)) => "a grammar",
@@ -177,15 +179,8 @@ fn decode_on_selection(
             .or(params.grammar.as_ref().map(|_| "a grammar"))
             .unwrap_or("its rules"),
     };
-    info!(
-        "🎞️  CUDA graph capture: OFF for this request - {cause} sends it to the sequential path, one eager forward per token"
-    );
-    // The graphs kept from the last request go, with the buffers they read: this path's
-    // single-token forwards would read their frozen rope values.
-    #[cfg(feature = "gpu")]
-    state.kept_graphs.clear();
-    state.model.note_graphs_kept(None);
-    state.model.invalidate_graph_state();
+    // The graphs kept from the last request wait for the decode while nothing they read moved.
+    super::step_graph::hold_kept_graphs(state);
     state.exact_prefill = None;
 
     // An image, a prefix kept to itself or adapters write rows no other prompt shares.
@@ -237,6 +232,7 @@ fn decode_on_selection(
     // `media` counts the rows it takes beyond the prompt's tokens.
     // `pos` is the rotary position of the next token.
     let qwen35_items = std::mem::take(&mut state.qwen35_vision);
+    let spliced = !qwen35_items.is_empty();
     let pixtral = state
         .image_embeds
         .clone()
@@ -283,6 +279,34 @@ fn decode_on_selection(
     } else {
         0
     };
+
+    // A spliced image leaves the rotary position behind the cache, where a recorded step
+    // places its token.
+    let rope_behind =
+        super::generate::rope_runs_behind_cache(spliced, Some(pos), state.model.kv_len());
+    #[cfg(feature = "gpu")]
+    let mut step_graph = {
+        let refused = if rope_behind {
+            Some("the image left the rotary position behind the cache")
+        } else if !params.rules.adapters.is_empty() {
+            Some("it selects adapters")
+        } else {
+            None
+        };
+        super::step_graph::StepGraph::open(state, &device, refused)
+    };
+    #[cfg(feature = "gpu")]
+    let replays = step_graph.replays();
+    #[cfg(not(feature = "gpu"))]
+    let replays = {
+        let _ = rope_behind;
+        false
+    };
+    let how = match replays {
+        true => "each step goes through the step graph, its row masked and drawn on the host",
+        false => "one eager forward per token",
+    };
+    info!("🎞️  {cause} sends this request to the sequential path: {how}");
 
     let mut recent_tokens: Vec<u32> = prompt_tokens.clone();
     let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
@@ -368,12 +392,16 @@ fn decode_on_selection(
         if generated.len() >= max_tokens {
             break;
         }
-        let x = Tensor::new(&[next_token], &device)?.unsqueeze(0)?;
-        logits = state.forward(&x, pos)?;
-        pos += 1;
+        #[cfg(feature = "gpu")]
+        let stepped = step(state, &mut step_graph, next_token, &mut pos);
+        #[cfg(not(feature = "gpu"))]
+        let stepped = step(state, next_token, &mut pos);
+        logits = stepped?;
     }
     // The decode's last step has run: the model reads what it took of the cards.
     state.model.finish_decode();
+    #[cfg(feature = "gpu")]
+    step_graph.finish(state, true);
     let tail = detok.finish(&state.tokenizer, &generated, skip_special);
     if !tail.is_empty() {
         (out.text)(tail);
@@ -400,6 +428,32 @@ fn decode_on_selection(
         finish_reason: finish,
         logprobs: Vec::new(),
     })
+}
+
+/// The logits after `token` at `*pos`, which moves past it.
+/// The step runs through the recorded step when the request replays it, eagerly otherwise.
+fn step(
+    state: &mut LoadedModelState,
+    #[cfg(feature = "gpu")] graph: &mut super::step_graph::StepGraph,
+    token: u32,
+    pos: &mut usize,
+) -> AnyResult<Tensor> {
+    #[cfg(feature = "gpu")]
+    {
+        if graph.replays() {
+            let x = Tensor::new(&[token], &Device::Cpu)?.unsqueeze(0)?;
+            if let super::step_graph::Stepped::Logits(logits) =
+                graph.step(&mut state.model, &x, pos)?
+            {
+                return Ok(logits);
+            }
+        }
+        graph.before_eager(&mut state.model, *pos);
+    }
+    let x = Tensor::new(&[token], &state.device)?.unsqueeze(0)?;
+    let logits = state.forward(&x, *pos)?;
+    *pos += 1;
+    Ok(logits)
 }
 
 /// The logits after the prompt's tokens from `start` on, read onto the `start` rows the
@@ -678,5 +732,333 @@ mod tests {
             "every prompt token is read or reused"
         );
         assert_eq!(warm.tokens, cold.tokens, "the answer of a cold read");
+    }
+
+    /// The prompt of the card tests, past the indexer's budget of the qwen4exp toy.
+    #[cfg(feature = "gpu")]
+    const CARD_PROMPT: [u32; 20] = [
+        5, 9, 2, 7, 1, 4, 6, 8, 3, 11, 12, 1, 13, 14, 10, 15, 2, 9, 4, 6,
+    ];
+
+    /// Tokens each card request writes: the warm-up, the recording, its checks and replays.
+    #[cfg(feature = "gpu")]
+    const CARD_NEW: usize = 12;
+
+    /// The decode token from which a row comes from a replay no eager run checks: the warm-up,
+    /// the recording and the checks of a first recording come before it.
+    #[cfg(feature = "gpu")]
+    const GRAPH_CHECKED: usize = 2 + super::super::decode::GRAPH_VALIDATIONS;
+
+    /// A model of the card tests on card 0.
+    #[cfg(feature = "gpu")]
+    struct CardModel {
+        /// A new copy of the model on card 0.
+        load: Box<dyn Fn() -> crate::inference::generic_transformer::GenericHeteroTransformer>,
+        /// The tokens of its vocabulary.
+        vocab: usize,
+    }
+
+    #[cfg(feature = "gpu")]
+    impl CardModel {
+        /// The qwen4exp toy, which decodes through recurrent, indexed and n-gram layers.
+        fn qwen4exp() -> Self {
+            use crate::inference::generic_transformer::wide_tests::{toy_on, toy_vocab};
+            Self {
+                load: Box::new(|| toy_on(Some(0))),
+                vocab: toy_vocab(),
+            }
+        }
+
+        /// The small hybrid of short convolutions and attention, its caches in Q8_0.
+        fn hybrid(file: std::sync::Arc<super::super::rerun_tests::File>) -> Self {
+            Self {
+                load: Box::new(move || {
+                    let card = Device::new_cuda(0).expect("card 0");
+                    file.load_with(Some(card), super::super::KvQuant::Q8).0
+                }),
+                vocab: crate::inference::generic_transformer::state_cache_tests::VOCAB,
+            }
+        }
+
+        /// The dense llama of 2 blocks in `dir`, its caches in Q8_0, whose step a card records.
+        fn dense(dir: std::path::PathBuf) -> Self {
+            use super::super::multi_model_card_tests::{BLOCKS, VOCAB};
+            Self {
+                load: Box::new(move || {
+                    use crate::inference::place::layer_executor::HeteroPlan;
+                    let g =
+                        crate::tensor::quantized::gguf_file::open_mapped(dir.join("model.gguf"))
+                            .unwrap();
+                    let bytes = g.mmap.clone();
+                    let card = Device::new_cuda(0).expect("card 0");
+                    crate::inference::generic_transformer::GenericHeteroTransformer::from_gguf_with_kv_quant(
+                        g.content,
+                        &bytes[..],
+                        &std::collections::HashMap::from([(0, card)]),
+                        &HeteroPlan::forced_gpu(BLOCKS, BLOCKS, 0),
+                        super::super::KvQuant::Q8,
+                        None,
+                    )
+                    .unwrap()
+                }),
+                vocab: VOCAB,
+            }
+        }
+
+        /// A token the model never writes.
+        fn no_token(&self) -> u32 {
+            self.vocab as u32 + 1
+        }
+
+        /// An engine holding the model, its word `t{i}` token `i`, a turn opened with `t1`, its
+        /// end token `end`.
+        async fn engine(&self, end: u32) -> LlmEngine {
+            use super::super::block_draft_tests::tokenizer_of;
+            // The decisions on the step's recording are printed with the result.
+            let _ = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_test_writer()
+                .try_init();
+            let (engine, _) = engine_of((self.load)()).await;
+            // A grammar reads the bytes of each word through the tokenizer's decoder.
+            let mut words = tokenizer_of(self.vocab);
+            words.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+            words.add_special_tokens(&[tokenizers::AddedToken::from("t1", true).single_word(true)]);
+            if let Some(state) = engine.model_state.lock().await.as_mut() {
+                state.tokenizer = std::sync::Arc::new(words);
+                state.vocab_size = self.vocab;
+                state.eos_token_id = end;
+            }
+            engine
+        }
+
+        /// The greedy tokens an eager decode of the model writes after `prompt`, one forward per
+        /// token, `end` held back while fewer than `min_tokens` are written.
+        fn eager_tokens(
+            &self,
+            prompt: &[u32],
+            new: usize,
+            end: u32,
+            min_tokens: usize,
+        ) -> Vec<u32> {
+            use crate::inference::engine::model_backend::{GenericBackend, ModelBackend};
+            let mut b = GenericBackend((self.load)());
+            let x = Tensor::new(prompt, &Device::Cpu)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap();
+            let mut logits = b.forward_prefill_chunked(&x, 0).unwrap();
+            let mut out = Vec::new();
+            loop {
+                let mut row = logits
+                    .to_device(&Device::Cpu)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_dtype(crate::tensor::DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                if out.len() < min_tokens {
+                    if let Some(l) = row.get_mut(end as usize) {
+                        *l = f32::NEG_INFINITY;
+                    }
+                }
+                let next = row
+                    .iter()
+                    .enumerate()
+                    .fold((0, f32::NEG_INFINITY), |best, (i, &l)| {
+                        if l > best.1 {
+                            (i, l)
+                        } else {
+                            best
+                        }
+                    })
+                    .0 as u32;
+                if next == end {
+                    break;
+                }
+                out.push(next);
+                if out.len() >= new {
+                    break;
+                }
+                let x = Tensor::new(&[next], &Device::Cpu)
+                    .unwrap()
+                    .unsqueeze(0)
+                    .unwrap();
+                logits = b.forward(&x, prompt.len() + out.len() - 1).unwrap();
+            }
+            out
+        }
+    }
+
+    /// `tokens` as the words of the card models' tokenizer.
+    #[cfg(feature = "gpu")]
+    fn words(tokens: &[u32]) -> String {
+        tokens
+            .iter()
+            .map(|t| format!("t{t}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The step the engine's model keeps for the next request, with the model's graph
+    /// generation, while the two agree.
+    #[cfg(feature = "gpu")]
+    async fn kept_step(engine: &LlmEngine) -> Option<(Tensor, Option<(u64, u64)>)> {
+        let guard = engine.model_state.lock().await;
+        let state = guard.as_ref()?;
+        let now = state.model.graph_generation();
+        if !state.kept_graphs.current(now) {
+            return None;
+        }
+        let (_, logits) = state.kept_graphs.held()?.step.as_ref()?;
+        Some((logits.clone(), now))
+    }
+
+    /// A request of `model` held to the call grammar of a tool writes the tokens of the eager
+    /// decode, and keeps its recorded step when `records`.
+    #[cfg(feature = "gpu")]
+    async fn call_grammar_request(model: &CardModel, records: bool) {
+        use crate::api::tool_calls::ToolFormat;
+        let tools: Vec<crate::api::Tool> = serde_json::from_value(serde_json::json!([
+            {"type": "function", "function": {"name": "read_file", "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }}}
+        ]))
+        .unwrap();
+        let end = model.no_token();
+        let want = model.eager_tokens(&CARD_PROMPT, CARD_NEW, end, 0);
+        let engine = model.engine(end).await;
+        let mut p = params(CARD_NEW);
+        let spec = crate::api::tool_grammar::lazy_tool_spec(ToolFormat::Hermes, &tools, false)
+            .expect("a call grammar for the tool");
+        p.grammar = Some(spec.to_spec());
+        let got = engine.generate(&words(&CARD_PROMPT), p).await.unwrap();
+        assert_eq!(
+            &got.tokens[CARD_PROMPT.len()..],
+            &want[..],
+            "the eager tokens"
+        );
+        if records {
+            assert!(
+                kept_step(&engine).await.is_some(),
+                "the step was recorded, every check of its replays held, and it is kept"
+            );
+        }
+    }
+
+    /// A request of `model` with a minimum length writes the tokens of the eager decode: the
+    /// minimum holds the end token back on a replayed row as on an eager one.
+    /// The recorded step is kept when `records`.
+    #[cfg(feature = "gpu")]
+    async fn minimum_length_request(model: &CardModel, records: bool) {
+        let free = model.eager_tokens(&CARD_PROMPT, CARD_NEW, model.no_token(), 0);
+        // The end token is the free decode's first new token once its step replays unchecked.
+        let at = (GRAPH_CHECKED..CARD_NEW)
+            .find(|&i| !free[..i].contains(&free[i]))
+            .expect("a token the free decode writes for the first time once it replays");
+        let end = free[at];
+        let want = model.eager_tokens(&CARD_PROMPT, CARD_NEW, end, CARD_NEW);
+        assert_ne!(want, free, "the minimum length changes the answer");
+        let engine = model.engine(end).await;
+        let mut p = params(CARD_NEW);
+        p.rules.min_tokens = CARD_NEW;
+        assert!(p.rules.decodes_sequentially());
+        let got = engine.generate(&words(&CARD_PROMPT), p).await.unwrap();
+        assert_eq!(
+            &got.tokens[CARD_PROMPT.len()..],
+            &want[..],
+            "the eager tokens"
+        );
+        if records {
+            assert!(
+                kept_step(&engine).await.is_some(),
+                "the step was recorded, every check of its replays held, and it is kept"
+            );
+        }
+    }
+
+    /// On a card, a request held to a call grammar records its step, replays it, and writes the
+    /// tokens of the eager decode.
+    #[cfg(feature = "gpu")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs an idle CUDA card"]
+    async fn on_a_card_a_request_held_to_a_call_grammar_replays_its_step() {
+        use super::super::multi_model_card_tests::{model_on_disk, NARROW};
+        let dir = model_on_disk(NARROW);
+        call_grammar_request(&CardModel::dense(dir.clone()), true).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On a card, a request with a minimum length records its step, replays it, and writes the
+    /// tokens of the eager decode.
+    #[cfg(feature = "gpu")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs an idle CUDA card"]
+    async fn on_a_card_a_request_with_a_minimum_length_replays_its_step() {
+        use super::super::multi_model_card_tests::{model_on_disk, NARROW};
+        let dir = model_on_disk(NARROW);
+        minimum_length_request(&CardModel::dense(dir.clone()), true).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On a card, a model with recurrent states writes the tokens of the eager decode for a
+    /// request held to a call grammar and for one with a minimum length, whether its step
+    /// records and replays or not: the qwen4exp toy through its recurrent, indexed and n-gram
+    /// layers, the hybrid through its short convolutions.
+    #[cfg(feature = "gpu")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs an idle CUDA card"]
+    async fn on_a_card_a_recurrent_model_writes_the_eager_tokens_on_the_sequential_path() {
+        let file = std::sync::Arc::new(super::super::rerun_tests::File::new("seq-recurrent"));
+        for model in [CardModel::qwen4exp(), CardModel::hybrid(file)] {
+            call_grammar_request(&model, false).await;
+            minimum_length_request(&model, false).await;
+        }
+    }
+
+    /// On a card, the step a plain request kept is replayed by the sequential request that reads
+    /// its text on, and kept again: nothing the step reads moved.
+    #[cfg(feature = "gpu")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs an idle CUDA card"]
+    async fn on_a_card_the_step_a_plain_request_kept_survives_a_sequential_request() {
+        use super::super::multi_model_card_tests::{model_on_disk, NARROW};
+        let dir = model_on_disk(NARROW);
+        let model = CardModel::dense(dir.clone());
+        let engine = model.engine(model.no_token()).await;
+        let first = engine
+            .generate(&words(&CARD_PROMPT), params(CARD_NEW))
+            .await
+            .unwrap();
+        let (kept, recorded_at) = kept_step(&engine)
+            .await
+            .expect("the plain request kept its step");
+        let want = model.eager_tokens(&first.tokens, CARD_NEW, model.no_token(), 0);
+        let got = engine
+            .generate(&words(&first.tokens), sequential(CARD_NEW))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            got.cached_prompt_tokens > 0,
+            "the plain request's text is reused"
+        );
+        assert_eq!(
+            &got.tokens[first.tokens.len()..],
+            &want[..],
+            "the eager tokens"
+        );
+        let (still, now) = kept_step(&engine)
+            .await
+            .expect("the step survived the sequential request");
+        assert_eq!(now, recorded_at, "no buffer the step reads moved");
+        assert!(
+            still.shares_storage(&kept),
+            "the sequential request replayed the kept step rather than recording its own"
+        );
     }
 }

@@ -19,8 +19,15 @@ fn toy() -> GenericHeteroTransformer {
 }
 
 /// The toy placed on card `ordinal`, or on the host.
-fn toy_on(ordinal: Option<usize>) -> GenericHeteroTransformer {
+pub(crate) fn toy_on(ordinal: Option<usize>) -> GenericHeteroTransformer {
     toy_with(ordinal, KvQuant::Off)
+}
+
+/// The tokens of the toy's vocabulary.
+pub(crate) fn toy_vocab() -> usize {
+    let file = std::fs::File::open(dir().join("toy.gguf")).unwrap();
+    let content = gguf_file::Content::read(&mut std::io::BufReader::new(file)).unwrap();
+    content.tensor_infos["token_embd.weight"].shape.dims()[0]
 }
 
 /// The toy placed on card `ordinal`, or on the host, with its caches in `kv`.
@@ -2121,4 +2128,348 @@ fn steps_cut_back_to_their_checkpoint_on_the_host_run_again_to_the_same_bits() {
 #[ignore = "needs an idle CUDA card"]
 fn steps_cut_back_to_their_checkpoint_on_a_card_run_again_to_the_same_bits() {
     steps_cut_back_to_their_checkpoint_run_again_to_the_same_bits(Some(0));
+}
+
+/// The decode step run through the step's buffers, as the warm-up, the checks and every replay of
+/// a recorded step run it, gives the logits of the eager forward bit for bit, its caches in F16
+/// and in Q8_0.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "needs an idle CUDA card"]
+fn a_step_through_its_buffers_gives_the_bits_of_the_eager_forward() {
+    let bytes = vectors();
+    let v = SafeTensors::deserialize(&bytes).unwrap();
+    let prompt = ids(&v, "b.ids");
+    let x = Tensor::from_vec(prompt.clone(), (1, prompt.len()), &Device::Cpu).unwrap();
+    let bits = |t: &Tensor| -> Vec<u32> {
+        t.to_device(&Device::Cpu)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    };
+    let argmax = |b: &[u32]| {
+        b.iter()
+            .map(|&x| f32::from_bits(x))
+            .enumerate()
+            .fold(
+                (0, f32::NEG_INFINITY),
+                |m, (i, x)| if x > m.1 { (i, x) } else { m },
+            )
+            .0 as u32
+    };
+    let mut parted = Vec::new();
+    for kv in [KvQuant::Off, KvQuant::Q8] {
+        let (mut eager, mut stepped) = (toy_with(Some(0), kv), toy_with(Some(0), kv));
+        let mut row = bits(&eager.forward(&x, 0).unwrap());
+        let _ = stepped.forward(&x, 0).unwrap();
+        // The eager forward's token is fed to both.
+        for i in 0..8 {
+            let pos = prompt.len() + i;
+            let input = Tensor::from_vec(vec![argmax(&row)], (1, 1), &Device::Cpu).unwrap();
+            let want = bits(&eager.forward(&input, pos).unwrap());
+            stepped.update_graph_state(pos).unwrap();
+            stepped.embed_for_graph(&input).unwrap();
+            let got = bits(&stepped.forward_from_hidden().unwrap());
+            stepped.sync_kv_len_for_graph(pos + 1);
+            let differ = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+            if differ > 0 {
+                parted.push(format!(
+                    "{kv:?}: step {i}, {differ} of {} logits",
+                    want.len()
+                ));
+                break;
+            }
+            row = want;
+        }
+    }
+    assert!(
+        parted.is_empty(),
+        "the step parts from the eager forward: {parted:?}"
+    );
+}
+
+/// The floats of `t`, widened to F64.
+#[cfg(feature = "gpu")]
+fn floats64(t: &Tensor) -> Vec<f64> {
+    t.to_device(&Device::Cpu)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap()
+        .into_iter()
+        .map(f64::from)
+        .collect()
+}
+
+/// The largest absolute difference of `got` to `want`, and its relative L2 distance.
+#[cfg(feature = "gpu")]
+fn errors(want: &[f64], got: &[f64]) -> (f64, f64) {
+    let (mut dd, mut ww, mut mx) = (0f64, 0f64, 0f64);
+    for (w, g) in want.iter().zip(got) {
+        dd += (w - g) * (w - g);
+        ww += w * w;
+        mx = mx.max((w - g).abs());
+    }
+    (mx, (dd / ww).sqrt())
+}
+
+/// The toy on card 0 after the prompt and its first decode token, and the residual every layer
+/// reads for that token, taken from the eager forward of the token's embedding.
+/// The last entry is the residual the head reads.
+#[cfg(feature = "gpu")]
+fn residuals_of_a_decoded_token(kv: KvQuant) -> (GenericHeteroTransformer, Vec<Tensor>) {
+    let bytes = vectors();
+    let v = SafeTensors::deserialize(&bytes).unwrap();
+    let prompt = ids(&v, "b.ids");
+    let x = Tensor::from_vec(prompt.clone(), (1, prompt.len()), &Device::Cpu).unwrap();
+    let mut card = toy_with(Some(0), kv);
+    let first = floats64(&card.forward(&x, 0).unwrap());
+    let token = first
+        .iter()
+        .enumerate()
+        .fold((0, f64::MIN), |m, (i, &v)| if v > m.1 { (i, v) } else { m })
+        .0 as u32;
+    let pos = prompt.len();
+    let input = Tensor::from_vec(vec![token], (1, 1), &Device::Cpu).unwrap();
+    card.update_graph_state(pos).unwrap();
+    card.embed_for_graph(&input).unwrap();
+    let mut r = card
+        .graph_hidden_buffer
+        .clone()
+        .unwrap()
+        .force_contiguous()
+        .unwrap();
+    let ngram = card.ngram.as_ref().and_then(|g| g.pending.clone());
+    let mut seen = Vec::new();
+    for li in 0..card.layers.len() {
+        seen.push(r.clone());
+        let rows = card.layers[li]
+            .ngram
+            .is_some()
+            .then(|| ngram.clone())
+            .flatten();
+        r = card.layers[li]
+            .forward(&r, None, pos, rows.as_ref(), None, None, None)
+            .unwrap();
+    }
+    seen.push(r);
+    (card, seen)
+}
+
+/// The feed-forward mix of a decoded token, which the recorded step and the eager decode both
+/// write in F32, is no farther from the host's mix than the F16 one, layer by layer; the residual
+/// after the feed-forward is reported for both.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "needs an idle CUDA card"]
+fn a_decoded_tokens_feed_forward_mix_in_f32_is_the_closer_to_the_host() {
+    use super::card_packed::no_farther;
+    use super::hyper::{combine, combine_on_card};
+    let (mut card, seen) = residuals_of_a_decoded_token(KvQuant::Off);
+    let mut host = toy_on(None);
+    let mut failed = Vec::new();
+    for li in 0..card.layers.len() {
+        let r = &seen[li];
+        let dev = r.device();
+        let r_host = r.to_device(&Device::Cpu).unwrap();
+        let ffn = &card.layers[li].hyper.as_ref().expect("a wide layer").ffn;
+        let (s, d) = (ffn.streams(), ffn.dim());
+        let xn = ffn.normed_on_card(r).unwrap();
+        let (m32, inj32) = ffn.mix_on_card(&xn, false).unwrap();
+        let (m16, inj16) = ffn.mix_on_card(&xn, true).unwrap();
+        let (hm, hi) = host.layers[li]
+            .hyper
+            .as_ref()
+            .unwrap()
+            .ffn
+            .mix(&r_host)
+            .unwrap();
+        let want = floats64(&hm);
+        let (e32, e16) = (
+            errors(&want, &floats64(&m32)),
+            errors(&want, &floats64(&m16)),
+        );
+        eprintln!("layer {li} mix: F32 {e32:?}, F16 {e16:?}");
+        if !no_farther(e16.1, e32.1, s * d) {
+            failed.push(format!(
+                "layer {li}: the F32 mix is farther than the F16 one"
+            ));
+        }
+        let o32 = card.layers[li].feed_forward(&m32, &dev).unwrap();
+        let o16 = card.layers[li].feed_forward(&m16, &dev).unwrap();
+        let ho = host.layers[li].feed_forward(&hm, &Device::Cpu).unwrap();
+        let (r32, _) = combine_on_card(r, &o32, &inj32.unwrap(), None, s, d).unwrap();
+        let (r16, _) = combine_on_card(r, &o16, &inj16.unwrap(), None, s, d).unwrap();
+        let want = floats64(&combine(&r_host, &ho, &hi.unwrap()).unwrap());
+        eprintln!(
+            "layer {li} residual after the feed-forward: F32 {:?}, F16 {:?}",
+            errors(&want, &floats64(&r32)),
+            errors(&want, &floats64(&r16))
+        );
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// The norm a layer hands the next in the recorded step, taken in its write-back, is the norm
+/// the eager decode takes of the residual apart, bit for bit, at the distance of both to the
+/// norm computed in F64.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "needs an idle CUDA card"]
+fn the_norm_handed_to_the_next_layer_is_the_norm_taken_apart() {
+    use super::hyper::combine_on_card;
+    let (mut card, seen) = residuals_of_a_decoded_token(KvQuant::Off);
+    for li in 0..card.layers.len() - 1 {
+        let r = &seen[li];
+        let dev = r.device();
+        let ffn = &card.layers[li].hyper.as_ref().expect("a wide layer").ffn;
+        let (s, d) = (ffn.streams(), ffn.dim());
+        let xn = ffn.normed_on_card(r).unwrap();
+        let (mixed, inj) = ffn.mix_on_card(&xn, false).unwrap();
+        let inj = inj.unwrap();
+        let out = card.layers[li].feed_forward(&mixed, &dev).unwrap();
+        let next = &card.layers[li + 1]
+            .hyper
+            .as_ref()
+            .expect("a wide layer")
+            .attn;
+        let (written, chained) = combine_on_card(r, &out, &inj, Some(next), s, d).unwrap();
+        let apart = next.normed_on_card(&written).unwrap();
+        let (gamma, eps) = next.norm_params();
+        let (gamma, res) = (floats64(gamma), floats64(&written));
+        let mut want = vec![0f64; res.len()];
+        for st in 0..s {
+            let row = &res[st * d..(st + 1) * d];
+            let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f64>() / d as f64 + eps as f64).sqrt();
+            for j in 0..d {
+                want[st * d + j] = row[j] * inv * gamma[st * d + j];
+            }
+        }
+        let (chained, apart) = (floats64(&chained.unwrap()), floats64(&apart));
+        eprintln!(
+            "layer {li} next norm: handed over {:?}, apart {:?}",
+            errors(&want, &chained),
+            errors(&want, &apart)
+        );
+        assert_eq!(chained, apart, "layer {li}: the norm handed over");
+    }
+}
+
+/// The output mixer by tensor ops, which the recorded step and the eager decode both run, is no
+/// farther from the host's mixer than the fused launches, over the residuals of 8 decoded tokens.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "needs an idle CUDA card"]
+fn the_output_mixer_by_tensor_ops_is_no_farther_from_the_host_than_the_fused_one() {
+    use super::card_packed::no_farther;
+    let bytes = vectors();
+    let v = SafeTensors::deserialize(&bytes).unwrap();
+    let prompt = ids(&v, "b.ids");
+    let x = Tensor::from_vec(prompt.clone(), (1, prompt.len()), &Device::Cpu).unwrap();
+    let mut card = toy_with(Some(0), KvQuant::Off);
+    let host = toy_on(None);
+    let mut row = floats64(&card.forward(&x, 0).unwrap());
+    let (mut worst_ops, mut worst_fused) = ((0f64, 0f64), (0f64, 0f64));
+    for i in 0..8 {
+        let token = row
+            .iter()
+            .enumerate()
+            .fold((0, f64::MIN), |m, (i, &v)| if v > m.1 { (i, v) } else { m })
+            .0 as u32;
+        let pos = prompt.len() + i;
+        let input = Tensor::from_vec(vec![token], (1, 1), &Device::Cpu).unwrap();
+        // The residual the head reads: the last layer's, captured by the head's feature buffer.
+        card.update_graph_state(pos).unwrap();
+        card.embed_for_graph(&input).unwrap();
+        row = floats64(&card.forward_from_hidden().unwrap());
+        card.sync_kv_len_for_graph(pos + 1);
+        let hidden = card.graph_feature.clone().unwrap();
+        let oh = card.output_hyper.as_ref().unwrap();
+        let (fused, _) = oh
+            .mix_on_card(&oh.normed_on_card(&hidden).unwrap(), false)
+            .unwrap();
+        let (ops, _) = oh.mix(&hidden).unwrap();
+        let (want, _) = host
+            .output_hyper
+            .as_ref()
+            .unwrap()
+            .mix(&hidden.to_device(&Device::Cpu).unwrap())
+            .unwrap();
+        let want = floats64(&want);
+        let (e_ops, e_fused) = (
+            errors(&want, &floats64(&ops)),
+            errors(&want, &floats64(&fused)),
+        );
+        worst_ops = (worst_ops.0.max(e_ops.0), worst_ops.1.max(e_ops.1));
+        worst_fused = (worst_fused.0.max(e_fused.0), worst_fused.1.max(e_fused.1));
+    }
+    eprintln!("output mixer: tensor ops {worst_ops:?}, fused {worst_fused:?}");
+    let width = card.config.embedding_length;
+    assert!(
+        no_farther(worst_fused.1, worst_ops.1, width),
+        "the tensor ops are farther from the host than the fused launches"
+    );
+}
+
+/// The float head an output mixer reads, held on the card as stored, is no farther from the
+/// exact product than the host copy; an F16 copy, which the recorded step read before, is
+/// reported beside it.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "needs an idle CUDA card"]
+fn an_output_mixers_float_head_on_the_card_is_no_farther_from_the_exact_product_than_the_host() {
+    use super::card_packed::no_farther;
+    let (card, seen) = residuals_of_a_decoded_token(KvQuant::Off);
+    let hidden = seen.last().unwrap();
+    let (mixed, _) = card.output_hyper.as_ref().unwrap().mix(hidden).unwrap();
+    let normed = mixed.reshape((1, card.config.embedding_length)).unwrap();
+    let mut file = std::fs::File::open(dir().join("toy.gguf")).unwrap();
+    let content = gguf_file::Content::read(&mut file).unwrap();
+    let w = content
+        .tensor(&mut file, "output.weight", &Device::Cpu)
+        .unwrap()
+        .dequantize(&Device::Cpu)
+        .unwrap();
+    let (wv, xv) = (floats64(&w), floats64(&normed));
+    let exact: Vec<f64> = wv
+        .chunks_exact(xv.len())
+        .map(|row| row.iter().zip(&xv).map(|(a, b)| a * b).sum())
+        .collect();
+    let card_head = card
+        .output_proj_cuda_qmm
+        .as_ref()
+        .expect("a card head as stored")
+        .forward(&normed)
+        .unwrap();
+    let host_head = card
+        .host_head()
+        .unwrap()
+        .forward(&normed.to_device(&Device::Cpu).unwrap())
+        .unwrap();
+    let half = w
+        .to_dtype(DType::F16)
+        .unwrap()
+        .to_device(&normed.device())
+        .unwrap();
+    let half_head = crate::tensor::quantized::half_head(&normed, &half).unwrap();
+    let (on_card, on_host, in_f16) = (
+        errors(&exact, &floats64(&card_head)),
+        errors(&exact, &floats64(&host_head)),
+        errors(&exact, &floats64(&half_head)),
+    );
+    eprintln!("head product: card as stored {on_card:?}, host copy {on_host:?}, F16 {in_f16:?}");
+    assert!(
+        no_farther(on_host.1, on_card.1, xv.len()),
+        "the card head is farther from the exact product than the host copy"
+    );
 }

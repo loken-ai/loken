@@ -40,8 +40,13 @@ enum Head {
 }
 
 pub(super) fn tokenizer() -> Tokenizer {
+    tokenizer_of(VOCAB)
+}
+
+/// A tokenizer whose word `t{i}` is token `i`, for `words` tokens.
+pub(super) fn tokenizer_of(words: usize) -> Tokenizer {
     let vocab: ahash::AHashMap<String, u32> =
-        (0..VOCAB as u32).map(|i| (format!("t{i}"), i)).collect();
+        (0..words as u32).map(|i| (format!("t{i}"), i)).collect();
     let model = WordLevel::builder()
         .vocab(vocab)
         .unk_token("t0".into())

@@ -365,25 +365,11 @@ impl LlmEngine {
             // The window of the next placement takes the prompts the model is asked for.
             context_pace.note_context((prompt_tokens.len() + answer_tokens) as u64);
 
-            // Request-start graph hygiene: the graphs kept from the last request stay, with
-            // the buffers they read, while the model's graph generation is the one they were
-            // recorded at; the quantised caches' capture flags are released so the prefill may
-            // grow them (a growth moves the generation and drops the graphs before the decode).
-            // Otherwise the prior request's graph state (per-layer rope/mask buffers, capture
-            // flags) is dropped. Either way the decode re-primes what the graphs read on its
-            // first token. Does NOT touch KV contents, so prefix reuse below is unaffected.
-            #[cfg(feature = "gpu")]
-            let graphs_kept = state.kept_graphs.current(state.model.graph_generation());
-            #[cfg(not(feature = "gpu"))]
-            let graphs_kept = false;
-            if graphs_kept {
-                state.model.suspend_graph_captured();
-            } else {
-                #[cfg(feature = "gpu")]
-                state.kept_graphs.clear();
-                state.model.note_graphs_kept(None);
-                state.model.invalidate_graph_state();
-            }
+            // The graphs kept from the last request wait for the decode while nothing they
+            // read moved.
+            // The decode primes what the graphs read on its first token.
+            #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
+            let graphs_kept = super::step_graph::hold_kept_graphs(state);
 
             // -- GLOBAL prompt cache (ollama parity, non-streaming) -----------
             // A sessionless text request reuses the common prefix of the single

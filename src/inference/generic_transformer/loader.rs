@@ -5424,7 +5424,10 @@ impl GenericHeteroTransformer {
                                 | crate::tensor::quantized::GgmlDType::BF16
                         )
                     });
-                let head = if dense && !narrows() {
+                // An output mixer's float head is held on the card as stored.
+                // The eager decode and the recorded step take the same product from it, no
+                // farther from the exact one than the host copy.
+                let head = if dense && (!narrows() || config.hyper.is_some()) {
                     let qt = source.read(output_weight_name, &Device::Cpu)?;
                     info!(
                         "  Output projection runs as stored on the card: {}",

@@ -1947,6 +1947,7 @@ mod routing_steps;
 mod lazy_grammar;
 pub(crate) use lazy_grammar::LazyToolSpec;
 mod sequential;
+mod step_graph;
 pub use query::SegmentInputs;
 pub(crate) mod draft_mark;
 mod spec;

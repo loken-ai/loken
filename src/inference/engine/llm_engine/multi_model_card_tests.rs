@@ -17,10 +17,10 @@ const HIDDEN: usize = 256;
 const HEADS: usize = 4;
 const KV_HEADS: usize = 2;
 const HEAD_DIM: usize = HIDDEN / HEADS;
-const BLOCKS: usize = 2;
-const VOCAB: usize = 512;
+pub(super) const BLOCKS: usize = 2;
+pub(super) const VOCAB: usize = 512;
 /// The feed-forward of the narrow model.
-const NARROW: usize = 512;
+pub(super) const NARROW: usize = 512;
 /// The feed-forward of the wide model: its decode scratch is larger than the narrow one's.
 const WIDE: usize = 8192;
 /// Tokens each answer writes.
@@ -57,7 +57,7 @@ fn tokenizer() -> Tokenizer {
 
 /// A dense llama of feed-forward `ffn` on disk beside its tokenizer, in a directory of its own.
 /// Returns the directory; the caller removes it.
-fn model_on_disk(ffn: usize) -> std::path::PathBuf {
+pub(super) fn model_on_disk(ffn: usize) -> std::path::PathBuf {
     let meta = vec![
         (
             "general.architecture".to_string(),

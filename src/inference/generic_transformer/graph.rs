@@ -1712,11 +1712,12 @@ impl GenericHeteroTransformer {
             )?;
         }
         self.step_feature();
+        // The final mixer runs the eager head's tensor ops: the step and the eager decode give
+        // the same logits.
         let wide_normed: Option<Tensor> = match self.output_hyper.as_ref() {
             #[cfg(feature = "gpu")]
             Some(oh) => {
-                let xn = oh.normed_on_card(&hidden)?;
-                let (mixed, _) = oh.mix_on_card(&xn, false)?;
+                let (mixed, _) = oh.mix(&hidden.to_device(&oh.device())?)?;
                 Some(mixed.reshape((1, self.config.embedding_length))?)
             }
             #[cfg(not(feature = "gpu"))]

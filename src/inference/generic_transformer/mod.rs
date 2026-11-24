@@ -44,7 +44,7 @@ mod card_host_parity;
 #[cfg(all(test, feature = "gpu"))]
 mod wide_quant_mixer_card_tests;
 #[cfg(test)]
-mod wide_tests;
+pub(crate) mod wide_tests;
 
 pub mod block_draft;
 #[cfg(test)]

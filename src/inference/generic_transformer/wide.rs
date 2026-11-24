@@ -670,10 +670,13 @@ impl GenericTransformerLayer {
         if self.kv_only {
             return Ok(r);
         }
+        // A decoded token's router and experts read the mix in F32, as the recorded step does.
+        // The rows of a prompt read it in the sublayer dtype.
+        let ffn_f16 = f16 && settle;
         let (mixed, inj) = staged("mix_ffn", dev, settle, || {
             let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
             hc.ffn
-                .mix_on_card(&xn.expect("the norm was asked for"), f16)
+                .mix_on_card(&xn.expect("the norm was asked for"), ffn_f16)
         })?;
         if let Some((dir, k)) = &probe {
             super::draft_head::dump_rows(dir, &format!("w{k}_c_after_mixer"), &r);
