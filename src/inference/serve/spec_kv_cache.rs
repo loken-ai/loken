@@ -732,6 +732,19 @@ impl SpecKvCache {
         }
     }
 
+    /// Grows the buffers to hold exactly the rows a write of `rows` rows from position `pos`
+    /// needs, when that write grows them.
+    /// A card that runs out of memory ends the growth with a KV cache growth error.
+    pub fn grow_exact_for(&mut self, pos: usize, rows: usize) -> Result<()> {
+        let Some(total) = self.growth_for(pos, rows) else {
+            return Ok(());
+        };
+        let grow = total - self.max_seq_len;
+        let dim = self.dim;
+        self.grow_by(grow, dim)
+            .map_err(|e| self.growth_error(grow, e))
+    }
+
     /// Get the full K buffer (for graph mode - fixed pointer).
     pub fn k_buffer(&self) -> Option<Tensor> {
         self.k.clone()

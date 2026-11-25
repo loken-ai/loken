@@ -112,44 +112,22 @@ impl GenericHeteroTransformer {
             .collect()
     }
 
-    /// Grows every quantised cache to hold `upto` positions and the answer's tokens, before a
-    /// prefill reads them.
-    /// A card short for a growth first gives back the copies of host experts its expert tier
-    /// holds, the coldest first (see [`Self::give_expert_copies_on`]).
-    /// A card whose copies cover less than the growth lacks ends it with a KV cache growth error.
+    /// Grows every cache on a card to hold `upto` positions and the answer's tokens, before a
+    /// prefill reads them: the quantised caches, and the caches of the attention layers that keep
+    /// their history there (see [`Self::grow_layer_with_room`]).
+    /// A history cache grows to exactly the positions it needs, not by doubling.
+    /// The rest of the card stays free for the prefill's work.
+    /// A card short for a growth makes room from what it keeps only for later requests, this
+    /// model's extra expert slots among them, and the cache grows again.
+    /// A growth that still lacks room ends with its KV cache growth error.
     /// Any other refusal leaves the cache to grow as rows arrive.
     #[cfg(feature = "gpu")]
-    pub fn reserve_quant_caches(&mut self, upto: usize) -> crate::tensor::Result<()> {
-        let total = upto.saturating_add(self.answer_tokens);
+    pub fn reserve_prompt_caches(&mut self, upto: usize) -> crate::tensor::Result<()> {
+        let pos = self.kv_len().unwrap_or(0).min(upto);
+        let rows = upto - pos;
         for i in 0..self.layers.len() {
-            if self.layers[i].quant_kv.is_none() {
-                continue;
-            }
-            let mut gave = false;
-            let grown = crate::inference::place::recover::grow_with_room(
-                self,
-                |m| {
-                    m.layers[i]
-                        .quant_kv
-                        .as_mut()
-                        .map_or(Ok(()), |c| c.reserve(total))
-                },
-                |card| crate::inference::place::vram_manager::card_shortfall(card).unwrap_or(0),
-                |m, card, lack| {
-                    let given = m.give_expert_copies_on(card, lack);
-                    gave |= given;
-                    given
-                },
-            );
-            // A growth the copies answered leaves no shortage for a re-plan to read.
-            if gave && grown.is_ok() {
-                crate::inference::place::vram_manager::forget_oom_notes();
-            }
-            if let Err(e) = grown {
-                if crate::inference::place::ladder::is_out_of_memory(&e) {
-                    return Err(crate::tensor::Error::msg(e.to_string()));
-                }
-                tracing::debug!("quantised cache not grown ahead of the prefill: {e}");
+            if self.layer_cache_grows(i, pos, rows.saturating_add(self.answer_tokens)) {
+                self.grow_layer_sized(i, pos, rows, GrowthSize::Exact)?;
             }
         }
         Ok(())
@@ -256,7 +234,7 @@ impl GenericHeteroTransformer {
         for i in 0..self.layers.len() {
             if self.layer_cache_grows(i, pos, ahead) {
                 short |= self
-                    .grow_layer_within(i, pos, ahead, GrowthRoom::Kept)
+                    .grow_layer_within(i, pos, ahead, GrowthRoom::Kept, GrowthSize::Doubling)
                     .is_err_and(|e| crate::inference::place::ladder::is_out_of_memory(&e));
             }
         }
@@ -285,18 +263,31 @@ impl GenericHeteroTransformer {
         pos: usize,
         rows: usize,
     ) -> crate::tensor::Result<()> {
+        self.grow_layer_sized(i, pos, rows, GrowthSize::Doubling)
+    }
+
+    /// Grows the caches of layer `i` as [`Self::grow_layer_with_room`] does, a history cache
+    /// growing as `size` names.
+    #[cfg(feature = "gpu")]
+    fn grow_layer_sized(
+        &mut self,
+        i: usize,
+        pos: usize,
+        rows: usize,
+        size: GrowthSize,
+    ) -> crate::tensor::Result<()> {
         if self.capturing() {
             return Ok(());
         }
         let ahead = rows.saturating_add(self.answer_tokens);
         let short_ahead = match ahead > rows {
-            true => match self.grow_layer_within(i, pos, ahead, GrowthRoom::Kept) {
+            true => match self.grow_layer_within(i, pos, ahead, GrowthRoom::Kept, size) {
                 Ok(()) => return Ok(()),
                 Err(e) => crate::inference::place::ladder::is_out_of_memory(&e),
             },
             false => false,
         };
-        match self.grow_layer_within(i, pos, rows, GrowthRoom::All) {
+        match self.grow_layer_within(i, pos, rows, GrowthRoom::All, size) {
             Err(e) if crate::inference::place::ladder::is_out_of_memory(&e) => Err(e),
             Err(e) => {
                 tracing::debug!("cache of layer {i} not grown ahead of the step: {e}");
@@ -322,6 +313,7 @@ impl GenericHeteroTransformer {
 
     /// Grows the caches of layer `i` to hold `rows` rows from position `pos`, the card making
     /// the room `room` names when it is short (see [`Self::room_for_growth`]).
+    /// A history cache grows as `size` names.
     #[cfg(feature = "gpu")]
     fn grow_layer_within(
         &mut self,
@@ -329,6 +321,7 @@ impl GenericHeteroTransformer {
         pos: usize,
         rows: usize,
         room: GrowthRoom,
+        size: GrowthSize,
     ) -> crate::tensor::Result<()> {
         let total = pos.saturating_add(rows);
         let mut gave = false;
@@ -343,7 +336,10 @@ impl GenericHeteroTransformer {
                         .map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
                 }
                 if keeps_history(layer) {
-                    layer.kv_cache.grow_for(pos, rows)?;
+                    match size {
+                        GrowthSize::Doubling => layer.kv_cache.grow_for(pos, rows)?,
+                        GrowthSize::Exact => layer.kv_cache.grow_exact_for(pos, rows)?,
+                    }
                 }
                 Ok::<(), crate::tensor::Error>(())
             },
@@ -438,9 +434,9 @@ impl GenericHeteroTransformer {
     #[cfg(not(feature = "gpu"))]
     pub fn grow_caches_ahead(&mut self, _pos: usize) {}
 
-    /// Grows every quantised cache ahead of a prefill: none without a card runtime.
+    /// Grows every cache ahead of a prefill: none without a card runtime.
     #[cfg(not(feature = "gpu"))]
-    pub fn reserve_quant_caches(&mut self, _upto: usize) -> crate::tensor::Result<()> {
+    pub fn reserve_prompt_caches(&mut self, _upto: usize) -> crate::tensor::Result<()> {
         Ok(())
     }
 
@@ -545,4 +541,14 @@ enum GrowthRoom {
     Kept,
     /// Everything kept on the card for later requests, the conversation states included.
     All,
+}
+
+/// How a history cache grows to hold the rows asked for.
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrowthSize {
+    /// By its own size, down to the rows asked for on a card that cannot hold that.
+    Doubling,
+    /// To the rows asked for.
+    Exact,
 }

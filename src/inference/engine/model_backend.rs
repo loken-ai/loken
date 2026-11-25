@@ -2288,7 +2288,7 @@ impl ModelBackend for GenericBackend {
     }
 
     fn reserve_prompt_cache(&mut self, upto: usize) -> crate::tensor::Result<()> {
-        self.0.reserve_quant_caches(upto)
+        self.0.reserve_prompt_caches(upto)
     }
 
     fn set_answer_tokens(&mut self, tokens: usize) {
