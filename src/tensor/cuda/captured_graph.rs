@@ -25,8 +25,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 pub(super) struct Recorder {
     pub(super) stream: Arc<CudaStream>,
     pub(super) blas: OnceLock<CudaBlas>,
-    /// The handle's workspace when the card has none pinned, allocated on the card's stream.
-    pub(super) workspace: OnceLock<crate::tensor::gpu_runtime::driver::CudaSlice<u8>>,
+    /// The card's cuBLAS set whose workspace the handle uses, given when a capture takes the
+    /// recorder.
+    pub(super) set: Mutex<Option<Arc<super::BlasSet>>>,
     /// The holders of the stream once the handle is made and nothing else holds it.
     /// A handle of one runtime holds the stream, a handle of the other holds its inner stream.
     pub(super) alone: OnceLock<usize>,
@@ -59,8 +60,8 @@ pub(super) struct Recording {
     pub(super) made: Mutex<Vec<Box<Recorder>>>,
     /// The recorder of the capture in progress, null when none.
     current: AtomicPtr<Recorder>,
-    /// The most card memory one recorder took when it was made: its cuBLAS handle and the
-    /// workspace it allocated, as the card reported them.
+    /// The most card memory one recorder took when it was made: its cuBLAS handle, as the card
+    /// reported it.
     pub(super) bytes: AtomicU64,
 }
 
@@ -183,7 +184,7 @@ impl CudaDevice {
                     made.push(Box::new(Recorder {
                         stream: self.ctx.new_stream()?,
                         blas: OnceLock::new(),
-                        workspace: OnceLock::new(),
+                        set: Mutex::new(None),
                         alone: OnceLock::new(),
                     }));
                     &**made.last().expect("pushed above") as *const Recorder
@@ -323,8 +324,8 @@ pub fn begin_capture(
     match begun {
         Ok(()) => {
             start_recorded();
-            if let Some(ws) = dev.pinned_blas_buffer() {
-                keep_while_recorded(ws);
+            if let Some(set) = dev.recording_blas_set() {
+                keep_while_recorded(set);
             }
         }
         Err(_) => dev.give_back_recording(),

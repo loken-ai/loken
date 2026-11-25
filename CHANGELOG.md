@@ -55,6 +55,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - API: pass the reasoning effort of a request to a chat template that reads it.
 - Serving: keep a conversation in host memory when the cards have no room for it.
 - API: count the card bytes of a wide-residual model in size_vram on /api/ps.
+- Serving: keep the other models of a card computing while one model unloads.
 - API: accept a max_tokens that fills a window wider than 131072 tokens.
 
 ## [0.5.3] - 2026-11-20

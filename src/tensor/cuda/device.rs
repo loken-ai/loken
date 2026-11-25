@@ -281,8 +281,10 @@ pub struct CudaDevice {
     pub(super) fused_module: OnceLock<Arc<CudaModule>>,
     /// Native elementwise kernels (small ops with no production equivalent).
     pub(super) elementwise_module: OnceLock<Arc<CudaModule>>,
-    /// cuBLAS handle for matmul (the cuBLAS handle is thread-safe per NVIDIA).
-    pub(super) blas: OnceLock<crate::tensor::gpu_runtime::cublas::CudaBlas>,
+    /// The cuBLAS handle of the card's stream and the workspace of every handle of the card,
+    /// made at the first call.
+    /// A lease that asks for a larger workspace puts a new set in its place.
+    pub(super) blas: std::sync::Mutex<Option<Arc<BlasSet>>>,
     /// The production mmvq quantized-GEMV module (same PTX the live decode
     /// path compiles from cuda/mmvq_gguf.cu).
     pub(super) mmvq_module: OnceLock<Arc<CudaModule>>,
@@ -313,16 +315,10 @@ pub struct CudaDevice {
     pub(super) xfer_event: OnceLock<CudaEvent>,
     /// The graph recording of this card (see `begin_capture`).
     pub(super) recording: Recording,
-    /// The cuBLAS workspace pinned for every handle of the card, with the leases that hold it.
-    pub(super) blas_workspace: std::sync::Mutex<Option<BlasPin>>,
-    /// The workspace the card's handle uses while none is pinned, of the size cuBLAS
-    /// recommends, made once: the handle then runs the same algorithms before a pin and after
-    /// the last lease.
-    pub(super) own_blas_workspace: OnceLock<crate::tensor::gpu_runtime::driver::CudaSlice<u8>>,
 }
 
-/// A cuBLAS workspace allocated for a card, freed when the last holder drops it: the card while
-/// a lease holds the pin, and every graph that recorded a call with it.
+/// A cuBLAS workspace allocated for a card, freed when the last holder of its [`BlasSet`] drops
+/// it.
 pub struct PinnedBlas {
     ctx: Arc<CudaContext>,
     ptr: u64,
@@ -338,28 +334,39 @@ impl Drop for PinnedBlas {
     }
 }
 
-/// The workspace a card's handles use, and the bytes each lease on it asked for.
-pub(super) struct BlasPin {
-    buffer: Arc<PinnedBlas>,
-    leases: Vec<usize>,
-    /// The workspaces this one replaced, alive while a graph that recorded them lives.
-    replaced: Vec<std::sync::Weak<PinnedBlas>>,
+/// A cuBLAS handle on a card's stream and the workspace every handle of the card uses with it.
+///
+/// The handle keeps this workspace for its whole life: a larger workspace comes with a new set.
+/// The set lives while the card holds it, a call holds it or a graph that recorded it lives.
+/// The handle goes before the workspace: its destruction waits for the work queued on the card.
+pub struct BlasSet {
+    handle: crate::tensor::gpu_runtime::cublas::CudaBlas,
+    workspace: PinnedBlas,
 }
 
-/// A hold on the cuBLAS workspace pinned on a card.
-/// The card's handles use the workspace while a lease is held.
-/// When the last lease goes, they go back to the workspace they had before, and the card drops
-/// the pinned one.
-pub struct BlasLease {
-    dev: Arc<CudaDevice>,
-    bytes: usize,
+/// A cuBLAS handle of a card, held for the calls made with it.
+///
+/// The card's handle holds its [`BlasSet`], so a set a larger one replaced lives until the calls
+/// made with it are queued.
+/// A recording handle belongs to the thread that records on the card.
+pub enum BlasCall<'a> {
+    Card(Arc<BlasSet>),
+    Recording(&'a crate::tensor::gpu_runtime::cublas::CudaBlas),
 }
 
-impl Drop for BlasLease {
-    fn drop(&mut self) {
-        self.dev.release_blas_lease(self.bytes);
+impl std::ops::Deref for BlasCall<'_> {
+    type Target = crate::tensor::gpu_runtime::cublas::CudaBlas;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            BlasCall::Card(set) => &set.handle,
+            BlasCall::Recording(blas) => blas,
+        }
     }
 }
+
+/// A cuBLAS workspace of at least the bytes a caller asked for on a card.
+/// The card keeps it until its context is released.
+pub struct BlasLease(());
 
 /// The workspace cuBLAS recommends a caller give a handle: 32 MiB from compute capability 9.0
 /// on, 4 MiB below.
@@ -627,7 +634,7 @@ impl CudaDevice {
             ordinal,
             fused_module: OnceLock::new(),
             elementwise_module: OnceLock::new(),
-            blas: OnceLock::new(),
+            blas: std::sync::Mutex::new(None),
             mmvq_module: OnceLock::new(),
             quantized_module: OnceLock::new(),
             quantized_fns: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -638,8 +645,6 @@ impl CudaDevice {
             pool_chunk: std::sync::atomic::AtomicU64::new(0),
             xfer_event: OnceLock::new(),
             recording: Recording::default(),
-            blas_workspace: std::sync::Mutex::new(None),
-            own_blas_workspace: OnceLock::new(),
         });
         // Taken HERE because it can only be taken against a pool with nothing spare,
         // and this is the moment that is true: the device has just been opened and
@@ -867,53 +872,87 @@ impl CudaDevice {
         Ok(info)
     }
 
-    /// The cuBLAS handle of [`Self::stream`], created once: the card's, thread-safe per NVIDIA
-    /// docs, or the recording one for the thread that records a graph on the card. Both use the
-    /// workspace [`Self::pin_blas_workspace`] pinned, if any.
-    pub fn blas(&self) -> Result<&crate::tensor::gpu_runtime::cublas::CudaBlas> {
-        let (cell, stream) = match self.recording.mine() {
-            Some(r) => (&r.blas, &r.stream),
-            None => (&self.blas, &self.stream),
-        };
-        if cell.get().is_none() {
-            let b = crate::tensor::gpu_runtime::cublas::CudaBlas::new(stream.clone())
-                .map_err(|e| cublas_err("init", e))?;
-            match self.pinned_blas() {
-                Some((ws, bytes)) => set_blas_workspace(&b, ws, bytes)?,
-                None if std::ptr::eq(cell, &self.blas) => self.own_card_workspace(&b)?,
-                None => {}
-            }
-            let _ = cell.set(b);
+    /// The cuBLAS handle of [`Self::stream`]: the card's, thread-safe per NVIDIA docs, or the
+    /// recording one for the thread that records a graph on the card.
+    /// Both use the workspace of the card's [`BlasSet`], which the handle keeps for its life.
+    pub fn blas(&self) -> Result<BlasCall<'_>> {
+        if let Some(r) = self.recording.mine() {
+            let blas = r
+                .blas
+                .get()
+                .ok_or_else(|| Error("recording cuBLAS handle: not made".into()))?;
+            return Ok(BlasCall::Recording(blas));
         }
-        Ok(cell.get().unwrap())
+        Ok(BlasCall::Card(self.blas_set(0)?))
     }
 
-    /// Makes the cuBLAS handle of the recorder `r` before its capture begins, with the card's
-    /// pinned workspace, or a workspace of its own of the size cuBLAS recommends when none is
-    /// pinned: a handle made or a workspace taken inside a capture is recorded into the graph.
-    pub(super) fn ready_recorder(&self, r: &Recorder) -> Result<()> {
-        if r.blas.get().is_some() {
-            return Ok(());
+    /// The card's [`BlasSet`], with a workspace of at least `bytes`.
+    ///
+    /// A set too small for `bytes` is replaced by a new one: a new handle with a workspace of
+    /// `bytes`, made before any other thread can hold it.
+    /// The first set has the workspace cuBLAS recommends.
+    /// The replaced set lives on while a call or a graph holds it.
+    fn blas_set(&self, bytes: usize) -> Result<Arc<BlasSet>> {
+        let mut current = self.blas.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = current.as_ref().filter(|s| s.workspace.bytes >= bytes) {
+            return Ok(set.clone());
         }
-        // The handle's memory is what the card has less once it is made.
-        // PLACEMENT-EXEMPT: read only to measure the bytes of the handle made here.
-        let free = || self.ctx.mem_get_info().map_or(0, |(free, _)| free as u64);
-        let before = free();
-        let b = crate::tensor::gpu_runtime::cublas::CudaBlas::new(r.stream.clone())
+        let bytes = bytes.max(recommended_blas_workspace(self.mmq_device_info()?.cc));
+        let set = Arc::new(self.new_blas_set(bytes)?);
+        *current = Some(set.clone());
+        Ok(set)
+    }
+
+    /// A cuBLAS handle on the card's stream with a workspace of `bytes` of its own.
+    fn new_blas_set(&self, bytes: usize) -> Result<BlasSet> {
+        use crate::tensor::gpu_runtime::driver::result::malloc_sync;
+        self.ctx
+            .bind_to_thread()
+            .map_err(|e| Error(format!("cuBLAS workspace: {e}")))?;
+        let ptr =
+            unsafe { malloc_sync(bytes) }.map_err(|e| Error(format!("cuBLAS workspace: {e}")))?;
+        let workspace = PinnedBlas {
+            ctx: self.ctx.clone(),
+            ptr,
+            bytes,
+        };
+        let handle = crate::tensor::gpu_runtime::cublas::CudaBlas::new(self.stream.clone())
             .map_err(|e| cublas_err("init", e))?;
-        let mut took = before.saturating_sub(free());
-        match self.pinned_blas() {
-            Some((ws, bytes)) => set_blas_workspace(&b, ws, bytes)?,
-            None => {
-                took += self.own_recorder_workspace(r, &b)?;
-            }
+        set_blas_workspace(&handle, ptr, bytes)?;
+        Ok(BlasSet { handle, workspace })
+    }
+
+    /// Makes the cuBLAS handle of the recorder `r` before its capture begins, and gives it the
+    /// workspace of the card's current [`BlasSet`]: a handle made or a workspace taken inside a
+    /// capture is recorded into the graph.
+    ///
+    /// The caller holds the card's recording, so no other thread uses the recorder's handle.
+    pub(super) fn ready_recorder(&self, r: &Recorder) -> Result<()> {
+        let set = self.blas_set(0)?;
+        if r.blas.get().is_none() {
+            // The handle's memory is what the card has less once it is made.
+            // PLACEMENT-EXEMPT: read only to measure the bytes of the handle made here.
+            let free = || self.ctx.mem_get_info().map_or(0, |(free, _)| free as u64);
+            let before = free();
+            let b = crate::tensor::gpu_runtime::cublas::CudaBlas::new(r.stream.clone())
+                .map_err(|e| cublas_err("init", e))?;
+            let took = before.saturating_sub(free());
+            let _ = r.blas.set(b);
+            // The recorder is idle again when only it and its handle hold the stream.
+            let _ = r.alone.set(Arc::strong_count(&r.stream));
+            self.recording
+                .bytes
+                .fetch_max(took, std::sync::atomic::Ordering::Relaxed);
         }
-        let _ = r.blas.set(b);
-        // The recorder is idle again when only it and its handle hold the stream.
-        let _ = r.alone.set(Arc::strong_count(&r.stream));
-        self.recording
-            .bytes
-            .fetch_max(took, std::sync::atomic::Ordering::Relaxed);
+        let blas = r
+            .blas
+            .get()
+            .ok_or_else(|| Error("recording cuBLAS handle: not made".into()))?;
+        let mut used = r.set.lock().unwrap_or_else(|e| e.into_inner());
+        if !used.as_ref().is_some_and(|u| Arc::ptr_eq(u, &set)) {
+            set_blas_workspace(blas, set.workspace.ptr, set.workspace.bytes)?;
+            *used = Some(set);
+        }
         Ok(())
     }
 
@@ -934,194 +973,22 @@ impl CudaDevice {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The bytes of the cuBLAS workspace pinned on the card, 0 when none is.
-    pub fn pinned_blas_workspace(&self) -> usize {
-        self.pinned_blas().map_or(0, |(_, bytes)| bytes)
+    /// The [`BlasSet`] the calling thread's recording handle uses, for the graph it records.
+    pub(super) fn recording_blas_set(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        let r = self.recording.mine()?;
+        let used = r.set.lock().unwrap_or_else(|e| e.into_inner());
+        used.as_ref()
+            .map(|s| s.clone() as Arc<dyn std::any::Any + Send + Sync>)
     }
 
-    /// The address and bytes of the cuBLAS workspace pinned on the card.
-    fn pinned_blas(&self) -> Option<(u64, usize)> {
-        self.blas_workspace
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|p| (p.buffer.ptr, p.buffer.bytes))
-    }
-
-    /// The cuBLAS workspace pinned on the card, for a graph that records a call with it.
-    pub(super) fn pinned_blas_buffer(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        let pin = self
-            .blas_workspace
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        pin.as_ref()
-            .map(|p| p.buffer.clone() as Arc<dyn std::any::Any + Send + Sync>)
-    }
-
-    /// Gives the recorder `r`'s handle `b` a workspace of its own, of the size cuBLAS
-    /// recommends, made once. Returns the bytes it allocated.
-    fn own_recorder_workspace(
-        &self,
-        r: &Recorder,
-        b: &crate::tensor::gpu_runtime::cublas::CudaBlas,
-    ) -> Result<u64> {
-        use crate::tensor::gpu_runtime::driver::DevicePtr;
-        let mut took = 0;
-        if r.workspace.get().is_none() {
-            let bytes = recommended_blas_workspace(self.mmq_device_info()?.cc);
-            let ws = self
-                .stream
-                .alloc_zeros::<u8>(bytes)
-                .map_err(|e| Error(format!("recording cuBLAS workspace: {e}")))?;
-            let _ = r.workspace.set(ws);
-            took = bytes as u64;
-        }
-        let ws = r.workspace.get().unwrap();
-        set_blas_workspace(b, ws.device_ptr(&self.stream).0, ws.len())?;
-        Ok(took)
-    }
-
-    /// A lease on a cuBLAS workspace of at least `bytes` for every handle of the card: cuBLAS
-    /// then allocates no workspace of its own, which a graph capture forbids.
+    /// A cuBLAS workspace of at least `bytes` for every handle of the card: cuBLAS then
+    /// allocates no workspace of its own, which a graph capture forbids.
     /// Both handles share it, as everything they queue runs in the order of the card's stream.
-    /// A larger request replaces the workspace; a graph that recorded the smaller one keeps it.
+    /// A larger request gives the card a new [`BlasSet`].
+    /// The card keeps the workspace until its context is released.
     pub fn lease_blas_workspace(self: &Arc<Self>, bytes: usize) -> Result<BlasLease> {
-        let mut pin = self
-            .blas_workspace
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if pin.as_ref().is_none_or(|p| p.buffer.bytes < bytes) {
-            let mut next = self.pin_blas(bytes, Vec::new())?;
-            if let Some(old) = pin.take() {
-                next.leases = old.leases;
-                next.replaced = old.replaced;
-                next.replaced.push(Arc::downgrade(&old.buffer));
-            }
-            *pin = Some(next);
-        }
-        if let Some(p) = pin.as_mut() {
-            p.leases.push(bytes);
-        }
-        Ok(BlasLease {
-            dev: self.clone(),
-            bytes,
-        })
-    }
-
-    /// A workspace of `bytes` given to every handle of the card, held by `leases`.
-    fn pin_blas(&self, bytes: usize, leases: Vec<usize>) -> Result<BlasPin> {
-        use crate::tensor::gpu_runtime::driver::result::malloc_sync;
-        self.ctx
-            .bind_to_thread()
-            .map_err(|e| Error(format!("cuBLAS workspace: {e}")))?;
-        let ptr =
-            unsafe { malloc_sync(bytes) }.map_err(|e| Error(format!("cuBLAS workspace: {e}")))?;
-        let buffer = Arc::new(PinnedBlas {
-            ctx: self.ctx.clone(),
-            ptr,
-            bytes,
-        });
-        self.set_blas_everywhere(Some((ptr, bytes)))?;
-        Ok(BlasPin {
-            buffer,
-            leases,
-            replaced: Vec::new(),
-        })
-    }
-
-    /// Ends a lease of `bytes`. The workspace shrinks to the largest lease left, and the last
-    /// lease gives the handles their own workspaces back. The card drops its hold on a
-    /// workspace it no longer uses; a graph that recorded it keeps it.
-    fn release_blas_lease(&self, bytes: usize) {
-        let mut pin = self
-            .blas_workspace
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(p) = pin.as_mut() else {
-            return;
-        };
-        if let Some(i) = p.leases.iter().position(|b| *b == bytes) {
-            p.leases.swap_remove(i);
-        }
-        let largest = p.leases.iter().copied().max();
-        if largest.is_some_and(|l| l >= p.buffer.bytes) {
-            return;
-        }
-        // The calls queued with the workspace run before the card drops it.
-        let _ = self.stream.synchronize();
-        let Some(l) = largest else {
-            match self.set_blas_everywhere(None) {
-                Ok(()) => *pin = None,
-                Err(e) => tracing::warn!("cuBLAS workspace kept on card {}: {e}", self.ordinal),
-            }
-            return;
-        };
-        // A smaller workspace a graph still holds serves again before a new one is made.
-        p.replaced.retain(|w| w.strong_count() > 0);
-        let kept = p
-            .replaced
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .filter(|b| b.bytes >= l)
-            .min_by_key(|b| b.bytes);
-        let next = match kept {
-            Some(buffer) => self
-                .set_blas_everywhere(Some((buffer.ptr, buffer.bytes)))
-                .map(|()| buffer),
-            None => self.pin_blas(l, Vec::new()).map(|n| n.buffer),
-        };
-        match next {
-            Ok(buffer) => {
-                let old = std::mem::replace(&mut p.buffer, buffer);
-                let now = Arc::as_ptr(&p.buffer);
-                p.replaced.retain(|w| !std::ptr::eq(w.as_ptr(), now));
-                p.replaced.push(Arc::downgrade(&old));
-            }
-            Err(e) => tracing::warn!("cuBLAS workspace kept on card {}: {e}", self.ordinal),
-        }
-    }
-
-    /// Gives the card's handle `b` the card's own workspace, of the size cuBLAS recommends, made
-    /// once.
-    fn own_card_workspace(&self, b: &crate::tensor::gpu_runtime::cublas::CudaBlas) -> Result<()> {
-        use crate::tensor::gpu_runtime::driver::DevicePtr;
-        if self.own_blas_workspace.get().is_none() {
-            let bytes = recommended_blas_workspace(self.mmq_device_info()?.cc);
-            let ws = self
-                .stream
-                .alloc_zeros::<u8>(bytes)
-                .map_err(|e| Error(format!("card cuBLAS workspace: {e}")))?;
-            let _ = self.own_blas_workspace.set(ws);
-        }
-        let ws = self.own_blas_workspace.get().unwrap();
-        set_blas_workspace(b, ws.device_ptr(&self.stream).0, ws.len())
-    }
-
-    /// Gives every cuBLAS handle of the card the workspace `ws`, or, for `None`, each handle its
-    /// own.
-    fn set_blas_everywhere(&self, ws: Option<(u64, usize)>) -> Result<()> {
-        if let Some(b) = self.blas.get() {
-            match ws {
-                Some((ptr, bytes)) => set_blas_workspace(b, ptr, bytes)?,
-                None => self.own_card_workspace(b)?,
-            }
-        }
-        let made = self
-            .recording
-            .made
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for r in made.iter() {
-            if let Some(b) = r.blas.get() {
-                match ws {
-                    Some((ptr, bytes)) => set_blas_workspace(b, ptr, bytes)?,
-                    None => {
-                        self.own_recorder_workspace(r, b)?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.blas_set(bytes)?;
+        Ok(BlasLease(()))
     }
 
     /// `name` of `module`, from the cache or the driver: a launch of a kernel the step has
