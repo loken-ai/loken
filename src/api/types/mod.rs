@@ -1145,16 +1145,13 @@ pub struct ChatCompletionRequest {
     pub messages: Vec<Message>,
     #[validate(range(min = 0.0, max = 2.0))]
     pub temperature: Option<f32>,
-    /// Upper bound matches the largest practical decode budget across
-    /// the perimeter (128K-context models). Without a max, a client
-    /// sending `max_tokens: usize::MAX` parses fine here, then the
-    /// engine's `for _ in 0..max_tokens` loop never terminates.
-    #[validate(range(min = 1, max = 131072))]
+    /// Bounded by the largest completion a request may ask for.
+    #[validate(range(min = 1, max = crate::api::handlers::MAX_COMPLETION_TOKENS))]
     pub max_tokens: Option<usize>,
     /// The cap current OpenAI clients send instead of `max_tokens`; the two are
     /// read through `completion_cap`, this one first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[validate(range(min = 1, max = 131072))]
+    #[validate(range(min = 1, max = crate::api::handlers::MAX_COMPLETION_TOKENS))]
     pub max_completion_tokens: Option<usize>,
     /// Token id (as a string, as OpenAI keys it) to a bias added to its logit.
     #[serde(default, skip_serializing_if = "Option::is_none")]

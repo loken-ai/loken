@@ -83,6 +83,7 @@ mod separate;
 mod system;
 
 pub(crate) use anthropic_api::*;
+pub(crate) use sampling::MAX_COMPLETION_TOKENS;
 #[cfg(feature = "audio")]
 pub(crate) use audio::*;
 #[cfg(feature = "image")]

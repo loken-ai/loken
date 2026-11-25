@@ -7,9 +7,12 @@
 
 use super::*;
 
-/// Largest completion a request may ask for: the decode budget of the largest context the
-/// served models open.
-pub(crate) const MAX_TOKENS_CAP: i64 = 131_072;
+/// Largest completion a request may ask for: a completion that fills the largest context a
+/// request may open.
+/// The engine ends a completion at the end of the model's window.
+pub(crate) const MAX_TOKENS_CAP: i64 = NUM_CTX_MAX;
+/// [`MAX_TOKENS_CAP`] for the fields that hold a count.
+pub(crate) const MAX_COMPLETION_TOKENS: usize = MAX_TOKENS_CAP as usize;
 /// Stop sequences a request may carry, and characters per sequence. The engine checks
 /// every sequence against the generated tail at each step.
 pub(crate) const STOP_MAX_ENTRIES: usize = 4;

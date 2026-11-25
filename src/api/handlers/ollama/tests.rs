@@ -454,9 +454,10 @@ fn validate_ollama_options_rejects_each_out_of_range_knob() {
         serde_json::json!({"repeat_penalty": -0.5}),
         "repeat_penalty",
     );
-    // num_predict: < -1 or above the 128K cap.
+    // num_predict: < -1 or above the completion cap.
+    let past_cap = crate::api::handlers::sampling::MAX_TOKENS_CAP + 1;
     bad(serde_json::json!({"num_predict": -2}), "num_predict");
-    bad(serde_json::json!({"num_predict": 200_000}), "num_predict");
+    bad(serde_json::json!({"num_predict": past_cap}), "num_predict");
     // num_ctx: < 1 or above 1M.
     bad(serde_json::json!({"num_ctx": 0}), "num_ctx");
     bad(serde_json::json!({"num_ctx": 2_000_000}), "num_ctx");
@@ -465,10 +466,7 @@ fn validate_ollama_options_rejects_each_out_of_range_knob() {
     bad(serde_json::json!({"top_k": 2_000_000}), "top_k");
     // repeat_last_n: same shape.
     bad(serde_json::json!({"repeat_last_n": -1}), "repeat_last_n");
-    bad(
-        serde_json::json!({"repeat_last_n": 200_000}),
-        "repeat_last_n",
-    );
+    bad(serde_json::json!({"repeat_last_n": past_cap}), "repeat_last_n");
     // stop: too many entries.
     bad(
         serde_json::json!({"stop": ["a", "b", "c", "d", "e"]}),
