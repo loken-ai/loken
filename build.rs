@@ -94,9 +94,6 @@ fn main() {
 
     link_cxx_runtime_statically();
 
-    println!("cargo:rerun-if-changed=src/inference/sampling_kernels.cu");
-    println!("cargo:rerun-if-changed=src/inference/sampling_kernels.h");
-
     // WMMA/IMMA tensor-core kernels that NVRTC cannot JIT-compile (they use
     // `mma.sync` + cuda_runtime.h <<<>>> host launchers). These are relocated
     // out of the vendored fork and compiled here with NVCC into a static lib,
