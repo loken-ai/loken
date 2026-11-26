@@ -4514,6 +4514,7 @@ mod tests {
 
     /// A bounded SwiGLU is served only in a layer the exact kernels read.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_bounded_swiglu_is_served_only_through_the_exact_kernels() {
         let Ok(card) = Device::new_cuda(0) else {
             eprintln!("skipping: no usable CUDA device");
@@ -4677,7 +4678,7 @@ mod tests {
     /// Experts split by id range across two cards give the rows of one card holding them all: a
     /// decoded token, a few rows and a prefill wide enough for the expert-batched kernels.
     #[test]
-    #[ignore = "needs two idle CUDA cards"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs two idle CUDA cards")]
     fn experts_split_across_two_cards_give_the_rows_of_one_card() {
         use crate::inference::generic_transformer::moe_weights::ExpertShard;
         let (Ok(first), Ok(second)) = (Device::new_cuda(0), Device::new_cuda(1)) else {
@@ -4728,7 +4729,7 @@ mod tests {
     /// cards' pairs zero, sum to the rows of one card holding them all: a decoded token, a few
     /// rows and a prefill wide enough for the expert-batched kernels.
     #[test]
-    #[ignore = "needs two idle CUDA cards"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs two idle CUDA cards")]
     fn the_cards_of_a_split_layer_sum_to_the_rows_of_one_card() {
         use crate::inference::generic_transformer::moe_weights::{ExpertShard, LocalExperts};
         let (Ok(first), Ok(second)) = (Device::new_cuda(0), Device::new_cuda(1)) else {
@@ -4808,6 +4809,7 @@ mod tests {
     /// A decoded token through the tier gives what the host's expert loop gives, whatever the
     /// cache holds: nothing hot, some of it, then the hot experts after the worker has copied them.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_token_through_the_tier_matches_the_host_whatever_the_cache_holds() {
         a_token_through_the_tier(false);
     }
@@ -4815,6 +4817,7 @@ mod tests {
     /// A token through a tier with extra slots gives what the host gives while the extra slots
     /// hold experts, after they are lent, and after they come back filled.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_token_through_the_tier_matches_the_host_while_the_extra_slots_are_lent_and_returned() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -4908,6 +4911,7 @@ mod tests {
     /// The same with room for the misses to pass through the card: some run there, the others
     /// on the host, and the split follows the rates the layer measures.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_token_through_the_transit_room_matches_the_host() {
         a_token_through_the_tier(true);
     }
@@ -4990,12 +4994,14 @@ mod tests {
     /// A token through the kernels a recorded decode is made of, the host answering from its
     /// thread, gives what the host's expert loop gives it, and the cache learns as it does.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_token_through_the_recorded_decode_matches_the_host() {
         recorded_decode_matches_the_host((32, 4, 64, 64), [GgmlDType::Q8_0; 2], 6);
     }
 
     /// The same in the k-quants and the legacy formats of a served file, at its widths.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_token_through_the_recorded_decode_matches_the_host_in_k_quants() {
         for formats in [
             [GgmlDType::Q4K, GgmlDType::Q5_0],
@@ -5073,6 +5079,7 @@ mod tests {
     /// Two layers on one card, served by one worker, run the same tokens with the next layer's
     /// experts fetched ahead and without: both match the host, and the fetched experts are used.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn experts_fetched_a_layer_ahead_give_the_same_tokens() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -5163,6 +5170,7 @@ mod tests {
     /// watchdog's bound: the token's output stands untrusted, the next token fails with the
     /// stall, and the layer serves again once the worker answers.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_stalled_worker_fails_the_token_within_the_bound() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -5219,6 +5227,7 @@ mod tests {
     /// a request whose experts go through the transit room: the host computes them past the
     /// copies' bound, and the token is the host's.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_kernel_loaded_while_the_card_waits_leaves_the_request_answered() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -5364,6 +5373,7 @@ mod tests {
     /// same kernels give run eagerly, to the bit, after the extra slots were lent and came back
     /// at other addresses: the recording reads the extra stacks through the tier's table.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_recorded_token_follows_the_extra_slots_when_they_come_back_elsewhere() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -5467,6 +5477,7 @@ mod tests {
     /// The extra slots lent and given back leave the model's graph generation where it was:
     /// the recorded graphs read them through the tier's table, which never moves.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn lending_and_restoring_the_extra_slots_leave_the_graph_generation() {
         use crate::inference::generic_transformer::tiny_model;
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -5587,6 +5598,7 @@ mod tests {
     /// the card keeps free the reserve a decode was measured to need, whatever each restore
     /// took of the card's pool.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_slots_that_come_back_leave_the_decode_its_reserve() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -5627,6 +5639,7 @@ mod tests {
     /// a decode's need and the room a held drafter was promised: while the hold stands, the
     /// card keeps both free, and once it is gone the slots take the drafter's room.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_first_slots_back_leave_the_planned_need_and_a_held_drafter() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -5678,6 +5691,7 @@ mod tests {
     /// A decode measured to need more than the reserve the slots came back under: the card
     /// lends the slots of its coldest layers again until the measured need is free.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_larger_measured_need_lends_the_coldest_slots_again() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -5737,6 +5751,7 @@ mod tests {
     /// Its tokens and logits are those of the same decode on a card with room, which keeps every
     /// slot.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_cache_growth_short_of_room_takes_extra_slots_back_and_the_decode_goes_on() {
         use crate::inference::generic_transformer::state_cache_tests::{prompt, write_hybrid};
         use crate::inference::serve::spec_kv_cache::{SpecKvCache, CARD_GROWTH_ROOM};
@@ -5870,6 +5885,7 @@ mod tests {
     /// Each growth is refused once, its doubling, and never retried row by row.
     /// The tokens are those of the same decode on a card with room.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_cache_short_of_room_grows_for_the_answer_not_at_every_step() {
         use crate::inference::generic_transformer::state_cache_tests::{prompt, write_hybrid};
         use crate::inference::serve::spec_kv_cache::{SpecKvCache, CARD_GROWTH_ROOM};
@@ -6011,6 +6027,7 @@ mod tests {
     /// The logits of the prompt and the tokens decoded after it are those of the same prefill on
     /// a card with room, which keeps every slot.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_prefill_short_of_room_takes_extra_slots_back_and_reads_on() {
         use crate::inference::generic_transformer::state_cache_tests::{prompt, write_hybrid};
         use crate::inference::serve::spec_kv_cache::{SpecKvCache, CARD_GROWTH_ROOM};
@@ -6149,6 +6166,188 @@ mod tests {
         }
     }
 
+    /// The read of a prompt past the context the caches were made for, on the placement a
+    /// reload gave: the caches take the prompt and the answer once, and the card then holds the
+    /// work of a chunk of half the rows the read starts at.
+    /// The pass stops at its first span, before it reads on, with a work shortage that no new
+    /// placement answers.
+    /// The read goes on at half the chunk from the state it started from, once: the prompt is
+    /// read without a second reload and the caches do not grow again.
+    /// The logits of the prompt and the tokens decoded after it are those of a read at half the
+    /// chunk on a card with room.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+    fn a_prompt_read_after_a_reload_shrinks_its_chunk_rather_than_reload() {
+        use crate::inference::generic_transformer::hetero::LAYER_MAJOR_FREE;
+        use crate::inference::generic_transformer::state_cache_tests::{prompt, write_hybrid};
+        use crate::inference::place::recover;
+        use crate::inference::serve::spec_kv_cache::SpecKvCache;
+        let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("skipping: no usable CUDA device");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("loken-reload-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hybrid.gguf");
+        write_hybrid(&path);
+        // The caches were made for 16 positions; the prompt and the answer need 144.
+        let (first_cap, head, prompt_len, chunk, answer, decoded) =
+            (16usize, 8usize, 136usize, 64usize, 8usize, 8usize);
+        let row = |t: u32| {
+            Tensor::new(&[t], &Device::Cpu)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap()
+        };
+        // The prompt's first rows, the caches grown for the whole prompt, then the rest read
+        // layer by layer from `first` rows a chunk, halved after a work shortage.
+        // `short` makes the card hold the work of a chunk of half of `first` rows, not of
+        // `first` rows.
+        let run = |first: usize, short: bool| {
+            let g = crate::tensor::quantized::gguf_file::open_mapped(&path).unwrap();
+            let bytes = g.mmap.clone();
+            let blocks = 4usize;
+            let mut model = super::super::GenericHeteroTransformer::from_gguf_with_kv_quant(
+                g.content,
+                &bytes[..],
+                &std::collections::HashMap::from([(0, card.clone())]),
+                &crate::inference::place::layer_executor::HeteroPlan::forced_gpu(blocks, blocks, 0),
+                crate::inference::engine::llm_engine::KvQuant::Off,
+                None,
+            )
+            .unwrap();
+            let hidden = model.config.embedding_length;
+            let (tiers, stager) = attach_tiers_of(&mut model, &card, 4, 8, (hidden, 64));
+            let mut grown = Vec::new();
+            for (i, layer) in model.layers.iter_mut().enumerate() {
+                if matches!(layer.mixer, super::super::mixer::Mixer::Attention)
+                    && !layer.kv_cache.is_windowed()
+                {
+                    layer.kv_cache = SpecKvCache::new(first_cap);
+                    grown.push(i);
+                }
+            }
+            assert!(
+                !grown.is_empty(),
+                "no attention layer keeps a growing cache"
+            );
+            model.set_answer_tokens(answer);
+            let tokens = prompt(prompt_len);
+            let x = Tensor::new(&tokens[..], &Device::Cpu)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap();
+            model.forward(&x.narrow(1, 0, head).unwrap(), 0).unwrap();
+            stager.plan_decode_need(0);
+            model.return_expert_cache().unwrap();
+            tiers.iter().for_each(|t| t.settle());
+            model
+                .reserve_prompt_caches(prompt_len)
+                .unwrap_or_else(|e| panic!("the caches did not grow for the prompt: {e}"));
+            let caps = |m: &super::super::GenericHeteroTransformer| -> Vec<usize> {
+                grown
+                    .iter()
+                    .map(|&i| m.layers[i].kv_cache.max_seq_len_padded())
+                    .collect()
+            };
+            let reserved = caps(&model);
+            if short {
+                let half = model.layer_major_work(first / 2, prompt_len);
+                let whole = model.layer_major_work(first, prompt_len);
+                assert!(half < whole, "a chunk's work does not grow with its rows");
+                LAYER_MAJOR_FREE.with(|f| f.set(Some(half + (whole - half) / 2)));
+            }
+            let checkpoint = model.recurrent_checkpoint().unwrap();
+            let rest = x.narrow(1, head, prompt_len - head).unwrap();
+            // The sizes the read ran at, and the failures a new placement would have answered.
+            let mut tried = Vec::new();
+            let mut placed_again = Vec::new();
+            let read = recover::shrink_on_oom(
+                "prefill",
+                first,
+                |c| (c > first / 2).then_some(c / 2),
+                |_| false,
+                |c| {
+                    crate::inference::place::vram_manager::forget_oom_notes();
+                    if !tried.is_empty() {
+                        model.trim_kv(head);
+                        model.recurrent_rewind(&checkpoint)?;
+                    }
+                    tried.push(c);
+                    model
+                        .forward_prefill_layer_major(&rest, head, c)
+                        .map_err(|e| match recover::card_short_elsewhere(1, &e) {
+                            Some(marked) => crate::tensor::Error::msg(marked),
+                            None => e,
+                        })
+                        .inspect_err(|e| {
+                            if recover::needs_placement(e) {
+                                placed_again.push(e.to_string());
+                            }
+                        })
+                },
+            );
+            LAYER_MAJOR_FREE.with(|f| f.set(None));
+            let (mut logits, used) =
+                read.unwrap_or_else(|e| panic!("the prompt was not read: {e}"));
+            let after_read = caps(&model);
+            let mut out: Vec<(u32, Vec<f32>)> = Vec::new();
+            for step in 0..decoded {
+                let values = logits
+                    .flatten_all()
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let next = values
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap();
+                out.push((next, values));
+                logits = model
+                    .forward(&row(next), prompt_len + step)
+                    .unwrap_or_else(|e| panic!("step {step}: the decode stopped: {e}"));
+            }
+            (out, tried, used, placed_again, reserved, after_read)
+        };
+        let (with_room, tried, _, _, _, _) = run(chunk / 2, false);
+        assert_eq!(
+            tried,
+            vec![chunk / 2],
+            "a card with room read in more than one pass"
+        );
+        let (short, tried, used, placed_again, reserved, after_read) = run(chunk, true);
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!(
+            "short of room: passes at {tried:?}, read at {used} rows, caches at {reserved:?} \
+             before the read and {after_read:?} after it"
+        );
+        assert!(
+            placed_again.is_empty(),
+            "a failure asked for a new placement: {placed_again:?}"
+        );
+        assert_eq!(
+            tried,
+            vec![chunk, chunk / 2],
+            "the read did not halve its chunk once"
+        );
+        assert_eq!(used, chunk / 2);
+        assert!(
+            reserved.iter().all(|&c| c == prompt_len + answer),
+            "a cache did not grow to the prompt and the answer: {reserved:?}"
+        );
+        assert_eq!(reserved, after_read, "a cache grew again during the read");
+        for (step, (a, b)) in with_room.iter().zip(&short).enumerate() {
+            assert_eq!(a.0, b.0, "step {step}: the tokens differ");
+            assert!(a.1 == b.1, "step {step}: the logits differ");
+        }
+    }
+
     /// The values of every recurrent state of `model`, layer by layer.
     fn recurrent_values(model: &super::super::GenericHeteroTransformer) -> Vec<Vec<f32>> {
         use super::super::mixer::{ConvState, MixerState};
@@ -6171,6 +6370,7 @@ mod tests {
     /// back, the step runs once more and its value is returned.
     /// The slots stay lent until a decode is measured.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_step_out_of_card_memory_beside_planned_slots_runs_again_without_them() {
         use super::super::mixer::{ConvState, MixerState};
         use crate::inference::generic_transformer::state_cache_tests::{prompt, write_hybrid};
@@ -6274,6 +6474,7 @@ mod tests {
     /// The states copied before each step of a decode on a card are written into the buffers of
     /// the copy before: the step's copies take no new memory.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_states_copied_before_each_step_stay_in_their_buffers() {
         use super::super::mixer::{ConvState, MixerState};
         use crate::inference::generic_transformer::state_cache_tests::{prompt, write_hybrid};
@@ -6353,6 +6554,7 @@ mod tests {
     /// leave the measure in place.
     /// The reserve no longer stands on the estimate, and the next steps copy nothing.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_decode_measured_where_it_ends_stops_the_copies_before_the_steps() {
         use crate::inference::engine::llm_engine::{requests_on, ActiveRequest};
         use crate::inference::generic_transformer::state_cache_tests::{prompt, write_hybrid};
@@ -6444,6 +6646,7 @@ mod tests {
     /// through the mailbox and the lent slots in play, give what the host's expert loop gives
     /// each row.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_rows_of_a_verify_through_the_recorded_decode_match_the_host() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -6521,6 +6724,7 @@ mod tests {
     /// host handed for an earlier request must not be read again: the card clears their
     /// count as it plans.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_cached_request_reads_no_late_pairs_of_the_request_before() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -6600,6 +6804,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_rows_of_a_verify_through_the_recorded_decode_and_the_transit_room_match_the_host() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -6687,12 +6892,14 @@ mod tests {
     /// The rows of a draft verify through the tier together give what the host's expert loop
     /// gives them, whatever the cache holds and however the misses are split.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_rows_of_a_verify_through_the_tier_match_the_host() {
         rows_through_the_tier(false);
     }
 
     /// The same with the transit room taking some of the misses.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_rows_of_a_verify_through_the_transit_room_match_the_host() {
         rows_through_the_tier(true);
     }
@@ -6767,6 +6974,7 @@ mod tests {
     /// decode, so a difference between them is a difference between two computations of the
     /// same step.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_and_the_host_agree_on_an_expert_in_each_served_format() {
         let Ok(card) = Device::new_cuda(0) else {
             eprintln!("skipping: no usable CUDA device");
@@ -6842,12 +7050,14 @@ mod tests {
     /// A layer with every expert on the card runs as a loaded one does: a token and wide batches
     /// give what the host's loop gives.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_resident_layer_matches_the_host() {
         resident_layer_matches_the_host((32, 4, 64, 64), [GgmlDType::Q8_0; 2]);
     }
 
     /// The same in the k-quants and the legacy formats of a served file, at its widths.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_resident_layer_matches_the_host_in_k_quants() {
         for formats in [
             [GgmlDType::Q4K, GgmlDType::Q5_0],
@@ -6904,6 +7114,7 @@ mod tests {
     /// A wide batch through the tier gives what the host's loop gives, with the layer's experts
     /// copied to the card from the host and from the cache, and with the host range locked or not.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_wide_batch_through_the_tier_matches_the_host() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -6963,7 +7174,7 @@ mod tests {
     /// after token: every decoded row gives the host's, for every format the down stack may be
     /// stored in, its missing experts coming through the transit room or every expert held.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn decoded_rows_after_a_prompt_and_a_return_match_the_host() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -7101,6 +7312,7 @@ mod tests {
     /// A wide batch warms the cache with the experts it used: afterwards every slot holds one,
     /// and a decoded token reads the right blocks from them.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_wide_batch_warms_the_cache_with_the_experts_it_used() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -7180,6 +7392,7 @@ mod tests {
     /// The same, in the formats of a real file and at the row counts where the expert-batched
     /// kernels take over from the sorted launches.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_wide_batch_matches_the_host_in_k_quants_across_the_batching_threshold() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -7349,6 +7562,7 @@ mod tests {
     /// on the card gives, whatever the cache holds, with the extra slots held or lent, and with
     /// what another layer left in the room.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_wide_batch_reads_the_cache_in_place_with_the_bits_of_a_resident_layer() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -7440,6 +7654,7 @@ mod tests {
     /// hands the room on. With slots colder than the prompt makes its experts, the end of the
     /// hold moves experts of the room into them.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_held_room_copies_each_missing_expert_once_across_the_chunks() {
         held_room_across_chunks(
             Holding {
@@ -7455,6 +7670,7 @@ mod tests {
     /// The same with every slot hotter than the prompt can make an expert: the end of the hold
     /// moves nothing into the slots, and still hands the room on.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_held_room_leaves_slots_hotter_than_the_prompt() {
         held_room_across_chunks(
             Holding {
@@ -7594,6 +7810,7 @@ mod tests {
     /// decode and a recorded one, for a token and for the rows of a verify: the output of a
     /// layer does not change with what the cache holds or how the misses are split.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_the_transit_room_and_the_host_give_the_same_bits() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -7623,6 +7840,7 @@ mod tests {
     /// The same at the widths of a released file whose expert width is whole runs of 32 values
     /// and not whole blocks of 256, its down projections in 32-value formats.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_same_bits_wherever_pairs_run_at_an_expert_width_of_whole_runs() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -8065,6 +8283,7 @@ mod tests {
     /// A routed pair gives the same bits wherever it runs, in the formats with exact kernels:
     /// a slot, the host or the transit room, eager or recorded.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_pair_gives_the_same_bits_wherever_it_runs_in_formats_with_exact_kernels() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(FORMATS_WITH_EXACT_KERNELS
@@ -8078,6 +8297,7 @@ mod tests {
     /// The same in the formats without exact kernels, through the eager decode: a missing pair
     /// runs through the transit room with the kernels of the slots, never on the host.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_pair_gives_the_same_bits_wherever_it_runs_eagerly_in_formats_without_exact_kernels() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!FORMATS_WITHOUT_EXACT_KERNELS
@@ -8093,6 +8313,7 @@ mod tests {
 
     /// The same through the recorded decode.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_pair_gives_the_same_bits_wherever_it_runs_recorded_in_formats_without_exact_kernels() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!FORMATS_WITHOUT_EXACT_KERNELS
@@ -8147,6 +8368,7 @@ mod tests {
     /// Below the fast level a layer without exact kernels runs no pair on the host, whatever
     /// the paces say: its 2 missing experts go through the transit room.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_layer_without_exact_kernels_runs_no_pair_on_the_host_below_fast() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Some((before, after, copied)) = host_and_transit_of_a_token(false) else {
@@ -8158,6 +8380,7 @@ mod tests {
 
     /// At the fast level the paces split the missing experts: the host takes its share.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_layer_without_exact_kernels_splits_its_misses_at_fast() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Some((before, after, copied)) = host_and_transit_of_a_token(true) else {
@@ -8170,6 +8393,7 @@ mod tests {
     /// A verify of 3 rows gives the bits of the same rows as 3 plain recorded steps, in the
     /// formats with exact kernels.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_verify_gives_the_bits_of_plain_steps_in_formats_with_exact_kernels() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {
@@ -8187,6 +8411,7 @@ mod tests {
 
     /// The same in the formats without exact kernels.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_verify_gives_the_bits_of_plain_steps_in_formats_without_exact_kernels() {
         let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(card) = Device::new_cuda(0) else {

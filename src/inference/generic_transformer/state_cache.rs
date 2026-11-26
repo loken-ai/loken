@@ -236,6 +236,27 @@ impl Rows {
         ((self.k.len() + self.v.len()) * 4) as u64
     }
 
+    /// The K and V rows, host f32, left in place.
+    pub(super) fn kv(&self) -> (&[f32], &[f32]) {
+        (&self.k, &self.v)
+    }
+
+    /// The rows a host F16 cache `c` of `l` holds.
+    pub(super) fn of_host_cache(
+        l: &GenericTransformerLayer,
+        c: &crate::inference::cache::cpu_f16_kv::CpuF16Kv,
+    ) -> Rows {
+        let (k, v) = c.host_rows(0, c.len());
+        Rows {
+            dtype: 0,
+            n_kv: l.n_kv_head,
+            head_dim: l.head_dim,
+            n: c.len(),
+            k,
+            v,
+        }
+    }
+
     /// The rows, at most `len`, a copy `s` of the cache of `l` holds on a card, read to the
     /// host.
     /// `None` when `s` holds no rows on a card.
@@ -2071,7 +2092,11 @@ pub(crate) fn position_tiles(n: usize, tile: usize) -> Vec<std::ops::Range<usize
 ///
 /// The card holds 1 tile beside the cache: see `Q8KvCache::restore_tile`.
 /// The cache gets the bytes of 1 append of all the rows: Q8_0 quantises each position alone.
-fn restore_q8_rows(l: &mut GenericTransformerLayer, k: &[f32], v: &[f32]) -> Result<bool> {
+pub(super) fn restore_q8_rows(
+    l: &mut GenericTransformerLayer,
+    k: &[f32],
+    v: &[f32],
+) -> Result<bool> {
     #[cfg(feature = "gpu")]
     {
         if l.context.is_some() || !l.quant_kv.as_ref().is_some_and(|q| q.q8().is_some()) {

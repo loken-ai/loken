@@ -143,7 +143,16 @@ impl LlmEngine {
     /// Reloads the model at the pressure in force, for a request that ran out of memory with
     /// the pools returned and nothing left to evict: the placement that loaded it left the
     /// cards too little room to serve that request.
+    /// The conversation states the model keeps go to host memory before the unload.
+    /// The model placed again takes them back: the next turn reads only its new tokens.
     pub(super) async fn reload_further_off(&self) -> bool {
+        let kept = self
+            .model_state
+            .lock()
+            .await
+            .as_mut()
+            .and_then(|s| s.model.generic_mut())
+            .map(|m| m.take_kept_states());
         let unloaded = self.unload().await.map_err(|e| e.to_string());
         if let Err(e) = unloaded {
             warn!(
@@ -153,6 +162,17 @@ impl LlmEngine {
             return false;
         }
         let loaded = self.load_model().await.map_err(|e| e.to_string());
+        if let Some(kept) = kept.filter(|k| !k.is_empty() && loaded.is_ok()) {
+            if let Some(model) = self
+                .model_state
+                .lock()
+                .await
+                .as_mut()
+                .and_then(|s| s.model.generic_mut())
+            {
+                model.adopt_kept_states(kept);
+            }
+        }
         match loaded {
             Ok(()) => true,
             Err(e) => {

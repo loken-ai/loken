@@ -863,6 +863,26 @@ pub struct KvSnapshot {
     pub(crate) host_rows: Vec<Option<state_cache::Rows>>,
 }
 
+/// Conversation states taken out of a model that is placed again, every copy in host memory.
+/// The model loaded in its place takes them back.
+pub struct KeptStates {
+    snapshots: Vec<KvSnapshot>,
+    /// Per layer, its KV geometry and whether it keeps a recurrent state, in the model they were
+    /// taken from.
+    shape: Vec<(usize, usize, bool)>,
+}
+
+impl KeptStates {
+    /// States held.
+    pub fn len(&self) -> usize {
+        self.snapshots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.snapshots.is_empty()
+    }
+}
+
 /// What a snapshot that left attention rows in the resident cache knows of them.
 pub(crate) struct ResidentRows {
     /// Per layer, whether its rows were left in the cache.

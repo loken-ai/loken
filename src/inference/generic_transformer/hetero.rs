@@ -383,6 +383,79 @@ pub(crate) fn span_within(chunks: usize, chunk: usize, cap: usize) -> usize {
     }
 }
 
+/// Cuts chunk `c` of a layer-major pass, whose residual after the layer it ran is `h`, and every
+/// chunk after it into halves of their rows.
+/// The chunks after `c` have run no layer: their embeddings, per-layer embeddings and n-gram rows
+/// are cut.
+/// Each half takes the layer its chunk goes through next: `ran` for chunk `c`.
+/// A chunk of 1 row stays whole.
+/// Returns the chunks chunk `c` became.
+#[allow(clippy::too_many_arguments)]
+fn split_chunks(
+    c: usize,
+    h: Tensor,
+    ran: usize,
+    spans: &mut Vec<(usize, usize)>,
+    hidden: &mut Vec<Option<Tensor>>,
+    ple: &mut Vec<Option<Vec<Tensor>>>,
+    ngram_rows: &mut Vec<Option<Tensor>>,
+    next: &mut Vec<usize>,
+) -> Result<usize> {
+    hidden[c] = Some(h);
+    next[c] = ran;
+    let parts = 1 + usize::from(spans[c].1 >= 2);
+    let mut i = c;
+    while i < spans.len() {
+        let (off, n) = spans[i];
+        if n < 2 {
+            i += 1;
+            continue;
+        }
+        let (a, b) = (n.div_ceil(2), n / 2);
+        let cut = |t: &Tensor| -> Result<(Tensor, Tensor)> {
+            Ok((
+                t.narrow(1, 0, a)?.contiguous()?,
+                t.narrow(1, a, b)?.contiguous()?,
+            ))
+        };
+        let cut_one = |t: &Option<Tensor>| -> Result<(Option<Tensor>, Option<Tensor>)> {
+            Ok(match t {
+                Some(t) => {
+                    let (x, y) = cut(t)?;
+                    (Some(x), Some(y))
+                }
+                None => (None, None),
+            })
+        };
+        let (h0, h1) = cut_one(&hidden[i])?;
+        let (g0, g1) = cut_one(&ngram_rows[i])?;
+        let (p0, p1) = match &ple[i] {
+            Some(layers) => {
+                let mut x = Vec::with_capacity(layers.len());
+                let mut y = Vec::with_capacity(layers.len());
+                for t in layers {
+                    let (u, v) = cut(t)?;
+                    x.push(u);
+                    y.push(v);
+                }
+                (Some(x), Some(y))
+            }
+            None => (None, None),
+        };
+        spans[i] = (off, a);
+        spans.insert(i + 1, (off + a, b));
+        hidden[i] = h0;
+        hidden.insert(i + 1, h1);
+        ngram_rows[i] = g0;
+        ngram_rows.insert(i + 1, g1);
+        ple[i] = p0;
+        ple.insert(i + 1, p1);
+        next.insert(i + 1, next[i]);
+        i += 2;
+    }
+    Ok(parts)
+}
+
 /// Whether a residual a layer left counts against a card's room: one on a card, or, for a test
 /// that sets a room, any.
 fn residual_on_card(cuda: bool) -> bool {
@@ -400,6 +473,11 @@ thread_local! {
     /// cache that could not grow, for a test.
     /// A pass that holds more than `held` runs out of memory.
     pub(crate) static LAYER_MAJOR_ROOM_ROWS: std::cell::Cell<Option<(usize, usize, bool)>> = const { std::cell::Cell::new(None) };
+    /// The free bytes every card of a layer-major pass reads at a span's start, for a test.
+    pub(crate) static LAYER_MAJOR_FREE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// `(at, widest)`: with [`LAYER_MAJOR_ROOM_ROWS`] set, a span from position `at` on finds a
+    /// card that holds the work of no chunk wider than `widest` rows, for a test.
+    pub(crate) static LAYER_MAJOR_SHORT_FROM: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
 }
 
 impl GenericHeteroTransformer {
@@ -655,7 +733,7 @@ impl GenericHeteroTransformer {
         chunk: usize,
     ) -> Result<Tensor> {
         let (_, seq_len) = ids.dims2()?;
-        let chunk = chunk.max(1);
+        let mut chunk = chunk.max(1);
         self.spec_clear();
         // Every chunk's embedding first, in order: the n-gram history follows the tokens.
         let mut spans = Vec::new();
@@ -677,6 +755,8 @@ impl GenericHeteroTransformer {
         let mut next = vec![0usize; spans.len()];
         // Whether the span being read was sized, once its first chunk's residual was on a card.
         let mut sized = false;
+        // Whether a card did not hold one chunk's work when a span was sized.
+        let mut chunk_short = false;
         let mut on_cuda = true;
         let mut probe_rows: Vec<Tensor> = Vec::new();
         let mut probe_ids: Vec<u32> = Vec::new();
@@ -730,6 +810,39 @@ impl GenericHeteroTransformer {
                                     spans.len() - first,
                                 );
                                 sized = true;
+                                // A span past the first goes on in chunks of half the rows: the
+                                // spans read before it stay read.
+                                if k == 0 && first > 0 && self.halves_chunks_in_pass() {
+                                    chunk = chunk.div_ceil(2);
+                                    let parts = split_chunks(
+                                        c,
+                                        h,
+                                        layer + 1,
+                                        &mut spans,
+                                        &mut hidden,
+                                        &mut ple,
+                                        &mut ngram_rows,
+                                        &mut next,
+                                    )?;
+                                    on_cuda = cuda;
+                                    sized = false;
+                                    end = spans.len();
+                                    tracing::info!(
+                                        "prefill from position {} layer by layer goes on in chunks \
+                                         of {chunk} rows",
+                                        index_pos + off
+                                    );
+                                    c += parts;
+                                    continue;
+                                }
+                                if k == 0 {
+                                    chunk_short = true;
+                                    outcome = Err(crate::tensor::Error::msg(format!(
+                                        "[oom] prefill layer by layer: a chunk of {chunk} rows \
+                                         does not fit beside the prompt's cache"
+                                    )));
+                                    break;
+                                }
                                 end = (first + k).min(spans.len()).max(c + 1);
                             }
                             hidden[c] = Some(h);
@@ -769,6 +882,10 @@ impl GenericHeteroTransformer {
                 }
                 let span_rows = spans[end - 1].0 + spans[end - 1].1 - rows_before;
                 if let Err(e) = outcome {
+                    // A chunk too wide for a card bounds the chunks, not the spans.
+                    if chunk_short {
+                        return Err(e);
+                    }
                     return Err(self.layer_major_failure(e, span_rows, end - first));
                 }
                 crate::request_metrics::note_layers(
@@ -847,31 +964,53 @@ impl GenericHeteroTransformer {
         #[cfg(test)]
         if let Some((sized, _, _)) = LAYER_MAJOR_ROOM_ROWS.with(|r| r.get()) {
             let _ = (residual, rows, from, upto);
+            let short = LAYER_MAJOR_SHORT_FROM.with(|s| s.get());
+            if short.is_some_and(|(at, widest)| from >= at && chunk > widest) {
+                return 0;
+            }
             let k = (sized / chunk.max(1)).clamp(1, left.max(1));
             return span_within(k, chunk, cap);
         }
         let row_bytes =
             (residual.elem_count() * residual.dtype().size_in_bytes() / rows.max(1)) as u64;
-        let shape = self.prefill_shape();
-        let work = ((chunk * shape.bytes_per_token + shape.fixed_bytes) as u64)
-            .saturating_add(self.prefill_history_bytes(upto));
+        let work = self.layer_major_work(chunk, upto);
         let rooms = self.layer_major_rooms();
         if rooms.is_empty() {
             return span_within(left, chunk, cap);
         }
         let end_of = |k: usize| (from + k * chunk).min(upto);
-        let fits = |k: usize| {
+        // The cards that do not hold a span of `k` chunks, with their free bytes.
+        let short_of = |k: usize| -> Vec<(usize, u64)> {
             let growth = self.history_growth_by_card(end_of(k));
-            rooms.iter().all(|&(card, free)| {
-                let grows = growth
-                    .iter()
-                    .find(|(c, _)| *c == card)
-                    .map_or(0, |(_, g)| *g);
-                // The measured chunk's residual is on the card already.
-                card_holds_span(free, work, grows, ((k - 1) * chunk) as u64, row_bytes)
-            })
+            rooms
+                .iter()
+                .copied()
+                .filter(|&(card, free)| {
+                    let grows = growth
+                        .iter()
+                        .find(|(c, _)| *c == card)
+                        .map_or(0, |(_, g)| *g);
+                    // The measured chunk's residual is on the card already.
+                    !card_holds_span(free, work, grows, ((k - 1) * chunk) as u64, row_bytes)
+                })
+                .collect()
         };
-        let k = span_within(most_chunks(left, fits), chunk, cap);
+        // A card that does not hold one chunk's work stops the pass before it reads on.
+        // The caller then reads the prompt in smaller chunks, down to the smallest.
+        if chunk > crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS_MIN {
+            // PLACEMENT-EXEMPT: the tightest card only names the card that is short; no card is chosen.
+            if let Some(&(card, free)) = short_of(1).iter().min_by_key(|&&(_, free)| free) {
+                tracing::info!(
+                    "prefill from position {from} layer by layer: card {card} has {} MB beside a \
+                     chunk's {} MB of work to position {upto}; the pass reads smaller chunks",
+                    free >> 20,
+                    work >> 20
+                );
+                crate::inference::place::vram_manager::note_card_oom(card);
+                return 0;
+            }
+        }
+        let k = span_within(most_chunks(left, |k| short_of(k).is_empty()), chunk, cap);
         if k < left {
             let tightest = rooms.iter().map(|&(_, free)| free).min().unwrap_or(0);
             let growth = self
@@ -893,6 +1032,20 @@ impl GenericHeteroTransformer {
             );
         }
         k
+    }
+
+    /// Whether a layer-major pass may cut its chunks in halves part way through: every row's
+    /// inputs to a layer are its own residual, per-layer embedding and n-gram rows.
+    fn halves_chunks_in_pass(&self) -> bool {
+        self.wide_sparse.is_none()
+    }
+
+    /// Card bytes one chunk of `chunk` rows of a layer-major pass reaching position `upto` takes
+    /// for its forward: its rows' work and the history a layer reads back at `upto`.
+    pub(crate) fn layer_major_work(&self, chunk: usize, upto: usize) -> u64 {
+        let shape = self.prefill_shape();
+        ((chunk * shape.bytes_per_token + shape.fixed_bytes) as u64)
+            .saturating_add(self.prefill_history_bytes(upto))
     }
 
     /// Takes in that a layer-major pass ran out of memory holding spans of `rows` rows: the
@@ -955,6 +1108,14 @@ impl GenericHeteroTransformer {
     /// A pool's free blocks are not counted: a block that shares its reservation with a live
     /// buffer stays with the pool, and a large allocation does not fit in the pieces.
     fn layer_major_rooms(&self) -> Vec<(usize, u64)> {
+        #[cfg(test)]
+        if let Some(free) = LAYER_MAJOR_FREE.with(|f| f.get()) {
+            return self
+                .card_ordinals()
+                .into_iter()
+                .map(|card| (card, free))
+                .collect();
+        }
         #[cfg(feature = "gpu")]
         {
             self.hand_back_pools();

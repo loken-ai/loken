@@ -2033,7 +2033,12 @@ impl GenericBackend {
             Ok((Some(logits), kept)) => (logits, kept),
             Ok((None, _)) => return Ok(None),
             Err(e) => {
-                self.0.trim_kv(0);
+                // A failure that a new placement answers keeps the state kept for this prompt:
+                // the model placed again takes it back.
+                match crate::inference::place::recover::needs_placement(&e) {
+                    true => self.0.trim_kv_keeping_state_for(prompt),
+                    false => self.0.trim_kv(0),
+                }
                 self.0.set_prefix_covered(0);
                 // An abandoned request reads nothing more.
                 if crate::request_metrics::prefill_cancelled() {

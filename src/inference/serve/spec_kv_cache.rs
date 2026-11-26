@@ -49,19 +49,31 @@ impl SpecKvSnapshot {
     }
 
     /// Tokens `[from, to)` as host f32 rows, token-major `[n, n_kv, head_dim]`, K then V.
+    ///
+    /// Each head's rows are a contiguous range of the buffer, read to the host where they lie.
+    /// The card takes no copy of them.
     pub fn host_rows(&self, from: usize, to: usize) -> Result<(Vec<f32>, Vec<f32>)> {
         let n = to - from;
-        let rows = |t: &Tensor| -> Result<Vec<f32>> {
-            let t = if t.dims().len() == 4 {
-                t.narrow(2, from, n)?.permute((0, 2, 1, 3))?
-            } else {
-                t.narrow(1, from, n)?
-            };
-            t.contiguous()?
+        let on_host = |t: Tensor| -> Result<Vec<f32>> {
+            t.to_device(&Device::Cpu)?
                 .to_dtype(DType::F32)?
-                .to_device(&Device::Cpu)?
                 .flatten_all()?
                 .to_vec1::<f32>()
+        };
+        let rows = |t: &Tensor| -> Result<Vec<f32>> {
+            if t.dims().len() != 4 {
+                return on_host(t.narrow(1, from, n)?);
+            }
+            let (n_kv, hd) = (t.dims()[1], t.dims()[3]);
+            let mut out = vec![0f32; n * n_kv * hd];
+            for h in 0..n_kv {
+                let head = on_host(t.narrow(1, h, 1)?.narrow(2, from, n)?)?;
+                for (i, row) in head.chunks_exact(hd).enumerate() {
+                    let at = (i * n_kv + h) * hd;
+                    out[at..at + hd].copy_from_slice(row);
+                }
+            }
+            Ok(out)
         };
         Ok((rows(&self.k)?, rows(&self.v)?))
     }

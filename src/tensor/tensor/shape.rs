@@ -108,6 +108,16 @@ impl Tensor {
         if self.device().same_device(device) {
             return Ok(self.clone());
         }
+        // A view is a contiguous range of its allocation: that range comes down to the host
+        // with no copy on the card.
+        #[cfg(feature = "gpu")]
+        if let (Storage::Cuda { data, dev }, Device::Cpu) = (self.storage_raw.as_ref(), device) {
+            let c = data.download_range(dev, self.offset..self.offset + self.elem_count())?;
+            return Ok(Self::from_packed(
+                Arc::new(Storage::Cpu(c)),
+                self.shape.clone(),
+            ));
+        }
         match (self.storage().as_ref(), device) {
             // Onto a dry device: what the upload WOULD cost, which is how a weight
             // built on the host and moved to the card gets counted at all.

@@ -106,6 +106,22 @@ macro_rules! device_dtypes {
                 })
             }
 
+            /// Elements `range` of the device storage, downloaded to the host.
+            /// Nothing is allocated on the device.
+            pub fn download_range(
+                &self,
+                dev: &CudaDevice,
+                range: std::ops::Range<usize>,
+            ) -> Result<CpuStorage> {
+                let stream = dev.stream();
+                let err = |e| Error(format!("cuda download: {e}"));
+                Ok(match self {
+                    $(Self::$variant(s) => {
+                        CpuStorage::$variant(stream.clone_dtoh(&s.slice(range)).map_err(err)?)
+                    })+
+                })
+            }
+
             /// Cross-GPU peer copy onto `target`'s stream (cuMemcpyPeerAsync via
             /// cudarc's cross-context `memcpy_dtod`). Caller must have synced the
             /// SOURCE device first - the copy is ordered only on the target stream.

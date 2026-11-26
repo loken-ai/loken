@@ -505,6 +505,49 @@ mod layer_major_tests {
         tiny_model::remove(&path);
     }
 
+    /// A span past the first whose card holds the work of half a chunk goes on in chunks of half
+    /// the rows, in the same pass: the spans read before it are not read again.
+    /// Its logits and the state it leaves are those of the chunk-by-chunk pass that reads the
+    /// first spans in whole chunks and the rest in halves.
+    #[test]
+    fn a_later_span_short_of_a_chunk_halves_its_chunks_in_the_pass() {
+        use crate::inference::generic_transformer::hetero::LAYER_MAJOR_SHORT_FROM;
+        struct Short;
+        impl Drop for Short {
+            fn drop(&mut self) {
+                LAYER_MAJOR_SHORT_FROM.with(|s| s.set(None));
+            }
+        }
+        let path = tiny_model::write_moe("layer-major-halves", 3);
+        let prompt: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 11).collect();
+        // Spans of 2 chunks of 4 rows; from position 8 on a card holds the work of 2 rows.
+        let (chunk, room, at) = (4usize, 8usize, 8usize);
+        let mut by_chunk = tiny_model::load(&path, 3);
+        let mut by_layer = tiny_model::load(&path, 3);
+        let mut want = None;
+        let mut off = 0;
+        while off < prompt.len() {
+            let width = if off < at { chunk } else { chunk / 2 };
+            let n = width.min(prompt.len() - off);
+            want = Some(row(&by_chunk
+                .forward(&ids(&prompt[off..off + n]), off)
+                .unwrap()));
+            off += n;
+        }
+        let got = {
+            let _room = ResidualRoom::rows(room);
+            let _short = Short;
+            LAYER_MAJOR_SHORT_FROM.with(|s| s.set(Some((at, chunk / 2))));
+            by_layer.forward_prefill_layer_major(&ids(&prompt), 0, chunk)
+        };
+        let got = row(&got.unwrap_or_else(|e| panic!("the pass stopped: {e}")));
+        assert_eq!(got, want.unwrap());
+        let a = row(&by_chunk.forward(&ids(&[4]), prompt.len()).unwrap());
+        let b = row(&by_layer.forward(&ids(&[4]), prompt.len()).unwrap());
+        assert_eq!(a, b, "decode step");
+        tiny_model::remove(&path);
+    }
+
     /// The second load of the replay: card 1 had 2762 MB once its pools were handed back, a
     /// chunk of 1024 rows took 1046 MB of work, a row kept 40960 B between layers, and 6
     /// attention layers there kept their history in F16 caches made at 4096 positions, 2048 B a

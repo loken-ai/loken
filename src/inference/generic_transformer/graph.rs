@@ -3162,6 +3162,179 @@ impl GenericHeteroTransformer {
         Ok(None)
     }
 
+    /// Takes the conversation states out of the model, each a copy in host memory alone: its
+    /// rows, its recurrent states and its logits.
+    /// A model placed again takes them back through [`Self::adopt_kept_states`].
+    /// The model keeps none afterwards.
+    /// A state whose copy the host does not take is dropped.
+    pub fn take_kept_states(&mut self) -> super::KeptStates {
+        let shape = self.state_shape();
+        let mut kept = super::KeptStates {
+            snapshots: Vec::new(),
+            shape,
+        };
+        if let Some(why) = self.kept_states_refusal() {
+            if !self.kv_snapshots.is_empty() {
+                tracing::info!(
+                    "{} conversation states not kept through the new placement: {why}",
+                    self.kv_snapshots.len()
+                );
+            }
+            self.kv_snapshots.clear();
+            return kept;
+        }
+        self.expire_snapshots();
+        // The states least likely to come back are copied first.
+        // The room on the host then goes to the states ranked higher.
+        let mut order: Vec<(u64, u64)> = self
+            .kv_snapshots
+            .iter()
+            .map(|s| (s.rank(), s.tick))
+            .collect();
+        order.sort_unstable();
+        for (_, tick) in order {
+            let Some(index) = self.kv_snapshots.iter().position(|s| s.tick == tick) else {
+                continue;
+            };
+            let why = match self.state_to_host_alone(index) {
+                Ok(why) => why,
+                Err(e) => {
+                    tracing::debug!("conversation state: no host copy: {e}");
+                    Some("its copy to the host failed")
+                }
+            };
+            if let Some(why) = why {
+                let at = self.kv_snapshots.iter().position(|s| s.tick == tick);
+                if let Some(dropped) = at.map(|i| self.kv_snapshots.swap_remove(i)) {
+                    tracing::info!(
+                        "conversation state at token {} not kept through the new placement: {why}",
+                        dropped.kv_len
+                    );
+                }
+            }
+        }
+        let host = crate::tensor::Device::Cpu;
+        for mut snap in std::mem::take(&mut self.kv_snapshots) {
+            let logits = snap.logits.take().map(|l| l.to_device(&host)).transpose();
+            match logits {
+                Ok(logits) if snap.on_host && snap.resident.is_none() => {
+                    snap.logits = logits;
+                    kept.snapshots.push(snap);
+                }
+                _ => tracing::info!(
+                    "conversation state at token {} not kept through the new placement: its \
+                     copy is not in host memory",
+                    snap.kv_len
+                ),
+            }
+        }
+        kept.snapshots.sort_unstable_by_key(|s| s.tick);
+        if !kept.snapshots.is_empty() {
+            let rows = |s: &super::KvSnapshot| -> u64 {
+                s.host_rows
+                    .iter()
+                    .flatten()
+                    .map(super::state_cache::Rows::host_bytes)
+                    .sum()
+            };
+            tracing::info!(
+                "{} conversation states kept in host memory through the new placement, {} MB of \
+                 rows",
+                kept.snapshots.len(),
+                kept.snapshots.iter().map(rows).sum::<u64>() >> 20
+            );
+        }
+        kept
+    }
+
+    /// Makes the states `kept`, taken out of a placement of this model, states this model keeps.
+    /// A state comes back on the next prompt that begins with its tokens.
+    /// Returns how many it took: none when the layers differ from the ones they were taken from.
+    pub fn adopt_kept_states(&mut self, kept: super::KeptStates) -> usize {
+        if kept.snapshots.is_empty() {
+            return 0;
+        }
+        if kept.shape != self.state_shape() {
+            tracing::info!(
+                "{} conversation states dropped: the model placed again has other layers",
+                kept.snapshots.len()
+            );
+            return 0;
+        }
+        let n = kept.snapshots.len();
+        // The states keep the order of their last use.
+        for mut snap in kept.snapshots {
+            self.kv_snapshot_tick += 1;
+            snap.tick = self.kv_snapshot_tick;
+            self.kv_snapshots.push(snap);
+        }
+        tracing::info!("{n} conversation states taken back after the new placement");
+        n
+    }
+
+    /// Per layer, its KV geometry and whether its mixer keeps a recurrent state: what a state
+    /// taken out of the model must find in the model it comes back to.
+    fn state_shape(&self) -> Vec<(usize, usize, bool)> {
+        self.layers
+            .iter()
+            .map(|l| (l.n_kv_head, l.head_dim, l.mixer.is_recurrent()))
+            .collect()
+    }
+
+    /// Why the states of this model have no copy in host memory alone, `None` when they have.
+    fn kept_states_refusal(&self) -> Option<&'static str> {
+        if !self.is_recurrent() {
+            return Some("a model without recurrent layers keeps its copies on the cards");
+        }
+        if self.has_kv_tier() {
+            return Some("a layer keeps its KV in the host tier");
+        }
+        if self.layers.iter().any(|l| l.cpu_q8_kv.is_some()) {
+            return Some("a layer keeps its KV in the host Q8 cache");
+        }
+        None
+    }
+
+    /// Makes snapshot `index` a copy in host memory that holds every row it stands for.
+    /// A layer's rows kept in a host F16 cache become rows of the copy.
+    /// `None` when it is one, else why not.
+    fn state_to_host_alone(&mut self, index: usize) -> crate::tensor::Result<Option<&'static str>> {
+        let snap = &self.kv_snapshots[index];
+        let tick = snap.tick;
+        if aside_of(snap).is_some() {
+            return Ok(Some("its first rows are set aside"));
+        }
+        let refused = match (snap.resident.is_some(), snap.on_host) {
+            (true, _) if !self.holds_resident(snap) => {
+                return Ok(Some("the cache no longer holds its rows"))
+            }
+            (true, _) => self.resident_to_host_copy(index)?,
+            (false, false) => self.snapshot_to_host(index)?,
+            (false, true) => None,
+        };
+        if refused.is_some() {
+            return Ok(refused);
+        }
+        let Some(index) = self.kv_snapshots.iter().position(|s| s.tick == tick) else {
+            return Ok(Some("the host has no room for it"));
+        };
+        let Self {
+            layers,
+            kv_snapshots,
+            ..
+        } = self;
+        let snap = &mut kv_snapshots[index];
+        snap.host_rows.resize_with(layers.len(), || None);
+        for ((l, s), rows) in layers.iter().zip(&mut snap.layers).zip(&mut snap.host_rows) {
+            if let (None, Some(c)) = (rows.as_ref(), s.cpu_f16.take()) {
+                if !c.is_empty() {
+                    *rows = Some(super::state_cache::Rows::of_host_cache(l, &c));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Sets the time a snapshot is kept after its last use, from the configuration.
     pub fn set_kv_lease(&mut self, lease: Option<std::time::Duration>) {
         self.kv_lease = lease;
@@ -3284,7 +3457,7 @@ impl GenericHeteroTransformer {
                     true => {
                         for (i, (l, s)) in layers.iter_mut().zip(&snap.layers).enumerate() {
                             let rows = snap.host_rows.get(i).and_then(Option::as_ref);
-                            restore_layer(l, &card_layer_from_host(l, s, rows)?)?;
+                            restore_layer_from_host(l, s, rows)?;
                         }
                     }
                     false => restore_layers(layers, &snap.layers)?,
@@ -3736,6 +3909,14 @@ impl GenericHeteroTransformer {
     /// `current_seq_len` counter (see `SpecKvCache::trim_to`).
     pub fn trim_kv(&mut self, new_len: usize) {
         self.cut_kv(new_len, new_len);
+    }
+
+    /// [`Self::trim_kv`] to 0, except for the rows the longest state kept for `prompt` left in
+    /// the resident cache: that state stays, and a model placed again for `prompt` takes it
+    /// back.
+    pub fn trim_kv_keeping_state_for(&mut self, prompt: &[u32]) {
+        let held = self.resident_prefix_for(prompt);
+        self.cut_kv(0, held);
     }
 
     /// [`Self::trim_kv`] to `new_len`, except that the layers that can cut their cache back keep
@@ -4782,6 +4963,26 @@ fn card_layer_from_host(
         .map(|(share, saved)| card_layer_from_host(share, saved, None))
         .collect::<crate::tensor::Result<_>>()?;
     Ok(out)
+}
+
+/// The copy `s` of `l`, held in host memory with `rows`, made the caches and states of `l`.
+/// A Q8 cache takes its rows a tile of positions at a time: the card holds 1 tile beside the
+/// cache, not a copy of every row.
+fn restore_layer_from_host(
+    l: &mut GenericTransformerLayer,
+    s: &super::LayerKvSnapshot,
+    rows: Option<&super::state_cache::Rows>,
+) -> crate::tensor::Result<()> {
+    if let Some(r) = rows.filter(|_| l.tp_shards.is_empty()) {
+        let (k, v) = r.kv();
+        if super::state_cache::restore_q8_rows(l, k, v)? {
+            if let Some(m) = &s.mixer {
+                l.state_restore(&m.on_device(&l.cos.device())?)?;
+            }
+            return Ok(());
+        }
+    }
+    restore_layer(l, &card_layer_from_host(l, s, rows)?)
 }
 
 /// Whether a snapshot copy of `need` bytes fits in `free` device bytes once `reserve` is

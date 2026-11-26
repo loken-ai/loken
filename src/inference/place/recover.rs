@@ -29,9 +29,11 @@ pub fn needs_placement<E: std::fmt::Display + ?Sized>(err: &E) -> bool {
 }
 
 /// Whether a card of `total` bytes that lacked `lacked` gives its layers to a card with
-/// `other_free` bytes free: that card holds what the short card keeps back at its next placement.
-pub fn moves_off(total: u64, lacked: Option<u64>, other_free: u64) -> bool {
-    other_free >= super::vram_manager::card_pressure_step(total, lacked)
+/// `other_free` bytes free.
+/// That card holds what the short card keeps back at its next placement, beside `work`, the work
+/// it runs itself when its own layers take the same forward.
+pub fn moves_off(total: u64, lacked: Option<u64>, other_free: u64, work: u64) -> bool {
+    other_free >= super::vram_manager::card_pressure_step(total, lacked).saturating_add(work)
 }
 
 /// What a card that ran out of memory lacks for work that needed `need` bytes there, once
@@ -56,6 +58,7 @@ pub fn lacks_after_reclaim(
 /// A card that lacks part of it notes that part through `note_lacked`.
 /// The layers move to the first other card that holds the step the short card keeps back at its
 /// next placement, sized from what it lacked, `lacked` without a need.
+/// That card also holds the need for its own layers: a card with less runs short in its turn.
 #[allow(clippy::too_many_arguments)]
 pub fn placement_for_short_card(
     short: usize,
@@ -67,6 +70,7 @@ pub fn placement_for_short_card(
     free: impl FnOnce() -> u64,
     note_lacked: impl FnOnce(u64),
 ) -> Option<(usize, u64)> {
+    let work = need.unwrap_or(0);
     let lacked = match need {
         Some(need) => {
             let Some(lacked) = lacks_after_reclaim(need, reclaim, free) else {
@@ -85,7 +89,7 @@ pub fn placement_for_short_card(
     others
         .iter()
         .copied()
-        .find(|&(card, free)| card != short && moves_off(total, lacked, free))
+        .find(|&(card, free)| card != short && moves_off(total, lacked, free, work))
 }
 
 /// The error of `err`, an out-of-memory failure of a model on `cards` (one bit per ordinal),
@@ -819,10 +823,39 @@ mod tests {
     fn a_short_card_moves_off_when_another_holds_its_step() {
         const GB: u64 = 1 << 30;
         let total = 16 * GB;
-        assert!(moves_off(total, Some(300 << 20), 4 * GB));
-        assert!(moves_off(total, None, total / 16));
-        assert!(!moves_off(total, None, total / 16 - 1));
-        assert!(!moves_off(total, Some(5 * GB), 4 * GB));
+        assert!(moves_off(total, Some(300 << 20), 4 * GB, 0));
+        assert!(moves_off(total, None, total / 16, 0));
+        assert!(!moves_off(total, None, total / 16 - 1, 0));
+        assert!(!moves_off(total, Some(5 * GB), 4 * GB, 0));
+        // The card that takes the layers also runs the work of its own layers.
+        assert!(moves_off(total, None, total / 16 + GB, GB));
+        assert!(!moves_off(total, None, total / 16 + GB - 1, GB));
+    }
+
+    /// A forward needs 1134 MB of card 0, and card 1 has 1448 MB free.
+    /// Card 1 holds the step card 0 keeps back, but not that step and its own forward of the
+    /// same rows: the forward runs smaller rather than the model being placed again.
+    /// A card with room for both takes the layers.
+    #[test]
+    fn a_card_takes_the_layers_only_beside_its_own_work() {
+        const MB: u64 = 1 << 20;
+        let total = 16 * 1024 * MB;
+        let need = 1134 * MB;
+        for (other, moves) in [(1448 * MB, false), (1024 * MB + need, true)] {
+            let noted = Cell::new(None);
+            let got = placement_for_short_card(
+                0,
+                total,
+                Some(need),
+                None,
+                &[(1, other)],
+                || {},
+                || 412 * MB,
+                |lacked| noted.set(Some(lacked)),
+            );
+            assert_eq!(noted.get(), Some(need - 412 * MB));
+            assert_eq!(got.is_some(), moves, "card 1 with {} MB free", other >> 20);
+        }
     }
 
     /// Only an out-of-memory error marked for a new placement is one.
@@ -998,6 +1031,7 @@ mod card_pressure_tests {
 
     /// A card's own pressure is raised for it alone and taken back when the request ends.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_card_that_ran_out_keeps_more_back_until_the_request_ends() {
         const CARD: usize = 7_000;
         let before = vm::card_pressure(CARD);
@@ -1021,6 +1055,7 @@ mod card_pressure_tests {
     /// sixteenth of the card: 4 raises keep back 4 steps, never a doubling of what the card kept
     /// back.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn raises_add_what_each_failure_lacked() {
         const GB: u64 = 1 << 30;
         let total = 16 * GB;
@@ -1036,6 +1071,7 @@ mod card_pressure_tests {
     /// A raise that would make a card keep back all the model holds on it is refused: the card
     /// keeps some of the model's layers.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_raise_never_empties_the_card() {
         const GB: u64 = 1 << 30;
         assert!(vm::raise_leaves_the_card_used(4 * GB, GB, 14 * GB));
@@ -1048,6 +1084,7 @@ mod card_pressure_tests {
 
     /// The shortfall noted for a card is what its next raise adds, once.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_noted_shortfall_is_taken_once() {
         const CARD: usize = 7_300;
         vm::note_card_shortfall(CARD, 123);
@@ -1059,6 +1096,7 @@ mod card_pressure_tests {
     /// A request that a card's raise let finish leaves the raise in force for the owner's later
     /// placements; one that ends without that keeps nothing.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_raise_that_served_its_request_stays_for_the_next_load() {
         const CARD: usize = 7_100;
         let owner = "card-pressure-kept";
@@ -1087,6 +1125,7 @@ mod card_pressure_tests {
     /// spent, and a rung on every card let the request finish.
     /// Both cards keep their margins for the owner's later loads.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_shortage_on_the_other_card_keeps_the_first_cards_margin() {
         const FIRST: usize = 7_200;
         const OTHER: usize = 7_201;
@@ -1133,6 +1172,7 @@ mod card_pressure_tests {
 
     /// The card that ran out is read once.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_that_ran_out_is_read_once() {
         vm::note_card_oom(3);
         assert_eq!(vm::take_oom_card(), Some(3));

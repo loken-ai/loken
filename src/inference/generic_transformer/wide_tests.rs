@@ -585,7 +585,7 @@ fn the_next_turn_resumes_from_the_rows_in_place() {
 /// model gets.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn the_next_turn_resumes_from_the_quantised_rows_in_place_on_a_card() {
     resume_from_rows_in_place(Some(0), KvQuant::Q8);
 }
@@ -690,14 +690,187 @@ fn a_short_request_between_turns_keeps_the_rows_in_place() {
 /// a served model gets.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_short_request_between_turns_keeps_the_quantised_rows_in_place_on_a_card() {
     side_request_between_turns(Some(0), KvQuant::Q8);
 }
 
+/// Where a conversation's state stands when its model is placed again.
+#[derive(Clone, Copy, Debug)]
+enum KeptAt {
+    /// Its recurrent states on the cards, its attention rows left in the cache.
+    Cards,
+    /// Its recurrent states in host memory, its attention rows left in the cache.
+    Host,
+    /// As `Cards`, after the read of the next turn failed for a new placement.
+    FailedRead,
+}
+
+/// A conversation whose model is placed again between its 2 turns, after the first turn's
+/// answer.
+/// The state kept at the boundary goes to host memory with the rows it stands for, and the
+/// model loaded in its place takes it back.
+/// The second turn reads only its new tokens.
+/// Its logits and the tokens decoded after them are those of the same conversation without the
+/// new placement, bit for bit.
+/// With `full_card`, the card has no room left beside the model when the state is copied to
+/// the host: the copy takes none.
+fn turn_after_a_new_placement(ordinal: Option<usize>, kv: KvQuant, at: KeptAt, full_card: bool) {
+    use crate::inference::engine::model_backend::{
+        GenericBackend, ModelBackend, SNAPSHOT_ROOM_FOR_STATES_ONLY, SNAPSHOT_ROOM_HELD_BY_PREFILL,
+    };
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(false));
+            SNAPSHOT_ROOM_HELD_BY_PREFILL.with(|c| c.set(false));
+        }
+    }
+    let bytes = vectors();
+    let v = SafeTensors::deserialize(&bytes).unwrap();
+    let tokens = ids(&v, "b.ids");
+    let bits = |t: &Tensor| -> Vec<u32> {
+        t.flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    };
+    // The boundary falls past the indexer's budget.
+    let b1 = tokens.len() / 2;
+    let first = tokens.clone();
+    let mut second = tokens[..b1].to_vec();
+    second.extend(tokens[b1..].iter().rev());
+    let answer = 4;
+    let _held = Held;
+    match at {
+        KeptAt::Cards | KeptAt::FailedRead => SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(true)),
+        KeptAt::Host => SNAPSHOT_ROOM_HELD_BY_PREFILL.with(|c| c.set(true)),
+    }
+    let turn = |b: &mut GenericBackend, t: &[u32], boundary: usize| {
+        crate::inference::engine::llm_engine::honest_reuse_start(b, 0, t);
+        b.set_prefix_boundary(Some(boundary));
+        let logits = b.try_restore_prefix(t).unwrap().expect("the turn is read");
+        (logits, b.prefix_covered())
+    };
+    // The greedy tokens of `n` steps after `t`, whose read ended on `logits`, and the logits of
+    // the last step.
+    let decode = |b: &mut GenericBackend, t: &[u32], logits: &Tensor, n: usize| {
+        let dev = b.0.layers[0].cos.device();
+        let mut logits = logits.clone();
+        let mut out = Vec::new();
+        for i in 0..n {
+            let next = logits
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap();
+            out.push(next);
+            let x = Tensor::from_vec(vec![next], (1, 1), &Device::Cpu)
+                .unwrap()
+                .to_device(&dev)
+                .unwrap();
+            logits = b.0.forward(&x, t.len() + i).unwrap();
+        }
+        (out, bits(&logits))
+    };
+    let run = |placed_again: bool| {
+        let mut b = GenericBackend(toy_with(ordinal, kv));
+        let (logits, covered) = turn(&mut b, &first, b1);
+        assert_eq!(covered, 0, "a first turn is read whole");
+        decode(&mut b, &first, &logits, answer);
+        if let KeptAt::FailedRead = at {
+            b.0.trim_kv_keeping_state_for(&second);
+        }
+        if placed_again {
+            let ballast = match full_card {
+                true => fill_card(&b.0.layers[0].cos.device(), first.len()),
+                false => Vec::new(),
+            };
+            let kept = b.0.take_kept_states();
+            drop(ballast);
+            assert_eq!(kept.len(), 1, "the state at the boundary is kept ({at:?})");
+            assert_eq!(b.0.kv_snapshot_bytes(), 0, "the model keeps no state");
+            drop(b);
+            b = GenericBackend(toy_with(ordinal, kv));
+            assert_eq!(b.0.adopt_kept_states(kept), 1);
+        }
+        let (logits, covered) = turn(&mut b, &second, second.len() - 1);
+        assert_eq!(covered, b1, "the second turn reads only its new tokens");
+        let (decoded, last) = decode(&mut b, &second, &logits, answer);
+        (bits(&logits), decoded, last)
+    };
+    let (logits, decoded, last) = run(false);
+    let (again, decoded_again, last_again) = run(true);
+    assert!(logits == again, "the second turn's logits differ ({at:?})");
+    assert_eq!(decoded, decoded_again, "the decoded tokens differ ({at:?})");
+    assert!(last == last_again, "the last step's logits differ ({at:?})");
+}
+
+#[test]
+fn a_turn_after_a_new_placement_takes_back_its_state_on_the_host() {
+    for at in [KeptAt::Cards, KeptAt::Host, KeptAt::FailedRead] {
+        turn_after_a_new_placement(None, KvQuant::Off, at, false);
+    }
+}
+
+/// [`a_turn_after_a_new_placement_takes_back_its_state_on_the_host`] on a card with the
+/// quantised cache a served model gets.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
+fn a_turn_after_a_new_placement_takes_back_its_quantised_state_on_a_card() {
+    for at in [KeptAt::Cards, KeptAt::Host, KeptAt::FailedRead] {
+        turn_after_a_new_placement(Some(0), KvQuant::Q8, at, false);
+    }
+}
+
+/// [`a_turn_after_a_new_placement_takes_back_its_quantised_state_on_a_card`] with the card
+/// full when the state is copied to the host, as it is when the context runs out.
+#[cfg(feature = "gpu")]
+#[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
+fn a_state_copied_off_a_full_card_survives_a_new_placement() {
+    for at in [KeptAt::Cards, KeptAt::Host] {
+        turn_after_a_new_placement(Some(0), KvQuant::Q8, at, true);
+    }
+}
+
+/// Buffers that take what `card` has free, down to its smallest pieces.
+/// A copy of the rows of `positions` positions of one KV head then finds no room there.
+#[cfg(feature = "gpu")]
+fn fill_card(card: &Device, positions: usize) -> Vec<Tensor> {
+    crate::inference::place::ladder::release_pools();
+    let mut held = Vec::new();
+    let mut size = 1usize << 40;
+    while size >= 64 {
+        match Tensor::zeros_on((size,), DType::U8, card) {
+            Ok(t) => held.push(t),
+            Err(_) => size /= 2,
+        }
+    }
+    assert!(
+        Tensor::zeros_on((positions * 2,), DType::U8, card).is_err(),
+        "the card still has room for a head's rows"
+    );
+    held
+}
+
+#[cfg(not(feature = "gpu"))]
+fn fill_card(_card: &Device, _positions: usize) -> Vec<Tensor> {
+    Vec::new()
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn the_toy_on_a_card_gives_the_logits_of_the_host() {
     let bytes = vectors();
     let v = SafeTensors::deserialize(&bytes).unwrap();
@@ -740,7 +913,7 @@ fn the_toy_on_a_card_gives_the_logits_of_the_host() {
 /// reference's logits at every position.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_card_decoding_one_token_at_a_time_gives_the_logits_of_the_whole_prompt() {
     let bytes = vectors();
     let v = SafeTensors::deserialize(&bytes).unwrap();
@@ -768,7 +941,7 @@ fn a_card_decoding_one_token_at_a_time_gives_the_logits_of_the_whole_prompt() {
 /// as it does on the host.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_card_decoding_a_partly_rotated_dense_attention_matches_the_host() {
     let bytes = vectors();
     let v = SafeTensors::deserialize(&bytes).unwrap();
@@ -814,7 +987,7 @@ fn a_card_decoding_a_partly_rotated_dense_attention_matches_the_host() {
 
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn the_fused_card_stages_match_the_tensor_ops() {
     let bytes = vectors();
     let v = SafeTensors::deserialize(&bytes).unwrap();
@@ -876,7 +1049,7 @@ fn the_fused_card_stages_match_the_tensor_ops() {
 /// what the tensor ops give; a longer chunk takes the stage-by-stage chain and gives it too.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn the_fused_mixer_matches_the_tensor_ops_for_a_decode_step() {
     let bytes = vectors();
     let v = SafeTensors::deserialize(&bytes).unwrap();
@@ -953,7 +1126,7 @@ fn the_fused_mixer_matches_the_tensor_ops_for_a_decode_step() {
 /// held in single precision, when the values are exact in the narrower format.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn the_fused_mixer_reads_half_weights_like_single_ones() {
     let bytes = vectors();
     let v = SafeTensors::deserialize(&bytes).unwrap();
@@ -1004,7 +1177,7 @@ fn the_fused_mixer_reads_half_weights_like_single_ones() {
 /// give on the same weights widened to single precision.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn the_fused_mixer_reads_int8_rows_like_the_widened_weights() {
     use crate::inference::moe_cuda::{hc_mix_fused_over, MixWeight};
     let Ok(card) = Device::new_cuda(0) else {
@@ -1186,6 +1359,7 @@ fn host_attention(layer: &mut GenericTransformerLayer, x: &Tensor, pos: usize) -
 /// The reduced level gives it to the rounding of TF32 products.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_prompt_on_the_card_attends_at_the_precision_of_its_level() {
     if crate::inference::place::device_probe::card_count() == 0 {
         return;
@@ -1237,7 +1411,7 @@ fn a_prompt_on_the_card_attends_at_the_precision_of_its_level() {
 /// own steps would.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn an_indexed_layer_decodes_on_the_card_as_the_host_does() {
     let bytes = vectors();
     let v = SafeTensors::deserialize(&bytes).unwrap();
@@ -1296,7 +1470,7 @@ fn an_indexed_layer_decodes_on_the_card_as_the_host_does() {
 /// holds the tokens, selects and attends, and the caches the two keep agree afterwards.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_recorded_indexed_attention_replays_at_every_position() {
     use crate::tensor::cuda_ext;
     let bytes = vectors();
@@ -1396,7 +1570,7 @@ fn a_verify_cut_back_to_the_rows_kept_leaves_the_state_of_decoding_them() {
 /// [`a_verify_cut_back_to_the_rows_kept_leaves_the_state_of_decoding_them`] on a card.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_verify_cut_back_on_a_card_leaves_the_state_of_decoding_the_kept_rows() {
     verify_cut_back(Some(0), KvQuant::Off);
 }
@@ -1404,7 +1578,7 @@ fn a_verify_cut_back_on_a_card_leaves_the_state_of_decoding_the_kept_rows() {
 /// The same with the quantised cache a served model gets.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_verify_cut_back_on_a_card_with_a_quantised_cache_leaves_the_decoded_state() {
     verify_cut_back(Some(0), KvQuant::Q8);
 }
@@ -1464,7 +1638,7 @@ fn verifies_that_follow_each_other_keep_the_state_of_decoding() {
 /// of decoding those rows alone.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_recorded_verify_window_matches_the_decoded_rows_and_cuts_back() {
     let bytes = vectors();
     let v = SafeTensors::deserialize(&bytes).unwrap();
@@ -1826,7 +2000,7 @@ fn a_forward_run_again_gathers_the_same_ngram_rows() {
 /// gives alone: the copies share the card's stream and the scratch kept for it.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn two_models_decoding_at_once_on_a_card_give_the_logits_each_gives_alone() {
     let bytes = vectors();
     let v = SafeTensors::deserialize(&bytes).unwrap();
@@ -2085,7 +2259,7 @@ fn a_step_run_again_from_its_kept_states_on_the_host_gives_the_same_bits() {
 
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_step_run_again_from_its_kept_states_on_a_card_gives_the_same_bits() {
     a_step_run_again_from_its_kept_states_gives_the_same_bits(Some(0));
 }
@@ -2119,13 +2293,14 @@ fn steps_cut_back_to_their_checkpoint_run_again_to_the_same_bits(ordinal: Option
 }
 
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn steps_cut_back_to_their_checkpoint_on_the_host_run_again_to_the_same_bits() {
     steps_cut_back_to_their_checkpoint_run_again_to_the_same_bits(None);
 }
 
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn steps_cut_back_to_their_checkpoint_on_a_card_run_again_to_the_same_bits() {
     steps_cut_back_to_their_checkpoint_run_again_to_the_same_bits(Some(0));
 }
@@ -2135,7 +2310,7 @@ fn steps_cut_back_to_their_checkpoint_on_a_card_run_again_to_the_same_bits() {
 /// and in Q8_0.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_step_through_its_buffers_gives_the_bits_of_the_eager_forward() {
     let bytes = vectors();
     let v = SafeTensors::deserialize(&bytes).unwrap();
@@ -2271,7 +2446,7 @@ fn residuals_of_a_decoded_token(kv: KvQuant) -> (GenericHeteroTransformer, Vec<T
 /// after the feed-forward is reported for both.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_decoded_tokens_feed_forward_mix_in_f32_is_the_closer_to_the_host() {
     use super::card_packed::no_farther;
     use super::hyper::{combine, combine_on_card};
@@ -2325,7 +2500,7 @@ fn a_decoded_tokens_feed_forward_mix_in_f32_is_the_closer_to_the_host() {
 /// norm computed in F64.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn the_norm_handed_to_the_next_layer_is_the_norm_taken_apart() {
     use super::hyper::combine_on_card;
     let (mut card, seen) = residuals_of_a_decoded_token(KvQuant::Off);
@@ -2369,7 +2544,7 @@ fn the_norm_handed_to_the_next_layer_is_the_norm_taken_apart() {
 /// farther from the host's mixer than the fused launches, over the residuals of 8 decoded tokens.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn the_output_mixer_by_tensor_ops_is_no_farther_from_the_host_than_the_fused_one() {
     use super::card_packed::no_farther;
     let bytes = vectors();
@@ -2426,7 +2601,7 @@ fn the_output_mixer_by_tensor_ops_is_no_farther_from_the_host_than_the_fused_one
 /// reported beside it.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn an_output_mixers_float_head_on_the_card_is_no_farther_from_the_exact_product_than_the_host() {
     use super::card_packed::no_farther;
     let (card, seen) = residuals_of_a_decoded_token(KvQuant::Off);
