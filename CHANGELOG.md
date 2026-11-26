@@ -59,6 +59,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Serving: keep a long conversation's state when the model is placed again.
 - Serving: place a long conversation once for its context, with no reload loop.
 - Serving: refuse a prompt hand-over a placement cannot make, and say why.
+- Serving: give back the cache room a much shorter prompt does not need.
 - API: accept a max_tokens that fills a window wider than 131072 tokens.
 
 ## [0.5.3] - 2026-11-20

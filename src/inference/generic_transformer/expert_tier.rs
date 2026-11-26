@@ -6578,6 +6578,275 @@ mod tests {
         }
     }
 
+    /// A short prompt read after a long conversation grew the caches far past what the prompt
+    /// needs, on a card with no room left beside them.
+    /// The caches give back what they hold past the prompt before it is read: the prompt reads
+    /// up to its kept state in one chunk, as on a card with room, where it would read in chunks
+    /// of the few rows the card holds.
+    /// Its logits and the tokens decoded after it are those of the same prompt on a fresh model,
+    /// bit for bit.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+    fn a_short_prompt_after_a_long_conversation_reads_at_the_full_chunk() {
+        use crate::inference::engine::model_backend::{
+            GenericBackend, ModelBackend, PREFILL_WIDEST_CHUNK,
+        };
+        use crate::inference::generic_transformer::state_cache_tests::{
+            prompt, write_hybrid, VOCAB,
+        };
+        // The reads and the caches' sizes are logged with the result.
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .try_init();
+        let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("skipping: no usable CUDA device");
+            return;
+        };
+        let dir = crate::test_dir("loken-shrink-caches");
+        let path = dir.join("hybrid.gguf");
+        write_hybrid(&path);
+        let decoded = 4usize;
+        // The long conversation, the context it held, and a shorter prompt sharing none of it,
+        // as long as the chunk the model reads a long prompt in.
+        let long = prompt(200);
+        let held = 1usize << 20;
+        let short: Vec<u32> = (0..2048).map(|i| ((i * 5 + 3) % VOCAB) as u32).collect();
+        let place = || {
+            let g = crate::tensor::quantized::gguf_file::open_mapped(&path).unwrap();
+            let bytes = g.mmap.clone();
+            let blocks = 4usize;
+            let model = super::super::GenericHeteroTransformer::from_gguf_with_kv_quant(
+                g.content,
+                &bytes[..],
+                &std::collections::HashMap::from([(0, card.clone())]),
+                &crate::inference::place::layer_executor::HeteroPlan::forced_gpu(blocks, blocks, 0),
+                crate::inference::engine::llm_engine::KvQuant::Off,
+                None,
+            )
+            .unwrap();
+            GenericBackend(model)
+        };
+        // The growing caches of the model, by layer.
+        let grown = |b: &GenericBackend| -> Vec<usize> {
+            b.0.layers
+                .iter()
+                .filter(|l| {
+                    matches!(l.mixer, super::super::mixer::Mixer::Attention)
+                        && !l.kv_cache.is_windowed()
+                })
+                .map(|l| l.kv_cache.max_seq_len_padded())
+                .collect()
+        };
+        // Reads `t`, the state at its last token but one kept, then decodes greedily.
+        let turn = |b: &mut GenericBackend, t: &[u32]| {
+            b.set_prefix_boundary(Some(t.len() - 1));
+            let mut logits = b.try_restore_prefix(t)?.expect("the prompt is read");
+            let dev = b.0.layers[0].cos.device().clone();
+            let mut out: Vec<(u32, Vec<u32>)> = Vec::new();
+            for step in 0..decoded {
+                let values = logits
+                    .flatten_all()?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()?;
+                let next = values
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap();
+                out.push((next, values.iter().map(|v| v.to_bits()).collect()));
+                let x = Tensor::new(&[next], &Device::Cpu)?
+                    .unsqueeze(0)?
+                    .to_device(&dev)?;
+                logits = b.0.forward(&x, t.len() + step)?;
+            }
+            Ok::<_, crate::tensor::Error>(out)
+        };
+        crate::inference::engine::llm_engine::reset_adaptive_prefill_chunk();
+        let mut fresh = place();
+        let reference = turn(&mut fresh, &short).unwrap();
+        drop(fresh);
+        let mut b = place();
+        turn(&mut b, &long).unwrap();
+        b.0.hold_context(held)
+            .unwrap_or_else(|e| panic!("the long conversation's context was not held: {e}"));
+        assert!(
+            grown(&b).iter().all(|&c| c == held),
+            "a cache does not hold the long conversation's context: {:?}",
+            grown(&b)
+        );
+        // Buffers that take what the card has free, down to its smallest pieces.
+        crate::inference::place::ladder::release_pools();
+        let mut ballast = Vec::new();
+        let mut size = 1usize << 40;
+        while size >= 64 {
+            match Tensor::zeros_on((size,), DType::U8, &card) {
+                Ok(t) => ballast.push(t),
+                Err(_) => size /= 2,
+            }
+        }
+        PREFILL_WIDEST_CHUNK.with(|c| c.set(0));
+        let read = turn(&mut b, &short);
+        let widest = PREFILL_WIDEST_CHUNK.with(|c| c.get());
+        drop(ballast);
+        crate::inference::engine::llm_engine::reset_adaptive_prefill_chunk();
+        let read = read.unwrap_or_else(|e| panic!("the short prompt was not read: {e}"));
+        let caps = grown(&b);
+        eprintln!("caches at {caps:?} after the short prompt, its widest chunk {widest} rows");
+        assert!(
+            caps.iter().all(|&c| c < held),
+            "a cache kept the long conversation's room: {caps:?}"
+        );
+        assert_eq!(
+            widest,
+            short.len() - 1,
+            "the short prompt read in smaller chunks"
+        );
+        for (step, (x, y)) in reference.iter().zip(&read).enumerate() {
+            assert_eq!(x.0, y.0, "step {step}: the tokens differ");
+            assert!(x.1 == y.1, "step {step}: the logits differ");
+        }
+    }
+
+    /// The drift check's sequence: a conversation A, a longer conversation B that grows the
+    /// caches far past A, A again, then a short new prompt C on a card with no room left.
+    /// A's second turn takes back its state after B ran: it reads only its last token.
+    /// A request longer than the caches hold gives back nothing and leaves every state.
+    /// C reads at the full chunk: the caches give back what they hold past C and A's rows.
+    /// A's state survives C: A's third turn reads its last token at most.
+    /// Every turn's logits and the tokens decoded after them are those of the same prompt read
+    /// whole on a fresh model, bit for bit.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+    fn kept_states_survive_the_caches_shrinking_for_a_short_prompt() {
+        use crate::inference::engine::model_backend::{
+            GenericBackend, ModelBackend, PREFILL_WIDEST_CHUNK,
+        };
+        use crate::inference::generic_transformer::state_cache_tests::{write_hybrid, VOCAB};
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .try_init();
+        let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("skipping: no usable CUDA device");
+            return;
+        };
+        let dir = crate::test_dir("loken-shrink-kept-states");
+        let path = dir.join("hybrid.gguf");
+        write_hybrid(&path);
+        let decoded = 4usize;
+        // `n` tokens of a conversation of its own, from `salt`.
+        let tokens = |n: usize, salt: usize| -> Vec<u32> {
+            (0..n).map(|i| ((i * 7 + salt) % VOCAB) as u32).collect()
+        };
+        let (a, b, c) = (tokens(200, 1), tokens(300, 2), tokens(2048, 3));
+        // The context B's conversation grew the caches to.
+        let held = 1usize << 20;
+        let place = || {
+            let g = crate::tensor::quantized::gguf_file::open_mapped(&path).unwrap();
+            let bytes = g.mmap.clone();
+            let blocks = 4usize;
+            let model = super::super::GenericHeteroTransformer::from_gguf_with_kv_quant(
+                g.content,
+                &bytes[..],
+                &std::collections::HashMap::from([(0, card.clone())]),
+                &crate::inference::place::layer_executor::HeteroPlan::forced_gpu(blocks, blocks, 0),
+                crate::inference::engine::llm_engine::KvQuant::Off,
+                None,
+            )
+            .unwrap();
+            GenericBackend(model)
+        };
+        // Reads `t`, the state at its last token but one kept, then decodes greedily; the
+        // tokens a kept state spared reading, and the greedy tokens with the logits' bits.
+        let turn = |b: &mut GenericBackend, t: &[u32]| {
+            b.set_prefix_boundary(Some(t.len() - 1));
+            let mut logits = b.try_restore_prefix(t)?.expect("the prompt is read");
+            let covered = b.prefix_covered();
+            let dev = b.0.layers[0].cos.device().clone();
+            let mut out: Vec<(u32, Vec<u32>)> = Vec::new();
+            for step in 0..decoded {
+                let values = logits
+                    .flatten_all()?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()?;
+                let next = values
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap();
+                out.push((next, values.iter().map(|v| v.to_bits()).collect()));
+                let x = Tensor::new(&[next], &Device::Cpu)?
+                    .unsqueeze(0)?
+                    .to_device(&dev)?;
+                logits = b.0.forward(&x, t.len() + step)?;
+            }
+            Ok::<_, crate::tensor::Error>((covered, out))
+        };
+        let same = |what: &str, x: &[(u32, Vec<u32>)], y: &[(u32, Vec<u32>)]| {
+            for (step, (p, q)) in x.iter().zip(y).enumerate() {
+                assert_eq!(p.0, q.0, "{what} step {step}: the tokens differ");
+                assert!(p.1 == q.1, "{what} step {step}: the logits differ");
+            }
+        };
+        crate::inference::engine::llm_engine::reset_adaptive_prefill_chunk();
+        let mut fresh = place();
+        let (_, a_ref) = turn(&mut fresh, &a).unwrap();
+        drop(fresh);
+        let mut fresh = place();
+        let (_, c_ref) = turn(&mut fresh, &c).unwrap();
+        drop(fresh);
+        let mut m = place();
+        let (_, a1) = turn(&mut m, &a).unwrap();
+        same("A's first turn", &a_ref, &a1);
+        turn(&mut m, &b).unwrap();
+        m.0.hold_context(held)
+            .unwrap_or_else(|e| panic!("B's context was not held: {e}"));
+        let (covered, a2) = turn(&mut m, &a).unwrap();
+        assert_eq!(
+            covered,
+            a.len() - 1,
+            "A's second turn did not take back its state"
+        );
+        same("A's second turn", &a_ref, &a2);
+        // A request that needs more than the caches hold leaves them and the states alone.
+        let states = m.0.kv_snapshots.len();
+        assert_eq!(m.0.fit_caches_to(held + 1, u64::MAX), 0);
+        assert_eq!(
+            m.0.kv_snapshots.len(),
+            states,
+            "a state went for a longer request"
+        );
+        // Buffers that take what the card has free, down to its smallest pieces.
+        crate::inference::place::ladder::release_pools();
+        let mut ballast = Vec::new();
+        let mut size = 1usize << 40;
+        while size >= 64 {
+            match Tensor::zeros_on((size,), DType::U8, &card) {
+                Ok(t) => ballast.push(t),
+                Err(_) => size /= 2,
+            }
+        }
+        PREFILL_WIDEST_CHUNK.with(|w| w.set(0));
+        let read = turn(&mut m, &c);
+        let widest = PREFILL_WIDEST_CHUNK.with(|w| w.get());
+        drop(ballast);
+        crate::inference::engine::llm_engine::reset_adaptive_prefill_chunk();
+        let (_, c1) = read.unwrap_or_else(|e| panic!("C was not read: {e}"));
+        assert_eq!(widest, c.len() - 1, "C read in smaller chunks");
+        same("C", &c_ref, &c1);
+        let (covered, a3) = turn(&mut m, &a).unwrap();
+        assert!(
+            covered >= a.len() - 1,
+            "A's state did not survive C: {covered} tokens taken back"
+        );
+        same("A's third turn", &a_ref, &a3);
+    }
+
     /// The values of every recurrent state of `model`, layer by layer.
     fn recurrent_values(model: &super::super::GenericHeteroTransformer) -> Vec<Vec<f32>> {
         use super::super::mixer::{ConvState, MixerState};

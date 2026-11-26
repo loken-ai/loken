@@ -124,6 +124,14 @@ impl KvCore {
         Ok((target > self.cap).then_some(target))
     }
 
+    /// The capacity to shrink to for `need` tokens, keeping the first `keep` rows of the
+    /// buffers: `need` when the buffers hold more and every row written and kept is below it.
+    /// `None` while a graph is live: it reads the buffers it was recorded against.
+    pub fn shrink_target(&self, need: usize, keep: usize) -> Option<usize> {
+        let keep = keep.max(self.len);
+        (!self.captured && need > keep && need < self.cap).then_some(need)
+    }
+
     /// The smallest capacity that still holds `need` tokens, for a retry after the doubled
     /// target did not fit in memory.
     pub fn minimal_target(&self, need: usize) -> usize {

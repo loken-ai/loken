@@ -3335,6 +3335,60 @@ impl GenericHeteroTransformer {
         Ok(None)
     }
 
+    /// The rows the cache buffers keep for the conversation states, beside the `len` rows of the
+    /// sequence being read: the most rows a state left in the caches still holds there.
+    /// A state whose rows past those it set aside sit in the buffers needs them where they are:
+    /// the second value says one does.
+    /// A state whose rows were set aside whole, or whose rows the cache no longer holds, keeps
+    /// nothing in the buffers.
+    pub(super) fn rows_kept_in_caches(&self, len: usize) -> (usize, bool) {
+        let mut keep = len;
+        let mut pinned = false;
+        for snap in &self.kv_snapshots {
+            let Some(resident) = snap.resident.as_ref() else {
+                continue;
+            };
+            match resident.aside.as_ref() {
+                Some(aside) => pinned |= aside.rows < snap.kv_len,
+                None if self.holds_resident(snap) => keep = keep.max(snap.kv_len),
+                None => {}
+            }
+        }
+        (keep, pinned)
+    }
+
+    /// Moves to host memory the conversation states whose rows the caches still hold, the least
+    /// likely to come back first; returns how many went.
+    /// A state the host does not take stays, its rows in the caches.
+    pub(super) fn carry_resident_states(&mut self) -> usize {
+        let mut order: Vec<(u64, u64)> = self
+            .kv_snapshots
+            .iter()
+            .filter(|s| s.resident.as_ref().is_some_and(|r| r.aside.is_none()))
+            .filter(|s| self.holds_resident(s))
+            .map(|s| (s.rank(), s.tick))
+            .collect();
+        order.sort_unstable();
+        let mut carried = 0;
+        for (_, tick) in order {
+            let Some(index) = self.kv_snapshots.iter().position(|s| s.tick == tick) else {
+                continue;
+            };
+            let kv_len = self.kv_snapshots[index].kv_len;
+            match self.state_to_host_alone(index) {
+                Ok(None) => carried += 1,
+                Ok(Some(why)) => tracing::info!(
+                    "conversation state at token {kv_len} stays with its rows in the caches: {why}"
+                ),
+                Err(e) => tracing::info!(
+                    "conversation state at token {kv_len} stays with its rows in the caches: its \
+                     copy to the host failed ({e})"
+                ),
+            }
+        }
+        carried
+    }
+
     /// Sets the time a snapshot is kept after its last use, from the configuration.
     pub fn set_kv_lease(&mut self, lease: Option<std::time::Duration>) {
         self.kv_lease = lease;

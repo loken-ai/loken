@@ -744,6 +744,62 @@ impl SpecKvCache {
         }
     }
 
+    /// Makes the buffers hold `cap` positions when they hold more, keeping their first `keep`
+    /// rows and the rows held: the room past `cap` goes back to the card.
+    /// A cache keeping no row lets its buffers go first, and makes them again at `cap` when they
+    /// stay over a restart.
+    /// A cache keeping rows copies them into new buffers, made before the old ones go: a card
+    /// without room for both keeps the old ones.
+    /// A windowed cache, a cache without buffers and one keeping `cap` rows or more keep their
+    /// buffers.
+    /// True when the buffers changed.
+    pub fn shrink_to(&mut self, cap: usize, keep: usize) -> Result<bool> {
+        let (Some(k), Some(v)) = (self.k.as_ref(), self.v.as_ref()) else {
+            return Ok(false);
+        };
+        let held = keep.max(self.current_seq_len).min(self.max_seq_len);
+        if self.window.is_some() || cap >= self.max_seq_len || cap <= held {
+            return Ok(false);
+        }
+        let dim = self.dim;
+        let mut shape = k.dims().to_vec();
+        let (dtype, device) = (k.dtype(), k.device().clone());
+        if held == 0 {
+            self.k = None;
+            self.v = None;
+            self.max_seq_len = cap;
+            self.moves += 1;
+            if self.resident {
+                shape[dim] = cap;
+                let made = Tensor::zeros_on(&shape[..], dtype, &device)
+                    .and_then(|k| Ok((k, Tensor::zeros_on(&shape[..], dtype, &device)?)));
+                // Without room the first rows make the buffers.
+                if let Ok((k, v)) = made {
+                    self.k = Some(k);
+                    self.v = Some(v);
+                }
+            }
+            return Ok(true);
+        }
+        shape[dim] = cap - held;
+        let made = |old: &Tensor| -> Result<Tensor> {
+            let room = Tensor::zeros_on(&shape[..], dtype, &device)?;
+            Tensor::cat(&[&old.narrow(dim, 0, held)?, &room], dim)
+        };
+        let (k_new, v_new) = match (made(k), made(v)) {
+            (Ok(k), Ok(v)) => (k, v),
+            (Err(e), _) | (_, Err(e)) if crate::inference::place::ladder::is_out_of_memory(&e) => {
+                return Ok(false)
+            }
+            (Err(e), _) | (_, Err(e)) => return Err(e),
+        };
+        self.k = Some(k_new);
+        self.v = Some(v_new);
+        self.max_seq_len = cap;
+        self.moves += 1;
+        Ok(true)
+    }
+
     /// Grows the buffers to hold exactly the rows a write of `rows` rows from position `pos`
     /// needs, when that write grows them.
     /// A card that runs out of memory ends the growth with a KV cache growth error.

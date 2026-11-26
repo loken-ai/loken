@@ -314,6 +314,10 @@ impl Q8KvCache {
     pub fn max_seq_len(&self) -> usize {
         self.core.max()
     }
+    /// The positions the buffers hold now.
+    pub fn capacity(&self) -> usize {
+        self.core.cap()
+    }
     pub fn n_kv_heads(&self) -> usize {
         self.n_kv_heads
     }
@@ -1120,6 +1124,40 @@ impl Q8KvCache {
             self.grow_to(total)?;
         }
         Ok(())
+    }
+
+    /// Makes the buffers hold `cap` positions when they hold more, their first `keep` rows and
+    /// the rows written copied into the new ones: the room past `cap` goes back to the card.
+    /// The K buffer is made anew before the V buffer: a card holds one new buffer at a time.
+    /// A V buffer the card has no room to make anew stays as it is, larger than `cap`.
+    /// A cache with rows at `cap` or past it, or read by a recorded graph, keeps its buffers.
+    /// True when a buffer was made anew.
+    pub fn shrink_to(&mut self, cap: usize, keep: usize) -> Result<bool> {
+        let Some(target) = self.core.shrink_target(cap, keep) else {
+            return Ok(false);
+        };
+        let token_bytes = self.token_bytes();
+        let bytes = target * token_bytes;
+        let used = keep.max(self.core.len()).min(self.core.cap()) * token_bytes;
+        let made = |old: &CudaSlice<u8>| -> Result<CudaSlice<u8>> {
+            let mut new = self.cuda_device.alloc_zeros::<u8>(bytes)?;
+            if used > 0 {
+                let mut dst = new.slice_mut(0..used);
+                self.cuda_device
+                    .memcpy_dtod(&old.slice(0..used), &mut dst)
+                    .map_err(|e| anyhow!("Q8KvCache::shrink_to: memcpy_dtod failed: {e}"))?;
+            }
+            Ok(new)
+        };
+        let Ok(new_k) = made(&self.k_q8) else {
+            return Ok(false);
+        };
+        self.k_q8 = new_k;
+        if let Ok(new_v) = made(&self.v_q8) {
+            self.v_q8 = new_v;
+        }
+        self.core.set_cap(target);
+        Ok(true)
     }
 
     /// Device bytes the cache takes as it grows from its capacity now to `up_to` positions,

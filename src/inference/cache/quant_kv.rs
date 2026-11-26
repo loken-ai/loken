@@ -111,6 +111,25 @@ impl QuantKv {
         }
     }
 
+    /// Makes the buffers hold `cap` positions when they hold more, keeping their first `keep`
+    /// rows and the rows written.
+    /// A Q4 cache keeps its buffers.
+    /// True when the buffers were made anew.
+    pub fn shrink_to(&mut self, cap: usize, keep: usize) -> Result<bool> {
+        match self {
+            QuantKv::Q8(c) => c.shrink_to(cap, keep),
+            QuantKv::Q4(_) => Ok(false),
+        }
+    }
+
+    /// The positions the buffers hold now; 0 for a cache that does not shrink.
+    pub fn capacity(&self) -> usize {
+        match self {
+            QuantKv::Q8(c) => c.capacity(),
+            QuantKv::Q4(_) => 0,
+        }
+    }
+
     /// Grows the buffers to hold `total` positions before the rows arrive.
     pub fn reserve(&mut self, total: usize) -> Result<()> {
         match self {

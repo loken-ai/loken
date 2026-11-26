@@ -500,6 +500,162 @@ impl GenericHeteroTransformer {
         out
     }
 
+    /// Gives back the room the caches on the cards hold past what the request about to be read
+    /// uses, when that lets each card hold `need` bytes, the work of the chunk the prefill wants.
+    /// The request uses `total` positions, its prompt and its answer, and the answer's tokens
+    /// again ahead of each step of the answer.
+    /// Each cache's buffers are made anew, the rows the sequence and the kept conversation states
+    /// hold in them copied in.
+    ///
+    /// A request that uses what the caches hold, or more, leaves them and the states alone.
+    /// The caches first keep the rows of the states beside the request.
+    /// When that does not let the cards hold `need`, the states go to host memory and the caches
+    /// give back their rows too, when that does.
+    /// A state the host does not take keeps its rows in the caches.
+    /// A state whose rows past those it set aside sit in the buffers keeps the buffers where they
+    /// are: the caches then give back nothing.
+    /// A buffer made anew moves: the graphs and the step buffers recorded against the old ones
+    /// are made again.
+    /// Returns the card bytes given back.
+    #[cfg(feature = "gpu")]
+    pub fn fit_caches_to(&mut self, total: usize, need: u64) -> u64 {
+        let len = self.kv_len().unwrap_or(0);
+        let uses = total
+            .saturating_add(self.answer_tokens)
+            .max(len.saturating_add(1));
+        if self.largest_card_cache() <= uses || self.capturing() {
+            return 0;
+        }
+        let (keep, pinned) = self.rows_kept_in_caches(len);
+        if pinned {
+            tracing::info!(
+                "the caches keep their size: a conversation state needs its rows past those it set \
+                 aside where they are"
+            );
+            return 0;
+        }
+        let beside = uses.max(keep.saturating_add(1));
+        let freed = if self.shrink_holds(beside, need) {
+            self.shrink_caches(beside, keep)
+        } else if keep > len && self.shrink_holds(uses, need) {
+            self.carry_resident_states();
+            let (keep, _) = self.rows_kept_in_caches(len);
+            self.shrink_caches(uses.max(keep.saturating_add(1)), keep)
+        } else {
+            0
+        };
+        if freed > 0 {
+            self.invalidate_graph_state();
+            self.hand_back_pools();
+            crate::inference::place::vram_manager::residency_changed();
+            tracing::info!(
+                "the caches gave back {} MB they held past the {uses} positions the request uses",
+                freed >> 20
+            );
+        }
+        freed
+    }
+
+    /// Whether every card of the caches holds `need` bytes once its caches hold `cap`
+    /// positions, what it has free and what its caches give back, and a card gains room.
+    #[cfg(feature = "gpu")]
+    fn shrink_holds(&self, cap: usize, need: u64) -> bool {
+        let mut gain: Vec<(usize, u64)> = Vec::new();
+        for (l, dev) in self.layers.iter().zip(&self.layer_devs) {
+            let LayerDevice::Cuda(card) = *dev else {
+                continue;
+            };
+            let quant = l.quant_kv.as_ref().map_or(0, |q| {
+                (q.raw_bytes(q.capacity()) as u64).saturating_sub(q.raw_bytes(cap) as u64)
+            });
+            let history = match keeps_history(l) && !l.kv_cache.is_windowed() {
+                true => {
+                    let dtype = match l.kv_f16 {
+                        true => crate::tensor::DType::F16,
+                        false => crate::tensor::DType::F32,
+                    };
+                    let per_position =
+                        (2 * l.n_kv_head * l.head_dim * dtype.size_in_bytes()) as u64;
+                    per_position * l.kv_cache.max_seq_len_padded().saturating_sub(cap) as u64
+                }
+                false => 0,
+            };
+            match gain.iter_mut().find(|(c, _)| *c == card) {
+                Some(entry) => entry.1 += quant + history,
+                None => gain.push((card, quant + history)),
+            }
+        }
+        gain.iter().any(|&(_, bytes)| bytes > 0)
+            && gain.iter().all(|&(card, bytes)| {
+                crate::inference::place::vram_manager::free_on(card)
+                    .unwrap_or(0)
+                    .saturating_add(bytes)
+                    >= need
+            })
+    }
+
+    /// The most positions a cache on a card holds now.
+    #[cfg(feature = "gpu")]
+    fn largest_card_cache(&self) -> usize {
+        self.layers
+            .iter()
+            .zip(&self.layer_devs)
+            .filter(|(_, d)| matches!(d, LayerDevice::Cuda(_)))
+            .map(|(l, _)| {
+                let quant = l.quant_kv.as_ref().map_or(0, |q| q.capacity());
+                let history = match keeps_history(l) && !l.kv_cache.is_windowed() {
+                    true => l.kv_cache.max_seq_len_padded(),
+                    false => 0,
+                };
+                quant.max(history)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Makes the buffers of every cache on a card hold `cap` positions when they hold more,
+    /// keeping their first `keep` rows; returns the card bytes given back.
+    #[cfg(feature = "gpu")]
+    fn shrink_caches(&mut self, cap: usize, keep: usize) -> u64 {
+        let mut freed = 0u64;
+        for (layer, dev) in self.layers.iter_mut().zip(&self.layer_devs) {
+            if !matches!(dev, LayerDevice::Cuda(_)) {
+                continue;
+            }
+            if let Some(q) = layer.quant_kv.as_mut() {
+                // What the cache still grows by to its ceiling rises by what it gave back.
+                let before = q.growth_bytes(usize::MAX);
+                match q.shrink_to(cap, keep) {
+                    Ok(_) => freed += q.growth_bytes(usize::MAX).saturating_sub(before),
+                    Err(e) => tracing::debug!("a quantised cache kept its buffers: {e}"),
+                }
+            }
+            if keeps_history(layer) {
+                let before = layer.kv_cache.max_seq_len_padded();
+                match layer.kv_cache.shrink_to(cap, keep) {
+                    Ok(true) => {
+                        let dtype = match layer.kv_f16 {
+                            true => crate::tensor::DType::F16,
+                            false => crate::tensor::DType::F32,
+                        };
+                        let per_position =
+                            (2 * layer.n_kv_head * layer.head_dim * dtype.size_in_bytes()) as u64;
+                        freed += per_position * before.saturating_sub(cap) as u64;
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::debug!("a history cache kept its buffers: {e}"),
+                }
+            }
+        }
+        freed
+    }
+
+    /// Gives back the room the caches hold past a request: none without a card runtime.
+    #[cfg(not(feature = "gpu"))]
+    pub fn fit_caches_to(&mut self, _total: usize, _need: u64) -> u64 {
+        0
+    }
+
     /// What the caches of each card take: none without a card runtime.
     #[cfg(not(feature = "gpu"))]
     pub fn cache_bytes_by_card(&self, _total: usize) -> Vec<(usize, u64, u64)> {

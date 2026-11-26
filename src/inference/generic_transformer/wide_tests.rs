@@ -2648,3 +2648,124 @@ fn an_output_mixers_float_head_on_the_card_is_no_farther_from_the_exact_product_
         "the card head is farther from the exact product than the host copy"
     );
 }
+
+/// A conversation that goes back: its first turn keeps its state partway, decodes through the
+/// buffers a recorded step reads, and the caches grow far past it; the second turn shares the
+/// first turn's tokens up to that state, then goes on shorter.
+/// Before the second turn is read, the caches shrink to what it needs.
+/// The steps decoded after it, through the buffers a recorded step reads, give the bits of the
+/// same conversation whose caches did not shrink, on the quantised cache and on the half-width
+/// cache the indexed layers keep.
+#[cfg(feature = "gpu")]
+#[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
+fn steps_after_the_caches_shrink_for_a_conversation_that_went_back_keep_their_bits() {
+    use crate::inference::engine::model_backend::{
+        GenericBackend, ModelBackend, FIT_CACHES_EVERY_PREFILL,
+    };
+    struct Hook;
+    impl Drop for Hook {
+        fn drop(&mut self) {
+            FIT_CACHES_EVERY_PREFILL.with(|c| c.set(false));
+        }
+    }
+    let _hook = Hook;
+    let bytes = vectors();
+    let v = SafeTensors::deserialize(&bytes).unwrap();
+    let tokens = ids(&v, "b.ids");
+    let n = tokens.len();
+    let back = n / 2;
+    let first = tokens.clone();
+    let mut second = tokens[..back].to_vec();
+    second.extend(tokens[back..back + (n - back) / 2].iter().rev());
+    let (held, steps) = (1usize << 16, 6usize);
+    let bits = |t: &Tensor| -> Vec<u32> {
+        t.to_device(&Device::Cpu)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    };
+    let argmax = |b: &[u32]| {
+        b.iter()
+            .map(|&x| f32::from_bits(x))
+            .enumerate()
+            .fold(
+                (0, f32::NEG_INFINITY),
+                |m, (i, x)| if x > m.1 { (i, x) } else { m },
+            )
+            .0 as u32
+    };
+    // Reads `t`, the state at `boundary` kept; the logits and the tokens a kept state spared.
+    let turn = |b: &mut GenericBackend, t: &[u32], boundary: usize| {
+        b.set_prefix_boundary(Some(boundary));
+        let logits = b.try_restore_prefix(t).unwrap().expect("the turn is read");
+        (bits(&logits), b.prefix_covered())
+    };
+    // `steps` greedy steps from position `from` after `row`, each through the buffers a
+    // recorded step reads; the logits of each.
+    let step = |b: &mut GenericBackend, mut row: Vec<u32>, from: usize| -> Vec<Vec<u32>> {
+        let mut out = Vec::new();
+        for i in 0..steps {
+            let pos = from + i;
+            let input = Tensor::from_vec(vec![argmax(&row)], (1, 1), &Device::Cpu).unwrap();
+            // A step whose recorded buffers moved records them again, as the engine does.
+            if b.0.update_graph_state(pos).is_err() {
+                b.0.invalidate_graph_state();
+                b.0.update_graph_state(pos).unwrap();
+            }
+            b.0.embed_for_graph(&input).unwrap();
+            row = bits(&b.0.forward_from_hidden().unwrap());
+            b.0.sync_kv_len_for_graph(pos + 1);
+            out.push(row.clone());
+        }
+        out
+    };
+    // The conversation, its caches shrunk before the second turn when `shrink`; the second
+    // turn's logits, the tokens it took back and its steps.
+    let run = |kv: KvQuant, shrink: bool| {
+        let mut b = GenericBackend(toy_with(Some(0), kv));
+        let (row, _) = turn(&mut b, &first, back);
+        step(&mut b, row, first.len());
+        b.0.hold_context(held)
+            .unwrap_or_else(|e| panic!("the long context was not held: {e}"));
+        FIT_CACHES_EVERY_PREFILL.with(|c| c.set(shrink));
+        let (row, covered) = turn(&mut b, &second, second.len() - 1);
+        FIT_CACHES_EVERY_PREFILL.with(|c| c.set(false));
+        let steps = step(&mut b, row.clone(), second.len());
+        (row, covered, steps)
+    };
+    let mut parted = Vec::new();
+    for kv in [KvQuant::Q8, KvQuant::Off] {
+        let (want_row, want_covered, want) = run(kv, false);
+        let (got_row, got_covered, got) = run(kv, true);
+        assert_eq!(
+            got_covered, back,
+            "{kv:?}: the second turn did not take back its state"
+        );
+        assert_eq!(
+            want_covered, got_covered,
+            "{kv:?}: the states taken back differ"
+        );
+        if want_row != got_row {
+            parted.push(format!("{kv:?}: the second turn's logits"));
+        }
+        for (i, (w, g)) in want.iter().zip(&got).enumerate() {
+            let nan = g.iter().filter(|&&x| f32::from_bits(x).is_nan()).count();
+            if w != g {
+                parted.push(format!("{kv:?}: step {i} ({nan} NaN logits)"));
+                break;
+            }
+        }
+    }
+    assert!(
+        parted.is_empty(),
+        "the shrink changed the conversation: {parted:?}"
+    );
+}

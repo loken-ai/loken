@@ -461,6 +461,11 @@ thread_local! {
     pub(crate) static FORCED_LATE_OOM: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((usize::MAX, usize::MAX)) };
     /// Rows the chunked prefill passes have read, for a test.
     pub(crate) static PREFILL_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most rows a chunk of the chunked prefill passes read, for a test.
+    pub(crate) static PREFILL_WIDEST_CHUNK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether every prefill fits the caches to its request, whatever the cards have free, for a
+    /// test.
+    pub(crate) static FIT_CACHES_EVERY_PREFILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the cards have no room for a kept state while a prefill holds its memory, for a
     /// test.
     pub(crate) static SNAPSHOT_ROOM_HELD_BY_PREFILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2142,8 +2147,9 @@ impl GenericBackend {
     }
 
     /// Before a prefill is sized: when the cards have less free than one chunk of the size the
-    /// model wants needs, the pools are handed back, then card memory that only serves later
-    /// requests is given back, the cheapest to lose first (see [`take_prefill_room`]).
+    /// model wants needs, the caches give back what they hold past the request, the pools are
+    /// handed back, then card memory that only serves later requests is given back, the
+    /// cheapest to lose first (see [`take_prefill_room`]).
     /// A conversation state is given back only when the cards lack room even for the smallest
     /// chunk.
     fn make_room_for_prefill(&mut self, from: usize, tokens: usize) {
@@ -2157,6 +2163,15 @@ impl GenericBackend {
         // Without a card the kept states sit in host memory, which a prefill does not take.
         if self.0.free_device_memory().is_none() {
             return;
+        }
+        // The room the caches hold past the prompt and the answer serves no request: it goes
+        // back before anything a later request uses.
+        #[cfg(test)]
+        let every = FIT_CACHES_EVERY_PREFILL.with(|c| c.get());
+        #[cfg(not(test))]
+        let every = false;
+        if every || self.0.free_device_memory().unwrap_or(0) < need {
+            self.0.fit_caches_to(self.0.context_need(), need);
         }
         // The tightest free memory of the model's own cards, read from the driver, again after
         // the pools are handed back, without enumerating every card of the machine.
@@ -2431,6 +2446,7 @@ impl ModelBackend for GenericBackend {
                     ));
                 }
                 PREFILL_ROWS_READ.with(|c| c.set(c.get() + n));
+                PREFILL_WIDEST_CHUNK.with(|c| c.set(c.get().max(n)));
             }
             let chunk = x.narrow(1, off, n)?;
             let mark = self.0.prefill_forward_mark();
