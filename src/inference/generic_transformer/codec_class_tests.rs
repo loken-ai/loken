@@ -351,6 +351,7 @@ fn a_windowed_scaled_class_matches_a_plain_host_run() {
 
 /// A window wider than the rows gives the causal run of every row.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_window_wider_than_the_rows_is_the_causal_run() {
     let toy = Toy::write("codec-wide", 1, 4096);
     every_row_matches(&toy, &[], f32::EPSILON as f64);
@@ -376,6 +377,7 @@ fn a_windowed_class_prices_its_cache_at_the_window() {
 /// The same run with the layers on the cards, their residual carried in half precision there.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_windowed_scaled_class_matches_a_plain_host_run() {
     let cards = crate::inference::place::ladder::cards(0);
     if cards.is_empty() {

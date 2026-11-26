@@ -868,6 +868,7 @@ mod half_tests {
     /// The logits of a synthetic decoder held in half precision stay within a tolerance of its
     /// F32 logits, and its greedy tokens agree.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_half_decoder_gives_the_logits_of_the_f32_one_within_tolerance() -> Result<()> {
         let Ok(device) = Device::new_cuda(0) else {
             return Ok(());
@@ -901,7 +902,10 @@ mod half_tests {
 
     /// The same comparison on the real mini checkpoint, which the local cache may hold.
     #[test]
-    #[ignore = "needs the mini checkpoint in the hub cache and a card"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the mini checkpoint in the hub cache and a card"
+    )]
     fn the_mini_checkpoint_in_half_precision_stays_within_tolerance() -> Result<()> {
         let Ok(device) = Device::new_cuda(0) else {
             return Ok(());

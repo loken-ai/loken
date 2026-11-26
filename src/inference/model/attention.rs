@@ -653,6 +653,7 @@ mod tests {
     /// On a card, the one-kernel read of a reserved cache and of a kept cross attention answers
     /// what the separate operations answer on the host, keys in F32 and in F16.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_cache_kernel_on_a_card_answers_what_the_host_does() {
         let Ok(dev) = Device::new_cuda(0) else {
             return;

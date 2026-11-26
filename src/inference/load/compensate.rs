@@ -467,6 +467,7 @@ mod tests {
     /// every format it carries, on rows fewer and more numerous than a block is wide.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_carries_the_error_as_the_cpu_does() {
         use crate::tensor::cuda::{card_factor, quantize_compensated_on_card, CudaDevice};
         use crate::tensor::quant_cpu::{

@@ -124,7 +124,10 @@ fn host_vec(t: &Tensor) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "needs zimage-trim.safetensors in the working directory and an OpenCL device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs zimage-trim.safetensors in the working directory and an OpenCL device"
+)]
 fn a_denoising_step_on_opencl_matches_the_host() {
     let pipelines = Arc::new(OpenCLPipelines::new(device()).unwrap());
     let mut rows = Vec::new();
@@ -163,7 +166,10 @@ fn a_denoising_step_on_opencl_matches_the_host() {
 }
 
 #[test]
-#[ignore = "needs zimage-trim.safetensors in the working directory and an OpenCL device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs zimage-trim.safetensors in the working directory and an OpenCL device"
+)]
 fn where_the_opencl_block_departs() {
     let pipelines = Arc::new(OpenCLPipelines::new(device()).unwrap());
     let host = build(1, DeviceKind::Cpu, None);

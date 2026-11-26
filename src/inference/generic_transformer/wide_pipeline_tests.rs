@@ -176,6 +176,7 @@ fn assert_cut_runs_as_whole(
 /// boundary give the bits of the whole model: in the prefill, every decode step, the verify,
 /// the rewound verify, the verifies cut back inside their rows and every decode after them.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn every_cut_gives_the_bits_of_the_whole_model() {
     for (name, make) in FILES {
         for (ratios, kv_src, index_src) in CUT_LAYOUTS {
@@ -197,6 +198,7 @@ fn every_cut_gives_the_bits_of_the_whole_model() {
 /// cut, after the same prompt.
 /// The generic tail then answers with the bits the V4.1 tail answered.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_decode_boundary_is_the_v41_boundary_byte_for_byte() {
     for (name, make) in FILES {
         for (ratios, kv_src, index_src) in CUT_LAYOUTS {
@@ -277,6 +279,7 @@ fn the_v41_encoder_and_the_generic_encoder_write_the_same_bytes() {
 /// cut model, each over its own state on each side, give the bits each gives alone on the whole
 /// model.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn interleaved_sequences_on_a_cut_give_the_bits_of_their_runs_alone() {
     for (name, make) in FILES {
         for (ratios, kv_src, index_src) in CUT_LAYOUTS {
@@ -369,6 +372,7 @@ fn wire_chain(
 /// boundary: a prompt, a verify, a cut inside the verify's rows, the decode after it, and a new
 /// prompt.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn segments_on_the_wire_give_the_bits_of_the_whole_model() {
     for (name, make) in FILES {
         for (ratios, kv_src, index_src) in CUT_LAYOUTS {

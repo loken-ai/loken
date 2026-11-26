@@ -523,7 +523,10 @@ fn store_blob(tag: &str) -> std::path::PathBuf {
 ///
 /// Ignored by default: it needs the model in the store and its weights in host memory.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs gpt-oss:20b in the store"
+)]
 fn a_real_sink_mixture_decodes_to_the_same_tokens_alone_and_inside_a_batch() {
     let path = store_blob("gpt-oss:20b");
     let layers = {
@@ -706,6 +709,7 @@ mod on_a_card {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_stretched_rotation_batches_on_a_card() {
         let Some(_card) = card() else {
             return;
@@ -723,6 +727,7 @@ mod on_a_card {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_partial_rotation_batches_on_a_card() {
         let Some(_card) = card() else {
             return;
@@ -744,6 +749,7 @@ mod on_a_card {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn attention_sinks_and_a_window_batch_on_a_card() {
         let Some(_card) = card() else {
             return;
@@ -764,6 +770,7 @@ mod on_a_card {
     /// Both layers are windowed, so a row reads the tokens of its last `reach` positions.
     /// 2 prompts that differ only before those give the same logits from their last row on.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_window_without_sinks_batches_on_a_card() {
         let Some(_card) = card() else {
             return;
@@ -867,6 +874,7 @@ mod on_a_card {
     /// The tight card runs the attention in smaller query tiles.
     /// Its logits differ from the roomy card's by the rounding of the half-precision products.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_sink_prompt_whose_scores_exceed_the_free_card_memory_answers() {
         use crate::inference::place::room::free_now;
         // The filler below takes the card's free memory: no other test of this module runs then.
@@ -924,6 +932,7 @@ mod on_a_card {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_mixture_batches_on_a_card() {
         let Some(_card) = card() else {
             return;
@@ -939,6 +948,7 @@ mod on_a_card {
 
     /// A mixture with sinks, a windowed layer and a stretched rotation batches on a card.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_mixture_with_sinks_window_and_stretched_rotation_batches_on_a_card() {
         let Some(_card) = card() else {
             return;
@@ -968,6 +978,7 @@ mod on_a_card {
     /// out of the batch worker.
     /// Served serially, each prompt gives the tokens it gives with every layer on card 0.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_model_whose_first_layer_sits_on_the_second_card_serves_serially() {
         use crate::inference::engine::model_backend::{GenericBackend, ModelBackend};
         let Some(_card) = card() else {
@@ -1017,6 +1028,7 @@ mod on_a_card {
 
     /// [`a_long_prompt_reads_in_chunks_on`] on card 0.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_long_prompt_reads_in_chunks_on_a_card() {
         let Some(_card) = card() else {
             return;

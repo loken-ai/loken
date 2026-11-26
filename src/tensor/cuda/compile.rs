@@ -252,6 +252,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn each_nvidia_card_loads_the_machine_code_nvrtc_writes_for_it() {
         const SRC: &str = "extern \"C\" __global__ void one(float* x) { x[threadIdx.x] = 1.0f; }";
         for ordinal in 0..8 {

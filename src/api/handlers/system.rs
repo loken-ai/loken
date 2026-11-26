@@ -1149,6 +1149,7 @@ pub(crate) async fn swap_layers_handler(
 mod tests {
     /// A device names the runtime that drives it, apart from its class.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_device_names_its_backend() {
         use crate::distributed::{ComputeDevice, DeviceType};
         let cpu = ComputeDevice::new(0, DeviceType::Cpu, "CPU".into(), 0);

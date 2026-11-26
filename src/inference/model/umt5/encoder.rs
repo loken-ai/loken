@@ -361,7 +361,10 @@ mod tests {
     /// and closeness to the F32 CPU reference.
     #[cfg(feature = "gpu")]
     #[test]
-    #[ignore = "loads the 11 GB umT5 on GPU"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "loads the 11 GB umT5 on GPU"
+    )]
     fn umt5_gpu_bf16_matches_cpu_f32() {
         use super::*;
         use crate::tensor::DType;
@@ -399,7 +402,10 @@ mod tests {
 
     /// Dump the real `.pth` key scheme + shapes/dtypes to lock the module mapping.
     #[test]
-    #[ignore = "needs Wan2.1 umT5-XXL .pth (config hf models dir)"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "prints the tensors of the umT5 checkpoint"
+    )]
     fn dump_keys() {
         let path = umt5_pth();
         println!("umt5 pth: {path:?}");
@@ -418,7 +424,10 @@ mod tests {
 
     /// Sanity: tokenize -> encode -> assert shape [S,4096], all finite, print mean/std.
     #[test]
-    #[ignore = "needs Wan2.1 umT5-XXL .pth + tokenizer (config hf models dir)"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs Wan2.1 umT5-XXL .pth + tokenizer (config hf models dir)"
+    )]
     fn sanity_encode() {
         let ids = umt5_tokenize("a cat playing piano").unwrap();
         println!("tokens ({}): {ids:?}", ids.len());

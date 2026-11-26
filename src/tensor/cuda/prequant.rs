@@ -66,6 +66,7 @@ mod tests {
     /// The row a producer kernel leaves is the row the quantise kernel makes of the buffer the
     /// producer wrote, byte for byte; and a buffer handed out again carries no row.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_producers_row_equals_the_quantise_kernels() {
         let Ok(dev) = CudaDevice::new(0) else {
             return;
@@ -115,6 +116,7 @@ mod tests {
     /// The tensor-level producers leave rows the quantise kernel would have made of their
     /// outputs.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_fused_products_leave_the_quantise_kernels_rows() {
         use crate::inference::kernel::fused::{
             fused_add_rmsnorm_dual, fused_split_gelu_mul, fused_split_silu_mul,
@@ -170,6 +172,7 @@ mod tests {
     /// The post-norm, add and feed-forward norm in one launch give the bits of the three, and
     /// leave the quantised row of the last.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_post_norm_add_norm_matches_its_three_launches() {
         use crate::inference::kernel::fused::fused_post_norm_add_norm;
         use crate::tensor::layer::RmsNorm;
@@ -220,6 +223,7 @@ mod tests {
 
     /// The wide norm-then-add leaves the bits of the narrow kernel's.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_wide_norm_then_add_matches_the_narrow_kernel() {
         use crate::inference::kernel::fused::fused_rmsnorm_then_add;
         use crate::tensor::gpu_runtime::driver::PushKernelArg;
@@ -268,6 +272,7 @@ mod tests {
     /// Two weights of one format over one activation in one launch give each the bits of its
     /// own launch.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_pair_of_weights_matches_two_launches() {
         use crate::tensor::quantized::{GgmlDType, QTensor};
         use crate::tensor::{Device, Tensor};

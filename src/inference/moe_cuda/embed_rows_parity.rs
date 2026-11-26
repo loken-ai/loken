@@ -7,6 +7,7 @@ use crate::tensor::{DType, Device, Tensor};
 /// Rows gathered in an order with repeats come out as the host dequantisation of those rows,
 /// and a format without a decoder is refused.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn q8_0_rows_match_the_host_dequantisation() {
     let Ok(dev) = Device::new_cuda(0) else { return };
     let (vocab, dim) = (40usize, 96usize);

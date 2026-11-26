@@ -1099,6 +1099,7 @@ mod marlin_parity {
     /// Two output widths because the work split is decided by how many tiles there are against
     /// how many multiprocessors the card has, and a narrow output never has enough to reach it.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_int4_tensor_core_gemm_agrees_with_the_host_on_the_same_weights() {
         use crate::tensor::{cuda::CudaDevice, DType, Device, Tensor};
         let Ok(dev) = CudaDevice::new(0) else {
@@ -1478,7 +1479,7 @@ mod shared_input_tests {
     /// Projections of one input over one quantisation of it are bit-identical to each
     /// projection on its own, in the input's own type.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn projections_over_one_quantisation_match_their_own_forwards() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         let k = 512;
@@ -1520,7 +1521,7 @@ mod fused_pair_tests {
     /// A gate and up pair in every two of the formats the fused launch serves gives, for one
     /// row of either width, the two projections activated and multiplied.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_fused_pair_is_the_two_projections_activated() {
         let Ok(card) = crate::tensor::cuda::CudaDevice::new(0).map(Device::Cuda) else {
             return;

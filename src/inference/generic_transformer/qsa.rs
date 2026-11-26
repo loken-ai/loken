@@ -689,7 +689,10 @@ mod tests {
     /// What a decoded token's block scoring costs at a long context, in groups and alone. Not a
     /// gate.
     #[test]
-    #[ignore = "a measurement: cargo test --release scoring_cost -- --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn scoring_cost() {
         let m = IndexerMeta {
             heads: 4,

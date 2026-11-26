@@ -596,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn a_row_equals_its_own_launch_every_variant_and_the_f32_sum() {
         // An odd output count, and a row length that ends inside a step of 32.
         for (n, k) in [(37, 2560), (40, 1000)] {
@@ -710,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_library_product_sums_bf16_operands_in_f32() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         let (m, n, k) = (300, 37, 2560);

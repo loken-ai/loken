@@ -149,7 +149,7 @@ fn patch_unpatch_roundtrip() {
 /// ⚠️ STRUCTURAL load only - numerical correctness pending acestep.cpp --dump.
 /// Run: cargo test --release --lib inference::model::acestep::dit::tests::load_real_dit -- --ignored --nocapture
 #[test]
-#[ignore]
+#[cfg_attr(not(feature = "model-tests"), ignore = "needs the ACE-Step DiT GGUF")]
 fn load_real_dit() {
     let m = DitModel::from_gguf(
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
@@ -223,7 +223,10 @@ fn load_dump(path: &str) -> (Vec<f32>, Vec<usize>) {
 /// construction + patchify + the proj_in permute + linear.
 /// Run: cargo test --release --lib inference::model::acestep::dit::tests::validate_proj_in_vs_oracle -- --ignored --nocapture
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs dumps under /tmp/acedump from a script outside the repository"
+)]
 fn validate_proj_in_vs_oracle() {
     let (ctx, cs) = load_dump("/tmp/acedump/context.bin"); // [T,128]
     let (xt, xs) = load_dump("/tmp/acedump/dit_step0_xt.bin"); // [T,64]
@@ -265,7 +268,10 @@ fn validate_proj_in_vs_oracle() {
 /// layer0_q_after_rope dump (q at position s=0, [D,Nh]). Confirms RoPE NEOX +
 /// qk-norm order. Run: cargo test --release --lib inference::model::acestep::dit::tests::validate_qk_vs_oracle -- --ignored --nocapture
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs dumps under /tmp/acedump from a script outside the repository"
+)]
 fn validate_qk_vs_oracle() {
     use crate::tensor::{Tensor, D};
     let m = DitModel::from_gguf(
@@ -317,7 +323,10 @@ fn validate_qk_vs_oracle() {
 /// VALIDATE the full self-attn vs the reliable layer0_sa_output dump.
 /// Run: cargo test --release --lib inference::model::acestep::dit::tests::validate_self_attn_vs_oracle -- --ignored --nocapture
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs dumps under /tmp/acedump from a script outside the repository"
+)]
 fn validate_self_attn_vs_oracle() {
     let m = DitModel::from_gguf(
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
@@ -359,7 +368,10 @@ fn validate_self_attn_vs_oracle() {
 /// VALIDATE time_embed_forward(t=1.0) vs the dumped tproj/temb (step 0).
 /// Run: cargo test --release --lib inference::model::acestep::dit::tests::validate_time_embed_vs_oracle -- --ignored --nocapture
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs dumps under /tmp/acedump from a script outside the repository"
+)]
 fn validate_time_embed_vs_oracle() {
     let m = DitModel::from_gguf(
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
@@ -390,7 +402,10 @@ fn validate_time_embed_vs_oracle() {
 /// VALIDATE the full DiT velocity vs dit_step0_vt (24 layers + final + unpatch).
 /// Run: cargo test --release --lib inference::model::acestep::dit::tests::validate_velocity_vs_oracle -- --ignored --nocapture
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs dumps under /tmp/acedump from a script outside the repository"
+)]
 fn validate_velocity_vs_oracle() {
     let m = DitModel::from_gguf(
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
@@ -477,7 +492,10 @@ fn validate_velocity_vs_oracle() {
 /// VALIDATE the full DiT layer 0 vs hidden_after_layer0 (cross-attn + FFN + assembly).
 /// Run: cargo test --release --lib inference::model::acestep::dit::tests::validate_layer0_vs_oracle -- --ignored --nocapture
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs dumps under /tmp/acedump from a script outside the repository"
+)]
 fn validate_layer0_vs_oracle() {
     let m = DitModel::from_gguf(
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
@@ -532,7 +550,10 @@ fn validate_layer0_vs_oracle() {
 /// finite. Run:
 ///   cargo test --release --lib inference::model::acestep::dit::tests::probe_dit_gguf -- --ignored --nocapture
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "prints the tensors of the ACE-Step DiT GGUF"
+)]
 fn probe_dit_gguf() {
     use crate::tensor::quantized::gguf_file;
     use crate::tensor::{DType, Device};

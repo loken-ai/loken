@@ -480,7 +480,10 @@ mod tests {
     /// and an image give unit vectors of one width, and a caption sits nearer its picture than
     /// a wrong caption does.
     #[test]
-    #[ignore = "needs a CLIP or SigLIP snapshot in the Hugging Face tree"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a CLIP or SigLIP snapshot in the Hugging Face tree"
+    )]
     fn a_caption_is_nearer_its_picture() {
         let hf = crate::config::Config::load_test().get_hf_models_dir();
         let snapshots: Vec<PathBuf> = [

@@ -327,6 +327,10 @@ fn published_request() -> Request<'static> {
 
 /// The checkpoint's tokenizer loads from its files and wraps both turns.
 #[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs a checkpoint in the model store"
+)]
 fn the_published_tokenizer_wraps_both_turns() {
     let Some(dir) = published() else { return };
     let tokenizer = crate::inference::engine::llm_engine::build_tokenizer_from_bpe_files(&dir)
@@ -344,6 +348,10 @@ fn the_published_tokenizer_wraps_both_turns() {
 /// The same request and seed give the same frames twice on the published checkpoint, each of a
 /// code per group within the codebook.
 #[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs a checkpoint in the model store"
+)]
 fn the_published_checkpoint_gives_the_same_frames_twice() {
     let Some(dir) = published() else { return };
     let mut tts = Qwen3Tts::load(&dir, Rows::UpTo(1024)).unwrap();
@@ -859,6 +867,10 @@ fn header_bytes(path: &std::path::Path, keep: impl Fn(&str) -> bool) -> u64 {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs a checkpoint in the model store"
+)]
 fn the_published_blocks_sum_to_the_tensors_they_load() {
     let Some(dir) = published() else { return };
     let blocks = Blocks::of(&dir).unwrap();

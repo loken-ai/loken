@@ -25,6 +25,7 @@ fn host(t: &Tensor) -> Vec<half::f16> {
 /// sum is equal and the norm differs by at most 2 ulps. A width the register kernel does not
 /// serve (2056 is 257 vectors) runs the other kernel and must equal it bit for bit.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn fused_add_rmsnorm_f16_registers_match_the_shared_memory_kernel() {
     let Some(dev) = try_open_cuda() else {
         eprintln!("skipping: no usable CUDA device");
@@ -63,6 +64,7 @@ fn fused_add_rmsnorm_f16_registers_match_the_shared_memory_kernel() {
 /// The wide activation against the exact one: at most 2 ulps apart for a width the wide kernel
 /// serves (12288 and 96), and bit for bit for one it does not (100).
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn silu_mul_gu_f16_wide_matches_the_exact_kernel() {
     let Some(dev) = try_open_cuda() else {
         eprintln!("skipping: no usable CUDA device");
@@ -88,6 +90,7 @@ fn silu_mul_gu_f16_wide_matches_the_exact_kernel() {
 /// 256 values (the warp kernel) and 96 (the fallback, bit for bit), with and without head norms,
 /// for both pairings of the rotation. V in the store is equal. Q and k are at most 8 ulps apart.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn decode_q_rope_kv_write_f16_matches_the_block_per_head_stage() {
     use crate::inference::cache::paged_attention::rope_cos_sin;
     let Some(dev) = try_open_cuda() else {

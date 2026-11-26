@@ -1426,6 +1426,7 @@ mod tests {
     /// feed-forward and the flash attention.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_block_on_a_card_matches_the_host() {
         use crate::tensor::Device;
         let c = qwen_image();
@@ -1475,6 +1476,7 @@ mod tests {
     /// checkpoint stores them, two K-quant blocks, a real image's token count.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_model_on_a_card_matches_the_host() {
         use crate::tensor::quantized::GgmlDType;
         use crate::tensor::Device;
@@ -1587,6 +1589,7 @@ mod tests {
     /// reaches, stage by stage.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn apply_rope_on_a_card_matches_the_host() {
         use crate::tensor::Device;
         let c = qwen_image();

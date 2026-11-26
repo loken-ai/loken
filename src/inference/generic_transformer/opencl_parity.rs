@@ -322,7 +322,10 @@ fn greedy(m: &mut GenericHeteroTransformer, prompt: &[u32]) -> (Vec<u32>, f64) {
 }
 
 #[test]
-#[ignore = "needs the model in the store and an OpenCL device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and an OpenCL device"
+)]
 fn opencl_first_layer_matches_the_host() {
     let fx = Fixture::open_tag(TAG);
     let prompt = prompt();
@@ -394,14 +397,20 @@ const TEXT: &str =
 /// OpenCL argmax is the host's, or the native card's leaves the host's too. The free-running
 /// answers and the decode rates are printed beside.
 #[test]
-#[ignore = "needs the model in the store and an OpenCL device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and an OpenCL device"
+)]
 fn opencl_greedy_text_matches_the_host() {
     greedy_text_against_host(TAG);
 }
 
 /// The greedy text test on a model whose RoPE has frequency factors.
 #[test]
-#[ignore = "needs the model in the store and an OpenCL device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and an OpenCL device"
+)]
 fn opencl_greedy_text_matches_the_host_llama32() {
     greedy_text_against_host("llama3.2:1b");
 }
@@ -437,7 +446,10 @@ fn greedy_text_against_host(tag: &str) {
 /// is the host's at the prompt's last row and at the steps that follow, or the native card's
 /// leaves the host's too.
 #[test]
-#[ignore = "needs the model in the store and an OpenCL device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and an OpenCL device"
+)]
 fn opencl_long_prompt_matches_the_host() {
     let fx = Fixture::open_tag(TAG);
     let tokenizer =
@@ -583,13 +595,19 @@ fn single_launch_against_launches(tag: &str) {
 }
 
 #[test]
-#[ignore = "needs the model in the store and an OpenCL device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and an OpenCL device"
+)]
 fn opencl_single_launch_matches_qwen3() {
     single_launch_against_launches("qwen3:0.6b");
 }
 
 #[test]
-#[ignore = "needs the model in the store and an OpenCL device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and an OpenCL device"
+)]
 fn opencl_single_launch_matches_qwen25() {
     single_launch_against_launches("qwen2.5:0.5b");
 }
@@ -638,13 +656,19 @@ fn bench_tag(tag: &str) {
 }
 
 #[test]
-#[ignore = "speed bench"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "a measurement on the model in the store and a OpenCL device"
+)]
 fn bench_opencl_qwen3() {
     bench_tag("qwen3:0.6b");
 }
 
 #[test]
-#[ignore = "speed bench"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "a measurement on the model in the store and a OpenCL device"
+)]
 fn bench_opencl_qwen25() {
     bench_tag("qwen2.5:0.5b");
 }
@@ -683,13 +707,19 @@ fn logits_against_reference(tag: &str) {
 }
 
 #[test]
-#[ignore = "needs the model in the store and an OpenCL device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and an OpenCL device"
+)]
 fn opencl_logits_match_the_reference_qwen3() {
     logits_against_reference("qwen3:0.6b");
 }
 
 #[test]
-#[ignore = "needs the model in the store and an OpenCL device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and an OpenCL device"
+)]
 fn opencl_logits_match_the_reference_qwen25() {
     logits_against_reference("qwen2.5:0.5b");
 }
@@ -697,7 +727,10 @@ fn opencl_logits_match_the_reference_qwen25() {
 /// Where a single-launch layer first departs from the launches it replaces: the hidden state
 /// after each of the first layers of a decode step.
 #[test]
-#[ignore = "needs the model in the store and an OpenCL device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and an OpenCL device"
+)]
 fn opencl_single_launch_layer_by_layer() {
     let fx = Fixture::open_tag("qwen3:0.6b");
     let prompt: Vec<u32> = (0..9u32).map(|i| 1000 + (i * 37) % 20000).collect();
@@ -732,7 +765,10 @@ fn opencl_single_launch_layer_by_layer() {
 /// A short and a long prompt are traced with the prompt attention the stack settled on, then
 /// with a workgroup to a (row, head), then with each tile the device runs.
 #[test]
-#[ignore = "speed bench"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "a measurement on the model in the store and a OpenCL device"
+)]
 fn opencl_prompt_trace() {
     let fx = Fixture::open_tag(TAG);
     let tokenizer =

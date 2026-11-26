@@ -821,7 +821,10 @@ mod real_models {
     /// kept as `<name>.lkq` under `reference/` beside the model's results, top-1 agreement and
     /// KL. Each run writes its own `<name>.lkq` dump.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs real models listed in the cache directory and an idle machine"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs real models listed in the cache directory and an idle machine"
+    )]
     async fn score_the_listed_models_on_held_out_texts() {
         score_listed_models(QualityLevel::Exact).await;
     }
@@ -831,7 +834,10 @@ mod real_models {
     /// Its results go under `fast/` beside the model's results.
     /// Without a reference dump, a text is scored against the dump of the exact run.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs real models listed in the cache directory, their exact runs and an idle machine"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs real models listed in the cache directory, their exact runs and an idle machine"
+    )]
     async fn score_the_listed_models_at_the_fast_level() {
         score_listed_models(QualityLevel::Fast).await;
     }

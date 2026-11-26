@@ -113,7 +113,7 @@ mod tests {
     /// The tail over a window's rows is the tail of each row: a row's gate from its own
     /// values and the one gate row.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_shared_expert_tail_over_rows_is_the_rows_in_turn() {
         let Ok(card) = crate::tensor::cuda::CudaDevice::new(0).map(Device::Cuda) else {
             return;
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_shared_expert_launches_match_the_tensor_ops() {
         let Ok(card) = crate::tensor::cuda::CudaDevice::new(0).map(Device::Cuda) else {
             return;

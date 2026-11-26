@@ -1456,7 +1456,10 @@ mod forward_determinism {
     /// served pipeline diverges, so the widest in-process net is the discriminator
     /// between "the pipeline races" and "the server environment interferes".
     #[test]
-    #[ignore = "hardware probe: needs the stable-audio weights and a CUDA card"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the stable-audio checkpoint and a CUDA card"
+    )]
     fn four_full_renders_one_output() {
         if model_dir().is_none() {
             return;
@@ -1500,7 +1503,10 @@ mod forward_determinism {
     /// race detector the op-level harness could not be (every op alone was clean).
     #[cfg(feature = "gpu")]
     #[test]
-    #[ignore = "hardware probe: needs the stable-audio weights and a CUDA card"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the stable-audio checkpoint and a CUDA card"
+    )]
     fn ten_identical_forwards_one_output() {
         let Some(dir) = model_dir() else { return };
         let ckpt = dir.join("model.safetensors");
@@ -1592,7 +1598,7 @@ mod op_determinism {
     /// The op-level harness the stable-audio hunt narrowed to: same inputs, twice,
     /// bit-compared. Whichever line says so is the nondeterministic primitive.
     #[test]
-    #[ignore = "hardware probe: runs on the first CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
     fn which_op_is_nondeterministic_on_gpu() {
         let Ok(dev) = Device::new_cuda(0) else { return };
         let q = t(&dev, &[24, 348, 64], 1);

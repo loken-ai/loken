@@ -2345,6 +2345,7 @@ mod tests {
     /// state from one to the next, and with the state advanced in place as a recorded step does.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_short_conv_over_a_chunk_gives_the_rows_and_state_of_its_token_steps() {
         let Ok(dev) = Device::new_cuda(0) else {
             return;
@@ -2476,6 +2477,7 @@ mod tests {
     /// for and at one it is not.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_mamba2_over_a_chunk_gives_the_rows_and_state_of_its_token_steps() {
         let Ok(dev) = Device::new_cuda(0) else {
             return;
@@ -2739,7 +2741,7 @@ mod tests {
     /// rows leave decoded one by one, bit for bit.
     #[cfg(feature = "gpu")]
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn a_window_returned_to_its_kept_rows_leaves_the_state_of_decoding_them() {
         use crate::inference::engine::decode_step::VERIFY_ROWS;
         let Ok(dev) = Device::new_cuda(0) else {

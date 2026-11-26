@@ -1247,7 +1247,10 @@ mod tests {
     /// the facts the from_gguf arranger needs. Run:
     ///   cargo test --release --lib inference::model::acestep::vae::tests::probe_vae_gguf -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "prints the tensors of the ACE-Step VAE GGUF"
+    )]
     fn probe_vae_gguf() {
         use crate::tensor::quantized::gguf_file;
         use crate::tensor::Device;
@@ -1331,7 +1334,7 @@ mod tests {
     /// pending acestep.cpp --dump). Run:
     ///   cargo test --release --lib inference::model::acestep::vae::tests::load_and_decode_real_vae -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "needs the ACE-Step VAE GGUF")]
     fn load_and_decode_real_vae() {
         let dec = OobleckDecoder::from_gguf(
             crate::inference::model::acestep::fsq::acestep_gguf("vae-BF16.gguf")
@@ -1368,7 +1371,10 @@ mod tests {
     /// Each of the decoder's rounded kernels adds at most a unit roundoff of F16 to the
     /// relative error of the audio, in norm.
     #[test]
-    #[ignore = "needs the ACE-Step VAE file and a card"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the ACE-Step VAE file and a card"
+    )]
     fn the_decoder_holds_f32_kernels_on_a_card_where_the_level_keeps_them() {
         let path = crate::inference::model::acestep::fsq::acestep_gguf("vae-BF16.gguf");
         let path = path.to_str().unwrap();
@@ -1416,7 +1422,7 @@ mod tests {
     /// Asserts the encoder mirrors the decoder (2->128 in, 128 out, 5 blocks, 1920x down)
     /// and that `encode∘decode ≈ identity` on the latent manifold (audio cosine high).
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "needs the ACE-Step VAE GGUF")]
     fn encode_decode_roundtrip() {
         let p = crate::inference::model::acestep::fsq::acestep_gguf("vae-BF16.gguf");
         let p = p.to_str().unwrap();
@@ -1460,7 +1466,7 @@ mod tests {
     /// Compares full vs chunked on a length that fits, across overlaps, to confirm the
     /// overlap covers the receptive field (interior samples must match to ~f32 eps).
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "needs the ACE-Step VAE GGUF")]
     fn chunked_decode_matches_full() {
         let dec = OobleckDecoder::from_gguf(
             crate::inference::model::acestep::fsq::acestep_gguf("vae-BF16.gguf")
@@ -1515,7 +1521,10 @@ mod tests {
     /// convT padding, weight-norm fusion, snake, and conv kernels are all correct.
     /// Run: cargo test --release --lib inference::model::acestep::vae::tests::validate_vae_vs_oracle -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs dumps under /tmp/acedump from a script outside the repository"
+    )]
     fn validate_vae_vs_oracle() {
         // DiT output = the latent fed to the VAE, dumped [T, 64] (T-major).
         let (lat_tmajor, lshape) = load_dump("/tmp/acedump/dit_output.bin");
@@ -1563,7 +1572,10 @@ mod tests {
     /// WAV - the first real audio produced end-to-end by the native pipeline.
     /// Run: cargo test --release --lib inference::model::acestep::vae::tests::produce_wav -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs dumps under /tmp/acedump and writes a WAV"
+    )]
     fn produce_wav() {
         let (lat_tmajor, ls) = load_dump("/tmp/acedump/dit_output.bin"); // [T,64]
         let (t_lat, c) = (ls[0], ls[1]);

@@ -652,7 +652,10 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "needs EzAudio ckpts/s3/ezaudio_s3_l.pt (config hf_models_dir)"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "prints the tensors of the EzAudio DiT checkpoint"
+    )]
     fn dump_dit_keys() {
         let p = ezaudio_pt("ckpts/s3/ezaudio_s3_l.pt");
         println!("path: {}", p.display());
@@ -704,7 +707,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EzAudio ckpts/s3/ezaudio_s3_l.pt; sanity forward (shape + finite)"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs EzAudio ckpts/s3/ezaudio_s3_l.pt"
+    )]
     fn sanity_forward() {
         let t = 64usize;
         let dit = EzAudioDiT::load_s3_large(t).unwrap();

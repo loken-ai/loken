@@ -401,6 +401,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn roundtrip_upload_download() {
         let Some(dev) = gpu() else { return }; // no GPU -> skip
         let data: Vec<f32> = (0..4096).map(|i| (i as f32) * 0.5 - 1000.0).collect();
@@ -419,6 +420,7 @@ mod tests {
     /// This is exactly how the existing fused kernels will bind to native
     /// tensors (same stream type, same slice type, same launch builder).
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn nvrtc_kernel_on_native_storage() {
         let Some(dev) = gpu() else { return };
         const SRC: &str = r#"
@@ -464,6 +466,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     /// The same native-Tensor op call runs on the GPU when
     /// the storage is CUDA (production kernels) and must match the CPU path.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn op_dispatch_gpu_matches_cpu() {
         use crate::tensor::{Device, Tensor};
         let Some(dev) = gpu() else { return };
@@ -551,6 +554,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     /// casts roundtrip exactly vs the host path, and hgemm matches the f32
     /// matmul within f16 tolerance.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn f16_matmul_and_casts() {
         use crate::tensor::{DType, Device, Tensor};
         let Some(dev) = gpu() else { return };
@@ -606,6 +610,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     /// at f16 on GPU (hgemm matmuls, f32-accumulated norms/softmax via device
     /// casts) must track the f32 CPU reference within f16 tolerance.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn transformer_ops_f16_gpu_track_f32() {
         use crate::tensor::{DType, Device, Tensor};
         let Some(dev) = gpu() else { return };
@@ -668,6 +673,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     /// Covers the shapes attention actually produces (a wide last dim, many rows) and
     /// the values it actually holds (scores spanning tens, not a tidy 0..1).
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn bf16_softmax_matches_the_f32_path() {
         use crate::tensor::{DType, Device, Tensor};
         let Some(dev) = gpu() else { return };
@@ -720,6 +726,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn bf16_matmul_and_roundtrip() {
         use crate::tensor::{DType, Device, Tensor};
         let Some(dev) = gpu() else { return };
@@ -773,7 +780,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     }
 
     #[test]
-    #[ignore = "hogs a GPU's free VRAM; run solo"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card alone")]
     fn conv2d_completes_under_vram_pressure() {
         use crate::tensor::{DType, Device, Tensor};
         let Some(dev) = gpu() else { return };
@@ -811,6 +818,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
 
     /// GPU conv (im2col + cuBLAS) must match the oracle-verified CPU conv.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn conv_gpu_matches_cpu() {
         use crate::tensor::{Device, Tensor};
         let Some(dev) = gpu() else { return };
@@ -865,6 +873,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     /// lhs-broadcast "gate", and the rank-5 rope pattern), and the device
     /// f16<->bf16 cast route. GPU must match the oracle-verified CPU paths.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn flux_ops_gpu_match_cpu() {
         use crate::tensor::{DType, Device, Tensor};
         let Some(dev) = gpu() else { return };
@@ -977,6 +986,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
 
     /// Device cat (the KV-cache concat pattern) matches host cat exactly.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn cat_gpu_matches_cpu() {
         use crate::tensor::{Device, Tensor};
         let Some(dev) = gpu() else { return };
@@ -996,6 +1006,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     /// The VAE op set (group_norm / upsample / pad / affine / channel-bias /
     /// exp): GPU kernels must match the CPU reference.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn vae_ops_gpu_match_cpu() {
         use crate::tensor::{Device, Tensor};
         let Some(dev) = gpu() else { return };
@@ -1093,6 +1104,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     /// native rope/permute/broadcast/elementwise kernels) must match the
     /// CPU-path result.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn transformer_layer_gpu_matches_cpu() {
         use crate::tensor::{Device, Tensor};
         let Some(dev) = gpu() else { return };
@@ -1205,6 +1217,10 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     /// native q8_1 quantize + mmvq launch - must match the production
     /// QMatMul wrapper on the same weight and input.
     #[test]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs a card and a checkpoint in the model store"
+    )]
     fn production_mmvq_gemv_matches_oracle() {
         use crate::tensor::quantized::{self, gguf_file};
         let Some(dev) = gpu() else { return };
@@ -1294,6 +1310,10 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     /// production rust wrapper on the same REAL expert weights - same
     /// kernel + same inputs, so near bit-exact.
     #[test]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs a card and a checkpoint in the model store"
+    )]
     fn production_moe_kernel_on_native_storage() {
         use crate::tensor::quantized::{self, gguf_file};
         let Some(dev) = gpu() else { return };
@@ -1400,6 +1420,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     /// and run on NATIVE tensors end-to-end: to_device upload -> launch ->
     /// from_cuda_storage wrap -> download. Must match the native CPU rms_norm.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn production_rmsnorm_kernel_on_native_tensors() {
         use crate::tensor::{Device, Tensor};
         let Some(dev) = gpu() else { return };
@@ -1465,6 +1486,7 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
     /// every new op's GPU dispatch (device kernel or
     /// documented host fallback) must match the oracle-verified CPU path.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn w1_ops_gpu_match_cpu() {
         use crate::tensor::{DType, Device, Tensor};
         let Some(dev) = gpu() else { return };

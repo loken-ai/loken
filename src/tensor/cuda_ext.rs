@@ -403,6 +403,7 @@ mod cuda {
         }
 
         #[test]
+        #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
         fn capture_active_false_outside_capture_and_cpu() {
             assert!(!capture_active(&Device::Cpu));
             if let Some(dev) = try_open_cuda() {
@@ -413,6 +414,7 @@ mod cuda {
         }
 
         #[test]
+        #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
         fn f32_roundtrip_slice_and_back() {
             let Some(dev) = try_open_cuda() else {
                 eprintln!("skipping: no usable CUDA device");
@@ -439,6 +441,7 @@ mod cuda {
         }
 
         #[test]
+        #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
         fn events_order_alt_stream_work() {
             let Some(dev) = try_open_cuda() else {
                 eprintln!("skipping: no usable CUDA device");
@@ -456,6 +459,7 @@ mod cuda {
         }
 
         #[test]
+        #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
         fn mem_get_info_sane() {
             let Some(dev) = try_open_cuda() else {
                 eprintln!("skipping: no usable CUDA device");

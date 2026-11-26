@@ -247,7 +247,10 @@ mod tiled_decode_tests {
     /// not a rounding difference, and the only way to know whether it matters is to
     /// measure it against the untiled decode on the actual weights.
     #[test]
-    #[ignore = "needs the Z-Image VAE weights; runs on CPU"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs the Z-Image VAE weights; runs on CPU"
+    )]
     fn tiled_decode_matches_the_whole_decode() {
         // Resolve through the same hub cache the engine loads from, and LOCALLY only -
         // a test must never reach for the network to decide whether it can run.
@@ -338,7 +341,10 @@ mod tiled_decode_tests {
     ///
     /// Point ZIMG_REAL at an image file.
     #[test]
-    #[ignore = "needs the Z-Image VAE weights and a real image; runs on CPU"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs the Z-Image VAE weights and a real image; runs on CPU"
+    )]
     fn tiling_a_real_latent_does_not_shift_tiles_against_each_other() {
         let Ok(img_path) = std::env::var("ZIMG_REAL") else {
             println!("ZIMG_REAL not set; skipping");
@@ -509,7 +515,10 @@ mod decode_reference {
     }
 
     #[test]
-    #[ignore = "needs the Z-Image VAE weights; runs on CPU"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs the Z-Image VAE weights; runs on CPU"
+    )]
     fn the_decoder_answers_what_it_answered() {
         let cache = hf_hub::Cache::default().model("Tongyi-MAI/Z-Image-Turbo".to_string());
         let Some(path) = cache.get("vae/diffusion_pytorch_model.safetensors") else {

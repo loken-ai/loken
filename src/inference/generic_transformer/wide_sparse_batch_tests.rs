@@ -174,6 +174,7 @@ fn served(model: GenericHeteroTransformer, prompts: &[Vec<u32>]) -> HashMap<u64,
 /// For both layouts, 4 sequences batched give the tokens and the logits bits of the same 4
 /// sequences run serially, step for step.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn four_sequences_batched_give_the_bits_of_the_same_sequences_run_serially() {
     for (ratios, kv_src, index_src) in LAYOUTS {
         let prompts = prompts();
@@ -197,6 +198,7 @@ fn four_sequences_batched_give_the_bits_of_the_same_sequences_run_serially() {
 /// For both layouts, the continuous-batch engine serves each of the 4 sequences the tokens of
 /// its serial run, with the 4th admitted in a step that decodes the others.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn the_engine_serves_four_sequences_the_tokens_of_their_serial_runs() {
     for (ratios, kv_src, index_src) in LAYOUTS {
         let prompts = prompts();
@@ -224,6 +226,7 @@ fn oracle_tokens() -> Vec<u32> {
 /// 1 batched step then runs over their last tokens.
 /// Each row gives the bits of its sequence's last logits decoded alone, token by token.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_decode_batch_gives_the_bits_of_separate_decodes() {
     let tokens = oracle_tokens();
     for (ratios, kv_src, index_src) in LAYOUTS {
@@ -279,6 +282,7 @@ fn a_decode_batch_gives_the_bits_of_separate_decodes() {
 /// continuous-batch engine together, so the batch narrows as the shorter ones finish.
 /// Each prompt gets the greedy tokens it gets generated alone, chosen by the server's sampler.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_narrowing_batch_generates_the_tokens_of_separate_generations() {
     let tokens = oracle_tokens();
     let max_new = [6usize, 3, 5];
@@ -376,6 +380,7 @@ fn expert_runs(
 /// over every row of the prompt routed to it.
 /// The same prompt read a token at a time runs an expert once per row routed to it.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_prompt_runs_each_routed_expert_once_for_all_the_rows_routed_to_it() {
     let prompt = oracle_tokens();
     for (ratios, kv_src, index_src) in LAYOUTS {

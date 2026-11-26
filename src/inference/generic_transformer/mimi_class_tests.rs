@@ -424,6 +424,7 @@ fn a_prefill_longer_than_the_cache_is_the_windowed_run() {
 /// The layers keep their F32 weights there, and their rows stay within the rounding of F32.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_tableless_layer_normed_class_matches_a_plain_host_run() {
     let cards = crate::inference::place::ladder::cards(0);
     if cards.is_empty() {
@@ -459,6 +460,7 @@ fn an_encoder_spelled_class_matches_a_plain_host_run() {
 /// The same run with the layers on the cards.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_encoder_spelled_class_matches_a_plain_host_run() {
     let cards = crate::inference::place::ladder::cards(0);
     if cards.is_empty() {
@@ -529,6 +531,7 @@ fn an_unwindowed_class_with_a_final_layer_norm_matches_a_plain_host_run() {
 /// The same runs with the layers on the cards, within the rounding of F32.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_unwindowed_class_with_a_final_layer_norm_matches_a_plain_host_run() {
     let cards = crate::inference::place::ladder::cards(0);
     if cards.is_empty() {

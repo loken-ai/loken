@@ -171,6 +171,7 @@ fn a_verify_after_the_window_slides_gives_the_decode_steps_on_the_host() {
 /// On card 0, where a decode step appends to the windowed cache and slides it.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_verify_after_the_window_slides_gives_the_decode_steps_on_a_card() {
     let Ok(dev) = Device::new_cuda(0) else {
         eprintln!("no card: the card variant checked nothing");
@@ -206,6 +207,7 @@ fn a_verify_reading_a_slid_donor_gives_the_decode_steps_on_the_host() {
 /// On card 0, a layer reading a windowed donor's cache.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_verify_reading_a_slid_donor_gives_the_decode_steps_on_a_card() {
     let Ok(dev) = Device::new_cuda(0) else {
         eprintln!("no card: the card variant checked nothing");

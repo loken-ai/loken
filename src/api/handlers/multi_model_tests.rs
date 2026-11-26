@@ -346,7 +346,7 @@ async fn an_idle_worker_yields(first: &str, second: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fills card 0: run alone"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs card 0 alone")]
 async fn an_idle_worker_gives_its_pool_to_the_model_beside_it() {
     on_card("idle worker", |_| async {
         an_idle_worker_yields("test/mm-a", "test/mm-b").await;
@@ -401,7 +401,7 @@ async fn snapshots_yield(total: u64, holder: &str, incoming: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fills card 0: run alone"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs card 0 alone")]
 async fn kept_states_give_way_to_a_model_loaded_beside_them() {
     on_card("kept states", |total| async move {
         snapshots_yield(total, "test/mm-a", "test/mm-b").await;
@@ -450,7 +450,7 @@ async fn a_load_keeps_its_room(total: u64, batched: &str, incoming: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fills card 0: run alone"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs card 0 alone")]
 async fn a_batch_worker_leaves_the_room_a_load_declared() {
     on_card("load admission", |total| async move {
         a_load_keeps_its_room(total, "test/mm-a", "test/mm-b").await;
@@ -530,7 +530,7 @@ async fn planned_growth_stays(total: u64, grower: &str, incoming: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fills card 0: run alone"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs card 0 alone")]
 async fn a_cache_keeps_the_growth_its_load_planned() {
     on_card("planned growth", |total| async move {
         planned_growth_stays(total, "test/mm-a", "test/mm-b").await;
@@ -578,7 +578,7 @@ async fn a_busy_model_stays(total: u64, serving: &str, incoming: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fills card 0: run alone"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs card 0 alone")]
 async fn a_model_serving_a_request_is_never_unloaded_for_another() {
     on_card("busy model", |total| async move {
         a_busy_model_stays(total, "test/mm-a", "test/mm-b").await;
@@ -627,7 +627,7 @@ async fn pressure_stays_with_its_model(raiser: &str, incoming: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fills card 0: run alone"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs card 0 alone")]
 async fn out_of_memory_pressure_belongs_to_the_model_that_raised_it() {
     on_card("pressure", |_| async {
         pressure_stays_with_its_model("test/mm-a", "test/mm-b").await;
@@ -669,7 +669,7 @@ async fn a_long_decode_runs(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fills card 0: run alone"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs card 0 alone")]
 async fn a_long_decode_grows_its_cache_past_the_window() {
     use crate::inference::engine::llm_engine::{Fidelity, KvQuant};
     on_card("long decode", |_| async {

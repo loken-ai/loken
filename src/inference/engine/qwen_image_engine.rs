@@ -1048,7 +1048,10 @@ mod tests {
     /// ```
     #[cfg(feature = "gpu")]
     #[test]
-    #[ignore = "needs the local Qwen-Image checkpoints"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs the local Qwen-Image checkpoints"
+    )]
     fn the_real_encoder_and_dit_on_each_card_match_the_host() {
         use crate::inference::place::layer_executor::{DeviceKind, HeteroPlan, HeteroSegment};
         let dir = crate::config::Config::load_test().get_hf_models_dir();

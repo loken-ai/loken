@@ -421,6 +421,7 @@ mod tests {
     /// No card the native runtimes of the build drive comes back through the OpenCL path.
     #[cfg(feature = "opencl")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn no_native_card_is_offered_through_the_opencl_path() {
         use opencl3::device::{Device, CL_DEVICE_TYPE_GPU};
         if !super::responsive() {

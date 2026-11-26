@@ -328,6 +328,7 @@ impl Block {
 }
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_expert_batched_matmul_agrees_with_the_decode_kernels_and_the_float_answer() {
     let Some(dev) = card("the expert-batched matmul is") else {
         return;
@@ -360,6 +361,7 @@ fn the_expert_batched_matmul_agrees_with_the_decode_kernels_and_the_float_answer
 
 /// Every tile width the launcher can pick gives the same answer, and the same one twice.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_expert_batched_matmul_is_the_same_at_every_tile_width_and_on_every_run() {
     let Some(dev) = card("the expert-batched tile widths are") else {
         return;
@@ -390,6 +392,7 @@ fn the_expert_batched_matmul_is_the_same_at_every_tile_width_and_on_every_run() 
 /// gpt-oss's block: the clamped SwiGLU with per-expert gate and up biases, and a per-expert
 /// down bias, against the decode kernels that fold the same three into their epilogues.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_expert_batched_swiglu_oai_block_agrees_with_the_decode_kernels() {
     let Some(dev) = card("the expert-batched gpt-oss block is") else {
         return;
@@ -463,6 +466,7 @@ fn the_expert_batched_swiglu_oai_block_agrees_with_the_decode_kernels() {
 /// The codebook formats through the expert-batched tile kernels, judged as the others are: no
 /// further from the float answer over the dequantised weights than the decode kernels are.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_expert_batched_matmul_serves_the_codebook_formats() {
     let Some(dev) = card("the codebook formats are") else {
         return;
@@ -506,6 +510,7 @@ fn the_expert_batched_matmul_serves_the_codebook_formats() {
 /// number of passes: the pass reads past the row's end, into experts the routing does not pick and
 /// whose scales are not finite, and must add nothing.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_expert_batched_matmul_serves_rows_of_a_partial_pass() {
     let Some(dev) = card("rows of a partial pass are") else {
         return;
@@ -544,7 +549,7 @@ fn the_expert_batched_matmul_serves_rows_of_a_partial_pass() {
 /// intermediate), the expert-batched path against the decode kernels, per format and tile
 /// width. Run with `--ignored --nocapture`.
 #[test]
-#[ignore = "a measurement, not a check"]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a measurement, not a check")]
 fn expert_batched_matmul_timings() {
     let Some(dev) = card("the timings are") else {
         return;
@@ -717,6 +722,7 @@ impl WideChunk {
 /// sums the same k blocks in the same order, so all of them agree bit for bit. One expert takes
 /// every token, a run far longer than the grid is sized for.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_grouped_launches_match_the_first_launches_bit_for_bit() {
     let Some(dev) = card("the grouped launches are") else {
         return;
@@ -775,6 +781,7 @@ fn the_grouped_launches_match_the_first_launches_bit_for_bit() {
 /// gives the bits of the same routing over one stack: what a cache of experts on a card reads
 /// where its slots hold them. A region may hold fewer experts than its stack, and may be empty.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn launches_over_several_stacks_give_the_bits_of_one_stack() {
     let Some(dev) = card("the launches over several stacks are") else {
         return;
@@ -884,7 +891,7 @@ fn launches_over_several_stacks_give_the_bits_of_one_stack() {
 /// intermediate; gate and up in a low-bit format, down in IQ4_NL), the first launches against
 /// the grouped ones, with the rate of the int8 work. Run with `--ignored --nocapture`.
 #[test]
-#[ignore = "a measurement, not a check"]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a measurement, not a check")]
 fn wide_mixture_layer_chunk_timings() {
     let Some(dev) = card("the timings are") else {
         return;

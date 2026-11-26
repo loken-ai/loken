@@ -183,7 +183,7 @@ fn every_conversion_site_states_its_reason() {
 }
 
 #[test]
-#[ignore]
+#[cfg_attr(not(feature = "long-tests"), ignore = "prints the conversion debt")]
 fn conversion_debt_listing() {
     for (f, n) in counts() {
         println!("    (\"{f}\", {n}),");
@@ -191,7 +191,7 @@ fn conversion_debt_listing() {
 }
 
 #[test]
-#[ignore]
+#[cfg_attr(not(feature = "long-tests"), ignore = "prints the conversion sites")]
 fn conversion_site_listing() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for path in fleet_sources() {

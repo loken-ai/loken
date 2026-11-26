@@ -711,6 +711,7 @@ fn adapters_on_device(
 /// The adapters on every Vulkan GPU the loader lists.
 #[cfg(feature = "vulkan")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn adapters_run_on_vulkan() {
     use crate::inference::place::layer_executor::DeviceKind;
     let devices = crate::inference::kernel::vulkan::devices();
@@ -729,6 +730,7 @@ fn adapters_run_on_vulkan() {
 /// The adapters on every OpenCL GPU the loader lists.
 #[cfg(feature = "opencl")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn adapters_run_on_opencl() {
     use crate::inference::place::layer_executor::DeviceKind;
     let devices = crate::inference::kernel::opencl::layer_devices();

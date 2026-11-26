@@ -896,6 +896,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn the_published_configuration_gives_both_transformers_geometry() {
         let Some(dir) = speech_snapshot() else {
             eprintln!("the published checkpoint is not in the test store");

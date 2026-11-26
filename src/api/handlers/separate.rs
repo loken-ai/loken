@@ -266,7 +266,10 @@ mod tests {
     /// and the model disagreed about layout or length, which is precisely the kind of
     /// wiring error that still produces plausible audio.
     #[test]
-    #[ignore = "needs the separation weights and a mix at /tmp/sep/mix.wav"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs the separation weights and a mix at /tmp/sep/mix.wav"
+    )]
     fn separates_a_real_mix_and_the_stems_sum_back() {
         let path = std::path::Path::new("/tmp/sep/mix.wav");
         if !path.exists() {

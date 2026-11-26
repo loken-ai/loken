@@ -70,6 +70,7 @@ fn reference(
 }
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_paged_decode_attention_matches_the_host() {
     let Ok(dev) = Device::new_cuda(0) else {
         eprintln!("skipping: no card");

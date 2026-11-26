@@ -62,6 +62,7 @@ fn generic_bytes(model: &GenericHeteroTransformer) -> Vec<u64> {
 /// holds the bytes the V4.1 path held and `cache_bytes` gives, and the plan reserves the largest
 /// layer's for every layer.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn every_layer_holds_the_cache_bytes_the_v41_path_holds() {
     let mut differ = Vec::new();
     for (lay, (ratios, kv_src, index_src)) in LAYOUTS.into_iter().enumerate() {

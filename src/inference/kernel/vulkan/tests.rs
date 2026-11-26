@@ -261,6 +261,7 @@ fn grouped_q5_0() {
 
 /// The cache store keeps each key and value at the f16 nearest to it, ties to even.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn cache_store_rounds_to_nearest() {
     let (heads, hd) = (4, 128);
     let k = values(heads * hd, 3);

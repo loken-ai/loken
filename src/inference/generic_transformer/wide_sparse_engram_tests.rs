@@ -166,6 +166,7 @@ fn bits(t: &Tensor) -> Vec<u32> {
 /// The engram layers changed the V4.1 logits, so the comparison covers them.
 /// Both count the same bytes on the path every token reads, the engram projections included.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn the_generic_route_gives_the_bits_of_the_v41_path_with_engram_layers() {
     for (n, (ratios, kv_src, index_src)) in LAYOUTS.into_iter().enumerate() {
         let tokens = prompt();
@@ -238,6 +239,7 @@ fn the_token_log_hashes_the_rows_of_the_v41_engram_state() {
 /// For both layouts, 4 sequences batched on the engram model, each over its own state and token
 /// log, give the tokens and the logits bits of the same 4 sequences run serially.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn four_engram_sequences_batched_give_the_bits_of_their_serial_runs() {
     for (ratios, kv_src, index_src) in LAYOUTS {
         let prompts = prompts();
@@ -294,6 +296,7 @@ fn a_restored_prefix_hashes_the_ids_of_its_own_sequence() {
 /// Through the store, a longer prompt restored at a first prompt's end gives the bits of a twin
 /// that read both prompts, and so does the decode after it.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_model_with_engram_layers_restores_its_states_to_the_bit() {
     use super::state_cache::{manifest_bytes, restore_from_bytes};
     // Tokens per block, as the state tests of the model without engram layers cut them.

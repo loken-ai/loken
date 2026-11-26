@@ -290,6 +290,7 @@ fn every_block_of_the_synthetic_file_is_latent_attention_over_one_key_head() {
 /// the prefill, the decode, the verify, the rewound verify and the decode after it, and the
 /// greedy run.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn the_generic_route_gives_the_bits_of_the_v41_path() {
     let mut got = BTreeMap::new();
     for (n, (ratios, kv_src, index_src)) in LAYOUTS.into_iter().enumerate() {
@@ -303,6 +304,7 @@ fn the_generic_route_gives_the_bits_of_the_v41_path() {
 /// The generic route reproduces the frozen V4.1 logits and greedy tokens, within the oracle's
 /// tolerance.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn the_generic_route_reproduces_the_frozen_oracle() {
     let want = read_frozen();
     let mut got = BTreeMap::new();

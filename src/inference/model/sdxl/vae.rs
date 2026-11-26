@@ -307,7 +307,10 @@ mod tests {
     ///
     /// Ignored by default: it needs the checkpoint on disk.
     #[test]
-    #[ignore = "needs an SDXL checkpoint under the configured models dir"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs an SDXL checkpoint under the configured models dir"
+    )]
     fn round_trips_a_real_image_through_a_real_checkpoint() {
         let dir = crate::config::Config::load_test().get_hf_models_dir();
         let ckpt = std::fs::read_dir(&dir)

@@ -86,7 +86,10 @@ fn flatten_kv(t: &Tensor, tokens: usize) -> Option<(Vec<f32>, usize, usize)> {
 }
 
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "a measurement on qwen3:0.6b in the store"
+)]
 fn turboquant_real_cache_tensors_decide_the_scheme() {
     // A small dense model with a 128-wide head, which is the common case and the one the
     // rotation has a full power-of-two transform for.

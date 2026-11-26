@@ -102,7 +102,10 @@ fn the_counted_attention_grows_with_the_request() {
 ///     zimage_native::tests::the_walk_counts_the_real_checkpoint_card_by_card
 /// ```
 #[test]
-#[ignore = "needs the local Z-Image-Turbo snapshot"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the local Z-Image-Turbo snapshot"
+)]
 fn the_walk_counts_the_real_checkpoint_card_by_card() {
     let files = real_checkpoint_shards();
     let refs: Vec<&str> = files.iter().map(String::as_str).collect();
@@ -199,7 +202,10 @@ fn the_walk_counts_the_real_checkpoint_card_by_card() {
 /// that fits one card. Here the answer comes from the files' own headers at the
 /// dtype the model loads, so there is nothing left to disagree with.
 #[test]
-#[ignore = "needs the local Z-Image-Turbo snapshot"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the local Z-Image-Turbo snapshot"
+)]
 fn the_dry_run_weighs_the_real_checkpoint() {
     let dir = crate::config::Config::load_test().get_hf_models_dir();
     let root = if dir.file_name().is_some_and(|n| n == "hub") {
@@ -282,7 +288,10 @@ fn the_dry_run_weighs_the_real_checkpoint() {
 ///     zimage_native::tests::the_fixed_point_places_the_real_checkpoint
 /// ```
 #[test]
-#[ignore = "needs the local Z-Image-Turbo snapshot"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the local Z-Image-Turbo snapshot"
+)]
 fn the_fixed_point_places_the_real_checkpoint() {
     let files = real_checkpoint_shards();
     let refs: Vec<&str> = files.iter().map(String::as_str).collect();
@@ -345,7 +354,10 @@ fn the_fixed_point_places_the_real_checkpoint() {
 ///     zimage_native::tests::the_fixed_point_splits_the_real_checkpoint_when_no_card_holds_it
 /// ```
 #[test]
-#[ignore = "needs the local Z-Image-Turbo snapshot"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the local Z-Image-Turbo snapshot"
+)]
 fn the_fixed_point_splits_the_real_checkpoint_when_no_card_holds_it() {
     let files = real_checkpoint_shards();
     let refs: Vec<&str> = files.iter().map(String::as_str).collect();
@@ -415,7 +427,10 @@ fn the_fixed_point_splits_the_real_checkpoint_when_no_card_holds_it() {
 /// ```
 #[cfg(feature = "image")]
 #[test]
-#[ignore = "needs the local Z-Image-Turbo snapshot"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the local Z-Image-Turbo snapshot"
+)]
 fn the_1536_decision_on_the_real_checkpoint() {
     use crate::inference::engine::image_engine::zimage_placed_reserve;
     use crate::inference::place::ladder::{aside, cards_of, whole_order};
@@ -1268,7 +1283,10 @@ fn layer_norm_with_no_affine_is_its_formula() {
 }
 
 #[test]
-#[ignore = "prints the fixtures the parity tests pin; not an assertion"]
+#[cfg_attr(
+    not(feature = "long-tests"),
+    ignore = "prints the fixtures the parity tests pin"
+)]
 fn print_fixtures() {
     let theta = 256.0f64;
     let (ad, al) = (vec![4usize, 6, 6], vec![16usize, 8, 8]);
@@ -1394,6 +1412,7 @@ fn a_projection_on_the_host_keeps_every_stored_value() {
 /// It runs on card 0 of the runtime the build carries: CUDA, or HIP for a ROCm build.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_projection_on_a_card_keeps_every_stored_value() {
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("skipping: no card");

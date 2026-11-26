@@ -85,7 +85,7 @@ const QUANTISED_MIX_SLACK: f32 = 0.05;
 /// A card's mixer gives the host's sublayer input and write-back weights for one decoded row,
 /// a short batch and prompt chunks, and gives the same values when run again.
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_quantised_mixer_on_a_card_matches_the_host() {
     let card = Device::new_cuda(0).expect("a card for the card test");
     let host = mixer(&Device::Cpu);

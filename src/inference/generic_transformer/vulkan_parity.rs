@@ -177,7 +177,10 @@ fn greedy(m: &mut GenericHeteroTransformer, prompt: &[u32]) -> (Vec<u32>, f64) {
 }
 
 #[test]
-#[ignore = "needs the model in the store and a Vulkan device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and a Vulkan device"
+)]
 fn vulkan_first_layer_matches_the_host() {
     let fx = Fixture::open_tag(TAG);
     let prompt = prompt();
@@ -247,7 +250,10 @@ fn sci(errors: &[f64]) -> String {
 /// Each placement reads the weights its loader gives it.
 /// The native card's error prints beside: it reads its activations as the Vulkan card does.
 #[test]
-#[ignore = "needs the model in the store and a Vulkan device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and a Vulkan device"
+)]
 fn vulkan_decode_step_matches_the_host() {
     let fx = Fixture::open_tag(TAG);
     let tokens = prompt();
@@ -314,7 +320,10 @@ const TEXT: &str =
 /// The host's greedy answer and, fed the same tokens, the Vulkan one: at every step the Vulkan
 /// argmax is the host's, or the native card's leaves the host's too.
 #[test]
-#[ignore = "needs the model in the store and a Vulkan device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and a Vulkan device"
+)]
 fn vulkan_greedy_text_matches_the_host() {
     greedy_text_matches(TAG);
 }
@@ -382,7 +391,10 @@ fn greedy_text_matches(tag: &str) {
 /// is the host's at the prompt's last row and at the steps that follow, or the native card's
 /// leaves the host's too.
 #[test]
-#[ignore = "needs the model in the store and a Vulkan device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and a Vulkan device"
+)]
 fn vulkan_long_prompt_matches_the_host() {
     long_prompt_matches(TAG, 14);
 }
@@ -530,14 +542,20 @@ fn experts_match_on(fx: &Fixture, host: &mut GenericHeteroTransformer, tag: &str
 macro_rules! family {
     (@test greedy_text, $tag:expr) => {
         #[test]
-        #[ignore = "needs the model in the store and a Vulkan device"]
+        #[cfg_attr(
+            not(all(feature = "card-tests", feature = "model-tests")),
+            ignore = "needs the model in the store and a Vulkan device"
+        )]
         fn greedy_text() {
             super::greedy_text_matches($tag);
         }
     };
     (@test long_prompt, $tag:expr) => {
         #[test]
-        #[ignore = "needs the model in the store and a Vulkan device"]
+        #[cfg_attr(
+            not(all(feature = "card-tests", feature = "model-tests")),
+            ignore = "needs the model in the store and a Vulkan device"
+        )]
         fn long_prompt() {
             super::long_prompt_matches($tag, 14);
         }
@@ -550,13 +568,19 @@ macro_rules! family {
             $(family!(@test $test, $tag);)*
 
             #[test]
-            #[ignore = "needs the model in the store and a Vulkan device"]
+            #[cfg_attr(
+                not(all(feature = "card-tests", feature = "model-tests")),
+                ignore = "needs the model in the store and a Vulkan device"
+            )]
             fn first_layer() {
                 super::first_layers_match($tag, 1, 0.1);
             }
 
             #[test]
-            #[ignore = "needs the model in the store and a Vulkan device"]
+            #[cfg_attr(
+                not(all(feature = "card-tests", feature = "model-tests")),
+                ignore = "needs the model in the store and a Vulkan device"
+            )]
             fn logit_noise() {
                 super::logit_noise($tag, 1.5, false);
             }
@@ -583,19 +607,28 @@ mod gpt_oss {
     const TAG: &str = "gpt-oss:20b";
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn long_prompt() {
         super::long_prompt_matches(TAG, 14);
     }
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn first_layer() {
         super::first_layers_match(TAG, 1, 0.1);
     }
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn logit_noise() {
         super::logit_noise(TAG, 1.5, false);
     }
@@ -610,19 +643,28 @@ mod lfm2 {
     const TAG: &str = "lfm2.5-thinking:latest";
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn greedy_text() {
         super::greedy_text_matches(TAG);
     }
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn long_prompt() {
         super::long_prompt_matches(TAG, 14);
     }
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn first_layers() {
         let fx = super::Fixture::open_tag(TAG);
         let first = (0..fx.n_layers)
@@ -632,13 +674,19 @@ mod lfm2 {
     }
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn logit_noise() {
         super::logit_noise(TAG, 1.5, false);
     }
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn layers_are_reported_where_they_run() {
         let fx = super::Fixture::open_tag(TAG);
         for d in crate::inference::kernel::vulkan::devices() {
@@ -668,13 +716,19 @@ mod olmoe {
     const TAG: &str = "olmoe:latest";
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn experts() {
         super::experts_match(TAG);
     }
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn layers() {
         super::first_layers_match(TAG, 1, 0.1);
         for layers in [4, 8] {
@@ -683,21 +737,30 @@ mod olmoe {
     }
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn logit_noise() {
         super::logit_noise(TAG, 2.5, false);
     }
 
     /// [`super::vulkan_decode_profile`] for a model whose layers route to experts.
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn decode_profile() {
         super::decode_profile(TAG);
     }
 
     /// [`super::vulkan_prompt_wall`] for a model whose layers route to experts.
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn prompt_wall_profile() {
         super::prompt_wall(TAG);
     }
@@ -710,19 +773,28 @@ mod qwen2 {
     const TAG: &str = "qwen2.5:0.5b";
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn long_prompt() {
         super::long_prompt_matches(TAG, 14);
     }
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn first_layer() {
         super::first_layers_match(TAG, 1, 0.1);
     }
 
     #[test]
-    #[ignore = "needs the model in the store and a Vulkan device"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the model in the store and a Vulkan device"
+    )]
     fn logit_noise() {
         super::logit_noise(TAG, 1.5, false);
     }
@@ -733,7 +805,10 @@ mod qwen2 {
 
 /// A prompt longer than gemma3's window of 1024 keys: the Vulkan layers mask as the host does.
 #[test]
-#[ignore = "needs the model in the store and a Vulkan device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and a Vulkan device"
+)]
 fn vulkan_gemma_window_matches_the_host() {
     long_prompt_matches("gemma3:latest", 40);
 }
@@ -748,7 +823,10 @@ fn logit_gap(a: &[f32], b: &[f32]) -> (f64, f32) {
 /// How far the Vulkan and (where built) CUDA logits sit from the host's when fed the host's
 /// own tokens: each backend quantises its activations, so none equals another bit for bit.
 #[test]
-#[ignore = "needs the model in the store and a Vulkan device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and a Vulkan device"
+)]
 fn vulkan_logit_noise() {
     for tag in [TAG, "qwen3:1.7b"] {
         logit_noise(tag, 1.2, true);
@@ -826,7 +904,10 @@ fn logit_noise(tag: &str, limit: f64, with_cuda: bool) {
 /// A model whose layers all run on a Vulkan device reports them on that device, not on the
 /// host.
 #[test]
-#[ignore = "needs the model in the store and a Vulkan device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and a Vulkan device"
+)]
 fn vulkan_layers_are_reported_on_their_device() {
     let fx = Fixture::open_tag(TAG);
     for d in crate::inference::kernel::vulkan::devices() {
@@ -844,7 +925,10 @@ fn vulkan_layers_are_reported_on_their_device() {
 /// NVIDIA card.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs the model in the store and an NVIDIA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and an NVIDIA card"
+)]
 fn vulkan_reference_on_cuda() {
     let fx = Fixture::open_tag(TAG);
     let tokenizer =
@@ -869,14 +953,20 @@ fn vulkan_reference_on_cuda() {
 /// Where a decode step's time goes on each Vulkan device, kernel by kernel, after a prompt of
 /// `PROFILE_PROMPT` tokens.
 #[test]
-#[ignore = "needs the model in the store and a Vulkan device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and a Vulkan device"
+)]
 fn vulkan_decode_profile() {
     decode_profile(TAG);
 }
 
 /// [`vulkan_decode_profile`] for the larger model of the speed benches.
 #[test]
-#[ignore = "needs the model in the store and a Vulkan device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and a Vulkan device"
+)]
 fn vulkan_decode_profile_large() {
     decode_profile("qwen3:1.7b");
 }
@@ -884,7 +974,10 @@ fn vulkan_decode_profile_large() {
 /// [`vulkan_decode_profile`] for a model with 256-wide heads, sliding windows and a large
 /// vocabulary.
 #[test]
-#[ignore = "needs the model in the store and a Vulkan device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and a Vulkan device"
+)]
 fn vulkan_decode_profile_wide() {
     decode_profile("gemma3:latest");
 }
@@ -935,7 +1028,10 @@ fn decode_profile(tag: &str) {
 /// Warm walls follow sustained work.
 /// Cold walls follow an idle pause.
 #[test]
-#[ignore = "needs the model in the store and a Vulkan device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and a Vulkan device"
+)]
 fn vulkan_prompt_wall() {
     prompt_wall(TAG);
 }
@@ -1057,27 +1153,39 @@ fn bench_gpu(tag: &str) {
 }
 
 #[test]
-#[ignore = "speed bench"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "a measurement on the model in the store and a Vulkan device"
+)]
 fn bench_vulkan_small() {
     bench_vulkan("qwen3:0.6b");
 }
 
 #[test]
-#[ignore = "speed bench"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "a measurement on the model in the store and a Vulkan device"
+)]
 fn bench_vulkan_large() {
     bench_vulkan("qwen3:1.7b");
 }
 
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "speed bench"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "a measurement on the model in the store and a Vulkan device"
+)]
 fn bench_gpu_small() {
     bench_gpu("qwen3:0.6b");
 }
 
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "speed bench"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "a measurement on the model in the store and a Vulkan device"
+)]
 fn bench_gpu_large() {
     bench_gpu("qwen3:1.7b");
 }

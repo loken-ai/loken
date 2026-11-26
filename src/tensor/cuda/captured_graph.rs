@@ -539,7 +539,7 @@ mod tests {
 
     /// Capture, replay, introspect and recapture a one-node graph on a card.
     #[test]
-    #[ignore = "needs a CUDA device; run in a lock window"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA card alone")]
     fn a_captured_graph_replays_reports_its_nodes_and_updates_in_place() {
         let ctx = CudaContext::new(0).unwrap();
         unsafe { ctx.disable_event_tracking() };
@@ -575,6 +575,7 @@ mod tests {
     /// A capture on a card that the driver invalidates is ended by `end_capture`: the card's
     /// stream records nothing afterwards and takes ordinary work again.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn an_invalidated_capture_on_a_card_ends() {
         let Ok(dev) = crate::tensor::cuda::CudaDevice::new(0) else {
             return;

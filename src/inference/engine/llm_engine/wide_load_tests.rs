@@ -154,6 +154,7 @@ fn mixer_runs(state: &mut super::load::LoadedModelState) -> super::placement_tes
 /// built from the same file, and of the V4.1 backend as recorded: with and without the draft the
 /// file carries, on both band layouts.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn a_wide_file_loaded_by_the_engine_answers_as_the_oracle_models() {
     for layout in LAYOUTS {
         for with_draft in [false, true] {
@@ -241,6 +242,7 @@ async fn a_loaded_wide_file_gives_the_cluster_the_inputs_of_the_v41_backend() {
 /// device kind has no second run to measure its noise against, so routing stays exact and the
 /// answer is the exact one.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn a_quality_level_on_a_wide_file_keeps_routing_exact_without_a_second_run() {
     let layout = LAYOUTS[0];
     let path = toy_on_disk(layout, false);
@@ -264,6 +266,7 @@ async fn a_quality_level_on_a_wide_file_keeps_routing_exact_without_a_second_run
 /// With a state cache open, the engine stores the states of a prompt under the file and a longer
 /// prompt that extends it restores them: the answer is the one of an engine without a cache.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn the_state_cache_of_a_loaded_wide_file_restores_a_prefix_and_keeps_the_answer() {
     let layout = LAYOUTS[0];
     let path = toy_on_disk(layout, false);
@@ -351,6 +354,7 @@ fn files_under(dir: &std::path::Path) -> Vec<PathBuf> {
 /// passed over and never answers wrongly.
 /// No file of the store holds a run of the prompt's ids as written.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn a_damaged_state_store_is_ignored_and_its_files_hold_no_tokens() {
     let layout = LAYOUTS[0];
     let path = toy_on_disk(layout, false);

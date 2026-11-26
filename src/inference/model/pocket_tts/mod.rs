@@ -1438,7 +1438,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "parity: compare flow_lm c/velocity against /tmp/ref_*.bin from ref_flowlm.py - NOTE: the script that produces these dumps is NOT in this repository, so this cannot be run as written; it is kept because the Rust half of the harness is reusable once the oracle is rebuilt"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "parity: compare flow_lm c/velocity against /tmp/ref_*.bin from ref_flowlm.py"
+    )]
     fn flowlm_parity_vs_ref() {
         let m =
             PocketTts::from_safetensors(ckpt().to_str().unwrap(), Device::Cpu, 64, 72_000).unwrap();
@@ -1495,7 +1498,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "parity: compare encode/decode against /tmp/ref_*.bin from ref_dump.py - NOTE: the script that produces these dumps is NOT in this repository, so this cannot be run as written; it is kept because the Rust half of the harness is reusable once the oracle is rebuilt"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "parity: compare encode/decode against /tmp/ref_*.bin from ref_dump.py"
+    )]
     fn mimi_parity_vs_ref() {
         let dev = Device::Cpu;
         let dec = MimiDecoder::from_safetensors(ckpt().to_str().unwrap(), dev.clone()).unwrap();
@@ -1532,7 +1538,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs kyutai/pocket-tts checkpoint + tokenizer (config huggingface_models_dir)"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs kyutai/pocket-tts checkpoint + tokenizer (config huggingface_models_dir)"
+    )]
     fn pocket_tts_text_to_speech() {
         use crate::inference::token::sentencepiece::SentencePiece;
         let m =
@@ -1569,7 +1578,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs kyutai/pocket-tts checkpoint (config huggingface_models_dir)"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs kyutai/pocket-tts checkpoint (config huggingface_models_dir)"
+    )]
     fn pocket_tts_generates_audio() {
         // Full text->audio with dummy token ids (the sentencepiece tokenizer is
         // Stage 4; here we exercise flow_lm generation + Mimi decode end-to-end).
@@ -1590,7 +1602,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs kyutai/pocket-tts checkpoint (config huggingface_models_dir)"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs kyutai/pocket-tts checkpoint (config huggingface_models_dir)"
+    )]
     fn mimi_decoder_loads_and_runs() {
         let dev = Device::Cpu;
         let dec = MimiDecoder::from_safetensors(ckpt().to_str().unwrap(), dev).unwrap();
@@ -1712,6 +1727,10 @@ mod codec_tests {
 
     /// On the host.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn the_published_codec_decodes_and_encodes() {
         published_runs(Device::Cpu);
     }
@@ -1719,6 +1738,10 @@ mod codec_tests {
     /// With the codec and the transformers' layers on the cards.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs a card and a checkpoint in the model store"
+    )]
     fn the_card_published_codec_decodes_and_encodes() {
         if crate::inference::place::ladder::cards(0).is_empty() {
             eprintln!("no card");
@@ -1816,6 +1839,10 @@ mod flow_tests {
     /// A dry plan of the cache a call on the longest text asks: a large card holds every row, a
     /// small card holds fewer rows with every layer on it, the host holds every row.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn the_flow_cache_is_sized_by_the_cards() {
         let Some(path) = published() else { return };
         const GB: u64 = 1 << 30;
@@ -1829,6 +1856,10 @@ mod flow_tests {
 
     /// A call past the route's working window runs on the host: its last frames are finite.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn a_long_call_runs_past_the_working_window_on_the_host() {
         let Some(path) = published() else { return };
         let (rows, _) = published_rows(&path);
@@ -1898,6 +1929,10 @@ mod flow_tests {
 
     /// On the host.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn the_published_flow_transformer_prefills_and_steps() {
         published_runs(&[]);
     }
@@ -1905,6 +1940,10 @@ mod flow_tests {
     /// With the layers on the cards.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs a card and a checkpoint in the model store"
+    )]
     fn the_card_published_flow_transformer_prefills_and_steps() {
         let cards = crate::inference::place::ladder::cards(0);
         if cards.is_empty() {

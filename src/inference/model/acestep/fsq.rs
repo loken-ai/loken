@@ -508,7 +508,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs DiT GGUF (config acestep_models_dir) + /tmp/acedump_detok dump + /tmp/detok_codes.csv - NOTE: the script that produces these dumps is NOT in this repository, so this cannot be run as written; it is kept because the Rust half of the harness is reusable once the oracle is rebuilt"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs DiT GGUF (config acestep_models_dir) + /tmp/acedump_detok dump + /tmp/detok_codes.csv"
+    )]
     fn validate_detok_vs_oracle() {
         let gguf = super::acestep_gguf("acestep-v15-turbo-Q8_0.gguf");
         let m = DetokModel::from_gguf(gguf.to_str().unwrap()).unwrap();

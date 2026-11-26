@@ -320,6 +320,10 @@ mod tests {
     /// Native mmap view over a real GGUF blob (skips without a model store):
     /// view bytes and dequant must match the copying loader exactly.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn native_gguf_mmap_view_matches_copy() {
         let dir = crate::config::Config::load_test()
             .get_ollama_models_dir()

@@ -215,7 +215,10 @@ fn v41_run(ids: &[u32]) -> Run {
 /// The generic route on the released file against the records of the V4.1 path: the last
 /// position's logits and the greedy tokens.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the released V4.1 file in the store"
+)]
 fn wide_sparse_real_generic_against_v41() {
     let path = blob(TAG);
     let split = SplitGguf::open(&path).expect("the file opens");
@@ -867,7 +870,10 @@ fn generic_cold_warm(path: &std::path::Path, ids: &[u32]) -> Vec<f32> {
 /// The generic route cold, warm and stage by stage, the page cache emptied before the load, and
 /// its logits against the recorded logits of the V4.1 path.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the released V4.1 file in the store"
+)]
 fn wide_sparse_real_cold_and_warm() {
     let path = blob(TAG);
     let ids = {

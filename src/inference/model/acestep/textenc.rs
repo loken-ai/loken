@@ -169,7 +169,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs Qwen3-Embedding GGUF (config.test HF hub) + /tmp/acedump_detok dumps - NOTE: the script that produces these dumps is NOT in this repository, so this cannot be run as written; it is kept because the Rust half of the harness is reusable once the oracle is rebuilt"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs Qwen3-Embedding GGUF (config.test HF hub) + /tmp/acedump_detok dumps"
+    )]
     fn validate_text_encoder_vs_oracle() {
         let gguf = crate::inference::cache::hf::file(
             "models--Serveurperso--ACE-Step-1.5-GGUF",

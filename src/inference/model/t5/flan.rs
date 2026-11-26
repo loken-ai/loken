@@ -259,7 +259,10 @@ mod tests {
     //!   cargo test --release -p loken --lib NAME -- --ignored --nocapture
     use super::*;
     #[test]
-    #[ignore = "needs flan-t5-large model.safetensors (config hf models dir)"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs flan-t5-large model.safetensors (config hf models dir)"
+    )]
     fn sanity_encode() {
         let dir = flan_t5_dir();
         let dir = dir.as_str();

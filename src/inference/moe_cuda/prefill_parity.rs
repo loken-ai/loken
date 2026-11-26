@@ -218,6 +218,7 @@ impl Case {
 }
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_prefill_expert_gemm_agrees_with_the_decode_one_on_the_same_weights() {
     let Some(dev) = matrix_card("the expert GEMMs are") else {
         return;
@@ -278,6 +279,7 @@ fn read_only_experts(dtype: GgmlDType, experts: usize, rows: usize, k: usize) ->
 /// other proves nothing about the decoding: this judges both against the host's decoder, which
 /// is held to blocks cut from real files.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_expert_gemms_read_the_low_bit_formats_as_the_host_decodes_them() {
     let Some(dev) = matrix_card("the low-bit expert formats are") else {
         return;
@@ -366,6 +368,7 @@ fn the_expert_gemms_read_the_low_bit_formats_as_the_host_decodes_them() {
 /// growth is the half of this that frees memory out from under a caller. Without it the test
 /// would only ever catch the interleaving.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_expert_gemm_holds_up_when_several_threads_share_the_stream() {
     let Some(dev) = matrix_card("the shared staging buffer is") else {
         return;
@@ -424,6 +427,7 @@ fn the_expert_gemm_holds_up_when_several_threads_share_the_stream() {
 /// end, and a count that is not a multiple of the block the scan uses.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_expert_offsets_are_where_the_host_says_they_are() {
     use crate::tensor::cuda::CudaDevice;
     let Ok(dev) = CudaDevice::new(0) else {
@@ -510,6 +514,7 @@ fn the_expert_offsets_are_where_the_host_says_they_are() {
 /// two reductions have to agree for every format a file mixes. Both quantise the activation
 /// to 8 bits, so they agree to a few thousandths of the largest output.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_and_host_down_reductions_agree() {
     let Some(card) = crate::tensor::cuda::CudaDevice::new(0)
         .ok()

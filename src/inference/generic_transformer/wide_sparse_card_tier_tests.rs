@@ -83,6 +83,7 @@ fn generic_ranked(
 /// Under every policy and every room, a card gives each expert the variant the V4.1 placement
 /// gave it, and keeps as many experts per layer, under the same heat.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_card_room_gives_each_expert_the_v41_variant() {
     let dir = scratch("variants");
     let (model, variant) = (dir.join("model.gguf"), dir.join("variant.gguf"));
@@ -117,6 +118,7 @@ fn a_card_room_gives_each_expert_the_v41_variant() {
 /// Over 2 cards, the first card keeps the hottest experts rank by rank across the layers, the
 /// second the next ones, and each layer's card experts are a prefix of its heat.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_cards_keep_the_hottest_experts_rank_by_rank() {
     let file = super::wide_sparse_oracle_tests::toy_file(LAYOUT.0, LAYOUT.1, LAYOUT.2);
     let mut generic = generic_of(file);
@@ -163,6 +165,7 @@ fn the_cards_keep_the_hottest_experts_rank_by_rank() {
 /// The schedule gives a card the experts it finishes sooner than a host core, the most rows
 /// first, and leaves the host what moving up costs more than computing.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_transit_schedule_moves_only_what_a_card_finishes_sooner() {
     use super::wide_expert_card::{schedule_transit, tile_rows, TransitCost};
     let cost = TransitCost {
@@ -198,6 +201,7 @@ fn the_transit_schedule_moves_only_what_a_card_finishes_sooner() {
 ///
 /// Reads that outlast the kept experts follow them, and the card's expected time counts them.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_card_reads_beside_its_kept_experts_only_when_its_kernels_bound_it() {
     use super::wide_expert_card::{card_finish, schedule_transit, tile_rows, TransitCost};
     assert_eq!(card_finish(2.0, 1.0, 0.5), 2.5);
@@ -234,6 +238,7 @@ fn a_card_reads_beside_its_kept_experts_only_when_its_kernels_bound_it() {
 /// A build without cards measures no card: the rooms are dropped and no expert is kept.
 #[cfg(not(feature = "gpu"))]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_build_without_cards_keeps_no_routed_expert() {
     let file = super::wide_sparse_oracle_tests::toy_file(LAYOUT.0, LAYOUT.1, LAYOUT.2);
     let mut generic = generic_of(file);
@@ -335,6 +340,7 @@ fn pairs_run(model: &GenericHeteroTransformer) -> u64 {
 /// every record of the oracle: the prefill, the decode, the verifies and the greedy tokens.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn card_experts_give_the_hosts_bits_on_every_record() {
     use std::collections::BTreeMap;
     if crate::tensor::Device::new_cuda(0).is_err() {
@@ -380,6 +386,7 @@ fn card_experts_give_the_hosts_bits_on_every_record() {
 /// model gives the host's bits on every record of the oracle, and the card ran pairs in transit.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn experts_in_transit_give_the_hosts_bits_on_every_record() {
     use super::wide_sparse_card_tier::CardMeasure;
     use std::collections::BTreeMap;
@@ -453,6 +460,7 @@ fn experts_in_transit_give_the_hosts_bits_on_every_record() {
 /// Each kept expert whose pages the host's prompt left in memory is in memory too.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_prompt_in_transit_leaves_the_host_tier_as_a_prompt_on_the_host_does() {
     use super::wide_sparse_card_tier::CardMeasure;
     use super::wide_sparse_host_tier::{expert_spans, HostTier};
@@ -585,6 +593,7 @@ fn exact_product(
 /// rounding of an F32 sum.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn card_expert_products_are_no_farther_from_the_exact_product_than_the_hosts() {
     use super::card_packed::no_farther;
     use crate::tensor::ops::bounded_swiglu::swiglu;
@@ -650,6 +659,7 @@ fn card_expert_products_are_no_farther_from_the_exact_product_than_the_hosts() {
 /// inputs equal those of the V4.1 backend, whose card warmed the same experts from the prior.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_residency_and_the_planner_inputs_are_the_v41_backends() {
     use crate::inference::engine::model_backend::{GenericBackend, ModelBackend};
     if crate::tensor::Device::new_cuda(0).is_err() {
@@ -678,6 +688,7 @@ fn the_card_residency_and_the_planner_inputs_are_the_v41_backends() {
 /// tier keeps experts exactly when the card was measured faster.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_load_keeps_experts_on_a_card_only_when_it_measures_faster() {
     if crate::tensor::Device::new_cuda(0).is_err() {
         eprintln!("no card 0: skipped");
@@ -703,6 +714,7 @@ fn the_load_keeps_experts_on_a_card_only_when_it_measures_faster() {
 /// A lent room's need follows the tokens up to the reservation, and its shortfall is what the
 /// need takes beyond the part the experts do not hold.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_lent_room_falls_short_by_what_the_tokens_need_beyond_the_unlent_part() {
     use super::wide_sparse_card_tier::LentRoom;
     let room = LentRoom {
@@ -733,6 +745,7 @@ fn a_lent_room_falls_short_by_what_the_tokens_need_beyond_the_unlent_part() {
 /// nothing more.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_card_takes_back_its_lent_room_from_the_coldest_experts_and_keeps_the_hosts_bits() {
     use super::wide_sparse_card_tier::LentRoom;
     use std::collections::BTreeMap;
@@ -838,6 +851,7 @@ fn a_card_takes_back_its_lent_room_from_the_coldest_experts_and_keeps_the_hosts_
 /// The model then gives the host's bits on every record.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_take_back_drops_weights_and_experts_by_their_saving_per_byte() {
     use super::wide_always_read::{AlwaysRead, CardSaving};
     use super::wide_sparse_card_tier::LentRoom;
@@ -922,6 +936,7 @@ fn a_take_back_drops_weights_and_experts_by_their_saving_per_byte() {
 /// keeps the host's bits.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_prompt_short_of_card_memory_gives_the_lent_room_back_first() {
     use super::wide_sparse_card_tier::LentRoom;
     use std::collections::BTreeMap;
@@ -1030,6 +1045,7 @@ fn first_layer_bits(model: &GenericHeteroTransformer) -> Vec<u32> {
 /// prefill, the decode, the verifies and the greedy tokens.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_experts_give_the_same_bits_on_the_host_and_on_either_card() {
     use std::collections::BTreeMap;
     if !second_card() {
@@ -1069,6 +1085,7 @@ fn the_experts_give_the_same_bits_on_the_host_and_on_either_card() {
 /// nothing: only the plan's card keeps a cache.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_card_outside_the_plan_gets_a_room_and_lends_nothing() {
     use crate::inference::place::layer_executor::{DeviceKind, HeteroPlan, HeteroSegment};
     if !second_card() {
@@ -1114,6 +1131,7 @@ fn a_card_outside_the_plan_gets_a_room_and_lends_nothing() {
 /// exactly when it was measured faster than the host.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_load_measures_each_card_and_keeps_experts_where_it_pays() {
     if !second_card() {
         eprintln!("no card 1: skipped");
@@ -1204,6 +1222,7 @@ fn transit_bits(outs: &[Option<Vec<f32>>]) -> Vec<Option<Vec<u32>>> {
 /// bits.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_transit_batch_takes_only_its_room_and_keeps_the_hosts_bits() {
     if crate::tensor::Device::new_cuda(0).is_err() {
         eprintln!("no card 0: skipped");
@@ -1260,6 +1279,7 @@ fn a_transit_batch_takes_only_its_room_and_keeps_the_hosts_bits() {
 /// The file lies beside the test binary, on a file system that takes direct reads.
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn experts_read_past_the_page_cache_give_the_mapped_bits() {
     use std::os::fd::AsRawFd;
     if crate::tensor::Device::new_cuda(0).is_err() {

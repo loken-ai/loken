@@ -338,6 +338,7 @@ mod fused_gate_up {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_fused_kernel_applies_the_activation_it_was_asked_for() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the fused gate/up kernel is NOT covered by this run");

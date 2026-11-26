@@ -339,6 +339,10 @@ mod tests {
     /// layers on the host beside a card smaller than its blocks, and every layer on the host
     /// with no card.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn the_published_transformer_places_by_its_own_demand() {
         use crate::inference::place::layer_executor::DeviceKind;
         let Some(path) = published() else { return };
@@ -376,6 +380,10 @@ mod tests {
 
     /// On the host.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn the_published_decoder_gives_the_samples_of_its_frames() {
         published_decodes(Device::Cpu);
     }
@@ -383,6 +391,10 @@ mod tests {
     /// With the decoder and the transformer's layers on the cards.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs a card and a checkpoint in the model store"
+    )]
     fn the_card_published_decoder_gives_the_samples_of_its_frames() {
         if crate::inference::place::ladder::cards(0).is_empty() {
             eprintln!("no card");

@@ -15,7 +15,10 @@ fn argmax(v: &[f32]) -> usize {
 // two-instance generate_cfg for the same seed/prompt - the only difference is the GPU
 // batched-MMVQ kernel, which must give per-row results identical to the b=1 path.
 #[test]
-#[ignore = "needs LM GGUF (config.test HF hub); GPU"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs LM GGUF (config.test HF hub); GPU"
+)]
 fn cfg_batched_matches_serial() {
     let g = crate::inference::model::acestep::fsq::acestep_gguf("acestep-5Hz-lm-4B-Q8_0.gguf");
     let gp = g.to_str().unwrap();
@@ -61,7 +64,10 @@ fn cfg_batched_matches_serial() {
 // Validate BPE+prompt building: rebuild the oracle's prompt from /tmp/lm_req.json
 // (the request behind the dump) and check it == /tmp/lm_tokens.csv (260 tokens).
 #[test]
-#[ignore = "needs LM GGUF + /tmp/lm_req.json + /tmp/lm_tokens.csv (ace-lm dump) - NOTE: the script that produces these dumps is NOT in this repository, so this cannot be run as written; it is kept because the Rust half of the harness is reusable once the oracle is rebuilt"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs LM GGUF + /tmp/lm_req.json + /tmp/lm_tokens.csv (ace-lm dump)"
+)]
 fn validate_prompt_tokens_vs_oracle() {
     let gguf = crate::inference::model::acestep::fsq::acestep_gguf("acestep-5Hz-lm-4B-Q8_0.gguf");
     let tok = super::acestep_tokenizer(gguf.to_str().unwrap()).unwrap();
@@ -120,7 +126,10 @@ fn validate_prompt_tokens_vs_oracle() {
 //   ace-lm --dump-tokens /tmp/lm_tokens.csv --dump-logits /tmp/lm_logits.bin
 // (qw3lm_forward last-position logits over the full 217204 vocab, deterministic).
 #[test]
-#[ignore = "needs LM GGUF (config.test HF hub) + /tmp/lm_tokens.csv + /tmp/lm_logits.bin; slow"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs LM GGUF (config.test HF hub) + /tmp/lm_tokens.csv + /tmp/lm_logits.bin"
+)]
 fn validate_lm_prefill_vs_oracle() {
     let gguf = crate::inference::model::acestep::fsq::acestep_gguf("acestep-5Hz-lm-4B-Q8_0.gguf");
     let mut m = Qwen3Lm::from_gguf(gguf.to_str().unwrap()).unwrap();
@@ -166,7 +175,10 @@ fn validate_lm_prefill_vs_oracle() {
 // may differ. The split is forced with an explicit budget that leaves the first card room
 // for roughly half the layers.
 #[test]
-#[ignore = "needs LM GGUF (config.test HF hub); two GPUs"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs LM GGUF (config.test HF hub); two GPUs"
+)]
 fn cross_card_matches_single_card() {
     let g = crate::inference::model::acestep::fsq::acestep_gguf("acestep-5Hz-lm-4B-Q8_0.gguf");
     let gp = g.to_str().unwrap();
@@ -212,7 +224,10 @@ fn cross_card_matches_single_card() {
 // stability either, so this measures the gap and does not require it closed.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs LM GGUF (config.test HF hub); GPU"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs LM GGUF (config.test HF hub); GPU"
+)]
 fn graph_matches_eager() {
     let g = crate::inference::model::acestep::fsq::acestep_gguf("acestep-5Hz-lm-4B-Q8_0.gguf");
     let gp = g.to_str().unwrap();
@@ -245,7 +260,10 @@ fn graph_matches_eager() {
 // same cache filled to the same position, the write and the read through each path.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs LM GGUF (config.test HF hub); GPU"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs LM GGUF (config.test HF hub); GPU"
+)]
 fn capped_attention_matches_plain() {
     use crate::tensor::{DType, Tensor};
     let g = crate::inference::model::acestep::fsq::acestep_gguf("acestep-5Hz-lm-4B-Q8_0.gguf");

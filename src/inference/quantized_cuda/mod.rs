@@ -270,7 +270,7 @@ mod gqa_ratio_parity;
 #[cfg(test)]
 mod nvrtc_cost {
     #[test]
-    #[ignore = "measurement: needs a CUDA device"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
     fn what_compiling_the_mat_vec_kernels_costs() {
         let Ok(dev) = crate::tensor::cuda::CudaDevice::new(0) else {
             eprintln!("no CUDA device");

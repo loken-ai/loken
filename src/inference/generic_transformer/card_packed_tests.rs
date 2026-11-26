@@ -133,6 +133,7 @@ fn flat(t: &Tensor) -> Vec<f32> {
 /// product of the same weight, for 1 row, a few rows and a prompt's worth, in whole and in tiles
 /// of a few rows.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn every_packed_form_stays_as_close_to_the_exact_product_as_the_host() {
     let Some(dev) = card() else {
         return;
@@ -170,6 +171,7 @@ fn every_packed_form_stays_as_close_to_the_exact_product_as_the_host() {
 
 /// A packed form holds the bytes the file stores and a dense form its F32 values.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_packed_form_holds_the_stored_bytes() {
     let Some(dev) = card() else {
         return;
@@ -233,6 +235,7 @@ fn layer(make: &dyn Fn(usize, usize, u64) -> Projection, on_card: bool) -> Laten
 /// host layer's, on a prompt and past the window, and the card holds what the host plan counts
 /// for it.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_window_layer_over_packed_weights_stays_as_close_to_the_exact_one_as_the_host() {
     if card().is_none() {
         return;
@@ -348,6 +351,7 @@ fn dense_tensor(out: usize, inp: usize, seed: u64) -> Tensor {
 /// band's, on a prompt, on decode steps past the window and across groups, and on a continued
 /// prompt.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_band_over_packed_weights_stays_as_close_to_the_exact_one_as_the_host() {
     if card().is_none() {
         return;
@@ -398,6 +402,7 @@ fn a_band_over_packed_weights_stays_as_close_to_the_exact_one_as_the_host() {
 /// matmul (q8_1 rows) and for the form the card holds, next to the host's: worst relative L2 of
 /// each. The form the card holds is no farther than the host.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_blocks_are_as_close_to_the_exact_product_as_the_host() {
     let Some(dev) = card() else {
         return;
@@ -504,6 +509,7 @@ fn follows_the_rule(what: &str, errors: &Errors, d: &Decision) {
 /// The product a block weight measures is admissible by the measured errors, and the fastest
 /// admissible one by the measured times, and it is the product `apply` gives.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_measured_product_is_admissible_and_is_the_one_applied() {
     let Some(dev) = card() else {
         return;
@@ -540,6 +546,7 @@ fn the_measured_product_is_admissible_and_is_the_one_applied() {
 /// The F32 route expands the blocks with the card's kernels, which round a value in half
 /// precision, so it is near the exact product without being it.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn each_forced_route_gives_its_product() {
     let Some(dev) = card() else {
         return;
@@ -626,6 +633,7 @@ fn at(times: &[(Route, f64)]) -> Vec<Timing> {
 /// A product that is slower and not more accurate is never chosen, an inadmissible one never
 /// while one is admissible, and with none admissible the smallest error wins.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_slower_product_that_is_not_more_accurate_is_never_chosen() {
     let e = errors(0.010, 0.010, 0.009, 0.0);
     let fast_steps = [
@@ -667,6 +675,7 @@ fn a_slower_product_that_is_not_more_accurate_is_never_chosen() {
 
 /// A pair count is beyond chance when equal routes reach it with a chance below 1 in the pairs.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_pair_count_is_beyond_chance_below_one_in_the_pairs() {
     assert!(beyond_chance(1, 1));
     assert!(beyond_chance(2, 2) && !beyond_chance(1, 2));
@@ -681,6 +690,7 @@ fn a_pair_count_is_beyond_chance_below_one_in_the_pairs() {
 /// A route faster by its medians but not in the pairs of samples taken back to back is tied with
 /// the slower one, and the tie goes to the product nearest the exact one.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_route_faster_in_a_slow_moment_of_the_other_is_tied() {
     let e = errors(0.010, 0.010, 0.009, 0.0);
     let steps = Timing::of(Route::HostSteps, &[12.6, 12.6, 12.6, 12.6]);
@@ -706,6 +716,7 @@ fn a_route_faster_in_a_slow_moment_of_the_other_is_tied() {
 /// The choice depends on the measurements alone: not on the order they are listed in, and the
 /// errors measured twice on the same rows are the same.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_choice_is_deterministic_given_the_same_samples() {
     let e = errors(0.010, 0.010, 0.009, 0.0);
     let times = [
@@ -767,6 +778,7 @@ fn jittered(base: &[f64], jitter: f64, seed: u64) -> Vec<f64> {
 /// the samples make the fastest, and a route slower beyond the noise is never chosen for its
 /// precision.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_decision_made_twice_with_perturbed_timings_gives_the_same_route() {
     // The host's steps as far as the host, q8_1 nearer, F32 nearest.
     let e = errors(0.0165, 0.0165, 0.0075, 0.00018);
@@ -823,6 +835,7 @@ fn a_decision_made_twice_with_perturbed_timings_gives_the_same_route() {
 /// The q8_1 route is nearer than the host's steps, so it leads the ties.
 /// F32 is tied with the host's steps but slower than the q8_1 route beyond chance.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn two_routes_of_the_least_median_lead_by_their_error() {
     let e = Errors {
         host: 0.003799352285924926,
@@ -873,6 +886,7 @@ fn two_routes_of_the_least_median_lead_by_their_error() {
 
 /// The weights of one block type and shape share one measurement, and another shape has its own.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_weights_of_a_unit_share_one_measurement() {
     let Some(dev) = card() else {
         return;
@@ -928,6 +942,7 @@ const LARGE: [(usize, usize); 5] = [
 /// A product of 1 row on the q8_1 route has the bits of the quantised matmul's forward over a
 /// copy of the row, for every block type the route serves, on small shapes and on large ones.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_one_row_product_keeps_the_bits_of_the_matmul_forward() {
     let Some(dev) = card() else {
         return;
@@ -984,6 +999,7 @@ fn layer_of(dtype: GgmlDType, d: LatentMqaDims, hidden: usize, q_rank: usize) ->
 /// the query factor and the key row from one quantisation and one launch, and the grouped output
 /// projection from one quantisation of the heads' outputs.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_fused_steps_of_a_decoded_row_keep_the_bits_of_the_chain() {
     if card().is_none() {
         return;
@@ -1046,6 +1062,7 @@ fn the_fused_steps_of_a_decoded_row_keep_the_bits_of_the_chain() {
 /// The groups of the output projection in one launch have the bits of a launch a group, and of
 /// the quantised matmul's forward over each group's columns.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_grouped_output_projection_in_one_launch_keeps_the_bits_of_a_launch_a_group() {
     if card().is_none() {
         return;
@@ -1097,6 +1114,7 @@ fn the_grouped_output_projection_in_one_launch_keeps_the_bits_of_a_launch_a_grou
 /// The unit of the groups of an output projection measures its product of 1 row, the groups'
 /// launch included, at the first product.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_groups_of_an_output_projection_measure_their_launch() {
     if card().is_none() {
         return;

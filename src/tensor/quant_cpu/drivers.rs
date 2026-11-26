@@ -1465,7 +1465,10 @@ mod repack_q4k_plain_bench {
     // Times two AVX2 kernels against each other; there is nothing to time without them.
     #[cfg(target_arch = "x86_64")]
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     pub(super) fn bench_plain_vs_v2() {
         if !crate::cpu::hardware_has_avx2() {
             return;

@@ -405,7 +405,7 @@ mod timing {
     /// at a time, bit for bit, for every count of rows: a window returned to its kept rows
     /// runs them again in one launch.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_scan_over_any_first_rows_is_the_rows_one_at_a_time() {
         let Ok(dev) = Device::new_cuda(0) else {
             return;
@@ -489,7 +489,7 @@ mod timing {
     /// The chunked form gives the outputs and the final state of the row-by-row scan, across
     /// head dims, partial last chunks and many chunks.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_chunked_delta_rule_matches_the_row_by_row_scan() {
         let Ok(dev) = Device::new_cuda(0) else {
             return;
@@ -516,7 +516,7 @@ mod timing {
     /// The convolution over many rows in one launch is, bit for bit, the rows launched one at
     /// a time, each advancing the window the row before it left.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_rows_of_one_convolution_are_the_rows_convolved_in_turn() {
         let Ok(dev) = Device::new_cuda(0) else {
             return;
@@ -551,7 +551,7 @@ mod timing {
     /// shapes, the state in F32: the row-by-row scan against the chunked form, the median of
     /// seven runs.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
     fn a_prefill_chunk_through_the_delta_rule_timed() {
         let Ok(dev) = Device::new_cuda(0) else {
             eprintln!("skipping: no usable CUDA device");
@@ -607,7 +607,7 @@ mod timing {
     /// place: the launch alone, timed over many, against what its bytes take at the card's
     /// bandwidth.
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
     fn a_token_through_the_delta_rule_timed() {
         let Ok(dev) = Device::new_cuda(0) else {
             eprintln!("skipping: no usable CUDA device");

@@ -27,6 +27,7 @@ fn values(n: usize, seed: usize) -> Vec<f32> {
 /// The handle a thread multiplies with keeps its workspace while the thread holds it.
 /// A replaced workspace is freed once no thread holds its handle.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn matmuls_keep_their_answer_while_the_workspace_changes() {
     let Ok(dev) = CudaDevice::new(0) else {
         eprintln!("no card; the change of the cuBLAS workspace is NOT covered by this run");

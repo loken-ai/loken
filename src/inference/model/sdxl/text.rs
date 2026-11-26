@@ -313,7 +313,10 @@ mod tests {
     /// they produce. A missed name or a wrong width fails the load or the shape;
     /// a degenerate (all-equal) embedding would pass a shape-only check.
     #[test]
-    #[ignore = "needs an SDXL checkpoint under the configured models dir"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs an SDXL checkpoint under the configured models dir"
+    )]
     fn both_towers_load_and_produce_a_2048_wide_context() {
         let dir = crate::config::Config::load_test().get_hf_models_dir();
         let ckpt = std::fs::read_dir(dir.join("raymnants"))

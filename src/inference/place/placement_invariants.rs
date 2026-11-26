@@ -438,6 +438,7 @@ fn the_plan_places_every_block_exactly_once() {
 /// The loader uploads the head to that card after the blocks.
 /// Checked over the same sweep, with 2 sizes of head.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn the_last_card_keeps_room_for_the_head() {
     const GB: u64 = 1_000_000_000;
     for t in sweep() {
@@ -798,6 +799,7 @@ fn names_a_checkpoint(line: &str) -> bool {
 /// An exemption is a `PLACEMENT-EXEMPT:` comment naming the reason, which keeps every one
 /// of them greppable.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn no_placement_helper_names_a_card_or_a_checkpoint() {
     let mut offenders: Vec<String> = Vec::new();
     let mut helpers: Vec<String> = Vec::new();

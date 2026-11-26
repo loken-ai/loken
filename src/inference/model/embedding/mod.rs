@@ -233,7 +233,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs Qwen3-Embedding GGUF (config huggingface_models_dir)"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs Qwen3-Embedding GGUF (config huggingface_models_dir)"
+    )]
     fn embedding_semantic_order() {
         let gguf = crate::inference::cache::hf::file(
             "models--Serveurperso--ACE-Step-1.5-GGUF",
@@ -255,7 +258,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs Qwen3-Embedding GGUF (config huggingface_models_dir)"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs Qwen3-Embedding GGUF (config huggingface_models_dir)"
+    )]
     fn token_vectors_are_unit_and_one_per_token() {
         let gguf = crate::inference::cache::hf::file(
             "models--Serveurperso--ACE-Step-1.5-GGUF",

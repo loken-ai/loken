@@ -173,6 +173,7 @@ use super::*;
 /// that row alone.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_gpu_tiled_matmul_agrees_with_the_mat_vec_at_model_shapes() {
     if !crate::cpu::hardware_has_avx2() {
         return;
@@ -289,6 +290,10 @@ fn find_ggufs() -> Vec<std::path::PathBuf> {
 /// layout/transpose/blob-offset bug.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a card and a checkpoint in the model store"
+)]
 fn qmatmul_matches_oracle() {
     if !crate::cpu::hardware_has_avx2() {
         return;
@@ -367,6 +372,10 @@ fn qmatmul_matches_oracle() {
 /// Compares the GPU GEMV to an f64 reference on a SUBSET of output rows.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a card and a checkpoint in the model store"
+)]
 fn q8_0_gpu_mmvq_parity_k896() {
     if !crate::cpu::hardware_has_avx2() {
         return;
@@ -442,6 +451,10 @@ fn q8_0_gpu_mmvq_parity_k896() {
 /// over the dequantized weight, on a real Q5_0 weight (K=896 from the model).
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a card and a checkpoint in the model store"
+)]
 fn q5_0_gpu_mmvq_matches_oracle() {
     if !crate::cpu::hardware_has_avx2() {
         return;
@@ -654,6 +667,7 @@ fn cpu_qmatmul_vec_dot_matches_oracle() {
 /// answer that question either.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn every_gpu_mmvq_format_matches_the_weights_it_holds() {
     if !crate::cpu::hardware_has_avx2() {
         return;
@@ -845,6 +859,7 @@ fn every_cpu_repack_gemm_matches_the_gemv_on_the_same_weights() {
 /// no test reached before this one.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_gpu_tiled_matmul_agrees_with_the_mat_vec_on_the_same_weights() {
     if !crate::cpu::hardware_has_avx2() {
         return;
@@ -929,6 +944,7 @@ fn the_gpu_tiled_matmul_agrees_with_the_mat_vec_on_the_same_weights() {
 /// thing that goes stale.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn every_kernel_name_the_quantised_module_is_asked_for_resolves() {
     if !crate::cpu::hardware_has_avx2() {
         return;
@@ -1295,7 +1311,10 @@ fn ollama_blob(tag: &str) -> Option<std::path::PathBuf> {
 /// Ignored by default because it needs the checkpoints on disk. Run it with
 /// `cargo test --lib --release costs_a_card -- --ignored --nocapture`.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "long-tests"),
+    ignore = "a measurement: prints what a load and a forward cost"
+)]
 fn what_a_gguf_load_and_one_forward_would_cost_a_card() {
     if !crate::cpu::hardware_has_avx2() {
         return;
@@ -1398,7 +1417,7 @@ fn what_a_gguf_load_and_one_forward_would_cost_a_card() {
 /// A weight built from bytes the loader owns is not kept on the host once the card holds it.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs a CUDA device; run in a lock window"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA card alone")]
 fn a_weight_built_on_a_card_holds_no_host_bytes() {
     let dev = Device::new_cuda(0).expect("a card");
     let (rows, cols) = (64usize, 512usize);
@@ -1559,6 +1578,7 @@ fn hashed_weight_bytes(dtype: GgmlDType, n: usize, k: usize, seed: u32) -> Vec<u
 /// cuBLAS kernels. A dequantiser off by one scale step moves an output by far more.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_bf16_dequantised_gemm_matches_the_f32_route() {
     let cards = crate::inference::place::device_probe::card_count();
     if cards == 0 {
@@ -1716,6 +1736,7 @@ fn bf16_dequantised_gemm_matches_at(
 /// the same values sent as F32, bit for bit, since both quantise the same numbers.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_tiled_matmul_reads_half_activations_as_floats() {
     use crate::tensor::{cuda::CudaDevice, DType, Tensor};
     let Ok(dev) = CudaDevice::new(0) else {
@@ -1760,6 +1781,7 @@ fn the_tiled_matmul_reads_half_activations_as_floats() {
 /// still replays the answer it was captured with.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_larger_matmul_keeps_the_workspace_a_graph_writes_into() {
     use crate::tensor::{cuda::CudaDevice, DType, Tensor};
     let Ok(dev) = CudaDevice::new(0) else {
@@ -1808,6 +1830,7 @@ fn a_larger_matmul_keeps_the_workspace_a_graph_writes_into() {
 /// same address, same length, nothing allocated.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_bf16_dequant_scratch_is_reused_across_calls() {
     use crate::tensor::{cuda::CudaDevice, Tensor};
     let Ok(dev) = CudaDevice::new(0) else {
@@ -1858,6 +1881,7 @@ fn the_bf16_dequant_scratch_is_reused_across_calls() {
 /// rounding of the output.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_bf16_gemm_sums_in_f32_on_every_card() {
     use crate::tensor::{DType, Tensor};
     let (m, k, n) = (64usize, 12288usize, 3072usize);
@@ -1916,6 +1940,7 @@ fn the_bf16_gemm_sums_in_f32_on_every_card() {
 /// This holds for the formats the card dequantises in F32.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_transient_dequantised_matmul_agrees_with_the_host() {
     use crate::tensor::{cuda::CudaDevice, quant_cpu, Device, Tensor};
     let Ok(dev) = CudaDevice::new(0) else {
@@ -1982,6 +2007,7 @@ fn the_transient_dequantised_matmul_agrees_with_the_host() {
 /// The values are small multiples of an eighth, exact in F16.
 /// Each output then differs from the exact product by its rounding to F16 alone.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn an_f32_weight_takes_a_half_activation() {
     an_f32_weight_takes_a_half_activation_on(&crate::tensor::Device::Cpu);
     #[cfg(feature = "gpu")]
@@ -2052,6 +2078,7 @@ fn an_f32_weight_takes_a_half_activation_on(device: &crate::tensor::Device) {
 /// each give the bits of the one-row call a decode step makes.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn verify_rows_through_float_weights_on_a_card_match_one_row_calls() {
     use crate::tensor::DType;
     let Ok(dev) = Device::new_cuda(0) else {

@@ -480,6 +480,7 @@ const DOWN_SHAPES: [(usize, usize, usize); 6] = [
 ];
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_imma_down_projection_agrees_with_a_host_reduction_of_the_dequantised_weights() {
     let Some(dev) = imma_card() else { return };
     let mut failures: Vec<String> = Vec::new();
@@ -516,6 +517,7 @@ fn the_imma_down_projection_agrees_with_a_host_reduction_of_the_dequantised_weig
 /// The same judgement where an eight-pair tile holds more experts than the kernel keeps room
 /// for - four - so that a drop there is not mistaken for anything else.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_imma_down_projection_serves_every_expert_in_a_crowded_tile() {
     let Some(dev) = imma_card() else { return };
     let mut failures: Vec<String> = Vec::new();
@@ -563,6 +565,7 @@ fn the_imma_down_projection_serves_every_expert_in_a_crowded_tile() {
 /// read or wrote different memory. The count of elements that moved at all is reported either
 /// way, because bit-identical and merely-close are worth telling apart even when both pass.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_imma_down_projection_repeats_within_its_reduction_order() {
     let Some(dev) = imma_card() else { return };
     let case = DownCase::build(&dev, 16, 8, 128, 512, long_runs(16, 8), 0xDE_7E01);
@@ -728,6 +731,7 @@ const SILU_SHAPES: [(usize, usize, usize); 7] = [
 ];
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_fused_silu_gate_up_agrees_with_a_host_dot_of_the_dequantised_weights() {
     let Some(dev) = imma_card() else { return };
     let mut failures: Vec<String> = Vec::new();
@@ -761,6 +765,7 @@ fn the_fused_silu_gate_up_agrees_with_a_host_dot_of_the_dequantised_weights() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_fused_silu_gate_up_writes_the_same_bits_every_run() {
     let Some(dev) = imma_card() else { return };
     let case = SiluCase::build(&dev, 16, 8, 128, 512, long_runs(16, 8), 0x51_7E01);
@@ -909,6 +914,7 @@ impl GeluCase {
 }
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_imma_gelu_gate_up_agrees_with_a_host_dot_of_the_dequantised_weights() {
     let Some(dev) = imma_card() else { return };
     let mut failures: Vec<String> = Vec::new();
@@ -1060,6 +1066,7 @@ const DENSE_SHAPES: [(usize, usize); 6] = [
 ];
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_imma_dense_projections_agree_with_a_host_dot_of_the_dequantised_weights() {
     let Some(dev) = imma_card() else { return };
     let mut failures: Vec<String> = Vec::new();

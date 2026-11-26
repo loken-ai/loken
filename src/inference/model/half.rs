@@ -151,6 +151,7 @@ mod tests {
     /// The formats a load collects are those its projections are held in: F32 on the host, the
     /// half form on a card, and nothing from the probe that times the two.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_load_collects_the_format_each_projection_is_held_in() {
         let weights = |dev: &Device| {
             let w = Tensor::from_vec_f32(vec![0.5; 4], (2usize, 2usize)).unwrap();
@@ -201,6 +202,7 @@ mod tests {
     /// A conv and a convT kernel of the shared Oobleck builder: F32 on the host whatever is
     /// asked, F16 on a card when asked, and the F16 kernels give the F32 kernels' output.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn oobleck_kernels_are_half_on_a_card_only() {
         use crate::inference::model::acestep::vae::ConvW;
         let (c_out, c_in, k) = (6usize, 4usize, 4usize);
@@ -309,7 +311,10 @@ mod probes {
     }
 
     #[test]
-    #[ignore = "hardware probe: needs the stable-audio weights and a CUDA card"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "hardware probe: needs the stable-audio weights and a CUDA card"
+    )]
     fn stable_audio_render_probe() {
         use crate::inference::model::stable_audio as sa;
         if sa::model_dir().is_none() {
@@ -364,7 +369,10 @@ mod probes {
     }
 
     #[test]
-    #[ignore = "hardware probe: needs the EzAudio weights and a CUDA card"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "hardware probe: needs the EzAudio weights and a CUDA card"
+    )]
     fn ezaudio_render_probe() {
         let t0 = std::time::Instant::now();
         let (pcm, _) = watched(|| {
@@ -384,7 +392,10 @@ mod probes {
     }
 
     #[test]
-    #[ignore = "hardware probe: needs the ACE-Step weights and a CUDA card"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "hardware probe: needs the ACE-Step weights and a CUDA card"
+    )]
     fn acestep_render_probe() {
         std::fs::create_dir_all(OUT_DIR).unwrap();
         let wav = format!("{OUT_DIR}/acestep.wav");
@@ -409,7 +420,10 @@ mod probes {
     /// Correlation and signal-to-error ratio of each family's render against the
     /// reference render left beside it as `<family>.ref.f32`.
     #[test]
-    #[ignore = "reads the renders the probes above left in results/half"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "reads the renders the probes above left in results/half"
+    )]
     fn compare_with_reference() {
         for family in ["stable_audio", "ezaudio", "acestep"] {
             let (Some(ours), Some(reference)) = (

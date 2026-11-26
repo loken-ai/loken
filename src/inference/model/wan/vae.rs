@@ -1088,7 +1088,10 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "prints the tensors of the Wan VAE checkpoint"
+    )]
     fn inspect_wan_vae_keys() {
         let p = wan_file("Wan2.1_VAE.pth");
         eprintln!("loading {}", p.display());
@@ -1105,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "needs the Wan VAE checkpoint")]
     fn decode_sanity() {
         let p = wan_file("Wan2.1_VAE.pth");
         let dec = load_wan_vae_decoder(p.to_str().unwrap()).expect("load decoder");
@@ -1143,7 +1146,7 @@ mod tests {
     /// (the per-`CausalConv3d` cache makes every causal output bit-identical). Multiple T so
     /// both temporal upsamples (`Rep` first-frame + cached continuation) are exercised.
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "needs the Wan VAE checkpoint")]
     fn chunked_matches_whole() {
         let p = wan_file("Wan2.1_VAE.pth");
         let dec = load_wan_vae_decoder(p.to_str().unwrap()).expect("load decoder");
@@ -1284,7 +1287,7 @@ mod decode_cost_probe {
 
     #[cfg(feature = "gpu")]
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
     fn one_full_resolution_convolution() {
         let dev = match crate::tensor::cuda::CudaDevice::new(0) {
             Ok(d) => Device::Cuda(d),

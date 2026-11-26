@@ -113,6 +113,7 @@ pub(super) async fn previewed_and_placed(
     )
 }
 
+/// No card is offered to the engines, whatever cards the machine has.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_preview_reports_the_layers_and_the_window_the_load_builds() {
     let tiny = tiny_model("agree");
@@ -121,6 +122,7 @@ async fn the_preview_reports_the_layers_and_the_window_the_load_builds() {
             previewed_and_loaded(InferenceConfig {
                 model_id: tiny.snapshot.to_string_lossy().to_string(),
                 context_length,
+                disable_cuda: true,
                 ..InferenceConfig::default()
             })
             .await;

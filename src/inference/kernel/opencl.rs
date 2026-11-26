@@ -827,7 +827,7 @@ mod rms_norm_on_device {
     }
 
     #[test]
-    #[ignore = "needs an OpenCL device: run on the Arc host with RUSTICL_ENABLE=iris"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an OpenCL device")]
     fn a_short_row_length_normalises_each_head_on_its_own() {
         let devices = enumerate_opencl_devices();
         assert!(
@@ -925,7 +925,7 @@ mod pipeline_sources {
     }
 
     #[test]
-    #[ignore = "needs an OpenCL device"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an OpenCL device")]
     fn each_pipeline_source_builds() {
         use opencl3::context::Context;
         use opencl3::device::Device;

@@ -165,6 +165,7 @@ fn every_width_serves_the_lone_tokens(mut model: GenericHeteroTransformer, what:
 /// For both layouts on the host, 1, 4 and 16 sequences served together each get their lone
 /// tokens, and the server hands the model back after each width.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn the_server_serves_each_sequence_its_lone_tokens() {
     for (ratios, kv_src, index_src) in LAYOUTS {
         let what = format!("host layout {ratios:?}");
@@ -178,6 +179,7 @@ fn the_server_serves_each_sequence_its_lone_tokens() {
 /// The pairs of the same length decode in the same steps, each over its own state.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_server_serves_each_sequence_its_lone_tokens_with_the_mixers_on_a_card() {
     if Device::new_cuda(0).is_err() {
         eprintln!("no card 0: skipped");
@@ -200,6 +202,7 @@ fn the_server_serves_each_sequence_its_lone_tokens_with_the_mixers_on_a_card() {
 /// Each finds the card's buffers built from its own state.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn sequences_batched_with_the_mixers_on_a_card_give_the_bits_of_their_serial_runs() {
     use super::wide_sparse_batch_tests::{batched, prompts, serial};
     if Device::new_cuda(0).is_err() {
@@ -337,6 +340,7 @@ fn cut_model(layout: usize, cached: bool) -> GenericHeteroTransformer {
 /// The request's probe hears that the prompt starts, then each layer of the forward, then that
 /// the prompt is read whole.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_long_prompt_is_cut_by_the_model_and_not_by_the_budget() {
     let paused = crate::request_metrics::PREFILL_PAUSE_LOCK.blocking_lock();
     pause(PAUSE_MS);
@@ -531,6 +535,7 @@ fn read_bounded(rx: &Receiver<CbToken>) -> Stream {
 /// failure, get the tokens they get alone.
 /// No sequence state stays in the worker.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_batch_forward_that_does_not_fit_ends_its_request_with_an_error() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     const PROMPT: usize = 2 * BLOCK + 1;
@@ -629,6 +634,7 @@ fn wait_for_len(store: &StateStore, len: usize) {
 /// A second prompt of 40 tokens that extends the first is restored at 24.
 /// Both stream the tokens a server without a cache streams.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn the_server_restores_a_stored_prefix_and_streams_the_same_tokens() {
     let tokens: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
     let (first, longer) = (tokens[..24].to_vec(), tokens.clone());
@@ -723,6 +729,7 @@ fn serial_watched(model: GenericHeteroTransformer, prompt: &[u32]) -> (u32, Vec<
 /// The probe sees the same readings on both paths.
 /// Both read the prompt in 1 forward and give the same first token.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn the_serial_path_cuts_a_long_prompt_as_the_worker_does() {
     let paused = crate::request_metrics::PREFILL_PAUSE_LOCK.blocking_lock();
     crate::inference::engine::llm_engine::reset_adaptive_prefill_chunk();
@@ -764,6 +771,7 @@ fn the_serial_path_cuts_a_long_prompt_as_the_worker_does() {
 ///
 /// It gives the first token of a read that fits.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_serial_forward_that_does_not_fit_is_read_in_halves() {
     use crate::inference::engine::llm_engine::ADAPTIVE_PREFILL_CHUNK;
     use crate::inference::engine::model_backend::FORCED_CHUNK_ROWS;
@@ -794,7 +802,10 @@ fn a_serial_forward_that_does_not_fit_is_read_in_halves() {
 /// Run with
 ///   cargo test --release --no-default-features --features cpu --lib -- --ignored wide_sparse_real_served --nocapture
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the released V4.1 file in the store"
+)]
 fn wide_sparse_real_served_sequences_get_their_lone_tokens() {
     use super::wide_sparse_real_tests::{blob, prompt_ids, resident_mb, TAG};
     use crate::tensor::quantized::gguf_source::SplitGguf;

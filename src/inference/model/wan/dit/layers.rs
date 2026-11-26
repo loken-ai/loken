@@ -1690,7 +1690,10 @@ mod dump_tests {
     /// Dump the real safetensors key scheme and shapes, so the load mapping is
     /// locked against the actual checkpoint (run with `--ignored --nocapture`).
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "prints the tensors of the Wan DiT checkpoint"
+    )]
     pub(super) fn dump_wan_dit_keys() {
         let path = wan_dit_file();
         eprintln!("wan dit file: {path:?} exists={}", path.is_file());
@@ -1719,7 +1722,7 @@ mod dump_tests {
     /// Load the DiT and run ONE velocity forward on a SMALL latent, so the dense
     /// 3D attention stays tiny (64 tokens). Asserts the output shape + all-finite.
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "needs the Wan DiT checkpoint")]
     pub(super) fn wan_dit_forward_sanity() {
         let (frames, h, w) = (1usize, 16usize, 16usize); // -> 1.8.8 = 64 tokens
         let model = WanDit::load(1280, None, None).expect("load wan dit");
@@ -1755,7 +1758,10 @@ mod dump_tests {
     // and dump the output for offline comparison.
     //   WAN_REF_DIFF_DIR=... cargo test -p loken --profile fast wan_dit_ref_diff -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs reference dumps named by WAN_REF_DIFF_DIR"
+    )]
     pub(super) fn wan_dit_ref_diff() {
         let dir = std::env::var("WAN_REF_DIFF_DIR").expect("set WAN_REF_DIFF_DIR");
         let read_f32 = |name: &str| -> Vec<f32> {
@@ -2358,6 +2364,7 @@ mod held_form_tests {
     /// It runs on card 0 of the runtime the build carries: CUDA, or HIP for a ROCm build.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_projection_on_a_card_keeps_every_stored_value() {
         let Ok(card) = Device::new_cuda(0) else {
             eprintln!("skipping: no card");

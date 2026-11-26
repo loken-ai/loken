@@ -563,7 +563,10 @@ mod tests {
     /// Against the real checkpoint: the shape of what Wan consumes, and that it is NOT
     /// the post-layernorm output.
     #[test]
-    #[ignore = "needs the clip_vision_h checkpoint"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs the clip_vision_h checkpoint"
+    )]
     fn embeds_a_real_image_to_the_penultimate_state() {
         let p = std::path::Path::new(&std::env::var("HOME").unwrap_or_default())
             .join(".cache/huggingface/hub/models--Comfy-Org--Wan_2.1_ComfyUI_repackaged")

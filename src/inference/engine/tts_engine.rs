@@ -1714,6 +1714,10 @@ mod qwen3_tts_tests {
     /// The published checkpoint speaks the fixture text at its rate, gives the same samples for
     /// the same request, and other samples for another description.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn the_published_speech_talker_speaks_a_described_voice() {
         let Some(dir) = crate::inference::load::hf_config::tests::speech_snapshot() else {
             eprintln!("the published checkpoint is not in the test store");
@@ -1765,7 +1769,10 @@ mod qwen3_tts_tests {
     /// and the same 3 from its speaker embedding only.
     /// The 7 waveforms are written as WAV files with an index, for the ear.
     #[test]
-    #[ignore = "needs both published checkpoints in the test store"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs both published checkpoints in the test store"
+    )]
     fn a_designed_voice_is_cloned_by_the_base_checkpoint() {
         use crate::inference::load::hf_config::tests::{speech_snapshot, speech_snapshot_of};
         use crate::inference::model::qwen3_tts::Reference;
@@ -1875,7 +1882,10 @@ mod placement_probe {
     /// The large checkpoint's placement demand and the text encoder's time on the host.
     /// Reads the checkpoint from the hub cache that the environment names.
     #[test]
-    #[ignore = "needs the large checkpoint in the hub cache"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs the large checkpoint in the hub cache"
+    )]
     fn the_large_checkpoint_places_its_decoder_and_codec_on_a_card() {
         let repo = hf_hub::Cache::from_env().model("parler-tts/parler-tts-large-v1".to_string());
         let (Some(config), Some(index)) = (

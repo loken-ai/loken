@@ -712,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_selected_attention_matches_a_host_reference() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         for (n_head, n_kv, hd, n, cap) in [
@@ -760,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_selected_attention_of_rows_matches_a_host_reference_row_by_row() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         let (n_head, n_kv, hd, cap, rows) = (24usize, 2usize, 256usize, 700usize, 37usize);
@@ -826,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn a_token_is_written_to_the_position_the_card_holds() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         let (n_kv, cap, hd) = (2, 8, 16);
@@ -875,7 +875,7 @@ mod tests {
     /// tokens, the same cache rows and the same attention, bit for bit. The rows cross a block's
     /// end, and the budget keeps fewer blocks than the history holds.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn a_window_s_rows_at_once_give_their_steps_one_by_one() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         let shape = IndexerShape {
@@ -1116,7 +1116,7 @@ mod tests {
     /// 4 plus the tokens of its own incomplete block, chunks of 1000 and 4000 rows ending at
     /// contexts of 4k and 13k tokens. Prints the median of seven runs of twenty launches.
     #[test]
-    #[ignore = "a microbenchmark on an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
     fn bench_the_selected_attention_of_rows() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         let cd = dev.as_cuda_device().unwrap();

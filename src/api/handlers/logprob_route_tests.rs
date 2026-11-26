@@ -357,6 +357,7 @@ async fn plain_completion(state: &APIServer, words: String, max_tokens: u64) -> 
 /// gets the entries of its own answer.
 /// The other request is answered.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 async fn a_request_for_logprobs_behind_a_busy_worker_spells_its_answer() {
     let _one = super::request_figures_tests::ROUTES.lock().await;
     let (state, dir, vocab) = server_with_tiny_model().await;

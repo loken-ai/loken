@@ -302,6 +302,7 @@ mod tests {
     /// CPU's dequantisation, to rounding.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_applies_the_dequantised_weight() {
         if !crate::cpu::hardware_has_avx2() {
             return;

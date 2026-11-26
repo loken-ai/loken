@@ -230,7 +230,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs pocket-tts tokenizer.model (config huggingface_models_dir)"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs pocket-tts tokenizer.model (config huggingface_models_dir)"
+    )]
     fn encode_basic() {
         let sp = SentencePiece::from_file(model().to_str().unwrap()).unwrap();
         let ids = sp.encode("hello world");

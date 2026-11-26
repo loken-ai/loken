@@ -1751,7 +1751,10 @@ async fn transcribe_form(
 /// A spoken paragraph longer than 1 recognition window is transcribed whole with no more word
 /// error than its 2 halves cut at a pause and transcribed apart.
 #[tokio::test]
-#[ignore = "needs the CustomVoice and whisper-large-v3-turbo checkpoints in the test store"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the CustomVoice and whisper-large-v3-turbo checkpoints in the test store"
+)]
 async fn a_recording_longer_than_a_window_keeps_the_words_at_its_edges() {
     const SPEECH: &str = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice";
     const ASR: &str = "openai/whisper-large-v3-turbo";
@@ -1833,7 +1836,10 @@ async fn a_recording_longer_than_a_window_keeps_the_words_at_its_edges() {
 /// the words spell the transcript, their times run forward and stay inside the recording, and
 /// some fall after the first window.
 #[tokio::test]
-#[ignore = "needs the CustomVoice and whisper-large-v3-turbo checkpoints in the test store"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the CustomVoice and whisper-large-v3-turbo checkpoints in the test store"
+)]
 async fn a_recording_longer_than_a_window_returns_the_time_of_each_word() {
     const SPEECH: &str = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice";
     const ASR: &str = "openai/whisper-large-v3-turbo";

@@ -171,7 +171,10 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "needs EzAudio 1m.pt (config hf_models_dir)"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "prints the tensors of the EzAudio VAE checkpoint"
+    )]
     fn dump_decoder_keys() {
         let p = ezaudio_pt("ckpts/vae/1m.pt");
         let m = crate::tensor::pth::read_pt(p.to_str().unwrap()).unwrap();
@@ -188,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EzAudio 1m.pt; sanity decode (length + finite)"]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "needs EzAudio 1m.pt")]
     fn sanity_decode() {
         use crate::inference::model::acestep::vae::encode_wav_s16le;
         let p = ezaudio_pt("ckpts/vae/1m.pt");

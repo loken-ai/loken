@@ -293,6 +293,10 @@ pub(crate) fn mae(f: &[f32], y: &[f32]) -> f32 {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs a checkpoint in the model store"
+)]
 fn checkpoints_match_the_reference_and_beat_seasonal_naive() {
     let dirs = local_checkpoints();
     if dirs.is_empty() {

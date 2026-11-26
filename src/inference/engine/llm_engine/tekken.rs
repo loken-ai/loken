@@ -328,6 +328,10 @@ mod tests {
     /// decodes back to its text, after the round trip through the embedded JSON. Skipped
     /// when either file is not on this machine.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn tekken_json_matches_the_gguf_tokenizer() {
         let (Some(gguf), Some(tekken)) = (
             ollama_gguf_header("devstral/24b"),

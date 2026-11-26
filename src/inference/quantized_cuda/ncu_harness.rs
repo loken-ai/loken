@@ -6,6 +6,7 @@ use super::*;
 use crate::tensor::kernel_ffi::CudaDevice;
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn flash_q8_gqa_ncu_harness() {
     let Ok(dev) = CudaDevice::new(0) else {
         eprintln!("no cuda; skip");

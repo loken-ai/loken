@@ -530,7 +530,10 @@ mod tests {
     // QK is overhead-bound (closable), not bandwidth-bound. Run with:
     //   cargo test --release -p loken --lib qk_throughput_probe -- --nocapture --ignored
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn qk_throughput_probe() {
         use std::time::Instant;
         let (nh, nkv, hd, seq) = (32usize, 8usize, 128usize, 2500usize);
@@ -566,7 +569,10 @@ mod tests {
     // real mistral-nemo 2.5K shape; report tok/s-equivalent + parity. Run with:
     //   cargo test --release -p loken --lib grouped_ab -- --nocapture --ignored
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn grouped_ab() {
         use std::time::Instant;
         let (nh, nkv, hd, seq) = (32usize, 8usize, 128usize, 2500usize);

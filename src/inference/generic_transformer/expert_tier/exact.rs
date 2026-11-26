@@ -1547,6 +1547,7 @@ mod tests {
     /// the terms it sums, about 2e-6 of their absolute sum here.
     /// The margin holds that while the terms cancel by less than 50 times.
     #[test]
+    #[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
     fn the_exact_steps_are_as_accurate_as_the_formats_own_dots() {
         fn compare<G: ExactDot, D: ExactDot>(gate_dt: GgmlDType, down_dt: GgmlDType) {
             compare_at::<G, D>(gate_dt, down_dt, 512, 512);
@@ -1629,6 +1630,7 @@ mod tests {
     /// The card's q8_K32 rows, with run sums or without, are the bytes of the host's, zeros, ties
     /// and extremes included.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_quantises_q8_k32_rows_as_the_host() {
         let Ok(card) = Device::new_cuda(0) else {
             eprintln!("skipping: no usable CUDA device");

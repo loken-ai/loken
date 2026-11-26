@@ -311,7 +311,10 @@ mod tests {
     // enc_hidden[66,2048] packs [lyric(11), timbre(1), text(54)]; validate the
     // lyric path vs rows 0..11 and the text-projector vs rows 12..66.
     #[test]
-    #[ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok dumps - NOTE: the script that produces these dumps is NOT in this repository, so this cannot be run as written; it is kept because the Rust half of the harness is reusable once the oracle is rebuilt"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok dumps"
+    )]
     fn validate_cond_vs_oracle() {
         let gguf =
             crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf");
@@ -340,7 +343,10 @@ mod tests {
     // Full cond encoder: feed dumped text_hidden + lyric_embed + timbre_feats ->
     // forward -> compare the whole packed enc_hidden [238,2048].
     #[test]
-    #[ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok dumps - NOTE: the script that produces these dumps is NOT in this repository, so this cannot be run as written; it is kept because the Rust half of the harness is reusable once the oracle is rebuilt"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok dumps"
+    )]
     fn validate_cond_full_vs_oracle() {
         let gguf =
             crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf");

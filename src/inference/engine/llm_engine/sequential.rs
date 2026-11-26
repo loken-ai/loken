@@ -987,7 +987,7 @@ mod tests {
     /// tokens of the eager decode.
     #[cfg(feature = "gpu")]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     async fn on_a_card_a_request_held_to_a_call_grammar_replays_its_step() {
         use super::super::multi_model_card_tests::{model_on_disk, NARROW};
         let dir = model_on_disk(NARROW);
@@ -999,7 +999,7 @@ mod tests {
     /// tokens of the eager decode.
     #[cfg(feature = "gpu")]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     async fn on_a_card_a_request_with_a_minimum_length_replays_its_step() {
         use super::super::multi_model_card_tests::{model_on_disk, NARROW};
         let dir = model_on_disk(NARROW);
@@ -1013,7 +1013,7 @@ mod tests {
     /// layers, the hybrid through its short convolutions.
     #[cfg(feature = "gpu")]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     async fn on_a_card_a_recurrent_model_writes_the_eager_tokens_on_the_sequential_path() {
         let file = std::sync::Arc::new(super::super::rerun_tests::File::new("seq-recurrent"));
         for model in [CardModel::qwen4exp(), CardModel::hybrid(file)] {
@@ -1026,7 +1026,7 @@ mod tests {
     /// its text on, and kept again: nothing the step reads moved.
     #[cfg(feature = "gpu")]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     async fn on_a_card_the_step_a_plain_request_kept_survives_a_sequential_request() {
         use super::super::multi_model_card_tests::{model_on_disk, NARROW};
         let dir = model_on_disk(NARROW);
@@ -1068,7 +1068,7 @@ mod tests {
     /// again for the grown caches and goes on replaying it, with the tokens of the eager decode.
     #[cfg(feature = "gpu")]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     async fn on_a_card_a_decode_past_the_caches_growth_records_its_step_again() {
         use super::super::multi_model_card_tests::{model_on_disk, NARROW};
         use super::super::step_graph::{hold_kept_graphs, StepGraph, Stepped};

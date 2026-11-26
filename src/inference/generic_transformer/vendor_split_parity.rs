@@ -75,7 +75,10 @@ fn greedy(
 }
 
 #[test]
-#[ignore = "needs the model in the store, an NVIDIA card and an AMD card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store, an NVIDIA card and an AMD card"
+)]
 fn split_over_two_vendors() {
     let n = crate::inference::place::device_probe::card_count();
     let nvidia = (0..n).find(|&i| crate::tensor::gpu_runtime::is_nvidia_ordinal(i));

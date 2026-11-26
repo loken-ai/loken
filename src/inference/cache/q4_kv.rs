@@ -1538,6 +1538,7 @@ mod decode_parity_tests {
     /// by about 0.075 through V and as much through the scores, a relative error of about 0.11 and
     /// a cosine of about 0.994. A mean above 0.97 is twice that error.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn decode_attention_matches_the_f32_history_for_every_group_width() {
         let Some(dev) = cuda() else {
             eprintln!("skipping: no usable CUDA device");

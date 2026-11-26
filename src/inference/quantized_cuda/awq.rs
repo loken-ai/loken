@@ -499,6 +499,7 @@ mod shape_module_tests {
     /// Every shape and head kernel loads from the module compiled at each corner of the
     /// supported domain: the smallest and largest head size, one and the most query heads.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn every_shape_kernel_resolves_at_the_domain_corners() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the shape modules are NOT covered by this run");

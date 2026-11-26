@@ -891,6 +891,10 @@ pub fn hf_models_dir() -> PathBuf {
 #[cfg(test)]
 mod store_tests {
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn the_first_installed_stores_are_what_every_loader_reads() {
         // The stores installed are the test configuration's, the ones every test that opens a
         // real checkpoint reads, so this test changes nothing for them.

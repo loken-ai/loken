@@ -387,7 +387,10 @@ mod tests {
         /// What the down projections of a pass cost, before and after, in bytes of weight per
         /// second. Not a gate.
         #[test]
-        #[ignore = "a measurement: cargo test --release --lib iq4_nl_rows_throughput -- --ignored --nocapture"]
+        #[cfg_attr(
+            not(feature = "long-tests"),
+            ignore = "a measurement: run in a release build with --nocapture"
+        )]
         fn iq4_nl_rows_throughput() {
             if !crate::cpu::dispatch_avx2() {
                 return;
@@ -409,7 +412,10 @@ mod tests {
 
         /// The rows kernel in 256 and in 512 bits, on a CPU that has AVX-512. Not a gate.
         #[test]
-        #[ignore = "a measurement: cargo test --release --lib iq4_nl_rows_avx512_throughput -- --ignored --nocapture"]
+        #[cfg_attr(
+            not(feature = "long-tests"),
+            ignore = "a measurement: run in a release build with --nocapture"
+        )]
         fn iq4_nl_rows_avx512_throughput() {
             if !crate::cpu::hardware_has_avx512() {
                 return;

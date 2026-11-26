@@ -38,7 +38,10 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[test]
-#[ignore = "needs a model in the store and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a model in the store and a CUDA card"
+)]
 fn card_and_host_agree() {
     let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "olmo2:7b".into());
     let path = model_blob(&tag);
@@ -93,7 +96,10 @@ fn card_and_host_agree() {
 /// Layer 0's operations one by one, each fed the same host input on the card and on the
 /// host: the first one whose outputs part is the one the card computes differently.
 #[test]
-#[ignore = "needs a model in the store and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a model in the store and a CUDA card"
+)]
 fn first_layer_operations_agree() {
     let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "olmo2:7b".into());
     let path = model_blob(&tag);
@@ -315,7 +321,10 @@ fn first_layer_operations_agree() {
 /// Greedy decode after the same prompt, wholly on the host and wholly on the card: the step
 /// at which the tokens part, and how close the logits were when they did.
 #[test]
-#[ignore = "needs a model in the store and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a model in the store and a CUDA card"
+)]
 fn card_and_host_decode_alike() {
     let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "olmo2:7b".into());
     let path = model_blob(&tag);
@@ -400,7 +409,10 @@ fn card_and_host_decode_alike() {
 /// Layer 0 alone: a prefill, then one decoded token, on the card and on the host from the
 /// same inputs. Separates the decode path from the prefill path.
 #[test]
-#[ignore = "needs a model in the store and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a model in the store and a CUDA card"
+)]
 fn first_layer_decode_agrees() {
     let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "olmo2:7b".into());
     let path = model_blob(&tag);
@@ -520,7 +532,10 @@ fn first_layer_decode_agrees() {
 /// prefill and one decoded token: which layers the card decodes differently, in isolation
 /// from the error the layers before them carry.
 #[test]
-#[ignore = "needs a model in the store and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a model in the store and a CUDA card"
+)]
 fn each_layer_decodes_alike() {
     let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "olmo2:7b".into());
     let path = model_blob(&tag);
@@ -640,7 +655,10 @@ fn each_layer_decodes_alike() {
 /// decoding must repeat itself exactly. The first step whose logits differ names where the
 /// card's arithmetic depends on something other than its inputs.
 #[test]
-#[ignore = "needs a model in the store and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a model in the store and a CUDA card"
+)]
 fn card_decodes_the_same_twice() {
     let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "olmoe:latest".into());
     let path = model_blob(&tag);
@@ -848,7 +866,10 @@ fn generic_route_matches_the_reference(default_tag: &str, arches: &[&str], vecto
 ///   cargo test --release --lib \
 ///     gptoss_generic_route_matches_the_reference -- --ignored --nocapture
 #[test]
-#[ignore = "needs gpt-oss:20b in the store, idle CUDA cards and a reference run"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs gpt-oss:20b in the store and a CUDA card"
+)]
 fn gptoss_generic_route_matches_the_reference() {
     generic_route_matches_the_reference("gpt-oss:20b", &["gptoss"], "gptoss_20b_greedy.json");
 }
@@ -861,7 +882,10 @@ fn gptoss_generic_route_matches_the_reference() {
 ///   cargo test --release --lib \
 ///     lfm2_generic_route_matches_the_reference -- --ignored --nocapture
 #[test]
-#[ignore = "needs lfm2:latest in the store, idle CUDA cards and a reference run"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs lfm2:latest in the store and a CUDA card"
+)]
 fn lfm2_generic_route_matches_the_reference() {
     generic_route_matches_the_reference(
         "lfm2:latest",
@@ -878,7 +902,10 @@ fn lfm2_generic_route_matches_the_reference() {
 ///   cargo test --release --lib \
 ///     nemotron_h_generic_route_matches_the_reference -- --ignored --nocapture
 #[test]
-#[ignore = "needs nemotron-3-nano:latest in the store, idle CUDA cards and a reference run"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs nemotron-3-nano:latest in the store and a CUDA card"
+)]
 fn nemotron_h_generic_route_matches_the_reference() {
     generic_route_matches_the_reference(
         "nemotron-3-nano:latest",
@@ -895,7 +922,10 @@ fn nemotron_h_generic_route_matches_the_reference() {
 ///   cargo test --release --lib \
 ///     qwen35_generic_route_matches_the_reference -- --ignored --nocapture
 #[test]
-#[ignore = "needs qwen3.5:latest in the store, idle CUDA cards and a reference run"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs qwen3.5:latest in the store and a CUDA card"
+)]
 fn qwen35_generic_route_matches_the_reference() {
     generic_route_matches_the_reference(
         "qwen3.5:latest",
@@ -912,7 +942,10 @@ fn qwen35_generic_route_matches_the_reference() {
 ///   cargo test --release --lib \
 ///     qwen3next_generic_route_matches_the_reference -- --ignored --nocapture
 #[test]
-#[ignore = "needs qwen3next:latest in the store, idle CUDA cards and a reference run"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs qwen3next:latest in the store and a CUDA card"
+)]
 fn qwen3next_generic_route_matches_the_reference() {
     generic_route_matches_the_reference(
         "qwen3next:latest",
@@ -925,7 +958,10 @@ fn qwen3next_generic_route_matches_the_reference() {
 /// prompt, then decoded tokens, on the card and on the host from the same inputs. The first step at
 /// which the card parts from the host names the stage the card computes differently.
 #[test]
-#[ignore = "needs a checkpoint folder and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a checkpoint folder and a CUDA card"
+)]
 fn a_checkpoint_decodes_alike_on_the_card_and_the_host() {
     let dir = parity_dir();
     let Ok(card) = Device::new_cuda(0) else {
@@ -1009,7 +1045,10 @@ fn a_checkpoint_decodes_alike_on_the_card_and_the_host() {
 /// against the plain decode of the same token on the same card: the first token at which they
 /// part names whether the graph's state or its kernels are wrong.
 #[test]
-#[ignore = "needs a checkpoint folder and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a checkpoint folder and a CUDA card"
+)]
 fn a_graph_step_decodes_like_the_plain_step() {
     let dir = parity_dir();
     let Ok(card) = Device::new_cuda(0) else {
@@ -1249,7 +1288,10 @@ fn a_graph_step_decodes_like_the_plain_step() {
 /// rebuilds the float weights in four bits instead of eight. Prints the token ids of each
 /// answer: a tokenizer outside the test turns them back into words.
 #[test]
-#[ignore = "needs a checkpoint folder and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a checkpoint folder and a CUDA card"
+)]
 fn a_checkpoint_answers_in_each_precision() {
     let dir = parity_dir();
     let Ok(card) = Device::new_cuda(0) else {

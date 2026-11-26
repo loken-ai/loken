@@ -297,6 +297,7 @@ fn q6k_fused_matches_reference() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn q6k_decode_gemv_matches_reference() {
     // The NEW decode-path Q6K down GEMV must be bit-identical to the
     // two-phase reference (same kernel, single-row tiles, same
@@ -330,6 +331,7 @@ fn q6k_decode_gemv_matches_reference() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn q4k_fused_matches_reference() {
     let mut keep = Vec::new();
     for &(n, tk, e) in &[(40usize, 4usize, 8usize), (7, 2, 4), (96, 8, 16), (3, 4, 8)] {

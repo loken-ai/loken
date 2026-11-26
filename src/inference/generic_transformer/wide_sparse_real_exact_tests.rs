@@ -262,7 +262,10 @@ fn table(name: &str, runs: &Runs, lens: &[usize], host: &[f64]) -> Vec<f64> {
 
 /// The exact reference on every prompt: keeps its answers in `reference_file`.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "writes the reference the exact tests compare with"
+)]
 fn wide_sparse_real_exact_reference() {
     let path = blob(TAG);
     let (_, prompts) = prompts_of(&path);
@@ -293,7 +296,10 @@ fn wide_sparse_real_exact_reference() {
 
 /// The host model against the reference kept by `wide_sparse_real_exact_reference`.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the released V4.1 file and its reference in the store"
+)]
 fn wide_sparse_real_exact_host() {
     let path = blob(TAG);
     let (_, prompts) = prompts_of(&path);
@@ -309,7 +315,10 @@ fn wide_sparse_real_exact_host() {
 /// a card path counts the prompts where it is nearer than the host from `HOST_L2`, which this
 /// test recomputes by running the host once more before the card is loaded.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the released V4.1 file and its reference in the store, and a CUDA card"
+)]
 fn wide_sparse_real_exact_card() {
     assert!(
         Device::new_cuda(0).is_ok(),
@@ -467,7 +476,10 @@ fn parting(a: &[u32], b: &[u32]) -> usize {
 /// Where the free decodes of the 2 paths part, the card stream is fed the host path's tokens and
 /// the steps where its greedy token differs are printed with both margins.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the released V4.1 file and its reference in the store, and a CUDA card"
+)]
 fn wide_sparse_real_exact_card_stream() {
     use crate::inference::place::expert_variants::VariantChoice;
     assert!(
@@ -632,7 +644,10 @@ fn wide_sparse_real_exact_card_stream() {
 /// The page cache of the file is dropped before each set of runs.
 /// The plan's facts come from the file's header, as the engine reads them.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the released V4.1 file and its reference in the store, and a CUDA card"
+)]
 fn wide_sparse_real_exact_card_tier() {
     use crate::inference::place::expert_variants::VariantChoice;
     assert!(

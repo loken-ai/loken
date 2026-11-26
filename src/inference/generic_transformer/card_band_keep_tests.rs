@@ -161,6 +161,7 @@ fn run(
 /// Every layer keeps its card copies across decode steps: the outputs are the bits of copies
 /// rebuilt before every step, through a continued prompt, a rewind and a state read back.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn kept_card_copies_give_the_bits_of_copies_rebuilt_every_step() {
     if !card_present() {
         return;
@@ -212,6 +213,7 @@ fn kept_card_copies_give_the_bits_of_copies_rebuilt_every_step() {
 /// One sequence decoded by batched steps keeps its card copies from its second step on, and
 /// gives the bits of its serial run.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn one_sequence_of_batched_steps_keeps_its_card_copies_and_its_serial_bits() {
     if !card_present() {
         return;
@@ -247,6 +249,7 @@ fn one_sequence_of_batched_steps_keeps_its_card_copies_and_its_serial_bits() {
 /// Sequences interleaved in batched steps on the card give the bits of their serial runs on the
 /// same card: a copy kept for one sequence never serves another.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn interleaved_sequences_on_the_card_give_the_bits_of_their_serial_runs() {
     if !card_present() {
         return;

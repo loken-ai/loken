@@ -39,6 +39,10 @@ fn product() -> Vec<f32> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a card and a checkpoint in the model store"
+)]
 async fn a_model_loaded_at_balanced_leaves_the_exact_products_exact() {
     if crate::inference::place::device_probe::card_count() == 0 {
         return;

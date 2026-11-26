@@ -34,7 +34,10 @@ fn prng() -> impl FnMut() -> f32 {
 /// Ignored by default - it is a measurement, not a check. Run with:
 ///   cargo test --release -p loken gemv_q4k_decode_shapes -- --ignored --nocapture
 #[test]
-#[ignore = "benchmark: run explicitly with --ignored --nocapture"]
+#[cfg_attr(
+    not(feature = "long-tests"),
+    ignore = "a measurement: run with --nocapture"
+)]
 fn gemv_q4k_decode_shapes() {
     for (k, n) in [(2048usize, 8192usize), (8192usize, 2048usize)] {
         let nb = k / QK_K;
@@ -323,7 +326,10 @@ fn repacked_q4k_gemv_matches_vec_dot() {
 ///
 ///   cargo test --release -p loken ffn_coop_vs_repacked -- --ignored --nocapture
 #[test]
-#[ignore = "benchmark: run explicitly with --ignored --nocapture"]
+#[cfg_attr(
+    not(feature = "long-tests"),
+    ignore = "a measurement: run with --nocapture"
+)]
 fn ffn_coop_vs_repacked() {
     let (hidden, inter) = (2048usize, 8192usize);
     let (nbh, nbi) = (hidden / QK_K, inter / QK_K);
@@ -426,7 +432,10 @@ fn ffn_coop_vs_repacked() {
 ///
 ///   cargo test --release -p loken few_row_decode_cost -- --ignored --nocapture
 #[test]
-#[ignore = "benchmark: run explicitly with --ignored --nocapture"]
+#[cfg_attr(
+    not(feature = "long-tests"),
+    ignore = "a measurement: run with --nocapture"
+)]
 fn few_row_decode_cost() {
     let time = |f: &mut dyn FnMut()| {
         for _ in 0..3 {

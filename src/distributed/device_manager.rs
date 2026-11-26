@@ -1110,6 +1110,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn test_device_priority() {
         // Test that priority values are correct
         let cuda = ComputeDevice::new(0, DeviceType::Cuda, "CUDA".to_string(), 0);
@@ -1123,6 +1124,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn test_compute_device_creation() {
         let device = ComputeDevice::new(
             0,
@@ -1195,6 +1197,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn test_available_memory_calculation() {
         let mut device = ComputeDevice::new(
             0,

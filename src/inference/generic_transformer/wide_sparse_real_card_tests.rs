@@ -462,7 +462,10 @@ fn compare_records(host: &[LayerRec], card: &[LayerRec]) {
 
 /// The mixers of the released V4.1 Flash file on a card against the host, cold and warm.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the released V4.1 file in the store and a CUDA card"
+)]
 fn wide_sparse_real_card() {
     assert!(
         Device::new_cuda(0).is_ok(),
@@ -528,6 +531,7 @@ pub(super) fn layers_of(split: &SplitGguf) -> usize {
 
 /// The harness runs on the synthetic model of the card tests, in each band layout.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_real_card_harness_runs_on_the_toy() {
     if Device::new_cuda(0).is_err() {
         return;

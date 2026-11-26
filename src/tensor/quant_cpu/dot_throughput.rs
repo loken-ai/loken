@@ -169,7 +169,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "measurement: run explicitly with --release --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn what_the_cores_reach_together() {
         measure_read_together::<BlockIq2S>("iq2_s");
         measure_read_together::<BlockQ8_0>("q8_0");
@@ -271,7 +274,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "measurement: run explicitly with --release --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn what_decoding_once_for_several_activations_saves() {
         measure_many::<BlockIq2S>("iq2_s");
         measure_many::<BlockIq3Xxs>("iq3_xxs");
@@ -280,7 +286,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "measurement: run explicitly with --release --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn what_each_read_only_dot_product_costs() {
         println!("read-only formats, weight bytes read per second");
         measure_read::<BlockIq2S>("iq2_s");
@@ -293,7 +302,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "measurement: run explicitly with --release --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn what_each_dot_product_costs() {
         println!(
             "weight bytes read per second, {} MB working set",
@@ -362,7 +374,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "measurement: run explicitly with --release --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn avx2_against_avx512_in_cache() {
         if !crate::cpu::hardware_has_avx512() {
             return;
@@ -377,7 +392,10 @@ mod tests {
     /// The Q4_K prefill GEMM group kernel, AVX2 against each strip width of the AVX-512 one, in
     /// cache: GMAC/s over an 8-column group by 8 activation rows.
     #[test]
-    #[ignore = "measurement: run explicitly with --release --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn q4k_gemm_group_tiers() {
         if !crate::cpu::hardware_has_avx512() {
             return;
@@ -428,7 +446,10 @@ mod tests {
 
     /// The Q6_K prefill GEMM group kernel, AVX2 against AVX-512, in cache.
     #[test]
-    #[ignore = "measurement: run explicitly with --release --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn q6k_gemm_group_tiers() {
         if !crate::cpu::hardware_has_avx512() {
             return;
@@ -470,7 +491,10 @@ mod tests {
 
     /// Every other x8 prefill GEMM, AVX2 against AVX-512, in cache: 8 rows x 8 columns x k=2048.
     #[test]
-    #[ignore = "measurement: run explicitly with --release --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn x8_gemm_group_tiers() {
         if !crate::cpu::hardware_has_avx512() {
             return;
@@ -613,7 +637,10 @@ mod tests {
 
     /// The f32, f16 and bf16 dot carriers, AVX2 against AVX-512, in cache (k = 4096).
     #[test]
-    #[ignore = "measurement: run explicitly with --release --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn float_carriers_tiers() {
         if !crate::cpu::hardware_has_avx512() {
             return;

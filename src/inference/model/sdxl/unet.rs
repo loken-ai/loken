@@ -1387,7 +1387,10 @@ mod tests {
     /// not compared to a reference here - that needs the ref-diff harness - so this
     /// asserts shape and finiteness, which is what a plumbing gate can honestly claim.
     #[test]
-    #[ignore = "needs an SDXL checkpoint under the configured models dir"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs an SDXL checkpoint under the configured models dir"
+    )]
     fn loads_and_runs_one_forward_on_a_real_checkpoint() {
         let dir = crate::config::Config::load_test().get_hf_models_dir();
         let ckpt = std::fs::read_dir(dir.join("raymnants"))

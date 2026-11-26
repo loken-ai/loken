@@ -83,7 +83,7 @@ fn host_decode_is_reproducible() {
 
 /// Times the row-exact host kernels against the tiled ones at a dense 8B layer's widths.
 #[test]
-#[ignore = "timing, run by hand"]
+#[cfg_attr(not(feature = "long-tests"), ignore = "timing, run by hand")]
 fn bench_rows_kernels() {
     use crate::tensor::quant_cpu as qc;
     use crate::tensor::quantized::GgmlDType;
@@ -193,6 +193,7 @@ fn q4k_rows_kernel_matches_the_one_row_kernel() {
 /// every stored format and every verify width, at the widths of a dense 1B layer with grouped
 /// keys and a vocabulary of 131072: the query, key, feed-forward, down and head projections.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn host_products_give_each_verify_row_its_decode_step() {
     use crate::tensor::quantized::{DecodeOrder, GgmlDType, QMatMul, QTensor};
     let shapes = [
@@ -392,6 +393,7 @@ fn load_placed(
 
 /// The Q8_0 grouped model on the host.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn q8_0_grouped_verify_rows_match_decode_steps_on_the_host() {
     let plan = crate::inference::place::layer_executor::HeteroPlan::calculate_with_kv(
         LAYERS,
@@ -408,7 +410,7 @@ fn q8_0_grouped_verify_rows_match_decode_steps_on_the_host() {
 /// The Q8_0 grouped model on card 0.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn q8_0_grouped_verify_rows_match_decode_steps_on_a_card() {
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("no CUDA device");
@@ -472,7 +474,10 @@ fn stored_on(
 /// the decode steps bit for bit. Its layers pair adjacent lanes, which the host's fused decode
 /// does not take, so its verify runs through the attention of the general forward.
 #[test]
-#[ignore = "needs falcon3:latest in the store"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs falcon3:latest in the store"
+)]
 fn a_stored_q8_0_model_verifies_its_decode_steps_on_the_host() {
     let prompt: Vec<u32> = (0..108u32).map(|i| 1000 + (i * 37) % 20000).collect();
     let next: Vec<u32> = (0..VERIFY_ROWS as u32).map(|i| 3000 + i * 11).collect();
@@ -505,7 +510,10 @@ fn a_stored_q8_0_model_verifies_its_decode_steps_on_the_host() {
 /// store holds under `falcon3:latest`, its cache unquantised: the median of 9 runs per
 /// width.
 #[test]
-#[ignore = "timing, needs a model in the store"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "timing, needs a model in the store"
+)]
 fn host_verify_cost_against_decode_steps() {
     let tag = "falcon3:latest";
     let mut m = stored_on_host(tag, KvQuant::Off);
@@ -547,7 +555,10 @@ fn host_verify_cost_against_decode_steps() {
 /// chunks as the server does: every row of every verify width is its decode step bit for bit,
 /// and the steps after a cut verify are the steps of a run that never verified.
 #[test]
-#[ignore = "needs gemma4:latest in the store"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs gemma4:latest in the store"
+)]
 fn a_stored_gemma4_verifies_its_decode_steps_on_the_host() {
     stored_gemma4_verifies_its_decode_steps(&|| stored_on_host("gemma4:latest", KvQuant::Off));
 }
@@ -555,7 +566,10 @@ fn a_stored_gemma4_verifies_its_decode_steps_on_the_host() {
 /// [`a_stored_gemma4_verifies_its_decode_steps_on_the_host`] with every layer on card 0.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs gemma4:latest in the store and an idle CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs gemma4:latest in the store and an idle CUDA card"
+)]
 fn a_stored_gemma4_verifies_its_decode_steps_on_a_card() {
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("no CUDA device");
@@ -674,7 +688,7 @@ fn a_failed_verify_leaves_the_hybrid_where_it_started_on_the_host() {
 
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs a card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_failed_verify_leaves_the_hybrid_where_it_started_on_a_card() {
     if Device::new_cuda(0).is_err() {
         eprintln!("no usable card");

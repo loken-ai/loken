@@ -429,6 +429,7 @@ mod zgate_tests {
     /// The fused gate-and-norm against the tensor ops, with a silu gate and with a sigmoid gate,
     /// for both the F32 and the half-precision input of the gate.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_fused_gate_and_norm_matches_the_tensor_ops_for_both_gates() {
         let Ok(dev) = crate::tensor::Device::new_cuda(0) else {
             eprintln!("skipping: no usable CUDA device");

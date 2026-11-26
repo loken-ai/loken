@@ -669,6 +669,7 @@ mod prequant_tests {
     /// The q8_1 rows a norm kernel leaves for the mat-vec carry the codes and pairs the quantise
     /// kernel writes from the same normed rows, value for value.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_norm_kernel_quantises_its_rows_as_the_quantise_kernel() {
         let Ok(device) = crate::tensor::Device::new_cuda(0) else {
             eprintln!("no card: the kernels run on a card only");

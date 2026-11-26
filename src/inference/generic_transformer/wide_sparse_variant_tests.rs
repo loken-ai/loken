@@ -185,6 +185,7 @@ fn remove(model: &Path) {
 /// Under every policy, the generic route reads each expert from the file the V4.1 path reads it
 /// from: the F32 stacks for the largest, the Q4_K file otherwise, with no card to keep experts.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn every_policy_picks_the_v41_variant_of_each_expert() {
     let (model, variant) = pair_dir("pick", Variant::Q4);
     for choice in CHOICES {
@@ -209,6 +210,7 @@ fn every_policy_picks_the_v41_variant_of_each_expert() {
 /// The largest variant gives the bits of the model's own file, the smallest those of the Q4_K
 /// file alone, and the 2 differ.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn every_policy_gives_the_bits_of_the_v41_path() {
     let (model, variant) = pair_dir("bits", Variant::Q4);
     let tokens = prompt();
@@ -249,6 +251,7 @@ fn every_policy_gives_the_bits_of_the_v41_path() {
 /// A variant file of another checkpoint, or with an expert fewer, is refused with the words of
 /// the V4.1 arm, and a model of 1 file has no variants to place.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_broken_variant_is_refused_as_the_v41_arm_refused_it() {
     for (kind, why) in [
         (Variant::OtherNorm, "not of one checkpoint"),

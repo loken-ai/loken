@@ -2726,6 +2726,7 @@ mod clamped_swiglu_tests {
     /// A layer on a card whose gateless expert stacks sit in host memory answers its rows.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn gateless_experts_in_host_memory_serve_rows_on_a_card() {
         let Ok(card) = Device::new_cuda(0) else {
             return;

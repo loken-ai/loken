@@ -317,6 +317,7 @@ fn the_planner_cuts_a_generic_node_as_it_cuts_a_v41_node() {
 /// planner the numbers it gives on the host.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_model_with_its_mixers_on_a_card_reports_the_bytes_they_hold_there() {
     use super::mixer::Mixer;
     use crate::inference::place::layer_executor::HeteroSegment;
@@ -475,7 +476,10 @@ fn the_header_gives_the_numbers_of_both_routes() {
 /// Ignored by default: it reads the header of the released file in the store.
 ///   cargo test --release --no-default-features --features cpu --lib -- --ignored released_file_header --nocapture
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the released V4.1 file in the store"
+)]
 fn the_released_file_header_splits_across_nodes_of_different_memory() {
     let path = super::wide_sparse_real_tests::blob(super::wide_sparse_real_tests::TAG);
     let mut reader = std::io::BufReader::new(std::fs::File::open(&path).unwrap());

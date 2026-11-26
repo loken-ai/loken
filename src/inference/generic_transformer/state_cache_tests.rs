@@ -462,6 +462,7 @@ fn a_restored_state_and_its_remainder_equal_a_cold_prefill() {
 
 /// A damaged, foreign or other-version file is refused and dropped, and the model still answers.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_damaged_foreign_or_stale_file_is_refused() {
     let fx = Fixture::new("refuse");
     let first = prompt(200);
@@ -1036,6 +1037,7 @@ fn a_late_failure_reads_on_from_the_last_kept_state() {
 /// The failure falls at the second state the prefill keeps.
 /// It lands past the first chunk whatever size the machine gives the chunk.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_failed_read_stores_the_prompt_read_up_to_its_last_state() {
     use crate::inference::engine::model_backend::{GenericBackend, ModelBackend};
     let fx = Fixture::new("resume-store");

@@ -1455,6 +1455,7 @@ mod penalty_ids_tests {
 
     /// On the card, a penalty of 1.0 picks the same token with or without a list.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_penalty_of_one_picks_the_same_token_with_or_without_a_list() {
         use crate::tensor::{cuda::CudaDevice, Device, Tensor};
         let Ok(dev) = CudaDevice::new(0) else {

@@ -7121,6 +7121,7 @@ mod card_format_tests {
     /// A format the card reads stays as stored.
     /// An expert stack keeps a format the experts' kernels read.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_weight_bound_for_a_card_takes_a_format_the_card_reads() {
         let w = values(1024);
         let ternary = QTensor::quantize(&w, GgmlDType::Tq2_0).unwrap();

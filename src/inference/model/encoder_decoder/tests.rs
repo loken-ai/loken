@@ -465,7 +465,10 @@ fn the_configuration_names_the_variant() {
 /// The input ids, the greedy tokens, the text and the leading logit of the first 3 steps are
 /// those of the reference implementation run in F32 on the same checkpoint.
 #[test]
-#[ignore = "needs google/flan-t5-large in the Hugging Face cache"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs google/flan-t5-large in the Hugging Face cache"
+)]
 fn flan_t5_large_translates() {
     let dir = crate::inference::cache::hf::snapshot_with(
         "models--google--flan-t5-large",

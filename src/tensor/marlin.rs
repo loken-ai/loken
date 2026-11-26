@@ -797,6 +797,7 @@ mod tests {
     /// by the test below.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_w4a16_gemm_matches_the_weights_it_was_given() {
         use crate::tensor::cuda::CudaDevice;
         let Ok(dev) = CudaDevice::new(0) else {
@@ -889,6 +890,7 @@ mod tests {
     /// cannot distinguish a kernel that always splits from a shape that reaches it.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_cross_block_reduction_runs_only_when_a_tile_is_split() {
         use crate::tensor::cuda::CudaDevice;
         // A private context, so the scratch this layer picks up is one nothing has launched on

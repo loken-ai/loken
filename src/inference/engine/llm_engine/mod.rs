@@ -2074,7 +2074,10 @@ mod alibi_placement_tests {
     /// A checkpoint whose attention adds an ALiBi bias loads, with the cards visible, on the
     /// host alone, and gives the reference library's logits over its prompt.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs a card the placement would otherwise use"]
+    #[cfg_attr(
+        not(feature = "card-tests"),
+        ignore = "needs a card the placement would otherwise use"
+    )]
     async fn an_alibi_model_stays_off_the_cards() {
         use tokenizers::models::wordlevel::WordLevel;
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/hf/mpt");
@@ -2301,7 +2304,10 @@ mod sleep_tests {
     /// The smallest model of the store, slept and woken against a cold read from disk: prints
     /// both times and requires the same logits.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs a model in the configured Ollama store, and a card to show the gain"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs a model in the configured Ollama store, and a card to show the gain"
+    )]
     async fn waking_beats_a_cold_load() {
         let config = crate::config::Config::load_test();
         let root = config
@@ -2338,7 +2344,10 @@ mod sleep_tests {
     /// The smallest text checkpoint directory of the configured hub store, measured as
     /// `waking_beats_a_cold_load` measures a GGUF.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs a checkpoint directory in the configured hub store, and a card to show the gain"]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs a checkpoint directory in the configured hub store, and a card to show the gain"
+    )]
     async fn waking_a_checkpoint_directory_beats_a_cold_load() {
         let mut best: Option<(u64, String, PathBuf)> = None;
         for root in LlmEngine::with_config(InferenceConfig::default()).hub_roots() {

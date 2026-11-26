@@ -59,6 +59,10 @@ fn forecast(f: &Forecaster, series: &[f32], horizon: usize) -> Forecast {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs a checkpoint in the model store"
+)]
 fn chronos2_beats_seasonal_naive() {
     let dirs = local_checkpoints();
     if dirs.is_empty() {

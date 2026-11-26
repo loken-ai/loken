@@ -117,6 +117,7 @@ fn every_candidate_routes_the_generic_model_as_the_v41_model() {
 /// It also chooses from each candidate's own divergence taken as the noise, which puts a budget
 /// on every candidate in turn.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn both_calibrations_choose_the_same_truncation_per_level() {
     let mut chose = false;
     for (n, (ratios, kv_src, index_src)) in LAYOUTS.into_iter().enumerate() {
@@ -359,6 +360,7 @@ fn scratch(tag: &str) -> std::path::PathBuf {
 /// The decoded run gives way at once and keeps nothing.
 /// A new load resumes after the candidates measured, without running the earlier runs again.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn the_calibration_between_requests_resumes_and_picks_as_the_blocking_one() {
     let (ratios, kv_src, index_src) = LAYOUTS[0];
     let tokens = prompt();

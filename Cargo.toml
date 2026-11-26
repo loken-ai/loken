@@ -188,6 +188,14 @@ cpu = []
 # The microbenches of `benches/microbench.rs`: one mechanism each at a model's shapes, with the
 # library module that drives them. A developer's feature; no release build enables it.
 microbench = []
+# Test segments. A plain `cargo test` runs the fast set. Each feature below adds the tests that
+# carry it in a `cfg_attr(not(feature = ...), ignore = ...)`. They change no library code.
+# The tests that open a card: CUDA, ROCm, OpenCL or Vulkan.
+card-tests = []
+# The tests that read what lives outside the repository: the model stores, a checkpoint or a dump.
+model-tests = []
+# The tests that need neither and run long on the host.
+long-tests = []
 # Build the one-off dev validator / parity / microbench binaries (see the
 # [[bin]] section below). Off by default so ~100 dev bins do not compile on
 # every build; some have pre-existing breakage and must not block releases.

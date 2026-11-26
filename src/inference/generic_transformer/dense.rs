@@ -1399,6 +1399,10 @@ mod tests {
     /// The published checkpoint's header, and only its header, maps to the same loader names
     /// and shapes.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn the_published_speech_header_reads_as_a_talker_and_a_code_predictor() {
         let Some(dir) = crate::inference::load::hf_config::tests::speech_snapshot() else {
             eprintln!("the published checkpoint is not in the test store");

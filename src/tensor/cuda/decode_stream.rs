@@ -1038,6 +1038,7 @@ mod tests {
     /// The gather of a chunk's slots gives the rows they name, zeros for an empty slot, when
     /// fewer threads run than values are gathered.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_gathers_the_rows_its_slots_name() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the card gather is NOT covered by this run");
@@ -1078,6 +1079,7 @@ mod tests {
 
     /// The card's fp8 and fp4 round trips give the host's bits on rows of varied magnitude.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_rounds_as_the_host_does() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the card rounding is NOT covered by this run");
@@ -1111,6 +1113,7 @@ mod tests {
     /// The card's top-k keeps the set a stable descending sort keeps, ties to the lower index,
     /// within the reachable positions, and fills the rest with -1.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_selects_the_hosts_top_k() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the card top-k is NOT covered by this run");
@@ -1144,6 +1147,7 @@ mod tests {
 
     /// The card's SwiGLU gives the host's value, with the clamp and without it.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_applies_the_hosts_swiglu() {
         use crate::tensor::ops::bounded_swiglu::swiglu;
         let Ok(dev) = CudaDevice::new(0) else {
@@ -1178,6 +1182,7 @@ mod tests {
     /// The card's index scores of a decoded token are the host's: the sum over the heads of
     /// relu(q . k) * weight * scale for the reachable positions, -inf past them.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_scores_the_index_as_the_host_does() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the card index scores are NOT covered by this run");
@@ -1234,6 +1239,7 @@ mod tests {
     /// The card keeps the candidate blocks the host keeps, and a reader's scores outside them
     /// become -inf, for scores with ties and a reach short of the width.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_keeps_the_hosts_candidate_blocks() {
         use crate::inference::generic_transformer::compressed_band::{
             apply_candidate_mask as host_apply, select_candidate_blocks,
@@ -1280,6 +1286,7 @@ mod tests {
 
     /// The card's router chooses the host's experts with the host's weights.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_routes_as_the_host_does() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the card router is NOT covered by this run");
@@ -1333,6 +1340,7 @@ mod tests {
 
     /// The pooled latent of a group on the card equals the host's compressor pooling.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_pools_a_group_as_the_host_does() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the card pooling is NOT covered by this run");
@@ -1376,6 +1384,7 @@ mod tests {
     /// A ring appended past its capacity holds the newest rows oldest first, and the gather
     /// reads them in that order followed by the compressed rows.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_ring_and_the_gather_keep_the_hosts_order() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the card ring is NOT covered by this run");

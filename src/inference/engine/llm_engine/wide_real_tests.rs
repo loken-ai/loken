@@ -17,7 +17,10 @@ use crate::inference::generic_transformer::wide_sparse_real_tests::{
 const GREEDY: [u32; 4] = [11111, 16, 660, 270];
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the V4.1 Flash file in the store of config.test.toml and 44 GB of memory"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the V4.1 Flash file in the store of config.test.toml and 44 GB of memory"
+)]
 async fn wide_real_engine_generates_the_greedy_ids_on_the_generic_arm() {
     // The load log names the arm and the plan: it is printed with the result.
     let _ = tracing_subscriber::fmt()

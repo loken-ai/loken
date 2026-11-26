@@ -645,7 +645,10 @@ fn matches_the_reference(dir: &std::path::Path, want: &Reference) {
 ///
 /// The prompt is `UN Chief Says There Is No <mask> in Syria`.
 #[test]
-#[ignore = "needs facebook/bart-base in the Hugging Face cache"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs facebook/bart-base in the Hugging Face cache"
+)]
 fn bart_base_fills_the_mask() {
     let dir = crate::inference::cache::hf::snapshot_with(
         "models--facebook--bart-base",
@@ -676,8 +679,10 @@ fn bart_base_fills_the_mask() {
 ///
 /// The prompt is `Hello world, how are you?`, which the tokenizer ends with `en_XX`.
 #[test]
-#[ignore = "needs hf-internal-testing/tiny-random-MBartForConditionalGeneration with a \
-            model.safetensors in the Hugging Face cache"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs tiny-random-MBartForConditionalGeneration in the Hugging Face cache"
+)]
 fn tiny_mbart_writes_the_reference_tokens() {
     let dir = crate::inference::cache::hf::snapshot_with(
         "models--hf-internal-testing--tiny-random-MBartForConditionalGeneration",
@@ -709,7 +714,10 @@ fn tiny_mbart_writes_the_reference_tokens() {
 /// The prompt is `How old are you?`, and the answer `Wie alt bist du?`.
 /// The checkpoint ships no `tokenizer.json`, so the ids are the reference tokenizer's.
 #[test]
-#[ignore = "needs Helsinki-NLP/opus-mt-en-de with a model.safetensors in the Hugging Face cache"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs Helsinki-NLP/opus-mt-en-de with a model.safetensors in the Hugging Face cache"
+)]
 fn opus_mt_en_de_translates() {
     let dir = crate::inference::cache::hf::snapshot_with(
         "models--Helsinki-NLP--opus-mt-en-de",

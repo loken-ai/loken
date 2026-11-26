@@ -322,7 +322,10 @@ mod tests {
     /// Bit-level parity against the official FlowUniPCMultistepScheduler on a synthetic
     /// denoise against a reference run. `UNIPC_REF_DIR` points at the dump.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs reference dumps named by UNIPC_REF_DIR"
+    )]
     fn unipc_matches_official_reference() {
         let dir = std::env::var("UNIPC_REF_DIR").expect("set UNIPC_REF_DIR to the dump dir");
         let read = |name: &str| -> Vec<f32> {

@@ -533,6 +533,7 @@ fn card_cache_dtypes(name: &str, cards: &HashMap<usize, Device>, narrows: bool) 
 /// At the other levels those caches are F16 on a card.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_card_at_reference_keeps_the_cache_at_full_width() {
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("skipping: no card");
@@ -672,6 +673,7 @@ fn the_host_at_reference_keeps_no_f16_store() {
 /// Then the card holds a weight narrower than stored, and the distance is printed only.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_card_at_reference_is_no_farther_from_the_reference_than_the_host() {
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("skipping: no card");
@@ -749,6 +751,7 @@ fn a_gemma4_verify_gives_its_decode_steps_on_the_host() {
 /// shared layers attend the donor's rows up to their own, as a step attends them.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_gemma4_verify_gives_its_decode_steps_on_a_card() {
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("skipping: no card");

@@ -862,7 +862,10 @@ mod tokenizer_tests {
     /// The vocabulary of the mistral3 file in the store that names the `default` split gives
     /// the tekken ids of a prompt holding a period and 2 newlines.
     #[test]
-    #[ignore = "needs devstral-small-2:latest in the store"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs devstral-small-2:latest in the store"
+    )]
     fn a_stored_mistral3_vocabulary_splits_as_tekken() {
         let store = crate::config::Config::load_test().get_ollama_models_dir();
         let m = crate::inference::load::ollama_manager::OllamaManager::new(store.clone());
@@ -1019,6 +1022,10 @@ mod spm_vocabulary_tests {
     /// rather than on a string handed to the splitter, which is the test that could not see
     /// this.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn think_tags_survive_a_decode_that_skips_special_tokens() {
         let Some(tok) = qwen3_small() else {
             return;
@@ -1090,6 +1097,10 @@ mod spm_vocabulary_tests {
     /// letters instead of words, and the campaign published the rate it measured on the
     /// answer. Counting tokens is enough to catch it, and costs no forward pass.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn a_scored_vocabulary_segments_into_words_not_characters() {
         let Some(tok) = ernie() else {
             return; // the model is not on this machine
@@ -1111,6 +1122,10 @@ mod spm_vocabulary_tests {
     /// the test stays because it pins the decoder that would produce exactly that if it
     /// ever regressed.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn a_run_of_byte_tokens_decodes_to_its_bytes() {
         let Some(tok) = ernie() else {
             return;
@@ -1127,6 +1142,10 @@ mod spm_vocabulary_tests {
     /// of byte pieces that window could in principle split a character, so the assembled
     /// stream is compared against the batch decode of the same ids.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn a_mixed_sequence_assembles_the_same_way_it_decodes() {
         let Some(tok) = ernie() else {
             return;
@@ -1157,6 +1176,10 @@ mod spm_vocabulary_tests {
     /// A character whose bytes arrive as several byte-fallback tokens streams whole: the
     /// partial bytes are held back until the last one arrives, not sent as U+FFFD.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn a_character_split_over_byte_tokens_streams_whole() {
         let Some(tok) = ernie() else {
             return;
@@ -1189,6 +1212,10 @@ mod spm_vocabulary_tests {
     /// of which pieces this vocabulary marks special - under the hardcoded flag the second
     /// pass simply could not agree.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn the_incremental_decode_honours_the_skip_flag_it_is_given() {
         let Some(tok) = ernie() else {
             return;

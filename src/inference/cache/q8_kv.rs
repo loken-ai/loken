@@ -1996,6 +1996,7 @@ mod dev_pos_tests {
     /// Prompt rows over a history of several tiles attend, a tile at a time, to the bits one
     /// flash call over the whole history read back at once gives.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn tiled_prefill_matches_the_whole_history_read_back() {
         let Some(dev) = try_open_cuda() else {
             eprintln!("skipping: no usable CUDA device");
@@ -2037,6 +2038,7 @@ mod dev_pos_tests {
     /// A range of positions read on the host has the bits of the card's F32 dequantisation of
     /// the whole history, in token-major order.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn host_rows_match_the_cards_dequantisation() {
         let Some(dev) = try_open_cuda() else {
             eprintln!("skipping: no usable CUDA device");
@@ -2062,6 +2064,7 @@ mod dev_pos_tests {
     /// Token-major host rows appended in tiles of positions leave the bytes 1 append of all the
     /// rows in head-major order leaves.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn rows_appended_in_tiles_match_one_append() {
         let Some(dev) = try_open_cuda() else {
             eprintln!("skipping: no usable CUDA device");
@@ -2115,6 +2118,7 @@ mod dev_pos_tests {
     /// The q8_1 row the split-K combine leaves for the output projection is the row the
     /// quantise kernel makes of the combine's output, byte for byte.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn splitk_combine_row_equals_the_quantise_kernels() {
         use crate::tensor::gpu_runtime::driver::DevicePtr;
         let Some(dev) = try_open_cuda() else {
@@ -2162,6 +2166,7 @@ mod dev_pos_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn score_dev_pos_matches_non_dev_pos_baseline() {
         let dev = match try_open_cuda() {
             Some(d) => d,
@@ -2292,6 +2297,7 @@ mod dev_pos_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn output_dev_pos_matches_cpu_reference() {
         let dev = match try_open_cuda() {
             Some(d) => d,
@@ -2442,6 +2448,7 @@ mod rows_tests {
     /// The rows of a verify over a cache with one query head per key-value head attend as the
     /// decode step of the last row does.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn rows_of_one_query_head_per_kv_head_match_the_decode_step() {
         let Ok(device) = Device::new_cuda(0) else {
             eprintln!("no card: the rows run on a card only");

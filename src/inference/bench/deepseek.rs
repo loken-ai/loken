@@ -574,7 +574,10 @@ mod tests {
     /// Run with
     ///   CUDA_VISIBLE_DEVICES= cargo test --release --no-default-features --features cpu,microbench --lib -- --ignored the_released_file --nocapture
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "a measurement on the released V4.1 file in the store"
+    )]
     fn the_released_file_runs_two_layers_on_the_host() {
         use crate::inference::generic_transformer::wide_sparse_real_tests::{blob, TAG};
         let mut c = controls(blob(TAG), (0, 2));

@@ -116,7 +116,10 @@ fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
 /// Each matmul of layer 0 and the head over a batch of rows, against the same rows one at a
 /// time: plainly, and under `DecodeOrder`.
 #[test]
-#[ignore = "needs a model in the store and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a model in the store and a CUDA card"
+)]
 fn matmul_rows_match_single_rows() {
     use crate::tensor::quantized::DecodeOrder;
     let Some((tag, m, card)) = load(256) else {
@@ -234,7 +237,10 @@ fn matmul_rows_match_single_rows() {
 }
 
 #[test]
-#[ignore = "needs a model in the store and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a model in the store and a CUDA card"
+)]
 fn verify_rows_match_decode() {
     let steps = parity_steps();
     let Some((tag, mut m, card)) = load(4 * (steps + 64)) else {
@@ -351,7 +357,10 @@ fn verify_rows_match_decode() {
 /// What a verify costs: `k+1` rows as decode steps (this forward_all), the same rows
 /// batched as a prefill batches them, and `k+1` single-token forwards.
 #[test]
-#[ignore = "needs a model in the store and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a model in the store and a CUDA card"
+)]
 fn verify_cost_against_decode_steps() {
     let Some((tag, mut m, card)) = load(1024) else {
         return;
@@ -434,7 +443,10 @@ fn row_diff(a: &[f32], b: &[f32]) -> f32 {
 /// replayed at every later window of that width. Every row has to be its decode step, and
 /// every replay its eager run.
 #[test]
-#[ignore = "needs a model in the store and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a model in the store and a CUDA card"
+)]
 fn recorded_window_rows_match_decode() {
     let steps = parity_steps();
     let Some((tag, mut m, card)) = load(4 * (steps + 64)) else {
@@ -543,7 +555,10 @@ fn recorded_window_rows_match_decode() {
 /// layer: the attention block, the post-attention add and norm, the feed-forward, and the
 /// whole layer.
 #[test]
-#[ignore = "needs a model in the store and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a model in the store and a CUDA card"
+)]
 fn verify_stages_match_decode() {
     use crate::tensor::quantized::DecodeOrder;
     let rows = VERIFY_ROWS;

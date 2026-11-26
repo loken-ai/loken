@@ -403,6 +403,7 @@ fn an_embedding_step_refuses_a_row_of_another_width() {
 /// The same checks with every layer on card 0, the residual carried in half precision there.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_embedding_step_matches_a_plain_host_run() {
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("no card");
@@ -463,6 +464,7 @@ fn an_embedding_prefill_matches_a_plain_host_run() {
 /// The prefill with every layer on card 0.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_embedding_prefill_matches_a_plain_host_run() {
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("no card");

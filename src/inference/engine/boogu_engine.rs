@@ -417,7 +417,7 @@ mod tests {
     /// and produces a decodable PNG. Ignored (heavy, needs local weights + a GPU):
     ///   cargo test --release -p loken boogu_generate_one_image -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "needs the Boogu checkpoints")]
     fn boogu_generate_one_image() {
         let hf = crate::inference::cache::hf::models_dir();
         let dev = crate::inference::place::device_probe::probe_cuda_devices(0)

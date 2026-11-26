@@ -114,6 +114,7 @@ fn the_tier_takes_the_ranking_whose_shadow_missed_fewer() {
 /// Each layer ranks its kept experts as the tier does and its shadow the other way, follows the
 /// tier when it changes, and no ranking moves a bit of a forward.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_layer_follows_the_tiers_ranking_without_moving_a_bit() {
     let (ratios, kv_src, index_src) = LAYOUTS[0];
     let mut plain = generic(ratios, kv_src, index_src);
@@ -192,6 +193,7 @@ fn a_guess_counts_its_hits_and_names_its_wasted_reads() {
 /// A forward of the toy model with a tier of 1 expert a layer gives the bits of the same forward
 /// without one, serial and batched, and each layer ends with what its last decoded row routed to.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn the_tier_moves_no_bit_of_a_forward() {
     for (ratios, kv_src, index_src) in LAYOUTS {
         let mut plain = generic(ratios, kv_src, index_src);
@@ -217,6 +219,7 @@ fn the_tier_moves_no_bit_of_a_forward() {
 /// A forward whose host experts' bytes are asked for on reader threads gives the bits of the same
 /// forward without a tier, serial and batched.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn the_reads_asked_on_reader_threads_move_no_bit_of_a_forward() {
     for (ratios, kv_src, index_src) in LAYOUTS {
         let mut plain = generic(ratios, kv_src, index_src);

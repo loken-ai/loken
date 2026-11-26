@@ -576,6 +576,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn every_page_attended_equals_the_full_attention_past_the_card() {
         let s = seq(3, 40);
         let mut t = tier(Selection::Every);
@@ -599,6 +600,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_prompt_longer_than_the_card_engages_at_once() {
         let s = seq(5, 20);
         let mut t = tier(Selection::Every);
@@ -609,6 +611,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_selecting_decode_attends_the_pages_it_holds() {
         let s = seq(7, 36);
         let mut t = tier(Selection::Top(SLOTS - KEPT_PAGES));
@@ -637,6 +640,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_cut_back_under_the_card_writes_the_rows_where_the_cache_keeps_them() {
         let s = seq(11, 40);
         let mut t = tier(Selection::Every);
@@ -679,6 +683,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn query_blocks_bound_the_scores_by_the_slots_they_read() {
         let t = tier(Selection::Every);
         // 2 values of 8 channels in F32 per position: 16 F32 scores a position, 8 rows of 2 heads.

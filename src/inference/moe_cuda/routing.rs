@@ -383,6 +383,7 @@ mod stable_sort_tests {
     /// The card sort against a stable host sort, over a whole tensor and over a view that
     /// starts inside its storage.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_sort_matches_a_stable_host_sort() {
         let Ok(dev) = crate::tensor::Device::new_cuda(0) else {
             eprintln!("skipping: no usable CUDA device");
@@ -410,6 +411,7 @@ mod topk_softmax_tests {
     /// The fused routing kernel against a host softmax and selection, at expert counts that are
     /// not powers of two.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_fused_router_matches_a_host_softmax_at_every_served_width() {
         let Ok(dev) = crate::tensor::Device::new_cuda(0) else {
             eprintln!("skipping: no usable CUDA device");
@@ -467,7 +469,7 @@ mod top_and_mass_tests {
 
     /// The top and the softmax mass of each row match a host sum, the lowest index winning a tie.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_top_and_mass_of_each_row_match_the_host() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         let (rows, vocab) = (3, 66_055);

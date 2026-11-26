@@ -726,6 +726,10 @@ mod layout_tests {
 
     /// The text route does not resolve the published speech checkpoint.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn the_text_route_skips_the_published_speech_checkpoint() {
         let Some(dir) = crate::inference::load::hf_config::tests::speech_snapshot() else {
             eprintln!("the published checkpoint is not in the test store");

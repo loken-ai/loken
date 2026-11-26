@@ -261,6 +261,7 @@ fn reference_meta(dir: &Path) -> WideSparseMeta {
 
 /// For each mix, the generic converter writes the bytes of the V4.1 converter, every layer.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn every_mix_writes_the_bytes_of_the_v41_converter() {
     let dir = fixture("convert-mixes");
     let cfg = reference_meta(&dir);

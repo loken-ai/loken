@@ -357,6 +357,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn q8_raw_snapshot_restores_bit_exact() {
         // Past the initial capacity, so the fresh cache grows on restore.
         let held = crate::inference::cache::KV_WORKING_WINDOW_TOKENS + 37;
@@ -368,6 +369,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn q4_raw_snapshot_restores_bit_exact() {
         let block = GgmlDType::Q4_0.block_size();
         let make = |d: &Device| QuantKv::Q4(Q4KvCache::new(1024, N_KV, HEAD_DIM, d).unwrap());
@@ -377,6 +379,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn q8_raw_snapshot_holds_the_packed_bytes_of_its_length() {
         let Some(dev) = cuda() else {
             eprintln!("skipping: no usable CUDA device");

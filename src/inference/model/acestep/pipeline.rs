@@ -650,7 +650,10 @@ mod tests {
 
     // CHEAP: codes -> FSQ detok -> build_context vs the oracle context dump.
     #[test]
-    #[ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok + /tmp/detok_codes.csv - NOTE: the script that produces these dumps is NOT in this repository, so this cannot be run as written; it is kept because the Rust half of the harness is reusable once the oracle is rebuilt"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok + /tmp/detok_codes.csv"
+    )]
     fn validate_context_build_vs_oracle() {
         let m = DetokModel::from_gguf(
             acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
@@ -676,7 +679,10 @@ mod tests {
 
     // CHEAP: cond enc enc_hidden -> DiT condition_embedder vs enc_after_cond_emb.
     #[test]
-    #[ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok dumps - NOTE: the script that produces these dumps is NOT in this repository, so this cannot be run as written; it is kept because the Rust half of the harness is reusable once the oracle is rebuilt"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok dumps"
+    )]
     fn validate_cond_emb_vs_oracle() {
         let dit = DitModel::from_gguf(
             acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
@@ -710,7 +716,10 @@ mod tests {
     // dump. Validates the Euler loop driving velocity_forward end-to-end (the last
     // DiT-chain link). Slow (8x velocity_forward at T=320).
     #[test]
-    #[ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok + /tmp/detok_codes.csv; slow - NOTE: the script that produces these dumps is NOT in this repository, so this cannot be run as written; it is kept because the Rust half of the harness is reusable once the oracle is rebuilt"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok + /tmp/detok_codes.csv"
+    )]
     fn validate_dit_latent_vs_oracle() {
         let dit = DitModel::from_gguf(
             acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
@@ -747,7 +756,10 @@ mod tests {
     // the GPU VAE and write an actual WAV to results/acestep/sample.wav. Proves the
     // audio pipeline RUNS and produces a real file (request0 content, VAE cosine 1.0).
     #[test]
-    #[ignore = "needs VAE GGUF (config.test HF hub) + /tmp/acedump/dit_output.bin; writes results/acestep/sample.wav - NOTE: the script that produces these dumps is NOT in this repository, so this cannot be run as written; it is kept because the Rust half of the harness is reusable once the oracle is rebuilt"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs VAE GGUF (config.test HF hub) + /tmp/acedump/dit_output.bin; writes results/acestep/sample.wav"
+    )]
     fn render_dumped_latent_to_wav() {
         use crate::inference::model::acestep::vae::{encode_wav_s16le, OobleckDecoder};
         let gguf = acestep_gguf("vae-BF16.gguf");

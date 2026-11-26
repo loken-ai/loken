@@ -410,6 +410,7 @@ mod card_tests {
     use super::NodeState;
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_peer_holds_a_demand_on_one_of_its_cards_or_never_said() {
         let peer = NodeState {
             cards: vec![8 << 30, 16 << 30],

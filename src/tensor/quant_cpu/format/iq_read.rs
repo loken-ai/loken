@@ -350,7 +350,10 @@ mod tests {
 
     /// What each read-only format's dot costs on one thread, in bytes of weight per second. Not a gate.
     #[test]
-    #[ignore = "a measurement: cargo test --release iq_dot_throughput -- --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn iq_dot_throughput() {
         fn run<T: BlockFormat<ActivationBlock = BlockQ8K32>>(name: &str) {
             let blocks = (64 << 20) / std::mem::size_of::<T>();

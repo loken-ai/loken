@@ -199,7 +199,10 @@ mod tests {
     /// A constant output is the whole signal: whatever the latent, the decoder must not
     /// collapse it to one value.
     #[test]
-    #[ignore = "needs the FLUX schnell ae.safetensors under the configured models dir"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs the FLUX schnell ae.safetensors under the configured models dir"
+    )]
     fn decode_varies_at_every_resolution() {
         let hub = crate::config::Config::load_test()
             .get_hf_models_dir()
@@ -275,7 +278,10 @@ mod decode_reference {
     use crate::tensor;
 
     #[test]
-    #[ignore = "needs the FLUX schnell ae.safetensors under the configured models dir"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs the FLUX schnell ae.safetensors under the configured models dir"
+    )]
     fn the_decoder_answers_what_it_answered() {
         let hub = crate::config::Config::load_test()
             .get_hf_models_dir()

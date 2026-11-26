@@ -297,7 +297,7 @@ async fn graphs_survive_a_neighbour(kept: usize, neighbour: usize, batched: bool
 /// T1: a model's recorded graphs survive what a neighbour does to the card's shared scratch:
 /// a wider decode that grows it, an unload and an out-of-memory reclaim that release it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 async fn graphs_survive_a_neighbours_scratch() {
     let test = async {
         for batched in [false, true] {
@@ -357,7 +357,7 @@ async fn the_card_comes_back(leaving: usize, staying: usize) {
 /// T11: what a batched model held on the card comes back when it is unloaded, while another
 /// model keeps the card open.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 async fn the_card_comes_back_after_a_batched_model() {
     let test = async {
         the_card_comes_back(NARROW, WIDE).await;
@@ -457,7 +457,10 @@ async fn registration_beside(ranking: &str, decoding: &str) {
 /// model whose card waits on its tier worker meanwhile.
 /// Both models need expert tiers: they are run on a card of the 16 GB class.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a card and 2 MoE models in the store"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a card and 2 MoE models in the store"
+)]
 async fn a_registration_never_stalls_another_models_decode() {
     const A: &str = "gpt-oss:20b";
     const B: &str = "qwen3-coder:30b";
@@ -476,6 +479,7 @@ async fn a_registration_never_stalls_another_models_decode() {
 
 /// A load for a request compiles the kernels its first prompt runs, with no prompt read.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 async fn a_load_compiles_the_kernels_of_the_first_prompt() {
     let dir = model_on_disk(NARROW);
     let engine = LlmEngine::with_config(InferenceConfig {

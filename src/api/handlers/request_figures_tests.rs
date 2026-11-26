@@ -261,6 +261,7 @@ async fn the_anthropic_route_reports_each_answer() {
 /// A long prompt read slowly is reported on both routes as it is read: comment lines with
 /// what is read of the whole, and the answer's figures in its usage.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn a_slow_prompt_is_reported_as_it_is_read() {
     let _one = ROUTES.lock().await;
     let (state, dir, vocab) = server_with_tiny_model().await;
@@ -346,6 +347,7 @@ async fn leave_while_reading(response: Response) {
 /// A client that leaves a stream while its prompt is read stops the request: no answer is
 /// written and the request never finishes as one.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn a_client_that_leaves_during_the_prompt_stops_the_request() {
     let _one = ROUTES.lock().await;
     let (state, dir, vocab) = server_with_tiny_model().await;

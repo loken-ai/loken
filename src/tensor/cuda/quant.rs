@@ -3760,6 +3760,7 @@ mod small_k_bits {
     ];
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn every_small_k_width_writes_the_one_row_kernel_bits() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the small-K mat-vec is NOT covered by this run");
@@ -3815,6 +3816,7 @@ mod small_k_bits {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_pair_writes_silu_of_the_gate_times_the_up_rows() {
         use crate::tensor::kernel_ffi::{CudaDevice as FfiDevice, CudaStorage, Layout};
         use crate::tensor::quantized::QCudaStorage;
@@ -3879,7 +3881,7 @@ mod small_k_bits {
 #[cfg(test)]
 mod mat_vec_throughput {
     #[test]
-    #[ignore = "measurement: needs a CUDA device"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
     fn what_each_one_row_kernel_reaches() {
         use crate::tensor::cuda::CudaDevice;
         use crate::tensor::gpu_runtime::driver::{LaunchConfig, PushKernelArg};
@@ -4025,7 +4027,7 @@ mod mat_vec_throughput {
 #[cfg(test)]
 mod mat_vec_batch_cost {
     #[test]
-    #[ignore = "measurement: needs a CUDA device"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
     fn what_each_batch_costs() {
         use crate::tensor::cuda::CudaDevice;
         use crate::tensor::quantized::{GgmlDType, MATRIX_ROW_PADDING};
@@ -4116,7 +4118,7 @@ mod mat_vec_batch_cost {
 #[cfg(test)]
 mod launch_lookup_cost {
     #[test]
-    #[ignore = "measurement: needs a CUDA device"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
     fn what_resolving_a_kernel_by_name_costs() {
         use crate::tensor::cuda::CudaDevice;
         let Ok(dev) = CudaDevice::new(0) else {
@@ -4160,6 +4162,7 @@ mod block_dequant_parity {
     /// not an equality. It is sized to the block's own scale: a single misread bit moves a
     /// value by a whole `d`, four orders of magnitude above what is allowed here.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_gpu_block_dequantisers_agree_with_the_host_codec() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the block dequantisers are NOT covered by this run");
@@ -4303,6 +4306,7 @@ mod block_dequant_parity {
     /// with a value the arithmetic cannot produce, and anything still holding it afterwards is
     /// a position nobody wrote.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_superblock_dequantiser_writes_every_position_it_was_launched_for() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the superblock dequantisers are NOT covered by this run");
@@ -4383,6 +4387,7 @@ mod requant_quantize_parity {
     /// to the CPU (the decided target is quality-equivalent), so the check is a tolerance sized to
     /// each block's own step, plus an exact run-to-run reproducibility check.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn gpu_q8_0_is_quality_equivalent_and_reproducible() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the GPU Q8_0 quantiser is NOT covered by this run");
@@ -4454,6 +4459,7 @@ mod requant_q4k_parity {
     /// quantiser (the fit can pick a different candidate scale at a near-tie, so this is not a
     /// pointwise match but an equal-quality one), and is reproducible run-to-run.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn gpu_q4_k_is_quality_equivalent_and_reproducible() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the GPU q4_K quantiser is NOT covered by this run");
@@ -4513,6 +4519,7 @@ mod requant_q3k_parity {
     /// quantiser (the signed fit can settle on a different scale at a near-tie, so equal-quality
     /// rather than pointwise), and is reproducible.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn gpu_q3_k_is_quality_equivalent_and_reproducible() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the GPU q3_K quantiser is NOT covered by this run");
@@ -4567,6 +4574,7 @@ mod requant_q2k_parity {
 
     /// Phase-7 GPU gate for q2_K: equal reconstruction quality to the CPU quantiser, reproducible.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn gpu_q2_k_is_quality_equivalent_and_reproducible() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the GPU q2_K quantiser is NOT covered by this run");
@@ -4603,6 +4611,7 @@ mod requant_q2k_parity {
     /// Weighted by an importance, the device encoder leaves the weighted error the CPU encoder
     /// leaves, to rounding, and gives the same bytes twice.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn gpu_q2_k_guided_matches_the_cpu_encoder() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the GPU guided q2_K quantiser is NOT covered by this run");
@@ -4719,6 +4728,7 @@ mod three_bit_encoders {
 
     /// The card's IQ3_XXS encoder writes the host encoder's blocks, with an importance and without.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn card_iq3_xxs_writes_the_host_blocks() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the card iq3_xxs encoder is NOT covered by this run");
@@ -4761,6 +4771,7 @@ mod three_bit_encoders {
     /// The card encoders of iq2_s, iq3_s, iq4_xs, iq4_nl, q4_K, q5_K and q6_K write the host
     /// encoders' blocks, with an importance and without.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn card_exact_encoders_write_the_host_blocks() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the card exact encoders are NOT covered by this run");
@@ -4820,7 +4831,7 @@ mod three_bit_encoders {
 
     /// Seconds each encoder takes on a 2304 by 5120 matrix, weighted, on the card and on the host.
     #[test]
-    #[ignore = "a timing, not a check"]
+    #[cfg_attr(not(feature = "long-tests"), ignore = "a timing, not a check")]
     fn time_the_encoders_on_an_expert_matrix() {
         let Ok(dev) = CudaDevice::new(0) else {
             return;
@@ -4876,6 +4887,7 @@ mod three_bit_encoders {
 
     /// The card's guided q3_K encoder writes the host encoder's blocks.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn card_q3_k_guided_writes_the_host_blocks() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the card q3_K encoder is NOT covered by this run");
@@ -4914,6 +4926,7 @@ mod iq2_xxs_gpu_tests {
     /// dequantised weight. A misread grid index or sign byte moves a value by a whole point,
     /// which no tolerance this tight would let through.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_iq2_xxs_matvec_matches_the_dequantised_product() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the iq2_xxs matvec is NOT covered by this run");
@@ -4952,6 +4965,7 @@ mod iq2_xxs_gpu_tests {
     /// and a layer's rows. Where an expert runs must not change what it gives, or a greedy decode
     /// depends on which experts earlier requests left on the card.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn card_experts_are_the_hosts_bit_for_bit() {
         for (format, gate, down) in [
             (ExpertFormat::Iq2XxsQ2K, GgmlDType::Iq2Xxs, GgmlDType::Q2K),
@@ -4964,6 +4978,7 @@ mod iq2_xxs_gpu_tests {
     /// IQ2_XXS and Q2_K experts are the host's bit for bit when a warp takes the sub-blocks of a
     /// row in several passes of its lanes, the last pass short, and over tiles of every length.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn card_experts_over_short_lane_passes_are_the_hosts_bit_for_bit() {
         card_experts_match_the_host(
             ExpertFormat::Iq2XxsQ2K,
@@ -5174,7 +5189,10 @@ mod iq2_xxs_gpu_tests {
     /// Time per expert of a prompt's pass over a layer's rows: weights staged each time, then
     /// resident on the card; one thread, then four.
     #[test]
-    #[ignore = "benchmark: run explicitly with --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run with --nocapture"
+    )]
     fn bench_expert_layer_rows() {
         let Ok(dev) = CudaDevice::new(0) else { return };
         let (inter, dim, n) = (2304usize, 5120usize, 128usize);
@@ -5248,6 +5266,7 @@ mod iq2_xxs_gpu_tests {
     /// with the file's bytes; one that no span covers whole is not. Into a slab of the test's
     /// own, filled by the same code as the process's two.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_weight_inside_a_staged_span_is_found_in_the_slab() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the slab is NOT covered by this run");
@@ -5325,6 +5344,7 @@ mod iq2_xxs_gpu_tests {
     /// A GGUF-quantised linear on the card equals the CPU's dequantisation times the input, for each
     /// format the served file carries.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn gpu_quant_linear_matches_the_cpu_dequantisation() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the card quant linear is NOT covered by this run");
@@ -5378,6 +5398,7 @@ mod iq2_xxs_gpu_tests {
 
     /// The stream's mixes, collapse and update on the card equal the host's, to rounding.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn gpu_hc_stream_matches_the_cpu() {
         use crate::inference::generic_transformer::hyper::sinkhorn::{SinkhornMeta, SinkhornMixer};
         use crate::tensor::{Device, Tensor};
@@ -5478,6 +5499,7 @@ mod iq2_xxs_gpu_tests {
 
     /// A rectangular row-major product on the card equals the one on the CPU, to rounding.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn gpu_matmul_host_matches_the_cpu() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the GPU matmul is NOT covered by this run");
@@ -5504,6 +5526,7 @@ mod iq2_xxs_gpu_tests {
     /// On the same weights and importance the device encoder leaves the error the CPU encoder
     /// leaves, to rounding, and gives the same bytes twice.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn gpu_iq2_xxs_matches_the_cpu_encoder() {
         let Ok(dev) = CudaDevice::new(0) else {
             eprintln!("no CUDA device; the GPU iq2_xxs quantiser is NOT covered by this run");

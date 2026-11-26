@@ -889,7 +889,7 @@ mod sigmoid_mul_tests {
 
     /// The one launch gives the gate applied as the tensor ops apply it.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_gated_rows_match_the_tensor_ops() {
         let Ok(card) = crate::tensor::cuda::CudaDevice::new(0).map(Device::Cuda) else {
             return;

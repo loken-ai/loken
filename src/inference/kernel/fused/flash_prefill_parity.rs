@@ -6,7 +6,7 @@ use crate::tensor::{DType, Device, Tensor};
 /// by how much and where it differs. This builds both sides from the same inputs and
 /// reports the error, so a divergence has a size rather than an anecdote.
 #[test]
-#[ignore = "needs a CUDA device"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA device")]
 fn flash_prefill_matches_the_chain_it_replaces() {
     let dev = match Device::new_cuda(0) {
         Ok(d) => d,
@@ -118,7 +118,7 @@ fn flash_prefill_matches_the_chain_it_replaces() {
 /// chunk), heads sharing kv heads, against attention computed in f64 on the host: the split
 /// over the keys and the offset of the causal mask both reached.
 #[test]
-#[ignore = "needs a CUDA device"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA device")]
 fn flash_prefill_over_a_longer_history_matches_exact_attention() {
     let dev = match Device::new_cuda(0) {
         Ok(d) => d,

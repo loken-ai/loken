@@ -498,7 +498,7 @@ mod reduce_tests {
 
     /// A long axis reduced by a block per output gives the serial kernel's sum and max.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn a_long_axis_reduces_to_the_same_sum_and_max() {
         let Ok(card) = crate::tensor::cuda::CudaDevice::new(0).map(Device::Cuda) else {
             return;
@@ -529,7 +529,7 @@ mod copy_tests {
     /// A write into rows, a write from a narrowed source, and a narrow of a middle dim give
     /// what the host's copies give, on either card.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn slice_set_and_narrow_copy_the_rows_they_name() {
         for ordinal in 0..2 {
             let Ok(dev) = Device::new_cuda(ordinal) else {

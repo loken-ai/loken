@@ -78,6 +78,10 @@ impl Divergence {
 /// The pipeline the resident keeps on its card - DiT, decoder, number conditioners - is
 /// planned at half width and fits 2.5 GB. Reads the checkpoint's header only.
 #[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs a checkpoint in the model store"
+)]
 fn resident_pipeline_is_planned_within_two_and_a_half_gigabytes() {
     const BUDGET: u64 = 2_500_000_000;
     let ckpt = ckpt();
@@ -99,7 +103,10 @@ fn resident_pipeline_is_planned_within_two_and_a_half_gigabytes() {
 /// t5-base conditioner parity vs the torch mirror (oracle_t5.py): tokenizer
 /// ids must match exactly, encoder output within f32 noise.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs reference dumps named by SAO_REF_DIR"
+)]
 fn t5_base_encoder_matches_torch() {
     use crate::inference::model::t5::flan::{t5_tokenize, T5Encoder};
     let dir = ref_dir();
@@ -134,7 +141,10 @@ fn t5_base_encoder_matches_torch() {
 /// DiT parity vs the torch mirror (oracle_dit.py): fixed latent [64,64],
 /// t=0.5, the t5 embeds + number-conditioner embeds as cross tokens.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs reference dumps named by SAO_REF_DIR"
+)]
 fn dit_matches_torch() {
     let dir = ref_dir();
     let ckpt = ckpt();
@@ -176,7 +186,10 @@ fn dit_matches_torch() {
 /// End-to-end sampler parity: real DiT + VDenoiser + polyexponential
 /// sigmas + DPM++(2M), 8 deterministic steps (oracle_sampler.py).
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs reference dumps named by SAO_REF_DIR"
+)]
 fn sampler_matches_torch() {
     let dir = ref_dir();
     let dit = load_dit(&ckpt(), &Device::Cpu).expect("load dit");
@@ -215,7 +228,10 @@ fn sampler_matches_torch() {
 /// (t5 -> conditioners -> DiT+CFG -> DPM++ -> Oobleck decode) and check
 /// the audio is non-degenerate. Writes the WAV next to SAO_REF_DIR.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs reference dumps named by SAO_REF_DIR"
+)]
 fn render_smoke() {
     let dir = std::env::var("SAO_REF_DIR").expect("set SAO_REF_DIR");
     let t_cold = std::time::Instant::now();
@@ -282,7 +298,10 @@ fn render_smoke() {
 /// Wall-time probe: one DiT forward at the render's working size, on the
 /// pipeline's chosen device. Diagnoses where the ~4 s/step goes.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "a measurement on the stable-audio checkpoint"
+)]
 fn dit_perf_probe() {
     let ckpt = format!(
         "{}/stable-audio/model.safetensors",
@@ -320,7 +339,10 @@ fn dit_perf_probe() {
 
 /// Wall-time probe: Oobleck decode of a 10 s latent on CPU.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "a measurement on the stable-audio checkpoint"
+)]
 fn decoder_perf_probe() {
     let ckpt = format!(
         "{}/stable-audio/model.safetensors",
@@ -346,7 +368,10 @@ fn decoder_perf_probe() {
 /// Encoder parity vs the torch mirror (oracle_encoder.py): fixed smooth
 /// stereo audio in, mean|scale latents out.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs reference dumps named by SAO_REF_DIR"
+)]
 fn oobleck_encoder_matches_torch() {
     let dir = std::env::var("SAO_REF_DIR").expect("set SAO_REF_DIR");
     let read = |n: &str| -> Vec<f32> {
@@ -391,7 +416,10 @@ fn oobleck_encoder_matches_torch() {
 /// Audio-to-audio smoke: a low-noise variation must stay close to its
 /// source clip; a high-noise one must diverge from it.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the stable-audio checkpoint"
+)]
 fn render_variation_smoke() {
     let (base, _) = render(
         "128 BPM tech house drum loop with deep bass",
@@ -459,7 +487,10 @@ fn render_variation_smoke() {
 /// transient (a multi-GB single allocation); with column tiling it must
 /// complete within an ordinary card's budget.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the stable-audio checkpoint"
+)]
 fn render_long_clip_no_oom() {
     let t0 = std::time::Instant::now();
     let (pcm, sr) = render(
@@ -486,7 +517,10 @@ fn render_long_clip_no_oom() {
 /// (reclaim/retry, then CPU bounce) instead of failing the render.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the stable-audio checkpoint and a card"
+)]
 fn render_under_vram_pressure_no_oom() {
     // Warm load (residency picks its device with normal free VRAM).
     let (_, _) = render("short noise burst", "", 2.0, 4, 1.0, 1, |_, _, _| Ok(())).expect("warm");
@@ -529,7 +563,10 @@ fn render_under_vram_pressure_no_oom() {
 
 /// Folded-weight parity: our weight-norm fold vs torch's effective weight.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs reference dumps named by SAO_REF_DIR"
+)]
 fn head_weight_fold_matches_torch() {
     let dir = std::env::var("SAO_REF_DIR").expect("set SAO_REF_DIR");
     let read = |n: &str| -> Vec<f32> {
@@ -567,7 +604,10 @@ fn head_weight_fold_matches_torch() {
 
 /// Stage-by-stage divergence probe vs the torch mirror's dumps.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs reference dumps named by SAO_REF_DIR"
+)]
 fn oobleck_decoder_stage_probe() {
     let dir = std::env::var("SAO_REF_DIR").expect("set SAO_REF_DIR");
     let read = |n: &str| -> Vec<f32> {
@@ -624,7 +664,10 @@ fn oobleck_decoder_stage_probe() {
 /// is BOTH absolutely and relatively off; the SNR gate bounds the
 /// aggregate audio error far below audibility.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs reference dumps named by SAO_REF_DIR"
+)]
 fn oobleck_decoder_matches_torch() {
     let dir = std::env::var("SAO_REF_DIR").expect("set SAO_REF_DIR");
     let read = |n: &str| -> Vec<f32> {
@@ -678,7 +721,10 @@ fn oobleck_decoder_matches_torch() {
 /// 66 dB; 40 dB, an error of one percent of the signal, bounds what a stage may lose.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "hardware probe: needs the stable-audio weights and a CUDA card"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the stable-audio checkpoint and a CUDA card"
+)]
 fn half_stages_match_their_f32_originals() {
     const MIN_SNR_DB: f64 = 40.0;
     let ckpt = ckpt();

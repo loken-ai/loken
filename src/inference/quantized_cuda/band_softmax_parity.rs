@@ -10,6 +10,7 @@
 use crate::tensor::{DType, Device, Tensor, D};
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_band_softmax_answers_what_the_operations_answer() {
     let Some(device) = crate::tensor::cuda::CudaDevice::new(0)
         .ok()

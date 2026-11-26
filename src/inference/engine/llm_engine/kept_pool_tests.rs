@@ -49,7 +49,10 @@ fn arch_value(path: &std::path::Path, key: &str) -> usize {
 /// Ignored by default: it fills card 0 and needs the model in the store.
 /// Run it alone with `a_serial_prefill_takes_the_room -- --ignored`.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and card 0 alone"
+)]
 fn a_serial_prefill_takes_the_room_of_the_pool_the_worker_kept() {
     if Device::new_cuda(0).is_err() {
         eprintln!("no card 0: skipped");
@@ -103,7 +106,10 @@ fn a_serial_prefill_takes_the_room_of_the_pool_the_worker_kept() {
 /// Ignored by default: it fills card 0 and needs the model in the store.
 /// Run it alone with `handed_over_prompts_land -- --ignored`.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the store and card 0 alone"
+)]
 fn handed_over_prompts_land_beside_the_pool_the_worker_kept() {
     if Device::new_cuda(0).is_err() {
         eprintln!("no card 0: skipped");

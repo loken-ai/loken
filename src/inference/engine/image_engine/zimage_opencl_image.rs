@@ -86,13 +86,19 @@ fn files(dir: &std::path::Path, sub: &str) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs the Z-Image-Turbo snapshot linked as zimage-turbo and an OpenCL device"]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the Z-Image-Turbo snapshot linked as zimage-turbo and an OpenCL device"
+)]
 fn a_whole_image_runs_through_opencl() {
     whole_image(DeviceKind::OpenCL(0), "zimage-opencl.ppm");
 }
 
 #[test]
-#[ignore = "needs the Z-Image-Turbo snapshot linked as zimage-turbo"]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the Z-Image-Turbo snapshot linked as zimage-turbo"
+)]
 fn a_whole_image_runs_on_the_host() {
     whole_image(DeviceKind::Cpu, "zimage-host.ppm");
 }

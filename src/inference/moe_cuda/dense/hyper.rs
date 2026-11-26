@@ -432,7 +432,10 @@ mod timing {
     /// What the mixer's launches cost at the served shapes, int8 rows, one row of input: the
     /// down and inject launch, the up and mean launch, and the combine with the next norm.
     #[test]
-    #[ignore = "measurement: run explicitly with --release --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "long-tests"),
+        ignore = "a measurement: run in a release build with --nocapture"
+    )]
     fn what_a_mixer_costs_a_sublayer() {
         let Ok(card) = crate::tensor::cuda::CudaDevice::new(0).map(Device::Cuda) else {
             return;

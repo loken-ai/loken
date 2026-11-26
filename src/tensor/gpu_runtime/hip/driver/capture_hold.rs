@@ -159,6 +159,7 @@ mod tests {
     /// A buffer the capture allocates and releases stays allocated while the graph lives: every
     /// replay copies through it, and the graph's destruction releases it.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_graph_replays_through_a_buffer_released_while_it_was_captured() {
         let Ok(ctx) = CudaContext::new(0) else {
             return;

@@ -233,6 +233,7 @@ fn worst_difference(tag: &str, shape: Shape, kv: KvQuant, f16_cache: Option<bool
 }
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn frequency_factors_take_the_fused_decode() {
     for (tag, qk_norm, kv, f16) in [
         ("ff-norm-q8", true, KvQuant::Q8, None),
@@ -251,6 +252,7 @@ fn frequency_factors_take_the_fused_decode() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn sink_layers_take_the_fused_decode() {
     for (tag, f16) in [("sinks-f16", true), ("sinks-f32", false)] {
         let shape = Shape {
@@ -264,6 +266,7 @@ fn sink_layers_take_the_fused_decode() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn no_norm_layers_take_the_fused_decode_over_an_f_dtype_cache() {
     for (tag, f16) in [("plain-f16", true), ("plain-f32", false)] {
         let shape = Shape {

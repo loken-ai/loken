@@ -177,6 +177,7 @@ mod tests {
     /// each factor near 1.
     /// One of them gives the fused kernel's bytes.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_fused_norm_quantises_its_row_as_the_quantise_kernel() {
         let Ok(device) = crate::tensor::Device::new_cuda(0) else {
             eprintln!("no card: the kernels run on a card only");

@@ -349,6 +349,7 @@ fn the_capture_holds_the_bits_the_v41_state_captures() {
 /// The verified blocks hold the draft's guesses, or tokens the model rejects when it has none.
 /// The greedy choice of every verified row is the one the V4.1 path made.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn the_generic_draft_guesses_as_the_v41_draft() {
     for (n, layout) in LAYOUTS.into_iter().enumerate() {
         let (file, _) = toy_files(layout, true);

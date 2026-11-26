@@ -1078,7 +1078,10 @@ mod tests {
     /// ladder, the input scaling, the guidance and the decode scaling all have to
     /// agree or the result is noise or a grey field.
     #[test]
-    #[ignore = "needs an SDXL checkpoint + the CLIP tokenizer in the HF cache"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs an SDXL checkpoint + the CLIP tokenizer in the HF cache"
+    )]
     fn generates_an_image_from_a_real_checkpoint() {
         let dir = crate::config::Config::load_test().get_hf_models_dir();
         let ckpt = std::fs::read_dir(dir.join("raymnants"))
@@ -1155,7 +1158,10 @@ mod tests {
     /// leaves it. A single strength proves nothing - an implementation that ignored
     /// the input entirely, or one that returned it untouched, each passes half of this.
     #[test]
-    #[ignore = "needs an SDXL checkpoint + the CLIP tokenizer in the HF cache"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs an SDXL checkpoint + the CLIP tokenizer in the HF cache"
+    )]
     fn img2img_strength_moves_between_the_source_and_a_fresh_render() {
         let dir = crate::config::Config::load_test().get_hf_models_dir();
         let ckpt = std::fs::read_dir(dir.join("raymnants"))

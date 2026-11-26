@@ -144,6 +144,7 @@ fn keep_all(model: &mut GenericHeteroTransformer) {
 
 /// The card's router gives the host's bits for a single row, whatever the input width.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_router_gives_the_hosts_bits() {
     if !card_present() {
         eprintln!("no card 0: skipped");
@@ -183,6 +184,7 @@ fn the_card_router_gives_the_hosts_bits() {
 
 /// The card's router gives, over several rows, the host's bits for each row alone.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_router_gives_the_hosts_bits_over_rows() {
     if !card_present() {
         eprintln!("no card 0: skipped");
@@ -207,6 +209,7 @@ fn the_card_router_gives_the_hosts_bits_over_rows() {
 /// The card's router gives the same bits over a prompt's rows in several groups as in 1 group,
 /// a last group shorter than the others included.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_router_gives_the_same_bits_in_groups_of_rows() {
     if !card_present() {
         eprintln!("no card 0: skipped");
@@ -265,6 +268,7 @@ fn same_greedy(rows_at_once: bool) {
 /// A prompt fed 1 token at a time over the card weights chooses the greedy tokens the host's
 /// products choose.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_prompt_row_by_row_over_the_card_weights_keeps_the_greedy_tokens() {
     if !card_present() {
         eprintln!("no card 0: skipped");
@@ -276,6 +280,7 @@ fn a_prompt_row_by_row_over_the_card_weights_keeps_the_greedy_tokens() {
 /// A prompt of several rows over the card weights chooses the greedy tokens the host's products
 /// choose.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_prompt_over_the_card_weights_keeps_the_greedy_tokens() {
     if !card_present() {
         eprintln!("no card 0: skipped");
@@ -287,6 +292,7 @@ fn a_prompt_over_the_card_weights_keeps_the_greedy_tokens() {
 /// The batched decode of 2 sequences over the card weights gives each sequence the bits of its
 /// serial decode.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_batched_decode_over_the_card_weights_gives_each_sequence_its_serial_bits() {
     if !card_present() {
         eprintln!("no card 0: skipped");
@@ -326,6 +332,7 @@ fn a_batched_decode_over_the_card_weights_gives_each_sequence_its_serial_bits() 
 /// The load's split keeps on the card only what it measured to save, takes it from the room,
 /// and the card residency counts it.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_split_takes_from_the_room_what_the_card_keeps() {
     if !card_present() {
         eprintln!("no card 0: skipped");
@@ -406,6 +413,7 @@ fn greedy_tokens(
 /// A cache that takes its room back in the middle of a decode drops the weights every token
 /// reads from the card, and the host's paths give the host's greedy tokens from then on.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_weight_the_cache_takes_back_in_a_decode_runs_on_the_host_from_then_on() {
     if !card_present() {
         eprintln!("no card 0: skipped");
@@ -429,6 +437,7 @@ fn a_weight_the_cache_takes_back_in_a_decode_runs_on_the_host_from_then_on() {
 /// A cache reserved for the working window lends nothing, and a decode drops no weight every
 /// token reads from the card.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn nothing_is_lent_or_dropped_at_the_working_window() {
     use crate::inference::place::layer_executor::{DeviceKind, HeteroPlan, HeteroSegment};
     if !card_present() {

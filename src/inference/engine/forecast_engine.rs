@@ -252,6 +252,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn forecast_beats_naive_baselines_on_a_seasonal_series() {
         let Some(dir) = local_forecaster() else {
             eprintln!("no forecaster checkpoint downloaded; skipped");

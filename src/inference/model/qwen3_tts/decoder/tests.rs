@@ -202,6 +202,10 @@ fn sample_frames(dec: &CodecDecoder, n: usize) -> Vec<Vec<u32>> {
 /// The waveform of 8 frames has its samples, each within the bound, and the same frames give
 /// the same samples twice.
 #[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs a checkpoint in the model store"
+)]
 fn the_published_waveform_has_its_samples_and_repeats() {
     let Some(dir) = published() else { return };
     for dec in decoders(&dir) {
@@ -247,6 +251,10 @@ fn whole_chain(dec: &CodecDecoder) -> Chain {
 /// The second pass keeps fewer frames than the first.
 /// The front runs in 2 passes over a list longer than its left context.
 #[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs a checkpoint in the model store"
+)]
 fn a_chunked_decode_gives_the_whole_decode() {
     let Some(dir) = published() else { return };
     for dec in decoders(&dir) {
@@ -305,6 +313,10 @@ fn a_chunked_decode_gives_the_whole_decode() {
 /// The back runs in passes of a few frames past its left context, so a group crosses passes.
 /// Each group's time is printed.
 #[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs a checkpoint in the model store"
+)]
 fn a_streamed_decode_gives_the_whole_decode() {
     let Some(dir) = published() else { return };
     for dec in decoders(&dir) {
@@ -343,7 +355,10 @@ fn a_streamed_decode_gives_the_whole_decode() {
 /// over its left context and the new frames, then the back over its left context and the new
 /// frames.
 #[test]
-#[ignore = "a timing, run on demand in a release build"]
+#[cfg_attr(
+    not(feature = "long-tests"),
+    ignore = "a timing, run on demand in a release build"
+)]
 fn the_time_of_a_streamed_call_past_the_left_context() {
     let Some(dir) = published() else { return };
     for dec in decoders(&dir) {
@@ -378,7 +393,10 @@ fn the_time_of_a_streamed_call_past_the_left_context() {
 
 /// The time of one cold decode of 8 and of 300 frames on each device.
 #[test]
-#[ignore = "a timing, run on demand in a release build"]
+#[cfg_attr(
+    not(feature = "long-tests"),
+    ignore = "a timing, run on demand in a release build"
+)]
 fn the_decode_time_of_8_and_300_frames() {
     let Some(dir) = published() else { return };
     for dec in decoders(&dir) {
@@ -478,6 +496,7 @@ fn placements() -> Vec<(Vec<(usize, u64)>, f64, &'static str)> {
 /// The toy's transformer on the generic layers, its projections around them, gives the
 /// reference's rows past the window.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_toy_transformer_on_the_generic_layers_matches_the_reference() {
     let toy = codec_class_tests::Toy::write("codec-glue", 2, 6);
     let g = codec_class_tests::Geometry::of(&toy.root);
@@ -494,6 +513,10 @@ fn the_toy_transformer_on_the_generic_layers_matches_the_reference() {
 /// The published transformer on the generic layers gives the reference's rows over more frames
 /// than its window, on the host and on the cards.
 #[test]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs a card and a checkpoint in the model store"
+)]
 fn the_published_transformer_matches_the_reference() {
     let Some(dir) = published() else { return };
     let file = weights_of(&dir);
@@ -513,6 +536,10 @@ fn the_published_transformer_matches_the_reference() {
 /// The dry plans of the published transformer's layers by their own demand: a card that holds
 /// half of their weights, a card that holds all of the demand, the host alone.
 #[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs a checkpoint in the model store"
+)]
 fn the_published_transformer_places_by_its_own_demand() {
     use crate::inference::place::layer_executor::DeviceKind;
     let Some(dir) = published() else { return };

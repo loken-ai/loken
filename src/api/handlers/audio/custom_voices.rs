@@ -831,7 +831,10 @@ mod tests {
     /// A voice from a clip is made under a consent recording.
     /// A deleted voice is refused.
     #[tokio::test]
-    #[ignore = "needs both published checkpoints in the test store"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs both published checkpoints in the test store"
+    )]
     async fn a_voice_is_created_spoken_and_deleted_through_the_routes() {
         let Some(hf) = linked_store() else {
             eprintln!("a published checkpoint is not in the test store");

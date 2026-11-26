@@ -779,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_card_keeps_the_tokens_the_host_keeps() {
         let meta = IndexerMeta {
             heads: 2,
@@ -791,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_card_keeps_the_same_blocks_among_equal_scores() {
         // A frequency base so large that nothing rotates, and a row that repeats every 8
         // tokens: blocks pool to a few distinct keys, so most scores tie.
@@ -805,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_card_keeps_the_tokens_the_host_keeps_at_the_width_of_a_model() {
         let meta = IndexerMeta {
             heads: 4,
@@ -818,7 +818,7 @@ mod tests {
 
     /// A prompt read in chunks keeps on the card the tokens the host keeps, row by row.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_card_keeps_the_tokens_of_a_prompt_chunk_the_host_keeps() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         for (meta, base, period) in [
@@ -876,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn a_card_takes_over_the_host_cache_and_the_host_the_card_cache() {
         let meta = IndexerMeta {
             heads: 2,

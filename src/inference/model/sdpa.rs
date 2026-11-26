@@ -546,7 +546,7 @@ mod gpu_tile_tests {
     /// change is a silent precision edit to every DiT in the tree, and "close enough"
     /// is exactly how that would get shipped.
     #[test]
-    #[ignore = "needs a CUDA device"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA device")]
     fn bf16_softmax_is_bit_identical_to_the_f32_round_trip() {
         use crate::tensor::{DType, Device, Tensor};
         let Ok(dev) = Device::new_cuda(0) else {
@@ -609,7 +609,7 @@ mod gpu_tile_tests {
     //   cargo test -p loken --profile fast gpu_sdpa_tile_parity -- --ignored --nocapture
     #[cfg(feature = "gpu")]
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA card")]
     fn gpu_sdpa_tile_parity() {
         let dev = match crate::tensor::cuda::CudaDevice::new(0) {
             Ok(d) => crate::tensor::Device::Cuda(d),
@@ -757,7 +757,7 @@ mod flash_headroom {
 
     #[cfg(feature = "gpu")]
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
     fn tiled_scores_versus_flash_at_the_wan_shape() {
         let dev = match crate::tensor::cuda::CudaDevice::new(0) {
             Ok(d) => Device::Cuda(d),
@@ -904,7 +904,7 @@ mod flash_dit_tests {
     /// goes, so the comparison is a relative error over the whole output.
     #[cfg(feature = "gpu")]
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA card")]
     fn it_matches_the_tiled_path() {
         for ordinal in 0..crate::inference::place::device_probe::card_count() {
             // The kernel runs on the cards the build carries it for; any other card is refused,
@@ -985,7 +985,7 @@ mod flash_dit_tests {
     /// And is it worth having. Both video shapes, against the path in production.
     #[cfg(feature = "gpu")]
     #[test]
-    #[ignore]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
     fn it_is_faster_at_the_video_shapes() {
         let dev = match crate::tensor::cuda::CudaDevice::new(0) {
             Ok(d) => Device::Cuda(d),

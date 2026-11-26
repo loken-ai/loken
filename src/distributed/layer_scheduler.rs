@@ -757,6 +757,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn placements_agree_over_the_case_table() {
         // A scheduler with one registered remote server, so the row that places
         // layers behind the network gets a non-zero per-shard latency term.

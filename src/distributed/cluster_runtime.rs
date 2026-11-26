@@ -429,6 +429,7 @@ mod card_wire_tests {
     use super::PeerReport;
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_report_from_an_older_build_carries_no_cards() {
         let old = r#"{"node_id":"a","models":[],"serves":null,"load":0.0,"busy":0,"lanes":1,
             "devices":[],"prefix_blocks":[],"prefill_tok_per_s":0.0,"decode_tok_per_s":0.0,
@@ -444,6 +445,7 @@ mod card_wire_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn cost_by_model_defaults_empty_and_round_trips() {
         // An older build says nothing about placement cost: the field defaults empty.
         let old = r#"{"node_id":"a","models":[],"serves":null,"load":0.0,"busy":0,"lanes":1,

@@ -1344,6 +1344,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
     fn snapshots_of_one_conversation_store_their_shared_blocks_once() {
         let d = dir("shared");
         let store = StateStore::open(d.clone(), 0, 8).unwrap();

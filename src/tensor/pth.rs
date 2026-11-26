@@ -595,7 +595,10 @@ mod tests {
     // Loads the EzAudio VAE .pt and reports the inventory. Run:
     //   cargo test --release -p server pth::tests::probe_ezaudio_vae -- --ignored --nocapture
     #[test]
-    #[ignore = "needs the EzAudio VAE .pt under the HF cache"]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "prints the tensors of the EzAudio VAE checkpoint"
+    )]
     fn probe_ezaudio_vae() {
         let p = format!(
             "{}/.cache/huggingface/hub/models--OpenSound--EzAudio/snapshots/main/ckpts/vae/1m.pt",

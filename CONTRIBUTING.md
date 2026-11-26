@@ -29,15 +29,30 @@ CUDA 13.3 is the tested toolkit.
 
 ## Test
 
+A plain `cargo test` runs the fast set: the tests that need no card, no model and no long run.
+The CI runs the fast set on the host build.
 Run `cargo test --lib --profile gate` before opening a pull request.
 
-| Where | What runs |
-|---|---|
-| CI | The suite on the host |
-| Your machine | The card tests |
+Each other test belongs to a segment, and a Cargo feature adds it.
 
-Tests marked `#[ignore]` need model weights on disk or several cards.
-`config.test.toml.example` shows how to point them at your weights.
+| Feature | Adds the tests that |
+|---|---|
+| `card-tests` | Open a card: CUDA, ROCm, OpenCL or Vulkan. |
+| `model-tests` | Read what lives outside the repository: the model stores, a checkpoint or a dump. |
+| `long-tests` | Run long on the host and need nothing else. |
+
+A test in a segment carries `#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]`, with its own segment and need.
+A test that needs a card and a model names both features inside `all(...)`.
+
+| Run | Command |
+|---|---|
+| The fast set | `cargo test` |
+| One segment | `cargo test --features card-tests` |
+| Every test, on a machine with cards | `cargo test --features card-tests,model-tests,long-tests -- --test-threads=1` |
+| Every test, with the AMD cards too | `cargo test --features rocm,card-tests,model-tests,long-tests -- --test-threads=1` |
+
+Some card tests fill card 0, so the run of every test takes 1 thread.
+`config.test.toml.example` shows how to point the model tests at your weights.
 
 ## Style
 

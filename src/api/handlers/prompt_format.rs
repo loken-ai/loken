@@ -1804,6 +1804,10 @@ mod tests {
     /// read the way the server reads it, and the test skips itself without the store, like
     /// the tokenizer fixtures do.
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn every_declared_template_renders_with_and_without_tools() {
         let store = std::env::var("OLLAMA_MODELS")
             .map(std::path::PathBuf::from)

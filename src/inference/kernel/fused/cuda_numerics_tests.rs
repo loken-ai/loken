@@ -20,6 +20,7 @@ pub(super) fn try_open_cuda() -> Option<Device> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn fused_bias_gelu_new_matches_unfused_reference() {
     let dev = match try_open_cuda() {
         Some(d) => d,
@@ -93,6 +94,7 @@ fn fused_bias_gelu_new_falls_back_on_cpu() {
 /// (rows<=64 -> block_dim = 896.next_power_of_two() = 1024) and the narrow
 /// path (rows>64 -> block 256), against an f64 reference.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn fused_rmsnorm_f32_parity_cols896() {
     let dev = match try_open_cuda() {
         Some(d) => d,
@@ -149,6 +151,7 @@ fn fused_rmsnorm_f32_parity_cols896() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn fused_phi2_residual_merge_matches_unfused_reference() {
     let dev = match try_open_cuda() {
         Some(d) => d,
@@ -213,6 +216,7 @@ fn fused_phi2_residual_merge_matches_unfused_reference() {
 /// Gemma4 post_ffn_norm replacement depends on this. A divergence
 /// here means generated tokens may drift from the reference path.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn fused_rmsnorm_then_add_matches_unfused_reference() {
     let dev = match try_open_cuda() {
         Some(d) => d,
@@ -272,6 +276,7 @@ fn fused_rmsnorm_then_add_matches_unfused_reference() {
 /// This is the kernel used at gemma4's PLE block tail; a divergence
 /// here would produce silent token drift across all gemma4 layers.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn fused_rmsnorm_add_scale_matches_unfused_reference() {
     let dev = match try_open_cuda() {
         Some(d) => d,
@@ -336,6 +341,7 @@ fn fused_rmsnorm_add_scale_matches_unfused_reference() {
 /// contiguous copies. Must match the unfused
 /// `gate.gelu()?.mul(&up)?` reference within ~1 ULP.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn fused_split_gelu_mul_matches_unfused_reference() {
     let dev = match try_open_cuda() {
         Some(d) => d,
@@ -388,6 +394,7 @@ fn fused_split_gelu_mul_matches_unfused_reference() {
 /// `silu(narrow_gate) * narrow_up` within ~1 ULP. Same packing
 /// invariant as the GELU variant.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn fused_split_silu_mul_matches_unfused_reference() {
     let dev = match try_open_cuda() {
         Some(d) => d,
@@ -441,6 +448,7 @@ fn fused_split_silu_mul_matches_unfused_reference() {
 /// chain Path B step 3 will rely on to skip the
 /// per-token memcpy_dtoh sync.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn fused_penalty_argmax_u32_drives_embedding_forward() {
     use crate::tensor::DType;
 
@@ -488,6 +496,7 @@ fn fused_penalty_argmax_u32_drives_embedding_forward() {
 /// `fused_penalty_argmax_u32_with_device` returns the token of `fused_penalty_argmax`.
 /// Both run the same kernels and differ only in where the token is left.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn fused_penalty_argmax_u32_matches_the_host_returning_path() {
     let dev = match try_open_cuda() {
         Some(d) => d,
@@ -530,6 +539,7 @@ fn host_greedy(v: &[f32], pen: &[u32], penalty: f32) -> u32 {
 /// The greedy tokens equal those of a host scan, ties included.
 /// The token tensor the u32 path hands out holds the latest token.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_sampled_token_allocates_nothing_on_the_card() {
     let dev = match try_open_cuda() {
         Some(d) => d,
@@ -604,6 +614,7 @@ fn fused_phi2_residual_merge_falls_back_on_cpu() {
 /// of the range draws the best token, one inside the second token's share draws the second,
 /// the nucleus cuts the tail, and the repeat penalty moves a token down the order.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn sample_topk_draws_by_cumulative_share() {
     let dev = match try_open_cuda() {
         Some(d) => d,
@@ -638,6 +649,7 @@ fn sample_topk_draws_by_cumulative_share() {
 /// The f16 fused residual add + rmsnorm against a host reference, for a width the 16-byte
 /// kernel serves and for one it does not. The kept sum is exact, the norm is within 1 ulp of f16.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn fused_add_rmsnorm_f16_matches_a_host_reference() {
     let Some(dev) = try_open_cuda() else {
         eprintln!("skipping: no usable CUDA device");
@@ -695,6 +707,7 @@ fn fused_add_rmsnorm_f16_matches_a_host_reference() {
 /// The rows a float embedding table gathers on the card are the rows of the table, widened to
 /// f32, in the order of the ids and for a repeated id.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_float_embedding_table_gathers_its_rows_on_the_card() {
     use crate::tensor::quantized::{GgmlDType, QTensor};
     let Some(dev) = try_open_cuda() else {
@@ -735,6 +748,7 @@ fn a_float_embedding_table_gathers_its_rows_on_the_card() {
 /// The batched greedy argmax picks the lowest index among equal maxima, for widths the 16-byte
 /// kernels serve and for one they do not, in f32 and in f16.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn batched_argmax_breaks_ties_to_the_lowest_index() {
     use crate::tensor::DType;
     let Some(dev) = try_open_cuda() else {
@@ -772,6 +786,7 @@ fn batched_argmax_breaks_ties_to_the_lowest_index() {
 /// larger buffer at an even and at an odd element offset. The odd offset must return `None`, and
 /// the fallback on the 2 halves must then equal the reference. A buffer of 0 rows returns `None`.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn silu_mul_gu_f16_matches_the_narrow_copies_and_silu_mul() {
     let Some(dev) = try_open_cuda() else {
         eprintln!("skipping: no usable CUDA device");
@@ -864,6 +879,7 @@ fn silu_mul_gu_f16_matches_the_narrow_copies_and_silu_mul() {
 /// 32 q heads and 8 kv heads at 130 rows, and heads of 80 and 96 values, whose block has idle
 /// threads.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn prefill_rope_kv_write_f16_matches_the_separate_launches() {
     use crate::inference::cache::paged_attention::{rope_apply, rope_cos_sin};
     let Some(dev) = try_open_cuda() else {
@@ -980,6 +996,7 @@ fn prefill_rope_kv_write_f16_matches_the_separate_launches() {
 /// idle). Q and every row of the store must equal the separate launches bit for bit, and the slots
 /// that no row owns stay zero.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn decode_rope_kv_write_f16_matches_rope_apply_and_paged_kv_write_bitwise() {
     let Some(dev) = try_open_cuda() else {
         eprintln!("skipping: no usable CUDA device");
@@ -1086,6 +1103,7 @@ fn decode_stage_case(dev: &Device, hd: usize, with_norms: bool) {
 /// heads and a head of 64, 128 and 256 values. On a card that has the flash kernel, the
 /// head-major launch must take the shapes.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn head_major_attention_matches_the_cast_transpose_and_cast_path() {
     let Some(dev) = try_open_cuda() else {
         eprintln!("skipping: no usable CUDA device");

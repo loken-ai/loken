@@ -109,7 +109,7 @@ fn chain(c: &Case, q: &Tensor, k: &Tensor, v: &Tensor, scale: f32, dev: &Device)
 /// chunk, a later chunk over a longer history, group sizes that do not divide the tile,
 /// lengths off the tile grid, the head sizes (64, 128 and 256), and a sliding window.
 #[test]
-#[ignore = "needs a CUDA device"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA device")]
 fn flash_prefill_gqa_matches_exact_attention() {
     let dev = match Device::new_cuda(0) {
         Ok(d) => d,
@@ -267,7 +267,7 @@ fn flash_prefill_gqa_matches_exact_attention() {
 /// Throughput of the GQA flash prefill over late prefill chunks: a chunk of queries
 /// against a growing history, reported as achieved tensor TFLOP/s.
 #[test]
-#[ignore = "needs a CUDA device; a measurement, not a check"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
 fn flash_prefill_gqa_throughput() {
     let dev = match Device::new_cuda(0) {
         Ok(d) => d,

@@ -614,7 +614,7 @@ mod half_width {
     /// A half weight uploaded to a card by pieces of a few rows has the bits of the whole upload.
     #[cfg(feature = "gpu")]
     #[test]
-    #[ignore = "needs a card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_half_weight_uploaded_by_pieces_matches_the_whole_upload() {
         let Ok(dev) = Device::new_cuda(0) else {
             return;

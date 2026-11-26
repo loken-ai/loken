@@ -94,6 +94,7 @@ fn words() -> String {
 /// arm, reads each expert from the file the V4.1 backend read it from, and answers with its
 /// recorded tokens and text.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn the_engine_serves_a_variant_file_through_the_generic_arm_as_the_v41_backend() {
     let (root, _, _) = store("serve", Variant::Q4);
     for choice in CHOICES {

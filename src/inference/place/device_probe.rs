@@ -893,7 +893,10 @@ mod primary_ctx_tests {
     /// so does a card that ran cuBLAS, whose runtime keeps the primary context until the card is
     /// released. A released card opens again and computes the same answer.
     #[test]
-    #[ignore = "hardware probe: needs a second CUDA card and owns its context state"]
+    #[cfg_attr(
+        not(feature = "card-tests"),
+        ignore = "needs a second CUDA card and owns the card contexts of its process"
+    )]
     fn a_card_holds_no_context_once_its_last_user_is_gone() {
         let ord = 1usize;
         if crate::tensor::gpu_runtime::driver::result::init().is_err() {
@@ -1023,6 +1026,7 @@ mod measured_tests {
     /// A card that opens reports a positive, repeatable throughput, and a card too full to time
     /// reports none.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_card_that_opens_is_timed_once_and_a_full_one_is_not() {
         let Ok(device) = crate::tensor::Device::new_cuda(0) else {
             return;

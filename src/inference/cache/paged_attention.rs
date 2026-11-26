@@ -947,6 +947,7 @@ mod tests {
     /// and over the suffix of a cached prefix.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_card_attends_a_prompt_as_the_host_does() {
         use crate::tensor::{DType, Device, Tensor};
         let Ok(card) = Device::new_cuda(0) else {

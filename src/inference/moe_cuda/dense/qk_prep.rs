@@ -197,7 +197,7 @@ mod tests {
     /// The launch gives what the separate stages give, for both layouts of the rotation, with
     /// and without a norm, from F16 and F32 rows.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_input_stage_matches_its_separate_launches() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         let (n_head, n_kv, hd, rope_dim) = (6usize, 2usize, 64usize, 32usize);
@@ -311,7 +311,7 @@ mod tests {
     /// Rows at once give each row what the one-row launch gives it, bit for bit, from F16 and
     /// F32 rows, each row with its own tables.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn rows_at_once_give_each_row_its_own_launch() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         let (n_head, n_kv, hd, rope_dim, rows) = (6usize, 2usize, 64usize, 32usize, 3usize);

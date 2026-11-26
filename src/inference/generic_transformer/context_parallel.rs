@@ -526,6 +526,7 @@ mod tests {
     /// decoded row.
     #[cfg(feature = "gpu")]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_cards_part_is_the_portable_part() {
         let Ok(card) = Device::new_cuda(0) else {
             return;

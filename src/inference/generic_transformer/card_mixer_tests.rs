@@ -160,6 +160,7 @@ fn compare(
 
 /// Every layer's token mixer holds weights on the card, and none is left on the host.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn every_token_mixer_of_a_card_plan_holds_weights_on_the_card() {
     if !card_present() {
         return;
@@ -189,6 +190,7 @@ fn every_token_mixer_of_a_card_plan_holds_weights_on_the_card() {
 /// The model with its token mixers on the card gives records no farther from the exact
 /// reference's than the host model's, and the reference's greedy tokens.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_mixers_stay_as_close_to_the_exact_reference_as_the_host() {
     if !card_present() {
         return;
@@ -236,6 +238,7 @@ fn the_card_mixers_stay_as_close_to_the_exact_reference_as_the_host() {
 /// reference's than the same model on the host, and the reference's greedy tokens.
 /// The engram, the residual mixing and the feed-forward stay on the host.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_card_mixers_with_engram_layers_stay_as_close_to_the_exact_reference_as_the_host() {
     if !card_present() {
         return;
@@ -285,6 +288,7 @@ pub(super) fn rows(seed: u64, n: usize, width: usize) -> Tensor {
 /// reference's on the card than on the host, on the same rows: a prompt, a decode past the
 /// window, and a continued prompt.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_mixer_outputs_of_the_card_stay_as_close_to_the_exact_ones_as_the_host() {
     if !card_present() {
         return;
@@ -334,6 +338,7 @@ fn the_mixer_outputs_of_the_card_stay_as_close_to_the_exact_ones_as_the_host() {
 /// The step ends with the output on the host, so the host clock around it spans the card's work.
 /// The figures are for comparing two builds on one machine.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_decode_step_through_the_token_mixers_is_timed() {
     if !card_present() {
         return;

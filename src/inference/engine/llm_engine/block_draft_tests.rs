@@ -149,6 +149,7 @@ pub(super) async fn collect(engine: LlmEngine, prompt: String, new: usize) -> St
 /// drafting wrong, or drafting right then wrong, a greedy answer is the one the plain decode
 /// gives, and the arm is the one that drafted.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn a_block_draft_gives_the_plain_greedy_answer() {
     let new = 20;
     let (plain_engine, prompt) = engine_with(Head::Plain).await;
@@ -187,6 +188,7 @@ async fn a_block_draft_gives_the_plain_greedy_answer() {
 /// Port of `a_streamed_native_draft_gives_the_plain_greedy_text`: the streamed decode drafts
 /// through the same arm and gives the same text.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn a_streamed_block_draft_gives_the_plain_greedy_text() {
     let new = 20;
     let (plain_engine, prompt) = engine_with(Head::Plain).await;
@@ -221,6 +223,7 @@ async fn a_streamed_block_draft_gives_the_plain_greedy_text() {
 /// The block draft the file carries drafts through the same arm, in the plain and the streamed
 /// decode, and gives the plain greedy text.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn the_block_draft_of_the_file_gives_the_plain_greedy_text() {
     let new = 20;
     let (plain_engine, prompt) = engine_with(Head::Plain).await;
@@ -244,6 +247,7 @@ async fn the_block_draft_of_the_file_gives_the_plain_greedy_text() {
 /// same arm and gives the plain greedy text.
 /// A share of the layers takes none.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn the_block_draft_beside_the_file_gives_the_plain_greedy_text() {
     let new = 20;
     let path = toy_with_companion(LAYOUT);

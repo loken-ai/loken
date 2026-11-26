@@ -724,6 +724,7 @@ fn build_gguf_placed(
 /// memory loads them there, and answers as the load on the host does.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn gateless_experts_in_host_memory_answer_on_a_card() {
     use crate::inference::place::layer_executor::{DeviceKind, HeteroSegment};
     let Ok(card) = Device::new_cuda(0) else {
@@ -1521,6 +1522,7 @@ fn awq_host_layers_hold_their_codes_as_blocks() {
 /// An AWQ layer on a card holds its keys and values in the configured cache format.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn an_awq_layer_on_a_card_takes_the_configured_cache_format() {
     use crate::inference::cache::quant_kv::QuantKv;
     use crate::inference::engine::llm_engine::KvQuant;

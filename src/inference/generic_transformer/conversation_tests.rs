@@ -612,6 +612,7 @@ fn the_same_prompt_again_reads_its_tail() {
 
 /// A state is dropped once its lease has run out, and a turn after that reads its prompt whole.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_state_past_its_lease_is_dropped() {
     let f = Fixture::new("conv-lease");
     let mut b = GenericBackend(f.model());
@@ -830,7 +831,7 @@ fn a_kept_answer_leaves_the_next_turn_its_boundary_state() {
 /// [`a_kept_answer_leaves_the_next_turn_its_boundary_state`] with the model on a card.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_kept_answer_leaves_the_next_turn_its_boundary_state_on_a_card() {
     for kept in [Kept::Copied, Kept::RowsInPlace, Kept::Host] {
         for side in [false, true] {

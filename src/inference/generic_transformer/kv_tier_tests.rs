@@ -125,7 +125,7 @@ fn a_selecting_tier_decodes_past_the_card() {
 /// The tier on cards: one card, then the layers over 2 cards when the machine has them.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs a CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA card")]
 fn every_page_attended_on_cards_gives_the_logits_of_the_whole_cache() {
     let path = tiny_model::write("kv-tier-card", LAYERS);
     let runs: Vec<Vec<(usize, usize)>> = match Device::new_cuda(1).is_ok() {

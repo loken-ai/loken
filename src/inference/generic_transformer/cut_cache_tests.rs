@@ -82,7 +82,7 @@ fn handed(got: &[f32], alone: &[f32], reader: &[f32], what: &str) {
 /// The model that takes them decodes on to the logits it computes reading the prompt itself:
 /// bit for bit between 2 cut caches.
 #[test]
-#[ignore = "needs a CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA card")]
 fn rows_of_a_cut_cache_are_handed_over_both_ways() {
     let path = tiny_model::write("cut-handover", LAYERS);
     let prompt = [1u32, 4, 2, 9, 3, 5];
@@ -132,7 +132,7 @@ fn rows_of_a_cut_cache_are_handed_over_both_ways() {
 /// A conversation on a model whose cache is cut over cards resumes its second turn from the
 /// snapshot of its first, after another prompt took the cache.
 #[test]
-#[ignore = "needs a CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA card")]
 fn a_cut_cache_resumes_a_conversation_from_its_snapshot() {
     let path = tiny_model::write("cut-turns", LAYERS);
     let first = [1u32, 4, 2, 9, 3, 5, 8];
@@ -157,7 +157,7 @@ fn a_cut_cache_resumes_a_conversation_from_its_snapshot() {
 /// The decode state of a hybrid whose global layer's cache is cut over cards is handed over
 /// between it and the hybrid whole, both ways.
 #[test]
-#[ignore = "needs a CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA card")]
 fn the_state_of_a_hybrid_with_a_cut_cache_is_handed_over_both_ways() {
     hybrid_state_is_handed_over("cut-state", &|path, cut| load(path, HYBRID_LAYERS, cut));
 }

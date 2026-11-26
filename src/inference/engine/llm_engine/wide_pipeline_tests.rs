@@ -98,6 +98,7 @@ fn a_share_of_a_wide_file_holds_its_layers() {
 /// the bits of the whole model's backend: a prompt, decode steps, a verify cut back inside its
 /// rows, the decodes after it, and a new prompt.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_wide_head_and_tail_give_the_bits_of_the_whole_backend() {
     let tokens = prompt();
     let s = tokens.len() - BLOCK;
@@ -173,6 +174,7 @@ fn a_wide_head_and_tail_give_the_bits_of_the_whole_backend() {
 /// greedy requests, plain then streamed, with the tokens and the text of an engine holding the
 /// whole model.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn a_wide_pipeline_through_the_engine_gives_the_text_of_one_node() {
     for layout in LAYOUTS {
         let n = layout.0.len();

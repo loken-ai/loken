@@ -55,7 +55,7 @@ fn close(got: &[f32], want: &[f32], what: &str) {
 }
 
 #[test]
-#[ignore = "needs two idle CUDA cards"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs two idle CUDA cards")]
 fn a_layer_split_across_two_cards_computes_the_whole_layer() {
     if Device::new_cuda(1).is_err() {
         eprintln!("skipping: two usable CUDA devices are needed");
@@ -128,7 +128,7 @@ fn a_layer_split_across_two_cards_computes_the_whole_layer() {
 /// whole: the model whole imports what the split one exports, the split one imports what the
 /// whole one exports, and both decode on to the same logits.
 #[test]
-#[ignore = "needs a CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA card")]
 fn rows_of_a_split_layer_are_handed_over_whole() {
     // A single card holds both shares when no second one is there.
     let second = usize::from(Device::new_cuda(1).is_ok());
@@ -164,7 +164,7 @@ fn rows_of_a_split_layer_are_handed_over_whole() {
 /// A mixture whose cards each hold a range of the experts computes what it computes whole on one
 /// card: a prompt, decoded tokens, a verify batch and a cut back.
 #[test]
-#[ignore = "needs two idle CUDA cards"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs two idle CUDA cards")]
 fn a_mixture_split_across_two_cards_computes_the_whole_layer() {
     if Device::new_cuda(1).is_err() {
         eprintln!("skipping: two usable CUDA devices are needed");
@@ -214,6 +214,7 @@ fn a_mixture_split_across_two_cards_computes_the_whole_layer() {
 /// use, so a library that cannot sum is found here and not at a layer.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_group_of_one_card_sums_through_nccl() {
     use crate::tensor::{DType, Device, Tensor};
     let Ok(device) = Device::new_cuda(0) else {
@@ -232,6 +233,7 @@ fn a_group_of_one_card_sums_through_nccl() {
 /// Two cards sum a block through the communicators the split layers use.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn two_cards_sum_through_nccl() {
     use crate::tensor::{DType, Device, Tensor};
     let (Ok(first), Ok(second)) = (Device::new_cuda(0), Device::new_cuda(1)) else {
@@ -259,6 +261,7 @@ fn two_cards_sum_through_nccl() {
 /// The measurements the planner takes before it weighs a split, in its order, then the sum.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_planner_measurements_then_a_sum_across_two_cards() {
     use crate::inference::place::device_probe as probe;
     if crate::tensor::Device::new_cuda(1).is_err() {

@@ -1916,7 +1916,7 @@ mod sink_attention_tests {
     /// Time of one host prefill attention call at a long-context chunk: a prompt chunk of 512
     /// queries against 10 007 keys, 64 query heads over 8 key/value heads of 128.
     #[test]
-    #[ignore = "timing, run by hand"]
+    #[cfg_attr(not(feature = "long-tests"), ignore = "timing, run by hand")]
     fn host_prefill_attention_timing() {
         let (nh, nkv, hd, seq, kv) = (64usize, 8usize, 128usize, 512usize, 10_007usize);
         let dev = Device::Cpu;

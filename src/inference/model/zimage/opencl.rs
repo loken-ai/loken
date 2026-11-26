@@ -1462,7 +1462,7 @@ mod tiled_gemm_on_device {
     }
 
     #[test]
-    #[ignore = "needs an OpenCL device"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an OpenCL device")]
     fn the_tiled_products_match_the_host() {
         let devices = enumerate_opencl_devices();
         assert!(!devices.is_empty(), "no OpenCL device");

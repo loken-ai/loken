@@ -190,6 +190,7 @@ fn on_the_host_a_step_whose_states_were_not_copied_runs_once() {
 
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn on_a_card_a_step_whose_states_were_not_copied_runs_once() {
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("skipping: no usable card");

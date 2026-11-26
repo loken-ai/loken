@@ -187,6 +187,7 @@ fn l2(want: &[f32], got: &[f32]) -> f64 {
 /// margin exceeds their distance, on a script with 2 interleaved sequences, a rewind and a step
 /// of 2 rows, over 5 loads.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_decoded_row_on_the_card_stream_keeps_the_hosts_tokens_beyond_a_near_tie() {
     if !card_present() {
         eprintln!("no card 0: skipped");
@@ -205,6 +206,7 @@ fn a_decoded_row_on_the_card_stream_keeps_the_hosts_tokens_beyond_a_near_tie() {
 /// The prefills give the host's bits and the decoded rows choose the host's greedy token
 /// wherever the host's margin exceeds their distance, over 5 loads.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_token_mixer_on_the_stream_card_keeps_the_hosts_tokens_beyond_a_near_tie() {
     if !card_present() {
         eprintln!("no card 0: skipped");
@@ -275,6 +277,7 @@ fn stream_keeps_the_hosts_tokens_beyond_a_near_tie(
 /// A step of 2 rows over a model whose layers keep their mixers on the card runs on the host and
 /// gives each row the host's bits.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_step_of_2_rows_keeps_the_hosts_bits() {
     if !card_present() {
         eprintln!("no card 0: skipped");
@@ -303,6 +306,7 @@ fn a_step_of_2_rows_keeps_the_hosts_bits() {
 
 /// The load times the card mixers of a layer against the host's and counts their bytes.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_load_measures_the_card_mixers() {
     if !card_present() {
         eprintln!("no card 0: skipped");

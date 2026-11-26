@@ -260,7 +260,7 @@ async fn each_way_is_measured_before_the_measures_decide() {
 /// place: no copy of the first turn left the cards.
 #[cfg(feature = "gpu")]
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs 2 CUDA cards"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs 2 CUDA cards")]
 async fn a_prompt_is_handed_over_to_and_from_a_cache_cut_over_cards() {
     // The load and the hand-over are logged with the result.
     let _ = tracing_subscriber::fmt()
@@ -360,6 +360,7 @@ const SLOW_PREFILL_PERIODS: u32 = 3;
 /// A peer that answers the handover alone, as an instance without the streamed answer does,
 /// still reads the prompts of an instance that asks for the stream.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn a_peer_without_the_streamed_answer_still_hands_a_prompt_over() {
     let _paused = crate::request_metrics::PREFILL_PAUSE_LOCK.lock().await;
     let (root, vocab) = models_dir();
@@ -393,6 +394,7 @@ async fn a_peer_without_the_streamed_answer_still_hands_a_prompt_over() {
 /// while the peer reads it, the peer's progress before its handover lands, and the answer's
 /// figures in its usage.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 async fn a_prompt_the_peer_reads_is_reported_as_it_is_read() {
     let _paused = crate::request_metrics::PREFILL_PAUSE_LOCK.lock().await;
     let (root, vocab) = models_dir();

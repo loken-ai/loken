@@ -424,7 +424,10 @@ mod tests {
     // Loads the ~10GB fp8 encoder and runs one forward. Ignored (heavy, needs local weights):
     //   cargo test -p loken --profile fast native_qwen3vl_textenc -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs the Qwen3-VL fp8 text encoder checkpoint"
+    )]
     fn qwen3vl_one_forward() {
         let path = format!(
             "{}/boogu/text_encoders/qwen3vl_8b_fp8_scaled.safetensors",

@@ -83,6 +83,7 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn every_admitted_head_shape_decodes_like_the_reference() {
     let Ok(dev) = CudaDevice::new(0) else {
         eprintln!("no CUDA device; the Q8 attention kernels NOT covered by this run");
@@ -171,6 +172,7 @@ fn every_admitted_head_shape_decodes_like_the_reference() {
 /// The split-K flash decode at the lengths a conversation reaches: its split count grows with
 /// the cache, so a shape right at forty positions says nothing about one at two thousand.
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn flash_decode_matches_the_reference_at_long_lengths() {
     let Ok(dev) = CudaDevice::new(0) else {
         eprintln!("no CUDA device; the split-K flash decode NOT covered by this run");

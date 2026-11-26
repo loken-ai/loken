@@ -102,6 +102,7 @@ fn the_latent_layers_are_stored_as_their_own_kinds() {
 /// The rows go on their grids, so the manifest is a fraction of the f32 state.
 /// Too few blocks are refused.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_restored_snapshot_decodes_the_bits_of_the_live_model() {
     let tokens = tokens();
     for (ratios, kv_src, index_src) in LAYOUTS {
@@ -154,6 +155,7 @@ fn a_restored_snapshot_decodes_the_bits_of_the_live_model() {
 /// A state captured straight after a decode, the way a turn ends, restores and decodes the
 /// same bits.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_state_left_by_decoding_restores_to_the_bit() {
     let tokens = tokens();
     for (ratios, kv_src, index_src) in LAYOUTS {
@@ -231,6 +233,7 @@ fn a_block_is_a_whole_number_of_groups() {
 /// end, then a longer prompt restored at the first's end. The remainder and the decode after
 /// it give the bits of a twin that read both prompts.
 #[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
 fn a_stored_state_restores_through_the_store_and_decodes_the_same_bits() {
     let tokens = tokens();
     let first = &tokens[..41];

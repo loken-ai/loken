@@ -79,7 +79,7 @@ fn products(dtype: GgmlDType, n: usize, k: usize, seed: u64) -> (Vec<f32>, Vec<f
 /// A card's mat-vec of a nibble format stays as close to the float product as the host's
 /// integer dot does, at the widths of a served layer.
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_nibble_format_matvec_on_a_card_matches_the_float_product() {
     let mut failures = Vec::new();
     for dtype in FORMATS {
@@ -108,7 +108,7 @@ fn a_nibble_format_matvec_on_a_card_matches_the_float_product() {
 /// The time of a card's mat-vec of a nibble format, a row at a time, for a comparison between
 /// builds.
 #[test]
-#[ignore = "needs an idle CUDA card"]
+#[cfg_attr(not(feature = "card-tests"), ignore = "a measurement on a CUDA card")]
 fn time_a_nibble_format_matvec_on_a_card() {
     let card = Device::new_cuda(0).expect("a card for the card test");
     for dtype in [GgmlDType::Q4_0, GgmlDType::Q5_0] {

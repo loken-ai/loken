@@ -396,6 +396,7 @@ mod tests {
     /// environment has no multicast rather than failing - a sandbox without it must not read
     /// as a broken protocol.
     #[test]
+    #[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
     fn a_node_hears_another_over_the_real_socket() {
         let Ok(listener) = bind_discovery(Ipv4Addr::LOCALHOST) else {
             eprintln!("no multicast here - skipping the socket path");

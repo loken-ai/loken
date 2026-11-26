@@ -2103,7 +2103,10 @@ mod tests {
     /// The rate the device reads a large buffer at, and the host reads memory at: the bound
     /// on a decode step, which reads each weight once.
     #[test]
-    #[ignore = "needs an OpenCL device"]
+    #[cfg_attr(
+        not(feature = "card-tests"),
+        ignore = "a measurement on an OpenCL device"
+    )]
     fn memory_bandwidth() {
         for (i, id) in super::super::opencl::layer_devices()
             .into_iter()
@@ -2259,7 +2262,7 @@ mod tests {
     /// The device quantiser makes the host's q8_0 codes and scales, and the sum of each
     /// block's codes.
     #[test]
-    #[ignore = "needs an OpenCL device"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an OpenCL device")]
     fn quantiser_matches_the_host() {
         use crate::tensor::quant_cpu::{BlockFormat, BlockQ8_0};
         for (i, id) in super::super::opencl::layer_devices()
@@ -2316,7 +2319,7 @@ mod tests {
     /// Every finite half the kernels read, the subnormal ones included, comes out as its value
     /// on a device built to flush subnormal floats.
     #[test]
-    #[ignore = "needs an OpenCL device"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an OpenCL device")]
     fn halves_read_whole_where_subnormal_floats_flush() {
         let source = format!(
             "{}\n__kernel void halves(__global const uint* h, __global float* out) {{\n    \
@@ -2378,7 +2381,7 @@ mod tests {
 
     /// Every format's mat-vec, narrow and wide, against the dequantised weights on the host.
     #[test]
-    #[ignore = "needs an OpenCL device"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an OpenCL device")]
     fn mat_vec_matches_the_dequantised_weights() {
         for (i, id) in super::super::opencl::layer_devices()
             .into_iter()
@@ -2438,7 +2441,10 @@ mod tests {
     /// the sizes the small models use. A `dense_stack.cl` in the working directory replaces
     /// the built-in source, to try a kernel without rebuilding.
     #[test]
-    #[ignore = "needs an OpenCL device"]
+    #[cfg_attr(
+        not(feature = "card-tests"),
+        ignore = "a measurement on an OpenCL device"
+    )]
     fn mat_vec_rates() {
         for (i, id) in super::super::opencl::layer_devices()
             .into_iter()
@@ -2522,7 +2528,10 @@ mod tests {
     /// Time per launch of the prompt program's mat-vec over a full chunk, against the decode
     /// program's mat-vec over one row, on the shapes of a small model's layer.
     #[test]
-    #[ignore = "needs an OpenCL device"]
+    #[cfg_attr(
+        not(feature = "card-tests"),
+        ignore = "a measurement on an OpenCL device"
+    )]
     fn chunk_mat_vec_rates() {
         for (i, id) in super::super::opencl::layer_devices()
             .into_iter()
@@ -2587,7 +2596,10 @@ mod tests {
 
     /// What a launch costs on its own, and one that reads what the last one wrote.
     #[test]
-    #[ignore = "needs an OpenCL device"]
+    #[cfg_attr(
+        not(feature = "card-tests"),
+        ignore = "a measurement on an OpenCL device"
+    )]
     fn launch_costs() {
         for (i, id) in super::super::opencl::layer_devices()
             .into_iter()
@@ -2645,7 +2657,7 @@ mod tests {
 
     /// The probe placement relies on says, device by device, whether the barrier holds.
     #[test]
-    #[ignore = "needs an OpenCL device"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an OpenCL device")]
     fn the_layers_are_offered_only_where_they_run() {
         for (i, id) in super::super::opencl::layer_devices()
             .into_iter()
@@ -2658,7 +2670,10 @@ mod tests {
     /// A device-wide barrier between the workgroups of one launch: its cost, and whether data
     /// written before it is seen after it.
     #[test]
-    #[ignore = "needs an OpenCL device"]
+    #[cfg_attr(
+        not(feature = "card-tests"),
+        ignore = "a measurement on an OpenCL device"
+    )]
     fn grid_barrier() {
         for (i, id) in super::super::opencl::layer_devices()
             .into_iter()

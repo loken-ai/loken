@@ -1168,6 +1168,7 @@ mod tests {
     /// the hypotheses transformers' search finishes when it reads each beam's logits by a plain
     /// decode of that beam alone.
     #[test]
+    #[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
     fn the_search_over_a_model_answers_what_transformers_answers() {
         use crate::inference::engine::model_backend::GenericBackend;
         use crate::inference::generic_transformer::tiny_model;

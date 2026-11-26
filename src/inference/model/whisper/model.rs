@@ -550,6 +550,7 @@ mod tests {
     /// On a card a decoder block holds its projections in F32 at a level that does not
     /// narrow, and its step projections in half precision at one that does.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_decoder_block_on_a_card_narrows_only_when_the_level_does() {
         let Ok(card) = Device::new_cuda(0) else {
             eprintln!("no card 0: skipped");

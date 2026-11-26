@@ -206,7 +206,7 @@ mod tests {
     /// The rows of a verify through one launch give what the rows launched one after the
     /// other give, bit for bit, the window advanced in place between them.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_rows_of_one_launch_are_the_rows_launched_in_turn() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         let (kg, kd, vg, vd, taps, rows) = (2usize, 64usize, 6usize, 48usize, 4usize, 3usize);
@@ -277,7 +277,7 @@ mod tests {
 
     /// the normalised heads copied to the value heads in either order, and the gates.
     #[test]
-    #[ignore = "needs an idle CUDA card"]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
     fn the_input_stage_matches_its_separate_launches() {
         let dev = Device::new_cuda(0).expect("a card for the card test");
         let (kg, kd, vg, vd, taps) = (2usize, 64usize, 6usize, 48usize, 4usize);

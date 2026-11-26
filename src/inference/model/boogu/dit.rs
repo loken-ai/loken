@@ -1179,7 +1179,10 @@ mod tests {
     // default (heavy, needs the local weights). Run with:
     //   cargo test -p loken --profile fast native_boogu_dit -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the Boogu DiT checkpoint and a card"
+    )]
     fn boogu_dit_one_forward() {
         let path = format!(
             "{}/boogu/diffusion_models/boogu_image_turbo_fp8_scaled.safetensors",
@@ -1225,7 +1228,10 @@ mod tests {
     // Inputs/outputs live in the dir given by BOOGU_REF_DIFF_DIR. Run with:
     //   BOOGU_REF_DIFF_DIR=... cargo test -p loken --release boogu_dit_ref_diff -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs reference dumps named by BOOGU_REF_DIFF_DIR"
+    )]
     fn boogu_dit_ref_diff() {
         let dir = std::env::var("BOOGU_REF_DIFF_DIR").expect("set BOOGU_REF_DIFF_DIR");
         let read_f32 = |name: &str| -> Vec<f32> {
@@ -1276,7 +1282,10 @@ mod tests {
     // Stage-level variant of the ref-diff: replicates the forward while dumping every stage so
     // the first diverging module (vs the torch reference's forward hooks) can be identified.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs reference dumps named by BOOGU_REF_DIFF_DIR"
+    )]
     fn boogu_dit_stage_diff() {
         let dir = std::env::var("BOOGU_REF_DIFF_DIR").expect("set BOOGU_REF_DIFF_DIR");
         let read_f32 = |name: &str| -> Vec<f32> {

@@ -195,6 +195,7 @@ mod tests {
     /// A released buffer comes back to the next request of its class on the same stream, and
     /// not to another stream's.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_released_buffer_is_reused_on_its_own_stream_only() {
         let Ok(ctx) = super::super::CudaContext::new(0) else {
             return;

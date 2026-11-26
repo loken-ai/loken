@@ -576,6 +576,7 @@ fn checkpoints_run_as_stored(
 /// It runs on card 0 of the runtime the build carries: CUDA, or HIP for a ROCm build.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_float_checkpoint_on_a_card_runs_as_stored() {
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("skipping: no card");
@@ -623,6 +624,7 @@ fn a_float_checkpoint_on_a_card_runs_as_stored() {
 /// Where the level narrows, the rows are read in the matrix's format and land farther.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn half_matrix_rows_are_read_in_f32_at_reference() {
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("skipping: no card");
@@ -696,6 +698,7 @@ fn half_matrix_rows_are_read_in_f32_at_reference() {
 /// format asked, and the ledger records it.
 #[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_float_projection_rebuilt_to_fit_is_rebuilt_on_the_card() {
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("skipping: no card");
@@ -732,6 +735,7 @@ fn a_float_projection_rebuilt_to_fit_is_rebuilt_on_the_card() {
 /// It covers GGUF files and checkpoint directories.
 #[cfg(feature = "vulkan")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_float_checkpoint_on_vulkan_runs_as_stored() {
     use crate::inference::place::layer_executor::HeteroSegment;
     let devices = crate::inference::kernel::vulkan::devices();

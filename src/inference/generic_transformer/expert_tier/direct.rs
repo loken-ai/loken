@@ -290,6 +290,7 @@ mod tests {
     /// in chunks of a page.
     #[cfg(all(target_os = "linux", feature = "gpu"))]
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn the_card_brings_values_down_through_the_bounce_buffers() {
         use crate::tensor::gpu_runtime::driver::DevicePtr;
         use std::sync::atomic::AtomicUsize;

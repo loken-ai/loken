@@ -902,6 +902,7 @@ mod card_tests {
     /// keys.
     /// A load with a full-width cache keeps the file's norm weights.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn scaled_keys_read_closer_to_the_full_width_cache_on_every_path() {
         if Device::new_cuda(0).is_err() {
             eprintln!("skipping: no usable card");
@@ -955,6 +956,7 @@ mod card_tests {
     /// cache with the file's projections.
     /// A load with a full-width cache, and a load on the host, keep the file's projections.
     #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn folded_projections_read_closer_to_the_full_width_cache_on_every_path() {
         if Device::new_cuda(0).is_err() {
             eprintln!("skipping: no usable card");
