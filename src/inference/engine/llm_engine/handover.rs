@@ -12,6 +12,10 @@ impl LlmEngine {
         prompt: &str,
         probe: Option<std::sync::Arc<crate::request_metrics::RequestProbe>>,
     ) -> AnyResult<Vec<u8>> {
+        // A placement that refuses the hand-over says why before it reads the prompt.
+        if let Some(why) = self.handover_refusal().await {
+            return Err(anyhow!("this instance hands no prompt over: {why}"));
+        }
         let params = GenerationParams {
             max_tokens: Some(1),
             temperature: Some(0.0),
@@ -37,6 +41,24 @@ impl LlmEngine {
         })
         .await?
     }
+
+    /// Why the loaded model, where it sits, takes and gives no prompt hand-over.
+    /// `None` when it does, or when no model is loaded.
+    pub(crate) async fn handover_refusal(&self) -> Option<&'static str> {
+        let mut guard = self.model_state.lock().await;
+        handover_refusal(guard.as_mut()?.model.as_mut())
+    }
+}
+
+/// Why `model`, where it sits, takes and gives no prompt hand-over, or `None` when it does.
+/// A state hand-over carries what a snapshot of rows cannot.
+fn handover_refusal(
+    model: &mut dyn crate::inference::engine::model_backend::ModelBackend,
+) -> Option<&'static str> {
+    if model.handover_carries_state() {
+        return None;
+    }
+    model.generic_mut()?.kv_handover_refusal()
 }
 
 /// The handover of the snapshot holding `tokens`: the rows of the part of them it holds.
@@ -160,6 +182,13 @@ pub(super) fn pull_prompt_from_peer(
         model.best_kv_snapshot(prompt_tokens).map_or(0, |(_, c)| c)
     };
     if prompt_tokens.len() < held + chunk {
+        return None;
+    }
+    // A placement that cannot take the hand-over does not ask the peer for it.
+    if let Some(why) = handover_refusal(model) {
+        warn!(
+            "prefill peer {peer}: this instance takes no hand-over: {why}; the prompt is read here"
+        );
         return None;
     }
     if !rates.peer_reads(peer, prompt_tokens.len(), prompt_tokens.len() - held) {

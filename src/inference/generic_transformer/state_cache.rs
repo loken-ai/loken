@@ -1555,6 +1555,26 @@ impl GenericHeteroTransformer {
         !self.is_recurrent() && !self.layers.iter().any(|l| l.kv_cache.is_windowed())
     }
 
+    /// Why this placement takes and gives no hand-over as rows of KV, or `None` when it does.
+    /// The rows of a hand-over go through a snapshot of the cache.
+    /// A placement whose cache keeps no snapshot refuses it.
+    pub(crate) fn kv_handover_refusal(&self) -> Option<&'static str> {
+        if self.supports_kv_snapshots() {
+            return None;
+        }
+        Some(if !self.opencl.is_empty() {
+            "its layers run through OpenCL, whose cache keeps no snapshot"
+        } else if !self.vulkan.is_empty() {
+            "its layers run through Vulkan, whose cache keeps no snapshot"
+        } else if self.has_kv_tier() {
+            "its cache keeps a long context's pages in host memory and no snapshot"
+        } else if self.is_recurrent() {
+            "its recurrent state does not travel as rows of KV"
+        } else {
+            "its host cache quantised to 8 bits keeps no snapshot"
+        })
+    }
+
     /// Whether this model's decode state is more than rows of KV (a recurrent mixer, a windowed
     /// layer) and can still travel in a state handover: no wide-residual layer, no host q8 cache,
     /// no layer split over cards.

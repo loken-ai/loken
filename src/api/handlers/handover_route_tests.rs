@@ -7,6 +7,7 @@
 //! The peer's reading is relayed to the request as it goes.
 //! A peer that answers the handover alone still serves.
 //! A peer whose model sits in its batch worker reads the prompt on its serial path.
+//! A placement whose cache keeps no snapshot refuses the hand-over and reads the prompt itself.
 //! An instance measures the hand-over and its own read before it decides between them.
 
 use super::model_manager::LoadedModelEntry;
@@ -111,24 +112,49 @@ async fn instance_with(
     state
 }
 
+/// The engine of `state` serving [`MODEL`].
+async fn engine(state: &APIServer) -> Arc<LlmEngine> {
+    state.get_engine(MODEL).await.expect("the model is loaded")
+}
+
 /// Keeps the lone requests of `asker` on the serial path, the one that asks a peer.
 /// Keeps the lone requests of `peer` in its batch worker and moves its model there with a
 /// short request of its own, as a server on a card does.
+/// A peer whose placement serves no batch worker stays on its serial path.
+/// So does a peer whose card refused the worker's pool, as a card that other instances or
+/// processes fill does.
 async fn ask(asker: &APIServer, peer: &APIServer, vocab_size: usize) {
-    let engine = |s: &APIServer| {
-        let s = s.clone();
-        async move { s.get_engine(MODEL).await.expect("the model is loaded") }
-    };
     engine(asker).await.hold_lone_requests_on(false);
     let peer_engine = engine(peer).await;
     peer_engine.hold_lone_requests_on(true);
+    let batches = peer_engine.batches_where_it_sits().await;
     answer(peer, prompt(SHORT_PROMPT_WORDS, vocab_size, 6)).await;
-    #[cfg(feature = "gpu")]
+    let in_worker = peer_engine.is_continuous().await;
     assert!(
-        crate::inference::place::device_probe::card_count() == 0
-            || peer_engine.is_continuous().await,
-        "the peer's model is not in its batch worker"
+        !batches || in_worker || peer_engine.batch_worker_refused(),
+        "the peer's model sits where it batches, is not in its batch worker and was not refused one"
     );
+    assert!(
+        batches || !in_worker,
+        "the peer's model sits where it does not batch and is in a batch worker"
+    );
+}
+
+/// Why the model of `state`, where it sits, takes and gives no hand-over.
+async fn refusal(state: &APIServer) -> Option<&'static str> {
+    engine(state).await.handover_refusal().await
+}
+
+/// Checks a long prompt the asker's cache served `cached` tokens of.
+/// The peer handed it over, or the asker's placement refused the hand-over and read it all.
+fn assert_handed_over(cached: u64, refusal: Option<&str>) {
+    match refusal {
+        None => assert!(cached > 0, "the peer did not hand the prompt over"),
+        Some(why) => assert_eq!(
+            cached, 0,
+            "a placement that refuses the hand-over took one: {why}"
+        ),
+    }
 }
 
 /// A prompt of `words` words of the vocabulary, starting at word `first`.
@@ -185,7 +211,7 @@ async fn a_prompt_is_handed_over_between_2_instances_both_ways() {
         let (text, cached) = answer(to, long.clone()).await;
         let (want, read_alone) = answer(&alone, long).await;
         assert_eq!(read_alone, 0, "the instance without a peer read the prompt");
-        assert!(cached > 0, "the peer did not hand the prompt over");
+        assert_handed_over(cached, refusal(to).await);
         assert_eq!(text, want, "the handed prompt gave another answer");
     }
     ask(&a, &b, vocab).await;
@@ -220,7 +246,7 @@ async fn a_peer_whose_worker_is_busy_still_hands_a_prompt_over() {
         OWN_REQUESTS,
         "the peer's own requests were not all answered"
     );
-    assert!(cached > 0, "the peer did not hand the prompt over");
+    assert_handed_over(cached, refusal(&a).await);
     assert_eq!(text, want, "the handed prompt gave another answer");
 }
 
@@ -247,8 +273,15 @@ async fn each_way_is_measured_before_the_measures_decide() {
         assert_eq!(text, want, "a long prompt gave another answer");
         cached.push(held);
     }
+    let refused = refusal(&a).await;
     let _ = std::fs::remove_dir_all(&root);
-    assert!(cached[0] > 0, "the unmeasured peer was not asked");
+    match refused {
+        None => assert!(cached[0] > 0, "the unmeasured peer was not asked"),
+        Some(why) => assert_eq!(
+            cached, [0; 3],
+            "a placement that refuses the hand-over took one: {why}"
+        ),
+    }
     assert_eq!(cached[1], 0, "the unmeasured local read was not taken");
 }
 
@@ -338,15 +371,17 @@ async fn a_prompt_with_an_image_is_read_here_on_both_paths() {
     let text = prompt(LONG_PROMPT_WORDS, vocab, 41);
     let mut rx = engine.generate_stream(&text, params()).await.unwrap();
     while rx.recv().await.is_some() {}
+    let refused = engine.handover_refusal().await;
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(
         with_image, 0,
         "a prompt with an image was offered to the peer"
     );
+    // A placement that refuses the hand-over offers no prompt to the peer.
     assert_eq!(
         asked.load(Ordering::SeqCst),
-        1,
-        "the prompt of text alone was not offered to the peer"
+        usize::from(refused.is_none()),
+        "the prompt of text alone was not offered to the peer as the placement allows: {refused:?}"
     );
 }
 
@@ -385,8 +420,9 @@ async fn a_peer_without_the_streamed_answer_still_hands_a_prompt_over() {
     tokio::spawn(async move { axum::serve(peer_port, app).await.unwrap() });
 
     let (_, cached) = answer(&a, prompt(LONG_PROMPT_WORDS, vocab, 5)).await;
+    let refused = refusal(&a).await;
     let _ = std::fs::remove_dir_all(&root);
-    assert!(cached > 0, "the peer did not hand the prompt over");
+    assert_handed_over(cached, refused);
 }
 
 /// A streamed chat answer whose prompt the peer reads reports the reading of the whole prompt
@@ -427,6 +463,7 @@ async fn a_prompt_the_peer_reads_is_reported_as_it_is_read() {
         .await
         .unwrap();
     crate::request_metrics::PREFILL_PAUSE_MS.store(0, Ordering::Relaxed);
+    let refused = refusal(&a).await;
     let _ = std::fs::remove_dir_all(&root);
 
     let sse = String::from_utf8(bytes.to_vec()).unwrap();
@@ -449,7 +486,11 @@ async fn a_prompt_the_peer_reads_is_reported_as_it_is_read() {
     let cached = usage["prompt_tokens_details"]["cached_tokens"]
         .as_u64()
         .unwrap_or_else(|| panic!("no cached tokens in {usage}"));
-    assert!(cached > 0, "the peer did not hand the prompt over: {usage}");
+    assert_handed_over(cached, refused);
+    // A placement that refuses the hand-over reads the prompt itself: no peer reading to relay.
+    if refused.is_some() {
+        return;
+    }
     let prompt_tokens = usage["prompt_tokens"].as_u64().unwrap();
     assert!(
         comments.contains(&(0, prompt_tokens)),

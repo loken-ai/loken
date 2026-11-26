@@ -173,6 +173,27 @@ impl LlmEngine {
         signal.record(other, decode(f64::MIN_POSITIVE));
     }
 
+    /// Whether the loaded model, where it sits, serves from a batch worker: it is in one, or
+    /// its placement lets it move into one.
+    #[cfg(test)]
+    pub(crate) async fn batches_where_it_sits(&self) -> bool {
+        self.model_state
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|s| s.model.batched_server().is_some() || s.model.cb_eligible_gpu())
+    }
+
+    /// Whether a move into the batch worker was refused, as when the card has no room for the
+    /// pool of two lanes.
+    #[cfg(test)]
+    pub(crate) fn batch_worker_refused(&self) -> bool {
+        self.batching
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cannot_batch()
+    }
+
     /// Moves the model into its batch worker. Called by a request that holds the serial gate,
     /// so no serial generation is running. Says whether the model serves from its worker.
     pub async fn serve_batched(&self) -> bool {
