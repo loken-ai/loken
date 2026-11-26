@@ -2342,6 +2342,7 @@ impl ModelBackend for GenericBackend {
         if PREFILL_TAKES_KEPT_STATES.with(|c| c.get()) {
             self.0.drop_kv_snapshots_for(u64::MAX);
         }
+        self.0.begin_context_need(from + tokens);
         self.make_room_for_prefill(from, tokens);
         self.0.reserve_context(from + tokens);
         let t = std::time::Instant::now();

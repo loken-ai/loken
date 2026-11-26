@@ -6348,6 +6348,236 @@ mod tests {
         }
     }
 
+    /// A conversation that outgrows the context its caches were made for, on a card whose room
+    /// for a cache growth is what the expert tier's extra slots give back.
+    /// Its second turn does not find that room: the model is placed again, once.
+    /// The model placed again holds the context the failed turn asked for before its state comes
+    /// back, from the free memory the placement left for its caches alone.
+    /// Every extra slot stays: the room a prefill and a decode work in is left whole.
+    /// A placement that left no free memory for the caches does not hold the context, says so
+    /// with a cache growth error, and keeps its extra slots too.
+    /// The second turn and a third then run with no growth refused and no other placement.
+    /// Their logits and the tokens decoded after them are those of the same conversation on a
+    /// card with room and no new placement, bit for bit.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+    fn a_new_placement_holds_the_context_the_conversation_needs() {
+        use crate::inference::engine::model_backend::{
+            GenericBackend, ModelBackend, SNAPSHOT_ROOM_HELD_BY_PREFILL,
+        };
+        use crate::inference::generic_transformer::state_cache_tests::{prompt, write_hybrid};
+        use crate::inference::place::recover;
+        use crate::inference::serve::spec_kv_cache::{SpecKvCache, CARD_GROWTH_ROOM};
+        struct Hooks;
+        impl Drop for Hooks {
+            fn drop(&mut self) {
+                CARD_GROWTH_ROOM.with(|r| *r.borrow_mut() = None);
+                SNAPSHOT_ROOM_HELD_BY_PREFILL.with(|c| c.set(false));
+            }
+        }
+        let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("skipping: no usable CUDA device");
+            return;
+        };
+        let dir = crate::test_dir("loken-hold-context");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hybrid.gguf");
+        write_hybrid(&path);
+        // The caches are made for 16 positions; the turns read 40, 56 and 72 tokens.
+        let (first_cap, answer, decoded) = (16usize, 8usize, 4usize);
+        let tokens = prompt(72);
+        let turns = [&tokens[..40], &tokens[..56], &tokens[..72]];
+        let _hooks = Hooks;
+        // Every kept state goes to host memory: a new placement then keeps it.
+        SNAPSHOT_ROOM_HELD_BY_PREFILL.with(|c| c.set(true));
+        // A model placed on the card, its expert tier holding extra slots, its growing caches
+        // made for `first_cap` positions of `dtype`, as a quantised cache is made at its load.
+        let place_with = |dtype: Option<DType>| {
+            let g = crate::tensor::quantized::gguf_file::open_mapped(&path).unwrap();
+            let bytes = g.mmap.clone();
+            let blocks = 4usize;
+            let mut model = super::super::GenericHeteroTransformer::from_gguf_with_kv_quant(
+                g.content,
+                &bytes[..],
+                &std::collections::HashMap::from([(0, card.clone())]),
+                &crate::inference::place::layer_executor::HeteroPlan::forced_gpu(blocks, blocks, 0),
+                crate::inference::engine::llm_engine::KvQuant::Off,
+                None,
+            )
+            .unwrap();
+            let hidden = model.config.embedding_length;
+            let (tiers, stager) = attach_tiers_of(&mut model, &card, 4, 8, (hidden, 64));
+            let mut grown = Vec::new();
+            for (i, layer) in model.layers.iter_mut().enumerate() {
+                if matches!(layer.mixer, super::super::mixer::Mixer::Attention)
+                    && !layer.kv_cache.is_windowed()
+                {
+                    layer.kv_cache = SpecKvCache::new(first_cap);
+                    if let Some(dtype) = dtype {
+                        let (n_kv, head_dim) = (layer.n_kv_head, layer.head_dim);
+                        layer
+                            .kv_cache
+                            .preallocate(n_kv, head_dim, dtype, &card)
+                            .unwrap();
+                    }
+                    grown.push(i);
+                }
+            }
+            assert!(
+                !grown.is_empty(),
+                "no attention layer keeps a growing cache"
+            );
+            stager.plan_decode_need(0);
+            model.set_answer_tokens(answer);
+            (GenericBackend(model), tiers, grown)
+        };
+        // The type the caches keep their rows in, read from a first write.
+        let dtype = {
+            let (mut b, _, grown) = place_with(None);
+            let x = Tensor::new(&tokens[..1], &Device::Cpu)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap();
+            b.0.forward(&x, 0).unwrap();
+            b.0.layers[grown[0]]
+                .kv_cache
+                .k_buffer()
+                .expect("the first write made the buffers")
+                .dtype()
+        };
+        let place = || place_with(Some(dtype));
+        // The card's room for a cache growth: `free`, and what the extra slots of `tiers` gave
+        // back.
+        let room_of = |tiers: &[Arc<LayerTier>], free: u64| {
+            let held: Vec<u64> = tiers.iter().map(|t| t.extra_bytes()).collect();
+            let given = tiers.to_vec();
+            CARD_GROWTH_ROOM.with(|r| {
+                *r.borrow_mut() = Some(Box::new(move || {
+                    free + given
+                        .iter()
+                        .zip(&held)
+                        .filter(|(t, _)| !t.has_extra())
+                        .map(|(_, b)| *b)
+                        .sum::<u64>()
+                }))
+            });
+        };
+        // Reads a turn, the state at its last token but one kept, then decodes greedily.
+        let turn = |b: &mut GenericBackend, t: &[u32]| {
+            b.set_prefix_boundary(Some(t.len() - 1));
+            let logits = b.try_restore_prefix(t)?.expect("the turn is read");
+            let dev = b.0.layers[0].cos.device().clone();
+            let mut logits = logits;
+            let mut out: Vec<(u32, Vec<u32>)> = Vec::new();
+            for step in 0..decoded {
+                let values = logits
+                    .flatten_all()?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()?;
+                let next = values
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap();
+                out.push((next, values.iter().map(|v| v.to_bits()).collect()));
+                let x = Tensor::new(&[next], &Device::Cpu)?
+                    .unsqueeze(0)?
+                    .to_device(&dev)?;
+                logits = b.0.forward(&x, t.len() + step)?;
+            }
+            Ok::<_, crate::tensor::Error>((out, b.prefix_covered()))
+        };
+        // The conversation on a card with room and no new placement.
+        let (mut b, _, _) = place();
+        let with_room: Vec<_> = turns
+            .iter()
+            .map(|t| turn(&mut b, t).unwrap_or_else(|e| panic!("a turn failed with room: {e}")))
+            .collect();
+        drop(b);
+        // The same conversation on a card short of room.
+        let (mut b, tiers, _) = place();
+        let first = turn(&mut b, turns[0]).unwrap();
+        CARD_GROWTH_ROOM.with(|r| *r.borrow_mut() = Some(Box::new(|| 0)));
+        let refused = turn(&mut b, turns[1]).expect_err("the second turn found room");
+        assert!(
+            recover::needs_placement(&refused),
+            "the second turn did not ask for a new placement: {refused}"
+        );
+        let need = b.0.context_need();
+        assert_eq!(
+            need,
+            turns[1].len() + answer,
+            "the context the turn asked for"
+        );
+        // The new placement, as the engine makes it.
+        let kept = b.0.take_kept_states();
+        assert_eq!(kept.len(), 1, "the state of the first turn is kept");
+        drop((b, tiers));
+        let (mut b, tiers, grown) = place();
+        // The load gives the extra slots the card's room, as a load does.
+        b.0.return_expert_cache().unwrap();
+        tiers.iter().for_each(|t| t.settle());
+        assert!(tiers.iter().all(|t| t.has_extra()), "a slot stayed lent");
+        // No free memory for the caches: the context is not held, and no slot is lent for it.
+        room_of(&tiers, 0);
+        let refused =
+            b.0.hold_context(need)
+                .expect_err("the context was held without free memory");
+        assert!(
+            recover::is_cache_growth(&refused),
+            "the refusal is not a cache growth: {refused}"
+        );
+        assert!(
+            tiers.iter().all(|t| t.has_extra()),
+            "the hold took an extra slot"
+        );
+        // The free memory the placement left for the caches: the most one of them takes.
+        let free =
+            b.0.cache_bytes_by_card(need)
+                .iter()
+                .map(|&(_, _, largest)| largest)
+                .max()
+                .expect("a cache on the card");
+        room_of(&tiers, free);
+        b.0.hold_context(need)
+            .unwrap_or_else(|e| panic!("the new placement does not hold {need} positions: {e}"));
+        let held: Vec<usize> = grown
+            .iter()
+            .map(|&i| b.0.layers[i].kv_cache.max_seq_len_padded())
+            .collect();
+        assert!(
+            held.iter().all(|&c| c == need),
+            "a cache does not hold the {need} positions: {held:?}"
+        );
+        let lent = tiers.iter().filter(|t| !t.has_extra()).count();
+        assert_eq!(lent, 0, "the hold took the extra slots of {lent} layers");
+        assert_eq!(b.0.adopt_kept_states(kept), 1);
+        let mut short = vec![first];
+        for (i, t) in turns[1..].iter().enumerate() {
+            let read = turn(&mut b, t)
+                .unwrap_or_else(|e| panic!("turn {} after the new placement failed: {e}", i + 2));
+            assert!(read.1 > 0, "turn {} read its prompt whole", i + 2);
+            short.push(read);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!(
+            "held {need} positions in {held:?} from {free} B of free memory, {} of {} layers \
+             lent their slots over the turns after it",
+            tiers.iter().filter(|t| !t.has_extra()).count(),
+            tiers.len()
+        );
+        for (i, (a, b)) in with_room.iter().zip(&short).enumerate() {
+            assert_eq!(a.1, b.1, "turn {}: the positions taken back differ", i + 1);
+            for (step, (x, y)) in a.0.iter().zip(&b.0).enumerate() {
+                assert_eq!(x.0, y.0, "turn {} step {step}: the tokens differ", i + 1);
+                assert!(x.1 == y.1, "turn {} step {step}: the logits differ", i + 1);
+            }
+        }
+    }
+
     /// The values of every recurrent state of `model`, layer by layer.
     fn recurrent_values(model: &super::super::GenericHeteroTransformer) -> Vec<Vec<f32>> {
         use super::super::mixer::{ConvState, MixerState};

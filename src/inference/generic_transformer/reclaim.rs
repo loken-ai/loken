@@ -123,6 +123,9 @@ impl GenericHeteroTransformer {
     /// Any other refusal leaves the cache to grow as rows arrive.
     #[cfg(feature = "gpu")]
     pub fn reserve_prompt_caches(&mut self, upto: usize) -> crate::tensor::Result<()> {
+        self.context_need = self
+            .context_need
+            .max(upto.saturating_add(self.answer_tokens));
         let pos = self.kv_len().unwrap_or(0).min(upto);
         let rows = upto - pos;
         for i in 0..self.layers.len() {
@@ -212,6 +215,9 @@ impl GenericHeteroTransformer {
     /// position `pos`, before the step runs (see [`Self::grow_layer_with_room`]).
     #[cfg(feature = "gpu")]
     pub fn grow_caches_with_room(&mut self, pos: usize, rows: usize) -> crate::tensor::Result<()> {
+        self.context_need = self
+            .context_need
+            .max(pos.saturating_add(rows).saturating_add(self.answer_tokens));
         for i in 0..self.layers.len() {
             if self.layer_cache_grows(i, pos, rows) {
                 self.grow_layer_with_room(i, pos, rows)?;
@@ -381,6 +387,7 @@ impl GenericHeteroTransformer {
     /// - the conversation states this model keeps on its cards, which go to host memory or are
     ///   dropped.
     ///
+    /// [`GrowthRoom::Free`] stops after the pools.
     /// [`GrowthRoom::Kept`] stops after the copies.
     /// True when the copies cover `lack`, or when what was given back leaves the card `lack`
     /// bytes more free.
@@ -394,6 +401,9 @@ impl GenericHeteroTransformer {
             if free() >= before.saturating_add(lack.max(1)) {
                 return true;
             }
+        }
+        if room == GrowthRoom::Free {
+            return false;
         }
         if self.give_expert_copies_on(card, lack) {
             return true;
@@ -420,6 +430,89 @@ impl GenericHeteroTransformer {
         self.give_expert_copies_on(card, need.saturating_sub(free()))
     }
 
+    /// The positions the last request asked the caches to hold: its prompt and its answer.
+    /// 0 before any request.
+    pub fn context_need(&self) -> usize {
+        self.context_need
+    }
+
+    /// Starts the context a request asks the caches to hold: its prompt of `prompt` positions
+    /// and its answer.
+    /// The spans of its prompt and the steps of its answer only raise it.
+    pub fn begin_context_need(&mut self, prompt: usize) {
+        self.context_need = prompt.saturating_add(self.answer_tokens);
+    }
+
+    /// Grows every cache on a card to hold `total` positions, the context a conversation needs,
+    /// before any of its rows are written.
+    /// A history cache grows to exactly `total`.
+    /// The caches take the card's free memory alone: the extra expert slots, the states and the
+    /// other models' room stay, and with them the room a prefill and a decode work in.
+    /// A growth the free memory does not hold ends with its KV cache growth error.
+    #[cfg(feature = "gpu")]
+    pub fn hold_context(&mut self, total: usize) -> crate::tensor::Result<()> {
+        self.context_need = self.context_need.max(total);
+        let pos = self.kv_len().unwrap_or(0).min(total);
+        let rows = total - pos;
+        for i in 0..self.layers.len() {
+            if self.layer_cache_grows(i, pos, rows) {
+                self.grow_layer_within(i, pos, rows, GrowthRoom::Free, GrowthSize::Exact)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What the caches of each card take once they hold `total` positions, as `(card, bytes,
+    /// largest)`: the quantised caches and the caches of the attention layers that keep their
+    /// history there, and the most one of them takes.
+    /// A windowed cache keeps its own size and is not counted.
+    #[cfg(feature = "gpu")]
+    pub fn cache_bytes_by_card(&self, total: usize) -> Vec<(usize, u64, u64)> {
+        let mut out: Vec<(usize, u64, u64)> = Vec::new();
+        for (layer, dev) in self.layers.iter().zip(&self.layer_devs) {
+            let LayerDevice::Cuda(card) = *dev else {
+                continue;
+            };
+            let mut bytes = layer
+                .quant_kv
+                .as_ref()
+                .map_or(0, |q| q.raw_bytes(total) as u64);
+            if keeps_history(layer) && !layer.kv_cache.is_windowed() {
+                let dtype = match layer.kv_f16 {
+                    true => crate::tensor::DType::F16,
+                    false => crate::tensor::DType::F32,
+                };
+                let per_position =
+                    (2 * layer.n_kv_head * layer.head_dim * dtype.size_in_bytes()) as u64;
+                bytes += per_position * total as u64;
+            }
+            if bytes == 0 {
+                continue;
+            }
+            match out.iter_mut().find(|(c, _, _)| *c == card) {
+                Some(entry) => {
+                    entry.1 += bytes;
+                    entry.2 = entry.2.max(bytes);
+                }
+                None => out.push((card, bytes, bytes)),
+            }
+        }
+        out
+    }
+
+    /// What the caches of each card take: none without a card runtime.
+    #[cfg(not(feature = "gpu"))]
+    pub fn cache_bytes_by_card(&self, _total: usize) -> Vec<(usize, u64, u64)> {
+        Vec::new()
+    }
+
+    /// Holds a context on the cards: nothing to hold without a card runtime.
+    #[cfg(not(feature = "gpu"))]
+    pub fn hold_context(&mut self, total: usize) -> crate::tensor::Result<()> {
+        self.context_need = self.context_need.max(total);
+        Ok(())
+    }
+
     /// Grows the caches ahead of a step: none without a card runtime.
     #[cfg(not(feature = "gpu"))]
     pub fn grow_caches_with_room(
@@ -436,7 +529,10 @@ impl GenericHeteroTransformer {
 
     /// Grows every cache ahead of a prefill: none without a card runtime.
     #[cfg(not(feature = "gpu"))]
-    pub fn reserve_prompt_caches(&mut self, _upto: usize) -> crate::tensor::Result<()> {
+    pub fn reserve_prompt_caches(&mut self, upto: usize) -> crate::tensor::Result<()> {
+        self.context_need = self
+            .context_need
+            .max(upto.saturating_add(self.answer_tokens));
         Ok(())
     }
 
@@ -536,6 +632,8 @@ fn keeps_history(layer: &super::GenericTransformerLayer) -> bool {
 #[cfg(feature = "gpu")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GrowthRoom {
+    /// The free blocks of the pools alone: the card's free memory, its work room left whole.
+    Free,
     /// The free blocks of the pools and the expert tier's copies: what the next return of the
     /// expert slots measures again.
     Kept,

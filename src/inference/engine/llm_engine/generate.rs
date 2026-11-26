@@ -145,14 +145,58 @@ impl LlmEngine {
     /// cards too little room to serve that request.
     /// The conversation states the model keeps go to host memory before the unload.
     /// The model placed again takes them back: the next turn reads only its new tokens.
+    ///
+    /// The context the request asked the caches to hold, its prompt and its answer, goes to the
+    /// new placement.
+    /// The room the caches take at that context is declared on each card while the model loads:
+    /// the plan offers the model the rest, and the expert slots leave that room free.
+    /// The caches of the model placed again then take it, the room a prefill and a decode work
+    /// in left whole.
+    ///
+    /// While the model loads, the kept states give their host memory to a plan that moves layers
+    /// to the host, the lowest ranked first.
     pub(super) async fn reload_further_off(&self) -> bool {
-        let kept = self
-            .model_state
-            .lock()
-            .await
-            .as_mut()
-            .and_then(|s| s.model.generic_mut())
-            .map(|m| m.take_kept_states());
+        let (kept, need, caches) = {
+            let mut guard = self.model_state.lock().await;
+            match guard.as_mut().and_then(|s| s.model.generic_mut()) {
+                Some(m) => {
+                    let need = m.context_need();
+                    let caches = match need {
+                        0 => Vec::new(),
+                        n => m.cache_bytes_by_card(n),
+                    };
+                    (Some(m.take_kept_states()), need, caches)
+                }
+                None => (None, 0, Vec::new()),
+            }
+        };
+        if need > 0 {
+            self.pace.note_context(need as u64);
+        }
+        // A cache more on each card stands for a plan that moves a layer between the cards.
+        let owner = format!("{} context", self.config.model_id);
+        let leases: Vec<_> = caches
+            .iter()
+            .map(|&(card, bytes, largest)| {
+                crate::inference::place::room::hold_on(&owner, card, bytes.saturating_add(largest))
+            })
+            .collect();
+        let kept = kept
+            .filter(|k| !k.is_empty())
+            .map(|k| std::sync::Arc::new(std::sync::Mutex::new(k)));
+        if let Some(states) = &kept {
+            let bytes = states.lock().map_or(0, |k| k.host_bytes());
+            let held = std::sync::Arc::downgrade(states);
+            crate::inference::place::vram_manager::register_host_cache(
+                "conversation states kept through a new placement",
+                bytes,
+                Box::new(move |asked| {
+                    held.upgrade()
+                        .and_then(|k| k.try_lock().ok().map(|mut k| k.give_back(asked)))
+                        .unwrap_or(0)
+                }),
+            );
+        }
         let unloaded = self.unload().await.map_err(|e| e.to_string());
         if let Err(e) = unloaded {
             warn!(
@@ -162,7 +206,10 @@ impl LlmEngine {
             return false;
         }
         let loaded = self.load_model().await.map_err(|e| e.to_string());
-        if let Some(kept) = kept.filter(|k| !k.is_empty() && loaded.is_ok()) {
+        let kept = kept
+            .and_then(|k| std::sync::Arc::try_unwrap(k).ok())
+            .and_then(|k| k.into_inner().ok());
+        if loaded.is_ok() {
             if let Some(model) = self
                 .model_state
                 .lock()
@@ -170,7 +217,14 @@ impl LlmEngine {
                 .as_mut()
                 .and_then(|s| s.model.generic_mut())
             {
-                model.adopt_kept_states(kept);
+                // The declared room goes to the caches.
+                drop(leases);
+                if need > 0 {
+                    self.hold_context_after_reload(model, need);
+                }
+                if let Some(kept) = kept.filter(|k| !k.is_empty()) {
+                    model.adopt_kept_states(kept);
+                }
             }
         }
         match loaded {
@@ -179,6 +233,45 @@ impl LlmEngine {
                 warn!("{}: re-placement failed: {e}", self.config.model_id);
                 false
             }
+        }
+    }
+
+    /// Makes the caches of `model`, just placed again, hold the `need` positions the request
+    /// that ran out asked for, from the cards' free memory alone, and says whether they hold
+    /// them.
+    /// A placement that does not hold them leaves the request to the next rung of the ladder.
+    fn hold_context_after_reload(
+        &self,
+        model: &mut crate::inference::generic_transformer::GenericHeteroTransformer,
+        need: usize,
+    ) {
+        let cards = |model: &crate::inference::generic_transformer::GenericHeteroTransformer| {
+            model
+                .history_growth_by_card(need)
+                .iter()
+                .map(|&(card, bytes)| {
+                    let free = crate::inference::place::vram_manager::free_on(card).unwrap_or(0);
+                    format!(
+                        "card {card}: {} MB more with {} MB free",
+                        bytes >> 20,
+                        free >> 20
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let before = cards(model);
+        match model.hold_context(need) {
+            Ok(()) => tracing::info!(
+                "{}: the new placement holds the {need} positions the conversation needs, its \
+                 caches taking {before}",
+                self.config.model_id
+            ),
+            Err(e) => warn!(
+                "{}: the new placement does not hold the {need} positions the conversation \
+                 needs beside the room its work takes, its caches taking {before}: {e}",
+                self.config.model_id
+            ),
         }
     }
 

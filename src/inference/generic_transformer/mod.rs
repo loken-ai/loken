@@ -785,6 +785,8 @@ pub struct GenericHeteroTransformer {
     /// The tokens the running request's answer is expected to write, which its caches take
     /// beside the prompt's positions.
     answer_tokens: usize,
+    /// The positions the last request asked the caches to hold: its prompt and its answer.
+    context_need: usize,
     /// The most card bytes a prefill forward was measured to keep live per row, beside the
     /// model's state and the history its layers read back.
     prefill_row_bytes: std::sync::atomic::AtomicU64,
@@ -880,6 +882,45 @@ impl KeptStates {
 
     pub fn is_empty(&self) -> bool {
         self.snapshots.is_empty()
+    }
+
+    /// Host bytes the states hold: their rows.
+    pub fn host_bytes(&self) -> u64 {
+        self.snapshots.iter().map(Self::rows_of).sum()
+    }
+
+    /// Drops states, the lowest ranked first, until they gave back `bytes` of host memory or
+    /// none is left; returns the bytes they gave back.
+    pub fn give_back(&mut self, bytes: u64) -> u64 {
+        let mut given = 0u64;
+        while given < bytes {
+            let Some(i) = self
+                .snapshots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.rank())
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let dropped = self.snapshots.swap_remove(i);
+            given = given.saturating_add(Self::rows_of(&dropped));
+            tracing::info!(
+                "conversation state at token {} dropped: the host memory it held goes to the new \
+                 placement",
+                dropped.kv_len
+            );
+        }
+        given
+    }
+
+    /// Host bytes the rows of `snap` hold.
+    fn rows_of(snap: &KvSnapshot) -> u64 {
+        snap.host_rows
+            .iter()
+            .flatten()
+            .map(state_cache::Rows::host_bytes)
+            .sum()
     }
 }
 

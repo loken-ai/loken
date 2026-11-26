@@ -1086,6 +1086,7 @@ impl GenericHeteroTransformer {
             prefill_row_bytes: Default::default(),
             layer_major_rows: Default::default(),
             answer_tokens: 0,
+            context_need: 0,
             prefill_fit: Default::default(),
             hybrid_cache: None,
             spliced_vision: None,

@@ -3445,6 +3445,17 @@ impl GenericHeteroTransformer {
         match self.kv_snapshots[index].resident.is_some() {
             true => self.restore_leaving_rows(index)?,
             false => {
+                // The caches take the prompt and the answer before the state's rows come back.
+                // A card short of room gives back what it keeps for later requests first.
+                self.begin_context_need(prompt.len());
+                self.reserve_prompt_caches(prompt.len())?;
+                let Some(index) = self.kv_snapshots.iter().position(|s| s.tick == tick) else {
+                    tracing::info!(
+                        "conversation state dropped: its card memory went to the caches of the \
+                         prompt"
+                    );
+                    return Ok(None);
+                };
                 self.reserve_context(self.kv_snapshots[index].kv_len);
                 let Self {
                     layers,

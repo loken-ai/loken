@@ -496,30 +496,34 @@ where
     let mut pressure = Pressure::of(owner);
     // The card that ran out keeps more back first, the others unchanged: the blocks that leave
     // it go to a card with room, or to the host only for what no card holds.
-    while let Some(card) = super::vram_manager::take_oom_card() {
+    // A request raises one card once.
+    // A request that runs out again after that placement walks the rungs that move it further
+    // off every card, each offering the cards less than the one before.
+    if let Some(card) = super::vram_manager::take_oom_card() {
         // The card's free bytes are read with the pools handed back.
         release();
-        if !pressure.raise_card(what, card, &message) {
-            break;
-        }
-        if let Some(stop) = replan(
-            super::vram_manager::degrade_level_for(owner),
-            message.clone(),
-        )
-        .await
-        {
-            return stop;
-        }
-        message = {
-            let outcome = attempt().await;
-            match oom(&outcome) {
-                Some(message) => message,
-                None => {
-                    pressure.keep_cards();
-                    return outcome;
-                }
+        if pressure.raise_card(what, card, &message) {
+            if let Some(stop) = replan(
+                super::vram_manager::degrade_level_for(owner),
+                message.clone(),
+            )
+            .await
+            {
+                return stop;
             }
-        };
+            message = {
+                let outcome = attempt().await;
+                match oom(&outcome) {
+                    Some(message) => message,
+                    None => {
+                        pressure.keep_cards();
+                        return outcome;
+                    }
+                }
+            };
+            // The rungs that follow raise every card: the note of the card that ran out is spent.
+            super::vram_manager::take_oom_card();
+        }
     }
     while let Some(level) = pressure.raise(what, &message) {
         release();
@@ -1121,28 +1125,30 @@ mod card_pressure_tests {
         vm::lower_card_pressure_for(owner, CARD, kept);
     }
 
-    /// The qwen4exp conversation ran short on card 0, then on card 1 until card 1's rungs were
-    /// spent, and a rung on every card let the request finish.
-    /// Both cards keep their margins for the owner's later loads.
+    /// The qwen4exp conversation ran short on card 0, and on card 1 after card 0 was made to
+    /// keep more back: card 0 is raised once, and the shortage after that placement walks the
+    /// rungs that move the model further off every card, until one lets the request finish.
+    /// No placement raises a card again for the same request.
+    /// Card 0 keeps its margin for the owner's later loads.
     #[test]
     #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
-    fn a_shortage_on_the_other_card_keeps_the_first_cards_margin() {
+    fn a_request_raises_one_card_once_then_walks_the_rungs() {
         const FIRST: usize = 7_200;
         const OTHER: usize = 7_201;
         let owner = "card-margins-on-two-cards";
         let marked = "alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"); card \
                       7200 is short while card 7201 has 4642 MB free: another card has room";
-        // The card each attempt runs out on, `None` for the attempt that finishes.
-        let script = [
-            Some(FIRST),
+        // The card each attempt runs out on, `None` for the attempt that finishes: the first
+        // attempt, the one after the card's raise, then one a rung.
+        let mut script = vec![Some(FIRST)];
+        script.extend(std::iter::repeat_n(
             Some(OTHER),
-            Some(OTHER),
-            Some(OTHER),
-            Some(OTHER),
-            Some(OTHER),
-            None,
-        ];
+            super::PRESSURE_RUNGS as usize,
+        ));
+        script.push(None);
         let attempts = Cell::new(0usize);
+        // The levels the placements were made at.
+        let replans = std::cell::RefCell::new(Vec::new());
         let ended = futures::executor::block_on(super::retry_on_oom_for(
             owner,
             "test",
@@ -1158,16 +1164,28 @@ mod card_pressure_tests {
             |card| card.map(|_| marked.to_string()),
             || {},
             || std::future::ready(0),
-            |_, _| std::future::ready(None),
+            |level, _| {
+                replans.borrow_mut().push(level);
+                std::future::ready(None)
+            },
         ));
         assert_eq!(ended, None, "the request finished");
         assert_eq!(attempts.get(), script.len());
+        let replans = replans.into_inner();
+        assert_eq!(
+            replans.len(),
+            script.len() - 1,
+            "a placement for each failed attempt: {replans:?}"
+        );
+        assert!(
+            replans.windows(2).skip(1).all(|w| w[1] > w[0]),
+            "a placement after the card's raise is not a rung further off: {replans:?}"
+        );
         let first = vm::card_pressure_for(owner, FIRST);
         let other = vm::card_pressure_for(owner, OTHER);
         assert!(first > 0, "the first card keeps its margin");
-        assert!(other > 0, "the other card keeps its margin");
+        assert_eq!(other, 0, "the other card was raised for the same request");
         vm::lower_card_pressure_for(owner, FIRST, first);
-        vm::lower_card_pressure_for(owner, OTHER, other);
     }
 
     /// The card that ran out is read once.

@@ -57,6 +57,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - API: count the card bytes of a wide-residual model in size_vram on /api/ps.
 - Serving: keep the other models of a card computing while one model unloads.
 - Serving: keep a long conversation's state when the model is placed again.
+- Serving: place a long conversation once for its context, with no reload loop.
 - API: accept a max_tokens that fills a window wider than 131072 tokens.
 
 ## [0.5.3] - 2026-11-20
