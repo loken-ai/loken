@@ -202,8 +202,8 @@ fn load_real_dit() {
 }
 
 #[cfg(test)]
-fn load_dump(path: &str) -> (Vec<f32>, Vec<usize>) {
-    let b = std::fs::read(path).unwrap_or_else(|_| panic!("read {path}"));
+fn load_dump(name: &str) -> (Vec<f32>, Vec<usize>) {
+    let b = std::fs::read(crate::test_reference("acestep", name)).unwrap();
     let nd = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
     let shape: Vec<usize> = (0..nd)
         .map(|i| {
@@ -217,19 +217,16 @@ fn load_dump(path: &str) -> (Vec<f32>, Vec<usize>) {
     (data, shape)
 }
 
-/// VALIDATE proj_in vs the oracle (ignored; needs /tmp/acedump + the DiT gguf).
+/// VALIDATE proj_in vs the oracle (ignored; needs the dit reference dumps and the DiT gguf).
 /// Builds input = concat(context[T,128], xt[T,64]) -> channel-major [192,T], runs
 /// proj_in_forward, compares to hidden_after_proj_in [H,S]. Proves input
 /// construction + patchify + the proj_in permute + linear.
 /// Run: cargo test --release --lib inference::model::acestep::dit::tests::validate_proj_in_vs_oracle -- --ignored --nocapture
 #[test]
-#[cfg_attr(
-    not(feature = "model-tests"),
-    ignore = "needs dumps under /tmp/acedump from a script outside the repository"
-)]
+#[cfg_attr(not(feature = "model-tests"), ignore = "needs the dit reference dumps")]
 fn validate_proj_in_vs_oracle() {
-    let (ctx, cs) = load_dump("/tmp/acedump/context.bin"); // [T,128]
-    let (xt, xs) = load_dump("/tmp/acedump/dit_step0_xt.bin"); // [T,64]
+    let (ctx, cs) = load_dump("dit/context.bin"); // [T,128]
+    let (xt, xs) = load_dump("dit/dit_step0_xt.bin"); // [T,64]
     let (t_lat, c_ctx, c_xt) = (cs[0], cs[1], xs[1]);
     assert_eq!((c_ctx, c_xt), (128, 64));
     // channel-major input [192, T]: channels [context(128), xt(64)].
@@ -250,7 +247,7 @@ fn validate_proj_in_vs_oracle() {
     )
     .unwrap();
     let (hid, s) = m.proj_in_forward(&input, t_lat).unwrap();
-    let (oracle, osh) = load_dump("/tmp/acedump/hidden_after_proj_in.bin"); // [H,S], H-fastest
+    let (oracle, osh) = load_dump("dit/hidden_after_proj_in.bin"); // [H,S], H-fastest
     assert_eq!(osh, vec![m.hidden, s], "proj_in out shape");
     assert_eq!(hid.len(), oracle.len());
     let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
@@ -268,10 +265,7 @@ fn validate_proj_in_vs_oracle() {
 /// layer0_q_after_rope dump (q at position s=0, [D,Nh]). Confirms RoPE NEOX +
 /// qk-norm order. Run: cargo test --release --lib inference::model::acestep::dit::tests::validate_qk_vs_oracle -- --ignored --nocapture
 #[test]
-#[cfg_attr(
-    not(feature = "model-tests"),
-    ignore = "needs dumps under /tmp/acedump from a script outside the repository"
-)]
+#[cfg_attr(not(feature = "model-tests"), ignore = "needs the dit reference dumps")]
 fn validate_qk_vs_oracle() {
     use crate::tensor::{Tensor, D};
     let m = DitModel::from_gguf(
@@ -281,7 +275,7 @@ fn validate_qk_vs_oracle() {
     )
     .unwrap();
     // layer0_sa_input [H,S] H-fastest = flat[s.H+h] -> read as [S,H].
-    let (sai, sh) = load_dump("/tmp/acedump/layer0_sa_input.bin");
+    let (sai, sh) = load_dump("dit/layer0_sa_input.bin");
     let (h, s) = (sh[0], sh[1]); // [2048, 160]
     let x = Tensor::from_vec_f32(sai, (s, h)).unwrap();
     let l0 = &m.layers[0];
@@ -298,7 +292,7 @@ fn validate_qk_vs_oracle() {
         .unwrap()
         .to_vec1_f32()
         .unwrap();
-    let (oracle, osh) = load_dump("/tmp/acedump/layer0_q_after_rope.bin"); // [D,Nh] flat[nh.D+d]
+    let (oracle, osh) = load_dump("dit/layer0_q_after_rope.bin"); // [D,Nh] flat[nh.D+d]
     assert_eq!(osh, vec![m.head_dim, m.n_head]);
     assert_eq!(q0.len(), oracle.len());
     let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
@@ -323,10 +317,7 @@ fn validate_qk_vs_oracle() {
 /// VALIDATE the full self-attn vs the reliable layer0_sa_output dump.
 /// Run: cargo test --release --lib inference::model::acestep::dit::tests::validate_self_attn_vs_oracle -- --ignored --nocapture
 #[test]
-#[cfg_attr(
-    not(feature = "model-tests"),
-    ignore = "needs dumps under /tmp/acedump from a script outside the repository"
-)]
+#[cfg_attr(not(feature = "model-tests"), ignore = "needs the dit reference dumps")]
 fn validate_self_attn_vs_oracle() {
     let m = DitModel::from_gguf(
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
@@ -335,7 +326,7 @@ fn validate_self_attn_vs_oracle() {
     )
     .unwrap();
     use crate::tensor::Tensor;
-    let (sai, sh) = load_dump("/tmp/acedump/layer0_sa_input.bin"); // [H,S] flat[s.H+h]
+    let (sai, sh) = load_dump("dit/layer0_sa_input.bin"); // [H,S] flat[s.H+h]
     let (h, s) = (sh[0], sh[1]);
     assert_eq!(sai.len(), h * s);
     let x = Tensor::from_vec_f32(sai, (s, h))
@@ -349,7 +340,7 @@ fn validate_self_attn_vs_oracle() {
         .unwrap()
         .to_vec1_f32()
         .unwrap(); // [S.H] flat[s.h]
-    let (oracle, _osh) = load_dump("/tmp/acedump/layer0_sa_output.bin"); // [H,S] flat[s.H+h]
+    let (oracle, _osh) = load_dump("dit/layer0_sa_output.bin"); // [H,S] flat[s.H+h]
     assert_eq!(so.len(), oracle.len());
     let (mut dt, mut na, mut nb) = (0f64, 0f64, 0f64);
     for (a, o) in so.iter().zip(&oracle) {
@@ -368,10 +359,7 @@ fn validate_self_attn_vs_oracle() {
 /// VALIDATE time_embed_forward(t=1.0) vs the dumped tproj/temb (step 0).
 /// Run: cargo test --release --lib inference::model::acestep::dit::tests::validate_time_embed_vs_oracle -- --ignored --nocapture
 #[test]
-#[cfg_attr(
-    not(feature = "model-tests"),
-    ignore = "needs dumps under /tmp/acedump from a script outside the repository"
-)]
+#[cfg_attr(not(feature = "model-tests"), ignore = "needs the dit reference dumps")]
 fn validate_time_embed_vs_oracle() {
     let m = DitModel::from_gguf(
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
@@ -381,8 +369,8 @@ fn validate_time_embed_vs_oracle() {
     .unwrap();
     let t = turbo_schedule(8, 3.0)[0]; // 1.0
     let (temb, tproj) = m.time_embed_forward(t).unwrap();
-    let (otemb, _) = load_dump("/tmp/acedump/temb.bin");
-    let (otproj, _) = load_dump("/tmp/acedump/tproj.bin");
+    let (otemb, _) = load_dump("dit/temb.bin");
+    let (otproj, _) = load_dump("dit/tproj.bin");
     let cosf = |a: &[f32], b: &[f32]| {
         let (mut dt, mut na, mut nb) = (0f64, 0f64, 0f64);
         for (x, y) in a.iter().zip(b) {
@@ -402,10 +390,7 @@ fn validate_time_embed_vs_oracle() {
 /// VALIDATE the full DiT velocity vs dit_step0_vt (24 layers + final + unpatch).
 /// Run: cargo test --release --lib inference::model::acestep::dit::tests::validate_velocity_vs_oracle -- --ignored --nocapture
 #[test]
-#[cfg_attr(
-    not(feature = "model-tests"),
-    ignore = "needs dumps under /tmp/acedump from a script outside the repository"
-)]
+#[cfg_attr(not(feature = "model-tests"), ignore = "needs the dit reference dumps")]
 fn validate_velocity_vs_oracle() {
     let m = DitModel::from_gguf(
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
@@ -413,8 +398,8 @@ fn validate_velocity_vs_oracle() {
             .unwrap(),
     )
     .unwrap();
-    let (ctx, cs) = load_dump("/tmp/acedump/context.bin"); // [T,128]
-    let (xt, _) = load_dump("/tmp/acedump/dit_step0_xt.bin"); // [T,64]
+    let (ctx, cs) = load_dump("dit/context.bin"); // [T,128]
+    let (xt, _) = load_dump("dit/dit_step0_xt.bin"); // [T,64]
     let (t_lat, c_ctx, c_xt) = (cs[0], cs[1], 64usize);
     let in_ch = c_ctx + c_xt;
     let mut input = vec![0f32; in_ch * t_lat];
@@ -426,9 +411,9 @@ fn validate_velocity_vs_oracle() {
             input[(c_ctx + c) * t_lat + ti] = xt[ti * c_xt + c];
         }
     }
-    let (tproj, _) = load_dump("/tmp/acedump/tproj.bin");
-    let (temb, _) = load_dump("/tmp/acedump/temb.bin");
-    let (enc, esh) = load_dump("/tmp/acedump/enc_after_cond_emb.bin");
+    let (tproj, _) = load_dump("dit/tproj.bin");
+    let (temb, _) = load_dump("dit/temb.bin");
+    let (enc, esh) = load_dump("dit/enc_after_cond_emb.bin");
     // bisect: my hidden after all 24 layers vs hidden_after_layer23
     {
         use crate::tensor::Tensor;
@@ -457,7 +442,7 @@ fn validate_velocity_vs_oracle() {
                 .unwrap();
             if [0usize, 6, 12, 18, 23].contains(&li) {
                 let hv: Vec<f32> = hid.flatten_all().unwrap().to_vec1_f32().unwrap();
-                let (ho, _) = load_dump(&format!("/tmp/acedump/hidden_after_layer{li}.bin"));
+                let (ho, _) = load_dump(&format!("dit/hidden_after_layer{li}.bin"));
                 println!("  after layer{li}: cos={:.6}", cosv(&hv, &ho));
             }
         }
@@ -465,7 +450,7 @@ fn validate_velocity_vs_oracle() {
     let vel = m
         .velocity_forward(&input, &tproj, &temb, &enc, t_lat, esh[1])
         .unwrap(); // [oc.T]
-    let (oracle, osh) = load_dump("/tmp/acedump/dit_step0_vt.bin"); // [T, oc]
+    let (oracle, osh) = load_dump("dit/dit_step0_vt.bin"); // [T, oc]
     let (to, oc) = (osh[0], osh[1]);
     // oracle [T,oc] flat[t.oc+c] -> transpose to [oc,T] flat[c.T+t] to match mine
     let mut otr = vec![0f32; oc * to];
@@ -492,10 +477,7 @@ fn validate_velocity_vs_oracle() {
 /// VALIDATE the full DiT layer 0 vs hidden_after_layer0 (cross-attn + FFN + assembly).
 /// Run: cargo test --release --lib inference::model::acestep::dit::tests::validate_layer0_vs_oracle -- --ignored --nocapture
 #[test]
-#[cfg_attr(
-    not(feature = "model-tests"),
-    ignore = "needs dumps under /tmp/acedump from a script outside the repository"
-)]
+#[cfg_attr(not(feature = "model-tests"), ignore = "needs the dit reference dumps")]
 fn validate_layer0_vs_oracle() {
     let m = DitModel::from_gguf(
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
@@ -503,10 +485,10 @@ fn validate_layer0_vs_oracle() {
             .unwrap(),
     )
     .unwrap();
-    let (hid, hsh) = load_dump("/tmp/acedump/hidden_after_proj_in.bin"); // [H,S] flat[s.H+h]
+    let (hid, hsh) = load_dump("dit/hidden_after_proj_in.bin"); // [H,S] flat[s.H+h]
     let (h, s) = (hsh[0], hsh[1]);
-    let (tproj, _) = load_dump("/tmp/acedump/tproj.bin");
-    let (enc, esh) = load_dump("/tmp/acedump/enc_after_cond_emb.bin"); // [H,enc_S]
+    let (tproj, _) = load_dump("dit/tproj.bin");
+    let (enc, esh) = load_dump("dit/enc_after_cond_emb.bin"); // [H,enc_S]
     let enc_s = esh[1];
     let hid_t = crate::tensor::Tensor::from_vec_f32(hid, (s, h))
         .unwrap()
@@ -527,7 +509,7 @@ fn validate_layer0_vs_oracle() {
         .unwrap()
         .to_vec1_f32()
         .unwrap();
-    let (oracle, _) = load_dump("/tmp/acedump/hidden_after_layer0.bin");
+    let (oracle, _) = load_dump("dit/hidden_after_layer0.bin");
     assert_eq!(out.len(), oracle.len());
     let _ = h;
     let (mut dt, mut na, mut nb) = (0f64, 0f64, 0f64);

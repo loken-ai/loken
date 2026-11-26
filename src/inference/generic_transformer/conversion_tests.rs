@@ -202,7 +202,7 @@ fn stored_bytes(dtype: GgmlDType, elems: usize) -> u64 {
 
 #[test]
 fn a_load_keeps_every_class_in_its_stored_format_unless_declared() {
-    let dir = std::env::temp_dir().join(format!("loken-conv-matrix-{}", std::process::id()));
+    let dir = crate::test_dir("loken-conv-matrix");
     std::fs::create_dir_all(&dir).unwrap();
     let mut problems = Vec::new();
     for dtype in STORED_FORMATS {
@@ -333,7 +333,7 @@ fn assert_near_the_f32_checkpoint(got: &[f32], want: &[f32], what: &str) {
 
 #[test]
 fn a_float_checkpoint_that_fits_is_served_as_stored() {
-    let dir = std::env::temp_dir().join(format!("loken-conv-stored-{}", std::process::id()));
+    let dir = crate::test_dir("loken-conv-stored");
     std::fs::create_dir_all(&dir).unwrap();
     let mut reference: Option<Vec<f32>> = None;
     for dtype in FLOAT_FORMATS {
@@ -587,7 +587,7 @@ fn a_float_checkpoint_on_a_card_runs_as_stored() {
         .first()
         .map_or(0, |g| g.total >> 20);
     eprintln!("card 0 holds {total} MiB");
-    let dir = std::env::temp_dir().join(format!("loken-conv-card-{}", std::process::id()));
+    let dir = crate::test_dir("loken-conv-card");
     std::fs::create_dir_all(&dir).unwrap();
     let want = host_reference(&dir);
     let plan = HeteroPlan::forced_gpu(BLOCKS, BLOCKS, 0);
@@ -743,7 +743,7 @@ fn a_float_checkpoint_on_vulkan_runs_as_stored() {
         eprintln!("skipping: no Vulkan device");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("loken-conv-vulkan-{}", std::process::id()));
+    let dir = crate::test_dir("loken-conv-vulkan");
     std::fs::create_dir_all(&dir).unwrap();
     let want = host_reference(&dir);
     for d in devices {
@@ -806,7 +806,7 @@ fn a_requantised_projection_is_in_the_ledger() {
 
 #[test]
 fn the_stored_embedding_decodes_the_rows_it_is_asked_for() {
-    let dir = std::env::temp_dir().join(format!("loken-conv-rows-{}", std::process::id()));
+    let dir = crate::test_dir("loken-conv-rows");
     std::fs::create_dir_all(&dir).unwrap();
     for dtype in STORED_FORMATS {
         let path = dir.join(format!("{}.gguf", dtype.gguf_name()));
@@ -885,7 +885,7 @@ fn a_host_expert_stack_is_used_as_the_file_stores_it_when_a_dot_kernel_reads_it(
 #[test]
 fn a_projection_read_for_another_runtime_takes_its_layer_format() {
     use super::loader::in_layer_format;
-    let dir = std::env::temp_dir().join(format!("loken-conv-layer-{}", std::process::id()));
+    let dir = crate::test_dir("loken-conv-layer");
     std::fs::create_dir_all(&dir).unwrap();
     let w = Tensor::from_vec(values(FFN * HIDDEN, 5, 0.1), (FFN, HIDDEN), &Device::Cpu).unwrap();
     let stored = || QTensor::quantize(&w, GgmlDType::BF16).unwrap();
@@ -918,7 +918,7 @@ fn a_projection_read_for_another_runtime_takes_its_layer_format() {
 #[test]
 fn values_read_for_another_runtime_keep_their_own_format() {
     use super::loader::in_layer_format;
-    let dir = std::env::temp_dir().join(format!("loken-conv-values-{}", std::process::id()));
+    let dir = crate::test_dir("loken-conv-values");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mixed.gguf");
     write_dense_values_in(&path, GgmlDType::Q4K, GgmlDType::F16).unwrap();

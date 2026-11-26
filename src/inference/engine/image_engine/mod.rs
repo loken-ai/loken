@@ -1948,7 +1948,7 @@ mod t5_size_tests {
             "pad_token_id": 0, "eos_token_id": 1,
         }))
         .expect("a small t5 config");
-        let dir = std::env::temp_dir().join(format!("t5_ledger_{}", std::process::id()));
+        let dir = crate::test_dir("t5_ledger");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("model.safetensors");
         let data: Vec<u8> = [0.5f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();

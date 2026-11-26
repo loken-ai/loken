@@ -25,10 +25,7 @@ const NEW: usize = 20;
 fn store(tag: &str, kind: Variant) -> (PathBuf, PathBuf, PathBuf) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
-        "loken-wide-variant-store-{tag}-{}-{seq}",
-        std::process::id()
-    ));
+    let root = crate::test_dir(&format!("loken-wide-variant-store-{tag}-{seq}"));
     let _ = std::fs::remove_dir_all(&root);
     let blobs = root.join("blobs");
     let manifests = root

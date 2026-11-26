@@ -222,7 +222,7 @@ fn a_media_repository_reports_what_its_files_declare() {
 /// A text model's family is what its files declare; its name decides nothing.
 #[test]
 fn a_text_model_has_no_family_by_name() {
-    let empty = std::env::temp_dir().join(format!("loken-no-models-{}", std::process::id()));
+    let empty = crate::test_dir("loken-no-models");
     for id in [
         "gemma4:26b",
         "qwen3-coder:latest",
@@ -242,7 +242,7 @@ fn a_text_model_has_no_family_by_name() {
         reported_family(None, None, || Some("qwen3".into())),
         "qwen3"
     );
-    let dir = std::env::temp_dir().join(format!("loken-family-{}", std::process::id()));
+    let dir = crate::test_dir("loken-family");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.json"), r#"{"model_type": "olmo2"}"#).unwrap();
     assert_eq!(file_architecture(&dir).as_deref(), Some("olmo2"));
@@ -593,11 +593,7 @@ async fn an_empty_chat_kept_forever_is_a_load() {
 /// A store holding one package.
 /// Its manifest names a model blob and, when `template` is given, a template layer.
 fn store_with_package(name: &str, template: Option<&str>) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "loken-package-{name}-{}-{}",
-        std::process::id(),
-        template.is_some()
-    ));
+    let root = crate::test_dir(&format!("loken-package-{name}-{}", template.is_some()));
     let manifest_dir = root.join("manifests/registry.ollama.ai/library").join(name);
     let blobs = root.join("blobs");
     std::fs::create_dir_all(&manifest_dir).unwrap();

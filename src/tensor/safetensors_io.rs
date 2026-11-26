@@ -482,8 +482,7 @@ mod tests {
     }
 
     pub(crate) fn find_safetensors() -> Option<std::path::PathBuf> {
-        let home = std::env::var("HOME").ok()?;
-        let hub = std::path::Path::new(&home).join(".cache/huggingface/hub");
+        let hub = crate::inference::cache::hf::hub();
         fn scan(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             let Ok(rd) = std::fs::read_dir(d) else { return };
             for e in rd.flatten() {
@@ -657,12 +656,13 @@ mod tests {
     /// AWQ checkpoints store qweight/qzeros as I32:
     /// the loader must read them (values preserved through CpuStorage::I32).
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn loads_i32_awq_tensors() {
         // find an AWQ safetensors with an I32 tensor in the HF cache
-        let Some(home) = std::env::var_os("HOME") else {
-            return;
-        };
-        let hub = std::path::Path::new(&home).join(".cache/huggingface/hub");
+        let hub = crate::inference::cache::hf::hub();
         fn scan(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             let Ok(rd) = std::fs::read_dir(d) else { return };
             for e in rd.flatten() {
@@ -707,6 +707,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn loader_matches_oracle() {
         let Some(path) = find_safetensors() else {
             return;

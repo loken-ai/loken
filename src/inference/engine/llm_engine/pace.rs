@@ -1000,10 +1000,9 @@ mod tests {
     }
 
     #[test]
-    fn save_and_load_in_temp_dir() {
-        use tempfile::tempdir;
-        let temp = tempdir().unwrap();
-        let dir = temp.path();
+    fn save_and_load_in_a_test_dir() {
+        let temp = crate::test_dir("pace-save-load");
+        let dir = temp.as_path();
 
         // Save one model's pace
         let kept1 = Kept {
@@ -1060,5 +1059,6 @@ mod tests {
 
         // Missing model returns None
         assert!(Pace::load_from("model3", Some(dir)).is_none());
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

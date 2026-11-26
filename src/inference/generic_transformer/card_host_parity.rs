@@ -3,7 +3,8 @@
 //! kind the card computes differently.
 //!
 //! Ignored by default: it needs the model in the store and a CUDA card. Run with
-//!   LOKEN_PARITY_MODEL=olmo2:7b cargo test --release card_and_host_agree -- --ignored --nocapture
+//!   cargo test --release card_and_host_agree -- --ignored --nocapture
+//! The model is [`PARITY_MODEL`].
 
 use super::*;
 
@@ -25,9 +26,26 @@ fn model_blob(tag: &str) -> std::path::PathBuf {
     store.join("blobs").join(digest)
 }
 
-/// The checkpoint folder the folder-based parity tests read.
+/// The model of the store the parity tests read.
+const PARITY_MODEL: &str = "olmo2:7b";
+
+/// The layer whose weights the parity tests compare.
+const PARITY_LAYER: usize = 0;
+
+/// The repository whose snapshot is the checkpoint folder of the folder-based parity tests.
+const PARITY_CHECKPOINT: &str = "models--allenai--OLMo-2-0425-1B-Instruct";
+
+/// The checkpoint folder the folder-based parity tests read, from the configured model store.
 fn parity_dir() -> String {
-    std::env::var("LOKEN_PARITY_DIR").expect("LOKEN_PARITY_DIR names the checkpoint folder")
+    crate::inference::cache::hf::snapshot(PARITY_CHECKPOINT)
+        .unwrap_or_else(|| {
+            panic!(
+                "no snapshot of {PARITY_CHECKPOINT} in {}",
+                crate::inference::cache::hf::snapshots(PARITY_CHECKPOINT).display()
+            )
+        })
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -43,7 +61,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     ignore = "needs a model in the store and a CUDA card"
 )]
 fn card_and_host_agree() {
-    let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "olmo2:7b".into());
+    let tag = String::from(PARITY_MODEL);
     let path = model_blob(&tag);
     let file = std::fs::File::open(&path).unwrap();
     let mmap = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file).unwrap() });
@@ -101,7 +119,7 @@ fn card_and_host_agree() {
     ignore = "needs a model in the store and a CUDA card"
 )]
 fn first_layer_operations_agree() {
-    let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "olmo2:7b".into());
+    let tag = String::from(PARITY_MODEL);
     let path = model_blob(&tag);
     let file = std::fs::File::open(&path).unwrap();
     let mmap = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file).unwrap() });
@@ -137,10 +155,7 @@ fn first_layer_operations_agree() {
         &HeteroPlan::forced_gpu(n_layers, n_layers, 0),
     )
     .unwrap();
-    let layer: usize = std::env::var("LOKEN_PARITY_LAYER")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let layer = PARITY_LAYER;
     let (h, c) = (&host_m.layers[layer], &card_m.layers[layer]);
     let dt = |m: Option<&QMatMul>| {
         m.and_then(|q| q.cpu_raw())
@@ -326,7 +341,7 @@ fn first_layer_operations_agree() {
     ignore = "needs a model in the store and a CUDA card"
 )]
 fn card_and_host_decode_alike() {
-    let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "olmo2:7b".into());
+    let tag = String::from(PARITY_MODEL);
     let path = model_blob(&tag);
     let file = std::fs::File::open(&path).unwrap();
     let mmap = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file).unwrap() });
@@ -414,7 +429,7 @@ fn card_and_host_decode_alike() {
     ignore = "needs a model in the store and a CUDA card"
 )]
 fn first_layer_decode_agrees() {
-    let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "olmo2:7b".into());
+    let tag = String::from(PARITY_MODEL);
     let path = model_blob(&tag);
     let file = std::fs::File::open(&path).unwrap();
     let mmap = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file).unwrap() });
@@ -537,7 +552,7 @@ fn first_layer_decode_agrees() {
     ignore = "needs a model in the store and a CUDA card"
 )]
 fn each_layer_decodes_alike() {
-    let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "olmo2:7b".into());
+    let tag = String::from(PARITY_MODEL);
     let path = model_blob(&tag);
     let file = std::fs::File::open(&path).unwrap();
     let mmap = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file).unwrap() });
@@ -660,7 +675,7 @@ fn each_layer_decodes_alike() {
     ignore = "needs a model in the store and a CUDA card"
 )]
 fn card_decodes_the_same_twice() {
-    let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "olmoe:latest".into());
+    let tag = String::from("olmoe:latest");
     let path = model_blob(&tag);
     let file = std::fs::File::open(&path).unwrap();
     let mmap = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file).unwrap() });
@@ -954,9 +969,10 @@ fn qwen3next_generic_route_matches_the_reference() {
     );
 }
 
-/// A checkpoint folder of safetensors (`LOKEN_PARITY_DIR`), loaded as the server loads it: a short
-/// prompt, then decoded tokens, on the card and on the host from the same inputs. The first step at
-/// which the card parts from the host names the stage the card computes differently.
+/// A checkpoint folder of safetensors ([`PARITY_CHECKPOINT`]), loaded as the server loads it:
+/// a short prompt, then decoded tokens, on the card and on the host from the same inputs.
+/// The first step at which the card parts from the host names the stage the card computes
+/// differently.
 #[test]
 #[cfg_attr(
     not(all(feature = "card-tests", feature = "model-tests")),
@@ -1283,10 +1299,10 @@ fn a_graph_step_decodes_like_the_plain_step() {
     }
 }
 
-/// The words a checkpoint folder (`LOKEN_PARITY_DIR`) gives for the prompt `The capital of France
-/// is` when the whole stack sits on the card, and when half of it spills to the host, which
-/// rebuilds the float weights in four bits instead of eight. Prints the token ids of each
-/// answer: a tokenizer outside the test turns them back into words.
+/// The words a checkpoint folder ([`PARITY_CHECKPOINT`]) gives for the prompt
+/// `The capital of France is` when the whole stack sits on the card, and when half of it spills
+/// to the host, which rebuilds the float weights in four bits instead of eight.
+/// Prints the token ids of each answer: a tokenizer outside the test turns them back into words.
 #[test]
 #[cfg_attr(
     not(all(feature = "card-tests", feature = "model-tests")),

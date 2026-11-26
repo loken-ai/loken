@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn the_files_land_under_the_home_directory() {
-        let home = std::env::temp_dir().join(format!("loken-launch-{}", std::process::id()));
+        let home = crate::test_dir("loken-launch");
         let written = write_cline(&home, &launch()).unwrap();
         assert_eq!(written, {
             let (a, b) = cline_paths(&home);

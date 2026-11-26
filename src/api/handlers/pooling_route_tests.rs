@@ -25,9 +25,8 @@ async fn server_with_head(labels: &[&str]) -> (APIServer, std::path::PathBuf) {
     use tokenizers::pre_tokenizers::whitespace::Whitespace;
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(CHECKPOINT);
-    let dir = std::env::temp_dir().join(format!(
-        "loken-classifier-{}-{}",
-        std::process::id(),
+    let dir = crate::test_dir(&format!(
+        "loken-classifier-{}",
         CALLS.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);

@@ -1514,7 +1514,7 @@ mod tests {
         use crate::inference::serve::progress::{phase, SharedProgressFn};
         use crate::tensor::safetensors_io::SafeTensorsLoader;
 
-        let dir = std::env::temp_dir().join(format!("tts_watch_report_{}", std::process::id()));
+        let dir = crate::test_dir("tts_watch_report");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("weights.safetensors");
         let names = ["a", "b", "c", "d"];
@@ -1583,7 +1583,7 @@ mod tests {
         use crate::inference::serve::cancel::CancelToken;
         use crate::tensor::safetensors_io::SafeTensorsLoader;
 
-        let dir = std::env::temp_dir().join(format!("tts_watch_cancel_{}", std::process::id()));
+        let dir = crate::test_dir("tts_watch_cancel");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("weights.safetensors");
         let names = ["a", "b", "c", "d"];

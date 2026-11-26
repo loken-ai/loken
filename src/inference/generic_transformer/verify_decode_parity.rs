@@ -4,8 +4,8 @@
 //! step's.
 //!
 //! Ignored by default: it needs the model in the store and a CUDA card. Run with
-//!   LOKEN_PARITY_MODEL=qwen2.5:0.5b cargo test --release verify_rows_match_decode \
-//!     -- --ignored --nocapture
+//!   cargo test --release verify_rows_match_decode -- --ignored --nocapture
+//! The model is [`PARITY_MODEL`].
 
 use super::*;
 use crate::inference::engine::decode_step::VERIFY_ROWS;
@@ -53,11 +53,20 @@ fn argmax(v: &[f32]) -> usize {
         .0
 }
 
-/// The model named by `LOKEN_PARITY_MODEL`, wholly on the card `LOKEN_PARITY_CARD` names
-/// (0 by default) with the Q8 cache a served
-/// model gets, and the card. `None` without a card.
+/// The model of the store the parity tests read.
+const PARITY_MODEL: &str = "qwen2.5:0.5b";
+
+/// The card the parity tests run on.
+const PARITY_CARD: usize = 0;
+
+/// The decode steps a parity test runs.
+const PARITY_STEPS: usize = 64;
+
+/// [`PARITY_MODEL`] wholly on the card [`PARITY_CARD`], with the Q8 cache a served model gets,
+/// and the card.
+/// `None` without a card.
 fn load(ctx: usize) -> Option<(String, GenericHeteroTransformer, Device)> {
-    let tag = std::env::var("LOKEN_PARITY_MODEL").unwrap_or_else(|_| "qwen2.5:0.5b".into());
+    let tag = String::from(PARITY_MODEL);
     let path = model_blob(&tag);
     let file = std::fs::File::open(&path).unwrap();
     let mmap = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file).unwrap() });
@@ -74,10 +83,7 @@ fn load(ctx: usize) -> Option<(String, GenericHeteroTransformer, Device)> {
             .unwrap()
             .n_layers
     };
-    let ordinal: usize = std::env::var("LOKEN_PARITY_CARD")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let ordinal = PARITY_CARD;
     let Ok(card) = Device::new_cuda(ordinal) else {
         eprintln!("no CUDA device");
         return None;
@@ -95,12 +101,9 @@ fn load(ctx: usize) -> Option<(String, GenericHeteroTransformer, Device)> {
     Some((tag, m, card))
 }
 
-/// The decode steps a parity test runs: `LOKEN_PARITY_STEPS`, or 64.
+/// The decode steps a parity test runs.
 fn parity_steps() -> usize {
-    std::env::var("LOKEN_PARITY_STEPS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(64)
+    PARITY_STEPS
 }
 
 fn max_diff(a: &Tensor, b: &Tensor) -> f32 {

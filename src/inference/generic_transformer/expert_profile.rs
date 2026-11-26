@@ -160,7 +160,7 @@ mod tests {
     /// A profile read back is the profile written, and a file that is not one is refused.
     #[test]
     fn a_profile_survives_the_file_and_a_stranger_is_refused() {
-        let dir = std::env::temp_dir().join(format!("loken-expert-profile-{}", std::process::id()));
+        let dir = crate::test_dir("loken-expert-profile");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("profile.bin");
         let profile = ExpertProfile {
@@ -205,7 +205,7 @@ mod tests {
     /// A missing file is no profile and no error; a stranger is still an error.
     #[test]
     fn a_missing_profile_is_skipped() {
-        let dir = std::env::temp_dir().join(format!("loken-expert-skip-{}", std::process::id()));
+        let dir = crate::test_dir("loken-expert-skip");
         let path = dir.join("profiles").join("p.profile");
         assert_eq!(ExpertProfile::read_if_present(&path).unwrap(), None);
         let profile = ExpertProfile {

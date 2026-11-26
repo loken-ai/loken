@@ -420,8 +420,8 @@ mod tests {
     /// A path on this machine is placed on a disk, and the disk's line starts with its device.
     #[test]
     fn a_file_is_placed_on_a_disk() {
-        let Some(d) = Disk::of(&std::env::temp_dir()) else {
-            eprintln!("no block device tree for the temp directory; not covered by this run");
+        let Some(d) = Disk::of(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))) else {
+            eprintln!("no block device tree for the crate directory; not covered by this run");
             return;
         };
         assert!(!d.device.is_empty());

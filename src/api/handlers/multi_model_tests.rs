@@ -201,7 +201,7 @@ fn write_model(root: &Path, id: &str, shape: Shape, seed: u32) {
 
 /// A scratch directory of its own for a test's checkpoints.
 fn scratch(tag: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("loken-mm-{tag}-{}", std::process::id()));
+    let root = crate::test_dir(&format!("loken-mm-{tag}"));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root

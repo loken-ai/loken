@@ -451,7 +451,7 @@ mod tests {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&b64)
             .expect("b64");
-        let out = std::env::temp_dir().join("boogu_e2e.png");
+        let out = crate::test_dir("boogu-e2e").join("boogu_e2e.png");
         std::fs::write(&out, &bytes).expect("write png");
         println!("boogu E2E wrote {} bytes -> {}", bytes.len(), out.display());
         assert!(bytes.len() > 1000, "PNG suspiciously small");

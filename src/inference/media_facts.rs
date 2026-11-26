@@ -758,9 +758,8 @@ pub(crate) mod fixture {
 
     impl Scratch {
         pub fn new(tag: &str) -> Self {
-            let p = std::env::temp_dir().join(format!(
-                "loken-media-{tag}-{}-{:?}",
-                std::process::id(),
+            let p = crate::test_dir(&format!(
+                "loken-media-{tag}-{:?}",
                 std::thread::current().id()
             ));
             let _ = std::fs::remove_dir_all(&p);

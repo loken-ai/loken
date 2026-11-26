@@ -286,8 +286,8 @@ mod tests {
     //!   cargo test --release -p loken --lib NAME -- --ignored --nocapture
     use super::*;
 
-    fn load_dump(path: &str) -> (Vec<f32>, Vec<usize>) {
-        let b = std::fs::read(path).unwrap();
+    fn load_dump(name: &str) -> (Vec<f32>, Vec<usize>) {
+        let b = std::fs::read(crate::test_reference("acestep", name)).unwrap();
         let nd = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
         let mut shape = Vec::with_capacity(nd);
         for i in 0..nd {
@@ -313,15 +313,15 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok dumps"
+        ignore = "needs DiT GGUF (config.test HF hub) + the detok reference dumps"
     )]
     fn validate_cond_vs_oracle() {
         let gguf =
             crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf");
         let m = CondModel::from_gguf(gguf.to_str().unwrap()).unwrap();
-        let (enc, es) = load_dump("/tmp/acedump_detok/enc_hidden.bin"); // [66,2048]
-        let (lyric_in, ls) = load_dump("/tmp/acedump_detok/lyric_embed.bin"); // [S_lyric,1024]
-        let (text_in, ts) = load_dump("/tmp/acedump_detok/text_hidden.bin"); // [S_text,1024]
+        let (enc, es) = load_dump("detok/enc_hidden.bin"); // [66,2048]
+        let (lyric_in, ls) = load_dump("detok/lyric_embed.bin"); // [S_lyric,1024]
+        let (text_in, ts) = load_dump("detok/text_hidden.bin"); // [S_text,1024]
         let h = 2048;
         let (s_lyric, s_text) = (ls[0], ts[0]);
         assert_eq!(es, vec![s_lyric + 1 + s_text, h], "pack count");
@@ -345,16 +345,16 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok dumps"
+        ignore = "needs DiT GGUF (config.test HF hub) + the detok reference dumps"
     )]
     fn validate_cond_full_vs_oracle() {
         let gguf =
             crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf");
         let m = CondModel::from_gguf(gguf.to_str().unwrap()).unwrap();
-        let (enc, es) = load_dump("/tmp/acedump_detok/enc_hidden.bin");
-        let (lyric_in, ls) = load_dump("/tmp/acedump_detok/lyric_embed.bin");
-        let (text_in, ts) = load_dump("/tmp/acedump_detok/text_hidden.bin");
-        let (timbre_in, tfs) = load_dump("/tmp/acedump_detok/timbre_feats.bin"); // [64] = S_ref 1
+        let (enc, es) = load_dump("detok/enc_hidden.bin");
+        let (lyric_in, ls) = load_dump("detok/lyric_embed.bin");
+        let (text_in, ts) = load_dump("detok/text_hidden.bin");
+        let (timbre_in, tfs) = load_dump("detok/timbre_feats.bin"); // [64] = S_ref 1
         let s_ref = tfs.iter().product::<usize>() / 64;
         let (out, s_total) = m
             .forward(&text_in, ts[0], &lyric_in, ls[0], Some((&timbre_in, s_ref)))

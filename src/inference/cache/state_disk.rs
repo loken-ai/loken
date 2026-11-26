@@ -1135,8 +1135,7 @@ mod tests {
     const SCOPE: [u8; 32] = [7; 32];
 
     fn dir(tag: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("loken-state-store-{}-{tag}", std::process::id()));
+        let d = crate::test_dir(&format!("loken-state-store-{tag}"));
         let _ = std::fs::remove_dir_all(&d);
         d
     }

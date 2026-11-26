@@ -1809,9 +1809,7 @@ mod tests {
         ignore = "needs a checkpoint in the model store"
     )]
     fn every_declared_template_renders_with_and_without_tools() {
-        let store = std::env::var("OLLAMA_MODELS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| crate::config::Config::default_ollama_models_dir());
+        let store = crate::config::ollama_models_dir();
         let Ok(repos) = std::fs::read_dir(store.join("manifests/registry.ollama.ai/library"))
         else {
             return;

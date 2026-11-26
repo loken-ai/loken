@@ -373,7 +373,7 @@ async fn a_flux_load_at_reference_leaves_the_products_exact() {
         .unwrap()
     };
     let before = levels();
-    let dir = std::env::temp_dir().join(format!("loken-flux-level-{}", std::process::id()));
+    let dir = crate::test_dir("loken-flux-level");
     std::fs::create_dir_all(&dir).unwrap();
     let gguf = dir.join("flux1-schnell.gguf");
     std::fs::write(&gguf, b"not a checkpoint").unwrap();

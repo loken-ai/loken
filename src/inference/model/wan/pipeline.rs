@@ -1348,7 +1348,7 @@ mod umt5_placement_tests {
     /// The size charged for the encoder is the file's, measured, not stated.
     #[test]
     fn the_encoder_is_charged_what_its_file_weighs() {
-        let dir = std::env::temp_dir().join(format!("wan-umt5-gate-{}", std::process::id()));
+        let dir = crate::test_dir("wan-umt5-gate");
         std::fs::create_dir_all(&dir).expect("scratch dir");
         let f = dir.join("checkpoint.pth");
         std::fs::write(&f, vec![0u8; 4096]).expect("write the fake checkpoint");

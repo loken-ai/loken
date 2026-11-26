@@ -475,8 +475,11 @@ fn acestep_render_config(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let out_path =
-        std::env::temp_dir().join(format!("acestep_api_{}_{}.wav", std::process::id(), nanos));
+    let out_path = crate::inference::media::work_dir().join(format!(
+        "acestep_api_{}_{}.wav",
+        std::process::id(),
+        nanos
+    ));
     let codes_per_section = ((seconds as usize) * 5).clamp(20, 3000);
     let lyrics = str_field(b, "lyrics");
     let mut config = serde_json::json!({
@@ -1223,7 +1226,7 @@ pub(crate) async fn audio_generations(
     let (wav, sr): (Vec<u8>, u32) = if is_music {
         // ACE-Step text->music (48 kHz stereo). render() writes a WAV to cfg.out;
         // build MusicConfig from the request (serde fills the rest via defaults),
-        // render to a unique tempfile, read it back, base64 it.
+        // render to a unique file of the work directory, read it back, base64 it.
         let (out_path, cfg_json) = acestep_render_config(
             &b,
             &prompt,

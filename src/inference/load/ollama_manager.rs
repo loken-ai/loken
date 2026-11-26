@@ -1044,7 +1044,7 @@ mod tests {
 
     #[test]
     fn the_weights_are_the_model_and_projector_layers() {
-        let dir = std::env::temp_dir().join(format!("loken_weights_size_{}", std::process::id()));
+        let dir = crate::test_dir("loken_weights_size");
         let m = OllamaManager::new(dir.clone());
         let path = m.manifest_path("tiny", "1b");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -94,10 +94,7 @@ mod tests {
     }
 
     fn path_of(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "loken-bench-subject-{name}-{}.gguf",
-            std::process::id()
-        ))
+        crate::test_dir(&format!("loken-bench-subject-{name}")).join("model.gguf")
     }
 
     /// A wide-residual file takes the generic arm, and the arm opens it into a subject.

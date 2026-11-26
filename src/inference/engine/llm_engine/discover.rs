@@ -811,7 +811,7 @@ mod hub_gguf_tests {
     /// selector; a name with no slash is not a repository id.
     #[test]
     fn resolves_whole_split_and_selected_files() {
-        let root = std::env::temp_dir().join(format!("loken-hub-gguf-{}", std::process::id()));
+        let root = crate::test_dir("loken-hub-gguf");
         let snap = root.join("models--org--one").join("snapshots").join("abc");
         touch(&snap.join("one-q4.gguf"));
         // The projector beside it is no second candidate.
@@ -855,7 +855,7 @@ mod manifest_tests {
     /// projector first.
     #[test]
     fn the_model_layer_is_read_wherever_the_manifest_lists_it() {
-        let root = std::env::temp_dir().join(format!("loken-manifest-{}", std::process::id()));
+        let root = crate::test_dir("loken-manifest");
         let _ = std::fs::remove_dir_all(&root);
         let manifest = root
             .join("manifests")
@@ -915,7 +915,7 @@ mod composite_tests {
     /// model beside it resolves to none.
     #[test]
     fn a_tower_finds_the_text_model_it_names() {
-        let root = std::env::temp_dir().join(format!("loken-composite-{}", std::process::id()));
+        let root = crate::test_dir("loken-composite");
         let _ = std::fs::remove_dir_all(&root);
         let text = root
             .join("models--someone--Text-Model-1B")

@@ -2133,9 +2133,8 @@ mod memory_cap_tests {
 
     impl Tree {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "loken-cgroup-{tag}-{}-{:?}",
-                std::process::id(),
+            let dir = crate::test_dir(&format!(
+                "loken-cgroup-{tag}-{:?}",
                 std::thread::current().id()
             ));
             let _ = std::fs::remove_dir_all(&dir);

@@ -275,7 +275,7 @@ mod tests {
     /// input and rules, which is the property a fabricated digest never had.
     #[test]
     fn requantises_the_weights_keeps_the_norms_and_the_metadata() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_dir("loken-requant");
         let src = dir.join(format!("loken-requant-src-{}.gguf", std::process::id()));
         let md = vec![
             (
@@ -368,7 +368,7 @@ mod tests {
     /// bit-identical, so only run-to-run stability (whichever path this machine took) is asserted.
     #[test]
     fn q8_0_only_requant_is_reproducible_on_whichever_path() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_dir("loken-requant-g");
         let pid = std::process::id();
         let src = dir.join(format!("loken-requant-g-src-{pid}.gguf"));
         let md = vec![(

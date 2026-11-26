@@ -628,7 +628,7 @@ mod layout_tests {
         "vocab_size": 100}"#;
 
     fn directory(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("loken-{name}-{}", std::process::id()));
+        let dir = crate::test_dir(&format!("loken-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (file, text) in files {

@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn a_disk_probe_reports_a_cost_and_a_rate_and_leaves_nothing() {
-        let dir = std::env::temp_dir().join(format!("loken-tune-{}", std::process::id()));
+        let dir = crate::test_dir("loken-tune");
         std::fs::create_dir_all(&dir).unwrap();
         let (cost, bps) = probe_disk(&dir, 4096, 8 << 20).expect("writable");
         assert!(cost >= 0.0 && bps > 0.0);

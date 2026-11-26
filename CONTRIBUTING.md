@@ -53,6 +53,8 @@ A test that needs a card and a model names both features inside `all(...)`.
 
 Some card tests fill card 0, so the run of every test takes 1 thread.
 `config.test.toml.example` shows how to point the model tests at your weights.
+The parity tests read the dumps of their reference implementation from `tests/references/<model>/`, which git ignores.
+A missing dump fails its test with the path it expects.
 
 ## Style
 

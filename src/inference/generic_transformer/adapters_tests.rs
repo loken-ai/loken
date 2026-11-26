@@ -24,10 +24,7 @@ fn vector_dir() -> std::path::PathBuf {
 fn scratch(tag: &str) -> std::path::PathBuf {
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "loken-adapters-{tag}-{}-{call}",
-        std::process::id()
-    ));
+    let dir = crate::test_dir(&format!("loken-adapters-{tag}-{call}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

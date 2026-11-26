@@ -555,30 +555,9 @@ fn expert_batched_matmul_timings() {
         return;
     };
     let cuda = dev.as_cuda_device().unwrap();
-    let (e, topk, hidden, inter) = (
-        std::env::var("MOE_E")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(128usize),
-        std::env::var("MOE_TOPK")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8usize),
-        std::env::var("MOE_HIDDEN")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2048usize),
-        std::env::var("MOE_INTER")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(768usize),
-    );
-    let token_counts: Vec<usize> = std::env::var("MOE_TOKENS")
-        .map(|v| v.split(',').filter_map(|s| s.parse().ok()).collect())
-        .unwrap_or_else(|_| vec![4, 8, 16, 32, 64, 128, 512, 2048, 4096]);
-    let tiles: Vec<i32> = std::env::var("MOE_TILES")
-        .map(|v| v.split(',').filter_map(|s| s.parse().ok()).collect())
-        .unwrap_or_else(|_| vec![0]);
+    let (e, topk, hidden, inter) = (128usize, 8usize, 2048usize, 768usize);
+    let token_counts: Vec<usize> = vec![4, 8, 16, 32, 64, 128, 512, 2048, 4096];
+    let tiles: Vec<i32> = vec![0];
     let mut rng = Lcg(3);
     let time = |f: &dyn Fn()| -> f64 {
         f();

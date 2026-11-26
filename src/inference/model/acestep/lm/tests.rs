@@ -61,18 +61,19 @@ fn cfg_batched_matches_serial() {
     );
 }
 
-// Validate BPE+prompt building: rebuild the oracle's prompt from /tmp/lm_req.json
-// (the request behind the dump) and check it == /tmp/lm_tokens.csv (260 tokens).
+// Validate BPE+prompt building: rebuild the oracle's prompt from lm/lm_req.json
+// (the request behind the dump) and check it == lm/lm_tokens.csv (260 tokens).
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "needs LM GGUF + /tmp/lm_req.json + /tmp/lm_tokens.csv (ace-lm dump)"
+    ignore = "needs LM GGUF and the lm reference dumps"
 )]
 fn validate_prompt_tokens_vs_oracle() {
     let gguf = crate::inference::model::acestep::fsq::acestep_gguf("acestep-5Hz-lm-4B-Q8_0.gguf");
     let tok = super::acestep_tokenizer(gguf.to_str().unwrap()).unwrap();
+    let req_path = crate::test_reference("acestep", "lm/lm_req.json");
     let req: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string("/tmp/lm_req.json").unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(req_path).unwrap()).unwrap();
     let s = |k: &str| {
         req.get(k)
             .and_then(|v| v.as_str())
@@ -89,7 +90,8 @@ fn validate_prompt_tokens_vs_oracle() {
         &s("timesignature"),
     );
     let ids = super::build_lm_prompt_with_cot(&tok, &s("caption"), &s("lyrics"), &cot).unwrap();
-    let oref: Vec<u32> = std::fs::read_to_string("/tmp/lm_tokens.csv")
+    let tokens_path = crate::test_reference("acestep", "lm/lm_tokens.csv");
+    let oref: Vec<u32> = std::fs::read_to_string(tokens_path)
         .unwrap()
         .trim()
         .split(',')
@@ -123,17 +125,18 @@ fn validate_prompt_tokens_vs_oracle() {
 }
 
 // Validate the 5Hz LM prefill against the oracle's ace-lm dump:
-//   ace-lm --dump-tokens /tmp/lm_tokens.csv --dump-logits /tmp/lm_logits.bin
+//   ace-lm --dump-tokens lm_tokens.csv --dump-logits lm_logits.bin
 // (qw3lm_forward last-position logits over the full 217204 vocab, deterministic).
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "needs LM GGUF (config.test HF hub) + /tmp/lm_tokens.csv + /tmp/lm_logits.bin"
+    ignore = "needs LM GGUF (config.test HF hub) and the lm reference dumps"
 )]
 fn validate_lm_prefill_vs_oracle() {
     let gguf = crate::inference::model::acestep::fsq::acestep_gguf("acestep-5Hz-lm-4B-Q8_0.gguf");
     let mut m = Qwen3Lm::from_gguf(gguf.to_str().unwrap()).unwrap();
-    let toks: Vec<u32> = std::fs::read_to_string("/tmp/lm_tokens.csv")
+    let tokens_path = crate::test_reference("acestep", "lm/lm_tokens.csv");
+    let toks: Vec<u32> = std::fs::read_to_string(tokens_path)
         .unwrap()
         .trim()
         .split(',')
@@ -141,7 +144,7 @@ fn validate_lm_prefill_vs_oracle() {
         .collect();
     let hidden = m.prefill(&toks).unwrap();
     let logits = m.logits(&hidden).unwrap();
-    let bytes = std::fs::read("/tmp/lm_logits.bin").unwrap();
+    let bytes = std::fs::read(crate::test_reference("acestep", "lm/lm_logits.bin")).unwrap();
     let oref: Vec<f32> = bytes
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))

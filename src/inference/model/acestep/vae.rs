@@ -1499,8 +1499,8 @@ mod tests {
     /// Load an acestep.cpp `--dump` .bin: `int32 ndims, int32 shape[ndims],
     /// f32 data`. Returns (data, shape).
     #[cfg(test)]
-    fn load_dump(path: &str) -> (Vec<f32>, Vec<usize>) {
-        let b = std::fs::read(path).unwrap_or_else(|_| panic!("read {path}"));
+    fn load_dump(name: &str) -> (Vec<f32>, Vec<usize>) {
+        let b = std::fs::read(crate::test_reference("acestep", name)).unwrap();
         let nd = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
         let mut shape = Vec::with_capacity(nd);
         for i in 0..nd {
@@ -1516,18 +1516,15 @@ mod tests {
     }
 
     /// NUMERICAL VALIDATION vs the oracle (ignored; needs acestep.cpp --dump in
-    /// /tmp/acedump). Loads the oracle's DiT-output latent, runs MY Oobleck decode,
+    /// the dit reference dumps). Loads the oracle's DiT-output latent, runs MY Oobleck decode,
     /// and compares to the oracle's vae_audio - the ground-truth test that the
     /// convT padding, weight-norm fusion, snake, and conv kernels are all correct.
     /// Run: cargo test --release --lib inference::model::acestep::vae::tests::validate_vae_vs_oracle -- --ignored --nocapture
     #[test]
-    #[cfg_attr(
-        not(feature = "model-tests"),
-        ignore = "needs dumps under /tmp/acedump from a script outside the repository"
-    )]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "needs the dit reference dumps")]
     fn validate_vae_vs_oracle() {
         // DiT output = the latent fed to the VAE, dumped [T, 64] (T-major).
-        let (lat_tmajor, lshape) = load_dump("/tmp/acedump/dit_output.bin");
+        let (lat_tmajor, lshape) = load_dump("dit/dit_output.bin");
         assert_eq!(lshape.len(), 2);
         let (t_lat, c_lat) = (lshape[0], lshape[1]); // [320, 64]
         assert_eq!(c_lat, 64);
@@ -1547,7 +1544,7 @@ mod tests {
         )
         .expect("load vae");
         let (audio, c_audio, t_audio) = dec.decode(&latent, c_lat, t_lat).unwrap();
-        let (oracle, oshape) = load_dump("/tmp/acedump/vae_audio.bin"); // [2, T_audio]
+        let (oracle, oshape) = load_dump("dit/vae_audio.bin"); // [2, T_audio]
         println!("mine: c={c_audio} t={t_audio}; oracle shape={oshape:?}");
         assert_eq!(c_audio, oshape[0]);
         assert_eq!(t_audio, oshape[1], "audio length");
@@ -1567,17 +1564,17 @@ mod tests {
         assert!(cos > 0.99, "VAE decode diverges from oracle: cosine {cos}");
     }
 
-    /// PRODUCE AUDIO (ignored; needs the GGUF + /tmp/acedump): decode the oracle's
+    /// PRODUCE AUDIO (ignored; needs the GGUF and the dit reference dumps): decode the oracle's
     /// DiT-output latent through MY validated Oobleck VAE and write a 48kHz stereo
     /// WAV - the first real audio produced end-to-end by the native pipeline.
     /// Run: cargo test --release --lib inference::model::acestep::vae::tests::produce_wav -- --ignored --nocapture
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs dumps under /tmp/acedump and writes a WAV"
+        ignore = "needs the dit reference dumps and writes a WAV"
     )]
     fn produce_wav() {
-        let (lat_tmajor, ls) = load_dump("/tmp/acedump/dit_output.bin"); // [T,64]
+        let (lat_tmajor, ls) = load_dump("dit/dit_output.bin"); // [T,64]
         let (t_lat, c) = (ls[0], ls[1]);
         let mut latent = vec![0f32; c * t_lat];
         for ti in 0..t_lat {

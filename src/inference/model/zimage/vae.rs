@@ -339,17 +339,14 @@ mod tiled_decode_tests {
     /// real latent does, so this encodes an actual photograph and looks for the failure
     /// a global RMS hides - each tile drifting on its OWN, which reads as blocks.
     ///
-    /// Point ZIMG_REAL at an image file.
+    /// The photograph is `real.png` of the zimage reference dumps.
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
         ignore = "needs the Z-Image VAE weights and a real image; runs on CPU"
     )]
     fn tiling_a_real_latent_does_not_shift_tiles_against_each_other() {
-        let Ok(img_path) = std::env::var("ZIMG_REAL") else {
-            println!("ZIMG_REAL not set; skipping");
-            return;
-        };
+        let img_path = crate::test_reference("zimage", "real.png");
         let cache = hf_hub::Cache::default().model("Tongyi-MAI/Z-Image-Turbo".to_string());
         let Some(path) = cache.get("vae/diffusion_pytorch_model.safetensors") else {
             println!("Z-Image VAE weights not in the hub cache; skipping");

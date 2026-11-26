@@ -442,7 +442,7 @@ mod tests {
     fn the_tower_is_counted_in_the_form_it_is_loaded_in() {
         use crate::tensor::gguf_write::{write_gguf_with_metadata, GgufEntry};
         use crate::tensor::quantized::GgmlDType;
-        let dir = std::env::temp_dir().join(format!("loken-tower-bytes-{}", std::process::id()));
+        let dir = crate::test_dir("loken-tower-bytes");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tower.gguf");
         let entry = |name: &str, n: usize| GgufEntry {

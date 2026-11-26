@@ -325,7 +325,7 @@ fn write_q8_0_grouped(tag: &str, layers: usize) -> std::path::PathBuf {
         ),
         ("llama.rope.freq_base".into(), Value::F32(1.0e6)),
     ];
-    let dir = std::env::temp_dir().join(format!("loken-verify-{tag}-{}", std::process::id()));
+    let dir = crate::test_dir(&format!("loken-verify-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("m.gguf");

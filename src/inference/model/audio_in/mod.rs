@@ -471,10 +471,7 @@ mod route_tests {
                 Value::F32(1e-5),
             ),
         ];
-        let path = std::env::temp_dir().join(format!(
-            "loken-audio-in-{family}-{}.gguf",
-            std::process::id()
-        ));
+        let path = crate::test_dir(&format!("loken-audio-in-{family}")).join("model.gguf");
         write_gguf_with_metadata(&path, &metadata, &entries).unwrap();
         path
     }
@@ -552,7 +549,7 @@ mod route_tests {
             let t = st.load(name, &Device::Cpu).unwrap();
             (t.dims().to_vec(), super::gate::values(&t))
         };
-        let root = std::env::temp_dir().join(format!("loken-layouts-{}", std::process::id()));
+        let root = crate::test_dir("loken-layouts");
         let (framework, native) = (root.join("framework"), root.join("native"));
         std::fs::create_dir_all(&framework).unwrap();
         std::fs::create_dir_all(&native).unwrap();
@@ -598,7 +595,7 @@ mod route_tests {
     /// A directory with neither layout is refused with what it lacks of each.
     #[test]
     fn a_directory_of_no_known_layout_is_refused_by_what_it_lacks() {
-        let dir = std::env::temp_dir().join(format!("loken-no-layout-{}", std::process::id()));
+        let dir = crate::test_dir("loken-no-layout");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), r#"{"architectures": ["X"]}"#).unwrap();
         let message = match AudioTower::from_checkpoint(&dir, &Device::Cpu) {

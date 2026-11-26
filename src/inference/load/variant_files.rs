@@ -261,8 +261,7 @@ mod tests {
                 Value::String(tokens.into()),
             ),
         ];
-        let path =
-            std::env::temp_dir().join(format!("loken-variant-{tag}-{}.gguf", std::process::id()));
+        let path = crate::test_dir(&format!("loken-variant-{tag}")).join("model.gguf");
         write_gguf_with_metadata(&path, &md, &entries).unwrap();
         path
     }

@@ -3,17 +3,12 @@
 //!   cargo test --release -p loken --lib NAME -- --ignored --nocapture
 use super::*;
 
-/// Where the torch mirror left its dumps.
-fn ref_dir() -> String {
-    std::env::var("SAO_REF_DIR").expect("set SAO_REF_DIR")
-}
-
 /// One dump, read as the f32 values torch wrote: little-endian, no header, no shape.
 ///
 /// The shape is not in the file, so every caller states the one it expects and the length
 /// check below is what catches a disagreement - see [`Divergence::of`].
-fn read_dump(dir: &str, name: &str) -> Vec<f32> {
-    std::fs::read(format!("{dir}/{name}"))
+fn read_dump(name: &str) -> Vec<f32> {
+    std::fs::read(crate::test_reference("stable_audio", name))
         .expect(name)
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
@@ -105,22 +100,21 @@ fn resident_pipeline_is_planned_within_two_and_a_half_gigabytes() {
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "needs reference dumps named by SAO_REF_DIR"
+    ignore = "needs the stable_audio reference dumps"
 )]
 fn t5_base_encoder_matches_torch() {
     use crate::inference::model::t5::flan::{t5_tokenize, T5Encoder};
-    let dir = ref_dir();
     let t5_dir = format!(
         "{}/stable-audio/t5-base",
         crate::inference::cache::hf::models_dir()
     );
     // The ids are int32, not float, so they are read here rather than through `read_dump`.
-    let ref_ids: Vec<u32> = std::fs::read(format!("{dir}/t5_ids.i32"))
+    let ref_ids: Vec<u32> = std::fs::read(crate::test_reference("stable_audio", "t5_ids.i32"))
         .expect("t5_ids.i32")
         .chunks_exact(4)
         .map(|b| i32::from_le_bytes(b.try_into().unwrap()) as u32)
         .collect();
-    let reference = read_dump(&dir, "t5_ref_out.f32");
+    let reference = read_dump("t5_ref_out.f32");
     let prompt = "128 BPM tech house drum loop with deep bass and crisp hats";
     let ids = t5_tokenize(&t5_dir, prompt).unwrap();
     assert_eq!(ids, ref_ids, "tokenizer ids diverge from torch");
@@ -143,10 +137,9 @@ fn t5_base_encoder_matches_torch() {
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "needs reference dumps named by SAO_REF_DIR"
+    ignore = "needs the stable_audio reference dumps"
 )]
 fn dit_matches_torch() {
-    let dir = ref_dir();
     let ckpt = ckpt();
     let dev = Device::Cpu;
 
@@ -157,7 +150,7 @@ fn dit_matches_torch() {
     ] {
         let nc = SaoNumberConditioner::load(&ckpt, which, &dev).unwrap();
         let ours = nc.forward(val).unwrap().to_vec_f32();
-        let d = Divergence::of(&ours, &read_dump(&dir, file), 1e-3);
+        let d = Divergence::of(&ours, &read_dump(file), 1e-3);
         eprintln!("{which} embed max_abs = {:.3e}", d.max_abs);
         assert!(
             d.max_abs < 1e-5,
@@ -168,13 +161,13 @@ fn dit_matches_torch() {
 
     let dit = load_dit(&ckpt, &dev).expect("load dit");
     let t_len = 64usize;
-    let x = to_tc(read_dump(&dir, "dit_in_64x64.f32"), 64, t_len);
-    let cross_v = read_dump(&dir, "dit_cross.f32");
+    let x = to_tc(read_dump("dit_in_64x64.f32"), 64, t_len);
+    let cross_v = read_dump("dit_cross.f32");
     let s = cross_v.len() / dit.cond_dim();
     let cross = Tensor::from_vec_f32(cross_v, (s, dit.cond_dim())).unwrap();
-    let glob = Tensor::from_vec_f32(read_dump(&dir, "dit_global.f32"), (1usize, dit.dim)).unwrap();
+    let glob = Tensor::from_vec_f32(read_dump("dit_global.f32"), (1usize, dit.dim)).unwrap();
     let out = from_tc(&dit.forward(&x, 0.5, &cross, &glob).unwrap());
-    let reference = read_dump(&dir, "dit_ref_out.f32");
+    let reference = read_dump("dit_ref_out.f32");
     let d = Divergence::of(&out, &reference, 1e-3);
     eprintln!(
         "dit parity: max_rel {:.3e} | max_abs {:.3e} | SNR {:.1} dB",
@@ -188,20 +181,19 @@ fn dit_matches_torch() {
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "needs reference dumps named by SAO_REF_DIR"
+    ignore = "needs the stable_audio reference dumps"
 )]
 fn sampler_matches_torch() {
-    let dir = ref_dir();
     let dit = load_dit(&ckpt(), &Device::Cpu).expect("load dit");
     let t_len = 64usize;
-    let noise = to_tc(read_dump(&dir, "smp_noise_64x64.f32"), 64, t_len);
-    let cross_v = read_dump(&dir, "dit_cross.f32");
+    let noise = to_tc(read_dump("smp_noise_64x64.f32"), 64, t_len);
+    let cross_v = read_dump("dit_cross.f32");
     let s = cross_v.len() / dit.cond_dim();
     let cross = Tensor::from_vec_f32(cross_v, (s, dit.cond_dim())).unwrap();
-    let glob = Tensor::from_vec_f32(read_dump(&dir, "dit_global.f32"), (1usize, dit.dim)).unwrap();
+    let glob = Tensor::from_vec_f32(read_dump("dit_global.f32"), (1usize, dit.dim)).unwrap();
 
     let sigmas = sigmas_polyexponential(8, 0.3, 500.0, 1.0);
-    let ref_sigmas = read_dump(&dir, "smp_sigmas.f32");
+    let ref_sigmas = read_dump("smp_sigmas.f32");
     for (a, b) in sigmas.iter().zip(&ref_sigmas) {
         assert!(
             (a - b).abs() <= 1e-3 * b.abs().max(1.0),
@@ -215,7 +207,7 @@ fn sampler_matches_torch() {
     })
     .unwrap();
     let out = from_tc(&out);
-    let reference = read_dump(&dir, "smp_ref_out.f32");
+    let reference = read_dump("smp_ref_out.f32");
     let d = Divergence::of(&out, &reference, 1e-3);
     eprintln!(
         "sampler parity: max_abs {:.3e} | SNR {:.1} dB",
@@ -226,14 +218,13 @@ fn sampler_matches_torch() {
 
 /// End-to-end smoke: render a short clip through the full pipeline
 /// (t5 -> conditioners -> DiT+CFG -> DPM++ -> Oobleck decode) and check
-/// the audio is non-degenerate. Writes the WAV next to SAO_REF_DIR.
+/// the audio is non-degenerate. Writes the WAV to its test directory.
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "needs reference dumps named by SAO_REF_DIR"
+    ignore = "needs the stable-audio checkpoint"
 )]
 fn render_smoke() {
-    let dir = std::env::var("SAO_REF_DIR").expect("set SAO_REF_DIR");
     let t_cold = std::time::Instant::now();
     let (pcm, sr) = render(
         "128 BPM tech house drum loop with deep bass and crisp hats",
@@ -292,7 +283,11 @@ fn render_smoke() {
     for s in &pcm {
         wav.extend_from_slice(&((s * 32767.0) as i16).to_le_bytes());
     }
-    std::fs::write(format!("{dir}/render_smoke.wav"), wav).unwrap();
+    std::fs::write(
+        crate::test_dir("stable-audio-render").join("render_smoke.wav"),
+        wav,
+    )
+    .unwrap();
 }
 
 /// Wall-time probe: one DiT forward at the render's working size, on the
@@ -370,12 +365,11 @@ fn decoder_perf_probe() {
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "needs reference dumps named by SAO_REF_DIR"
+    ignore = "needs the stable_audio reference dumps"
 )]
 fn oobleck_encoder_matches_torch() {
-    let dir = std::env::var("SAO_REF_DIR").expect("set SAO_REF_DIR");
     let read = |n: &str| -> Vec<f32> {
-        std::fs::read(format!("{dir}/{n}"))
+        std::fs::read(crate::test_reference("stable_audio", n))
             .expect(n)
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
@@ -565,12 +559,11 @@ fn render_under_vram_pressure_no_oom() {
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "needs reference dumps named by SAO_REF_DIR"
+    ignore = "needs the stable_audio reference dumps"
 )]
 fn head_weight_fold_matches_torch() {
-    let dir = std::env::var("SAO_REF_DIR").expect("set SAO_REF_DIR");
     let read = |n: &str| -> Vec<f32> {
-        std::fs::read(format!("{dir}/{n}"))
+        std::fs::read(crate::test_reference("stable_audio", n))
             .expect(n)
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
@@ -606,12 +599,11 @@ fn head_weight_fold_matches_torch() {
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "needs reference dumps named by SAO_REF_DIR"
+    ignore = "needs the stable_audio reference dumps"
 )]
 fn oobleck_decoder_stage_probe() {
-    let dir = std::env::var("SAO_REF_DIR").expect("set SAO_REF_DIR");
     let read = |n: &str| -> Vec<f32> {
-        std::fs::read(format!("{dir}/{n}"))
+        std::fs::read(crate::test_reference("stable_audio", n))
             .expect(n)
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
@@ -666,12 +658,11 @@ fn oobleck_decoder_stage_probe() {
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "needs reference dumps named by SAO_REF_DIR"
+    ignore = "needs the stable_audio reference dumps"
 )]
 fn oobleck_decoder_matches_torch() {
-    let dir = std::env::var("SAO_REF_DIR").expect("set SAO_REF_DIR");
     let read = |n: &str| -> Vec<f32> {
-        std::fs::read(format!("{dir}/{n}"))
+        std::fs::read(crate::test_reference("stable_audio", n))
             .expect(n)
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))

@@ -11,9 +11,8 @@ fn header_file(names: &[&str]) -> std::path::PathBuf {
     let json = format!("{{{body}}}");
     // A distinct name per call: these run in parallel and a shared one would have
     // two tests writing the same file.
-    let path = std::env::temp_dir().join(format!(
-        "loken-header-{}-{}.safetensors",
-        std::process::id(),
+    let path = crate::test_dir("loken-header").join(format!(
+        "{}.safetensors",
         names.len() * 1000 + names.first().map_or(0, |n| n.len())
     ));
     let mut f = std::fs::File::create(&path).expect("temp file");

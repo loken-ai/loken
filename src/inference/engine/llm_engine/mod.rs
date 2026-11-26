@@ -2081,8 +2081,7 @@ mod alibi_placement_tests {
     async fn an_alibi_model_stays_off_the_cards() {
         use tokenizers::models::wordlevel::WordLevel;
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/hf/mpt");
-        let dir =
-            std::env::temp_dir().join(format!("loken-alibi-placement-{}", std::process::id()));
+        let dir = crate::test_dir("loken-alibi-placement");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for f in ["config.json", "model.safetensors"] {

@@ -1402,7 +1402,7 @@ mod tests {
         assert!(pcm[n..].iter().all(|&s| s == 1.0));
     }
 
-    fn read_wav16_mono(path: &str) -> Vec<f32> {
+    fn read_wav16_mono(path: &std::path::Path) -> Vec<f32> {
         let b = std::fs::read(path).unwrap();
         // skip 44-byte canonical header; interpret the rest as i16 LE.
         b[44..]
@@ -1412,8 +1412,8 @@ mod tests {
     }
 
     /// Read the `[i32 ndim, i32xndim shape, f32 data]` dump format.
-    fn load_bin(path: &str) -> (Vec<f32>, Vec<usize>) {
-        let b = std::fs::read(path).unwrap();
+    fn load_bin(name: &str) -> (Vec<f32>, Vec<usize>) {
+        let b = std::fs::read(crate::test_reference("pocket_tts", name)).unwrap();
         let nd = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
         let mut shape = Vec::with_capacity(nd);
         for i in 0..nd {
@@ -1440,21 +1440,18 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "parity: compare flow_lm c/velocity against /tmp/ref_*.bin from ref_flowlm.py"
+        ignore = "parity: compare flow_lm c/velocity against the pocket_tts reference dumps"
     )]
     fn flowlm_parity_vs_ref() {
         let m =
             PocketTts::from_safetensors(ckpt().to_str().unwrap(), Device::Cpu, 64, 72_000).unwrap();
         let enc = MimiEncoder::from_safetensors(ckpt().to_str().unwrap(), Device::Cpu).unwrap();
-        let dog = format!(
-            "{}/results/ezaudio/a_dog_barking.wav",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let dog = crate::test_reference("pocket_tts", "a_dog_barking.wav");
         let mut vs = read_wav16_mono(&dog);
         vs.truncate(72000);
         let voice = m.voice_from_audio(&enc, &vs).unwrap();
         let vv = voice.flatten_all().unwrap().to_vec1_f32().unwrap();
-        let (ref_voice, rvs) = load_bin("/tmp/ref_voice.bin");
+        let (ref_voice, rvs) = load_bin("ref_voice.bin");
         println!(
             "VOICE   cosine={:.5}  my_frames={:?} ref_frames={:?}",
             cosine(&vv, &ref_voice),
@@ -1465,7 +1462,7 @@ mod tests {
         let ids: Vec<u32> = vec![10, 42, 7, 100, 3, 55, 8];
         let text_emb = m.embed_text(&ids).unwrap();
         let te = text_emb.flatten_all().unwrap().to_vec1_f32().unwrap();
-        let (ref_te, _) = load_bin("/tmp/ref_textemb.bin");
+        let (ref_te, _) = load_bin("ref_textemb.bin");
         println!("TEXTEMB cosine={:.5}", cosine(&te, &ref_te));
         let bos_row = m
             .bos_emb
@@ -1474,7 +1471,7 @@ mod tests {
             .matmul_t(&m.input_linear)
             .unwrap();
         let br = bos_row.flatten_all().unwrap().to_vec1_f32().unwrap();
-        let (ref_inp, _) = load_bin("/tmp/ref_inp.bin");
+        let (ref_inp, _) = load_bin("ref_inp.bin");
         println!(
             "BOS_ROW cosine={:.5} (my_rms={:.4} ref_rms={:.4})",
             cosine(&br, &ref_inp),
@@ -1483,36 +1480,36 @@ mod tests {
         );
         let seq = Tensor::cat(&[&voice, &text_emb, &bos_row], 0).unwrap();
         let sv = seq.flatten_all().unwrap().to_vec1_f32().unwrap();
-        let (ref_seq, _) = load_bin("/tmp/ref_seq.bin");
+        let (ref_seq, _) = load_bin("ref_seq.bin");
         println!("SEQ     cosine={:.5}", cosine(&sv, &ref_seq));
         let c = flow_prefill(&mut m.xf.lock().unwrap(), &seq, &m.device).unwrap();
         let cv = c.flatten_all().unwrap().to_vec1_f32().unwrap();
-        let (ref_c, _) = load_bin("/tmp/ref_c.bin");
+        let (ref_c, _) = load_bin("ref_c.bin");
         println!("C       cosine={:.5}", cosine(&cv, &ref_c));
         // flow_net velocity at x0=0, s=0, t=1
         let x0 = Tensor::from_vec_f32(vec![0f32; m.latent], (1, m.latent)).unwrap();
         let v = m.flow.velocity(&c, 0.0, 1.0, &x0).unwrap();
         let vvel = v.flatten_all().unwrap().to_vec1_f32().unwrap();
-        let (ref_vel, _) = load_bin("/tmp/ref_velocity.bin");
+        let (ref_vel, _) = load_bin("ref_velocity.bin");
         println!("VELOCITY cosine={:.5}", cosine(&vvel, &ref_vel));
     }
 
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "parity: compare encode/decode against /tmp/ref_*.bin from ref_dump.py"
+        ignore = "parity: compare encode/decode against the pocket_tts reference dumps"
     )]
     fn mimi_parity_vs_ref() {
         let dev = Device::Cpu;
         let dec = MimiDecoder::from_safetensors(ckpt().to_str().unwrap(), dev.clone()).unwrap();
         let enc = MimiEncoder::from_safetensors(ckpt().to_str().unwrap(), dev).unwrap();
         // 1) DECODER: feed the reference latent, compare audio to the reference round-trip.
-        let (lat_f, lat_s) = load_bin("/tmp/ref_latent.bin"); // [512,25]
+        let (lat_f, lat_s) = load_bin("ref_latent.bin"); // [512,25]
         let lat = Tensor::from_vec_f32(lat_f, (lat_s[0], lat_s[1])).unwrap();
         let my_out = dec
             .decode_from_codec(&lat.reshape((1, lat_s[0], lat_s[1])).unwrap())
             .unwrap();
-        let (ref_out, _) = load_bin("/tmp/ref_roundtrip.bin");
+        let (ref_out, _) = load_bin("ref_roundtrip.bin");
         println!(
             "DECODER vs ref: cosine={:.5} (my_len={} ref_len={})",
             cosine(&my_out, &ref_out),
@@ -1520,15 +1517,12 @@ mod tests {
             ref_out.len()
         );
         // 2) ENCODER: encode the dog, compare latent to the reference latent.
-        let wav_in = format!(
-            "{}/results/ezaudio/a_dog_barking.wav",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let wav_in = crate::test_reference("pocket_tts", "a_dog_barking.wav");
         let mut src = read_wav16_mono(&wav_in);
         src.truncate(48000);
         let my_lat = enc.encode(&src).unwrap(); // [1,512,25]
         let my_lat_v = my_lat.flatten_all().unwrap().to_vec1_f32().unwrap();
-        let (ref_lat, _) = load_bin("/tmp/ref_latent.bin");
+        let (ref_lat, _) = load_bin("ref_latent.bin");
         println!(
             "ENCODER vs ref: cosine={:.5} (my_rms={:.4} ref_rms={:.4})",
             cosine(&my_lat_v, &ref_lat),
@@ -1548,10 +1542,7 @@ mod tests {
             PocketTts::from_safetensors(ckpt().to_str().unwrap(), Device::Cpu, 64, 72_000).unwrap();
         let sp = SentencePiece::from_file(tokenizer_model().to_str().unwrap()).unwrap();
         let enc = MimiEncoder::from_safetensors(ckpt().to_str().unwrap(), Device::Cpu).unwrap();
-        let voice_path = format!(
-            "{}/results/ezaudio/a_dog_barking.wav",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let voice_path = crate::test_reference("pocket_tts", "a_dog_barking.wav");
         let mut vsamp = read_wav16_mono(&voice_path);
         vsamp.truncate(72000); // 3s reference
         let voice = m.voice_from_audio(&enc, &vsamp).unwrap();
@@ -1562,7 +1553,7 @@ mod tests {
         assert!(wav.iter().all(|v| v.is_finite()));
         let peak = wav.iter().fold(0f32, |a, &v| a.max(v.abs()));
         // Write a WAV next to the target dir for manual listening / inspection.
-        let path = std::env::temp_dir().join("pocket_tts_out.wav");
+        let path = crate::test_dir("pocket-tts-out").join("pocket_tts_out.wav");
         let _ = std::fs::write(
             &path,
             crate::inference::media::audio_io::write_wav(&wav, SAMPLE_RATE),

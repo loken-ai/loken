@@ -1131,7 +1131,7 @@ mod tests {
         );
         assert_eq!(rgb.len(), 3 * 512 * 512);
 
-        let out = std::env::temp_dir().join("sdxl_first_image.png");
+        let out = crate::test_dir("sdxl-first-image").join("sdxl_first_image.png");
         image::RgbImage::from_raw(512, 512, rgb.clone())
             .expect("rgb buffer")
             .save(&out)
@@ -1227,7 +1227,7 @@ mod tests {
         let d_strong = mae(&strong, &src);
         println!("distance from the source: strength 0.2 -> {d_gentle:.1}, 0.9 -> {d_strong:.1}");
         for (img, name) in [(&gentle, "gentle"), (&strong, "strong")] {
-            let out = std::env::temp_dir().join(format!("sdxl_img2img_{name}.png"));
+            let out = crate::test_dir("sdxl-img2img").join(format!("sdxl_img2img_{name}.png"));
             image::RgbImage::from_raw(w as u32, h as u32, img.clone())
                 .expect("buf")
                 .save(&out)

@@ -1401,7 +1401,7 @@ mod catalogue_tests {
     use crate::tensor::quantized::GgmlDType;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("loken-cat-{tag}-{}", std::process::id()));
+        let dir = crate::test_dir(&format!("loken-cat-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

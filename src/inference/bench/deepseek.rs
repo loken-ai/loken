@@ -369,10 +369,7 @@ mod tests {
             .collect();
         let md = real_md_layout(ratios, kv_src, kv_src);
         let entries = real_entries_for(&bands);
-        let path = std::env::temp_dir().join(format!(
-            "loken-layer-bench-{name}-{}.gguf",
-            std::process::id()
-        ));
+        let path = crate::test_dir(&format!("loken-layer-bench-{name}")).join("model.gguf");
         write_gguf_with_metadata(&path, &md, &entries).unwrap();
         path
     }
@@ -495,10 +492,7 @@ mod tests {
         let counts: Vec<u32> = (0..layers * experts)
             .map(|i| (i % experts) as u32)
             .collect();
-        let path = std::env::temp_dir().join(format!(
-            "loken-layer-bench-profile-{}.counts",
-            std::process::id()
-        ));
+        let path = crate::test_dir("loken-layer-bench-profile").join("profile.counts");
         ExpertProfile {
             layers,
             experts,

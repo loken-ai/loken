@@ -479,13 +479,33 @@ pub fn lexicon() -> &'static Lexicon {
 mod tests {
     use super::*;
 
-    /// Helper to write a temp file with given content, returns its path.
-    /// The returned path is owned by a temp_dir kept in this test function's scope.
-    fn write_temp_file() -> (std::path::PathBuf, tempfile::TempDir) {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("test_lexicon.txt");
+    /// A directory of its own, removed when dropped.
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(tag: &str) -> Self {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Dir(crate::test_dir(&format!("speech-lexicon-{tag}-{n}")))
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An empty lexicon file and the directory that holds it.
+    fn write_temp_file() -> (std::path::PathBuf, Dir) {
+        let dir = Dir::new("file");
+        let path = dir.path().join("test_lexicon.txt");
         std::fs::write(&path, "").unwrap();
-        (path, temp_dir)
+        (path, dir)
     }
 
     #[test]
@@ -569,7 +589,7 @@ mod tests {
     #[test]
     fn install_with_warnings() {
         use std::fs;
-        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_dir = Dir::new("warnings");
         let good_path = temp_dir.path().join("good.txt");
         let bad_path = temp_dir.path().join("bad.txt");
 

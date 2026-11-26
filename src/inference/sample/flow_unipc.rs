@@ -320,16 +320,15 @@ mod tests {
     use super::*;
 
     /// Bit-level parity against the official FlowUniPCMultistepScheduler on a synthetic
-    /// denoise against a reference run. `UNIPC_REF_DIR` points at the dump.
+    /// denoise against the flow_unipc reference dumps.
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs reference dumps named by UNIPC_REF_DIR"
+        ignore = "needs the flow_unipc reference dumps"
     )]
     fn unipc_matches_official_reference() {
-        let dir = std::env::var("UNIPC_REF_DIR").expect("set UNIPC_REF_DIR to the dump dir");
         let read = |name: &str| -> Vec<f32> {
-            let bytes = std::fs::read(format!("{dir}/{name}")).expect(name);
+            let bytes = std::fs::read(crate::test_reference("flow_unipc", name)).expect(name);
             bytes
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes(b.try_into().unwrap()))

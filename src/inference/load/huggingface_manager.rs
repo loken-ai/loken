@@ -1011,15 +1011,13 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Minimal tempdir: under /tmp/loken-hf-tests/<pid>-<n>/, cleaned on drop.
+    /// A test directory of its own, removed when dropped.
     struct Tmp(PathBuf);
     impl Tmp {
         fn new() -> Self {
             static N: AtomicUsize = AtomicUsize::new(0);
             let n = N.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir()
-                .join("loken-hf-tests")
-                .join(format!("{}-{n}", std::process::id()));
+            let p = crate::test_dir("loken-hf-tests").join(n.to_string());
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             Tmp(p)
@@ -1166,7 +1164,7 @@ mod gguf_lookup_tests {
 
     #[test]
     fn a_bare_gguf_name_is_found_with_or_without_the_tag() {
-        let dir = std::env::temp_dir().join(format!("loken-hf-{}", std::process::id()));
+        let dir = crate::test_dir("loken-hf");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("x.gguf"), b"GGUF").unwrap();

@@ -1,61 +1,100 @@
-//! No setting comes from the process environment: the configuration names what an operator
-//! decides and the engine derives the rest, so a variable would be a second, hidden
-//! configuration.
+//! The code reads only the environment variables of [`ALLOWED`].
+//! Nothing is written to the system temporary directory.
+//!
+//! The configuration names what an operator decides and the engine derives the rest.
+//! A test writes under the crate's target directory through `crate::test_dir`.
+//! A parity test reads its dumps through `crate::test_reference`.
 
-/// Lines that read the process environment, by file, as they stood before this rule. A file
-/// not listed reads none, and a listed file reads no more than its count: a setting comes from
-/// the configuration or is derived, never from a variable.
-const ENV_READS: &[(&str, usize)] = &[
-    ("api/handlers/model_manager.rs", 1),
-    ("api/handlers/openai/mod.rs", 2),
-    ("api/handlers/prompt_format.rs", 1),
-    ("api/handlers/tests.rs", 1),
-    ("bin/loken.rs", 1),
-    ("bin/lokend.rs", 2),
-    ("config.rs", 2),
-    ("inference/engine/audio_engine.rs", 1),
-    ("inference/engine/llm_engine/gguf.rs", 2),
-    ("inference/engine/tts_engine.rs", 1),
-    ("inference/generic_transformer/card_host_parity.rs", 8),
-    ("inference/generic_transformer/verify_decode_parity.rs", 3),
-    ("inference/load/huggingface_manager.rs", 1),
-    ("inference/model/boogu/dit.rs", 2),
-    ("inference/model/clip/vision.rs", 1),
-    ("inference/model/sdxl/pipeline.rs", 1),
-    ("inference/model/sdxl/vae.rs", 1),
-    ("inference/model/stable_audio/tests.rs", 6),
-    ("inference/model/wan/dit/layers.rs", 1),
-    ("inference/model/zimage/vae.rs", 1),
-    ("inference/moe_cuda/mmq_parity.rs", 6),
-    ("inference/quantized_cuda/awq.rs", 2),
-    ("inference/sample/flow_unipc.rs", 1),
-    ("tensor/pth.rs", 1),
-    ("tensor/safetensors_io.rs", 2),
+/// The variables the code may read: the standard variables of the ecosystems loken serves,
+/// and platform, driver and toolkit variables.
+const ALLOWED: &[&str] = &[
+    // The default keep-alive of a loaded model, as Ollama reads it.
+    "OLLAMA_KEEP_ALIVE",
+    // The key `loken launch` hands the agent.
+    "LOKEN_API_KEY",
+    // The Hugging Face token and cache locations.
+    "HF_TOKEN",
+    "HF_HOME",
+    "HF_HUB_CACHE",
+    // The Windows home and application data directories of the default model stores.
+    "USERPROFILE",
+    "APPDATA",
+    // The Windows host name.
+    "COMPUTERNAME",
+    // The cuBLAS workspace: cuBLAS reads it, lokend sets it before the first handle.
+    "CUBLAS_WORKSPACE_CONFIG",
+    // The CUDA toolkit whose headers NVRTC compiles against.
+    "CUDA_PATH",
+    "CUDA_HOME",
 ];
 
-/// The calls that read the process environment, spelled in two parts so this file does not
-/// count itself.
-fn environment_calls() -> [String; 3] {
-    ["var(", "var_os("]
-        .map(|f| format!("{}::{f}", "env"))
-        .into_iter()
-        .chain([format!("option_{}!(", "env")])
+/// The calls that read one variable, spelled in parts so this file does not match itself.
+fn variable_reads() -> [String; 2] {
+    ["var(", "var_os("].map(|f| format!("{}::{f}", "env"))
+}
+
+/// The text no source file holds, spelled in parts so this file does not match itself.
+///
+/// It covers the system temporary directory, the crate that writes there, and the reads of
+/// the whole environment or of a variable at compile time.
+fn forbidden() -> [String; 6] {
+    [
+        format!("\"/{}", "tmp"),
+        format!("temp_{}()", "dir"),
+        format!("temp{}", "file"),
+        format!("{}::vars(", "env"),
+        format!("{}::vars_os(", "env"),
+        format!("option_{}!(", "env"),
+    ]
+}
+
+/// The text of `source` with every line comment removed, the line count kept.
+fn code_of(source: &str) -> String {
+    source
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
         .collect::<Vec<_>>()
-        .try_into()
-        .unwrap()
+        .join("\n")
 }
 
-/// Whether a line of code (comment removed) reads the process environment at run time.
-fn reads_environment(line: &str) -> bool {
-    let code = line.split("//").next().unwrap_or("");
-    environment_calls()
-        .iter()
-        .any(|p| code.contains(p.as_str()))
+/// Each variable read of `source`, as its line and the name it reads.
+///
+/// A read whose argument is not a string literal has no name.
+fn variables_read(source: &str) -> Vec<(usize, Option<String>)> {
+    let code = code_of(source);
+    let mut out = Vec::new();
+    for call in variable_reads() {
+        for (at, _) in code.match_indices(call.as_str()) {
+            let line = code[..at].matches('\n').count() + 1;
+            let rest = code[at + call.len()..].trim_start();
+            let name = rest
+                .strip_prefix('"')
+                .and_then(|r| r.split_once('"'))
+                .map(|(n, _)| n.to_string());
+            out.push((line, name));
+        }
+    }
+    out
 }
 
-/// The environment reads of one file's text.
-fn environment_reads(text: &str) -> usize {
-    text.lines().filter(|l| reads_environment(l)).count()
+/// The breaches of the rule in one file's text, each named with its line.
+fn breaches(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, line) in source.lines().enumerate() {
+        for f in forbidden() {
+            if line.contains(f.as_str()) {
+                out.push(format!("line {}: {f}", i + 1));
+            }
+        }
+    }
+    for (line, name) in variables_read(source) {
+        match name {
+            Some(n) if ALLOWED.contains(&n.as_str()) => {}
+            Some(n) => out.push(format!("line {line}: reads {n}")),
+            None => out.push(format!("line {line}: reads a variable it does not name")),
+        }
+    }
+    out
 }
 
 fn source_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -73,44 +112,49 @@ fn source_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 #[test]
-fn no_setting_comes_from_the_process_environment() {
+fn only_allowed_variables_are_read_and_nothing_goes_to_the_temporary_directory() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     source_files(&root, &mut files);
-    let mut over = Vec::new();
+    assert!(!files.is_empty());
+    let mut found = Vec::new();
     for f in files {
         let rel = f
             .strip_prefix(&root)
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let allowed = ENV_READS
-            .iter()
-            .find(|(p, _)| *p == rel)
-            .map_or(0, |(_, n)| *n);
-        let found = environment_reads(&std::fs::read_to_string(&f).unwrap());
-        if found > allowed {
-            over.push(format!(
-                "{rel}: {found} environment reads, {allowed} allowed"
-            ));
+        for b in breaches(&std::fs::read_to_string(&f).unwrap()) {
+            found.push(format!("{rel}: {b}"));
         }
     }
-    assert!(over.is_empty(), "{}", over.join("\n"));
+    assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
 #[test]
-fn the_environment_scanner_counts_a_read_and_skips_a_comment() {
-    let [var, var_os, _] = environment_calls();
+fn the_scanner_names_a_read_skips_a_comment_and_finds_a_temporary_path() {
+    let [var, var_os] = variable_reads();
     assert_eq!(
-        environment_reads(&format!("let a = std::{var}(\"X\");\nlet b = 1;")),
+        variables_read(&format!("let a = std::{var}\"X\");\nlet b = 1;")),
+        vec![(1, Some("X".to_string()))]
+    );
+    assert_eq!(
+        variables_read(&format!(
+            "let b = 1;\nlet k = std::{var_os}\n    \"Y\",\n);"
+        )),
+        vec![(2, Some("Y".to_string()))]
+    );
+    assert_eq!(
+        variables_read(&format!("let k = std::{var}name);")),
+        vec![(1, None)]
+    );
+    assert!(variables_read(&format!("// std::{var}\"X\")\nlet b = 1;")).is_empty());
+    assert!(breaches(&format!("let a = std::{var}\"CUDA_PATH\");")).is_empty());
+    assert_eq!(
+        breaches(&format!("let a = std::{var}\"LOKEN_X\");")).len(),
         1
     );
-    assert_eq!(
-        environment_reads(&format!("let k = std::{var_os}(\"X\");")),
-        1
-    );
-    assert_eq!(
-        environment_reads(&format!("// std::{var}(\"X\")\nlet b = 1;")),
-        0
-    );
+    for f in forbidden() {
+        assert_eq!(breaches(&format!("let p = {f};")).len(), 1, "{f}");
+    }
 }

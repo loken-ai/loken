@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn a_marker_picks_the_revision_that_holds_it() {
-        let tmp = std::env::temp_dir().join(format!("loken-hf-cache-{}", std::process::id()));
+        let tmp = crate::test_dir("loken-hf-cache");
         let snaps = tmp.join("snapshots");
         std::fs::create_dir_all(snaps.join("empty")).unwrap();
         std::fs::create_dir_all(snaps.join("full")).unwrap();
@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn a_hash_named_checkpoint_resolves_by_prefix() {
-        let tmp = std::env::temp_dir().join(format!("loken-hf-prefix-{}", std::process::id()));
+        let tmp = crate::test_dir("loken-hf-prefix");
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("dsm_tts_9c1f.safetensors"), b"x").unwrap();
         std::fs::write(tmp.join("tokenizer.model"), b"x").unwrap();

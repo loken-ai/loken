@@ -561,7 +561,7 @@ mod tests {
             dtype: GgmlDType::F32,
             data: (0..16u8).collect(),
         }];
-        let path = std::env::temp_dir().join(format!("loken-gguf-md-{}.gguf", std::process::id()));
+        let path = crate::test_dir("loken-gguf-md").join("model.gguf");
         write_gguf_with_metadata(&path, &md, &entries).unwrap();
         let mut f = std::fs::File::open(&path).unwrap();
         let content = Content::read(&mut f).unwrap();
@@ -619,8 +619,7 @@ mod tests {
                 byte_len: 20,
             },
         ];
-        let path =
-            std::env::temp_dir().join(format!("loken-gguf-digest-{}.gguf", std::process::id()));
+        let path = crate::test_dir("loken-gguf-digest").join("model.gguf");
         let mut w = GgufStreamWriter::create(&path, &md, &plan).unwrap();
         w.append(&[7u8; 12]).unwrap();
         w.append_parts([Ok(vec![1u8; 8]), Ok(vec![2u8; 12])])
@@ -657,8 +656,7 @@ mod tests {
             alignment: 64,
             starts: vec![64, 256, 64],
         };
-        let path =
-            std::env::temp_dir().join(format!("loken-gguf-placed-{}.gguf", std::process::id()));
+        let path = crate::test_dir("loken-gguf-placed").join("model.gguf");
         let mut w = GgufStreamWriter::create_placed(&path, &md, &plan, &placement).unwrap();
         for (i, e) in plan.iter().enumerate() {
             w.append(&vec![i as u8 + 1; e.byte_len as usize]).unwrap();

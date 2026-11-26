@@ -801,9 +801,7 @@ fn empty_models_dir(tag: &str) -> TmpDir {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir()
-        .join("loken-family-budget-tests")
-        .join(format!("{tag}-{}-{n}", std::process::id()));
+    let root = crate::test_dir("loken-family-budget-tests").join(format!("{tag}-{n}"));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     TmpDir(root)
@@ -1294,8 +1292,7 @@ fn transcode_png_b64_rejects_non_png_bytes() {
 #[test]
 fn pick_largest_gguf_under_walks_recursively() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    // Tiny ad-hoc tmp dir cleaned up on Drop (same pattern as the
-    // huggingface_manager tests - avoids a tempfile dep).
+    // A test directory removed on drop, as in the huggingface_manager tests.
     struct Tmp(std::path::PathBuf);
     impl Drop for Tmp {
         fn drop(&mut self) {
@@ -1304,9 +1301,7 @@ fn pick_largest_gguf_under_walks_recursively() {
     }
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir()
-        .join("loken-flux-pick-tests")
-        .join(format!("{}-{n}", std::process::id()));
+    let root = crate::test_dir("loken-flux-pick-tests").join(n.to_string());
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let guard = Tmp(root.clone());

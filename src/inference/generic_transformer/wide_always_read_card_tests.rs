@@ -66,10 +66,7 @@ fn q6_file() -> crate::tensor::quantized::gguf_file::MappedGguf {
         .collect();
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "loken-always-read-{}-{seq}.gguf",
-        std::process::id()
-    ));
+    let path = crate::test_dir(&format!("loken-always-read-{seq}")).join("model.gguf");
     write_gguf_with_metadata(&path, &real_md_layout(ratios, kv_src, index_src), &entries).unwrap();
     let g = open_mapped(&path).unwrap();
     let _ = std::fs::remove_file(&path);

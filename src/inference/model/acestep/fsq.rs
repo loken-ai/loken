@@ -485,8 +485,8 @@ mod tests {
 
     // Oracle-validated path (needs the DiT GGUF + an acedump_detok dump from a
     // request with known codes). Format: int32 ndims, int32 shape[], f32 data.
-    fn load_dump(path: &str) -> (Vec<f32>, Vec<usize>) {
-        let b = std::fs::read(path).unwrap();
+    fn load_dump(name: &str) -> (Vec<f32>, Vec<usize>) {
+        let b = std::fs::read(crate::test_reference("acestep", name)).unwrap();
         let nd = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
         let mut shape = Vec::with_capacity(nd);
         for i in 0..nd {
@@ -510,19 +510,20 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs DiT GGUF (config acestep_models_dir) + /tmp/acedump_detok dump + /tmp/detok_codes.csv"
+        ignore = "needs DiT GGUF (config acestep_models_dir) + the detok reference dumps"
     )]
     fn validate_detok_vs_oracle() {
         let gguf = super::acestep_gguf("acestep-v15-turbo-Q8_0.gguf");
         let m = DetokModel::from_gguf(gguf.to_str().unwrap()).unwrap();
-        let codes: Vec<u32> = std::fs::read_to_string("/tmp/detok_codes.csv")
+        let codes_path = crate::test_reference("acestep", "detok/detok_codes.csv");
+        let codes: Vec<u32> = std::fs::read_to_string(codes_path)
             .unwrap()
             .trim()
             .split(',')
             .map(|s| s.parse().unwrap())
             .collect();
         let out = m.decode(&codes).unwrap(); // [T_25Hz.64] frame-major
-        let (oref, shape) = load_dump("/tmp/acedump_detok/detok_output.bin"); // [320,64]
+        let (oref, shape) = load_dump("detok/detok_output.bin"); // [320,64]
         assert_eq!(shape, vec![codes.len() * 5, 64], "frame count");
         assert_eq!(out.len(), oref.len());
         let cos = cosine(&out, &oref);

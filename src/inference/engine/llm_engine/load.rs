@@ -2221,7 +2221,7 @@ mod tower_tests {
     fn a_spliced_tower_no_card_holds_loads_on_the_host() {
         let (file, _) = toy_files(LAYOUT, false);
         let text = generic_of(file);
-        let dir = std::env::temp_dir().join(format!("loken-host-tower-{}", std::process::id()));
+        let dir = crate::test_dir("loken-host-tower");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mmproj.gguf");
         write_projector(&path, text.hidden_size());

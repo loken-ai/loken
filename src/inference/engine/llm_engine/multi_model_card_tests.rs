@@ -145,7 +145,7 @@ pub(super) fn model_on_disk(ffn: usize) -> std::path::PathBuf {
         .collect();
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("loken-two-models-{}-{seq}", std::process::id()));
+    let dir = crate::test_dir(&format!("loken-two-models-{seq}"));
     std::fs::create_dir_all(&dir).unwrap();
     write_gguf_with_metadata(&dir.join("model.gguf"), &meta, &entries).unwrap();
     tokenizer().save(dir.join("tokenizer.json"), false).unwrap();

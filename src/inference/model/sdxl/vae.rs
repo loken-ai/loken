@@ -309,7 +309,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs an SDXL checkpoint under the configured models dir"
+        ignore = "needs an SDXL checkpoint and the sdxl reference image"
     )]
     fn round_trips_a_real_image_through_a_real_checkpoint() {
         let dir = crate::config::Config::load_test().get_hf_models_dir();
@@ -324,8 +324,7 @@ mod tests {
                     == Some(crate::inference::media_facts::ImageFamily::Sdxl)
             })
             .expect("an SDXL .safetensors");
-        let src = std::env::var("SDXL_VAE_TEST_IMAGE")
-            .expect("set SDXL_VAE_TEST_IMAGE to a PNG/JPEG to round-trip");
+        let src = crate::test_reference("sdxl", "vae_input.png");
 
         // Fastest probed GPU, CPU when there is none - never a fixed device.
         let dev = crate::inference::place::vram_manager::probe(0)
@@ -380,10 +379,8 @@ mod tests {
             syy += db * db;
         }
         let corr = sxy / (sxx.sqrt() * syy.sqrt() + 1e-12);
-        // Write the reconstruction next to the source: a number can look fine while
-        // the frame is subtly wrong (a channel swap correlates well), so the
-        // round-trip is meant to be LOOKED at too.
-        let recon = std::path::Path::new(&src).with_extension("recon.png");
+        // The reconstruction is written to the test directory to be looked at.
+        let recon = crate::test_dir("sdxl-vae-round-trip").join("recon.png");
         let mut out_img = image::RgbImage::new(w as u32, h as u32);
         for y in 0..h {
             for x in 0..w {

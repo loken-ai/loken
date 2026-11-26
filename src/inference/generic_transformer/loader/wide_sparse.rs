@@ -1278,10 +1278,7 @@ mod tests {
                 data: scales.clone(),
             },
         ];
-        let path = std::env::temp_dir().join(format!(
-            "loken-generic-engram-fp8-{}.gguf",
-            std::process::id()
-        ));
+        let path = crate::test_dir("loken-generic-engram-fp8").join("model.gguf");
         write_gguf_with_metadata(&path, &md, &entries).unwrap();
         let g = open_mapped(&path).unwrap();
         let _ = std::fs::remove_file(&path);

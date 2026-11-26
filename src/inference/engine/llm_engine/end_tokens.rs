@@ -234,7 +234,7 @@ mod tests {
     fn a_checkpoint_directory_ends_on_the_ends_it_declares() {
         let pieces = [("<eos>", 3), ("<eot>", 3), ("<end_of_turn>", 3)];
         let (_, tokenizer) = vocabulary(&pieces, &[]);
-        let dir = std::env::temp_dir().join(format!("loken-end-ids-{}", std::process::id()));
+        let dir = crate::test_dir("loken-end-ids");
         std::fs::create_dir_all(&dir).unwrap();
         let generation = serde_json::json!({ "eos_token_id": [piece(0), piece(1)] });
         let template = "{% for m in messages %}{{ m.content }}<end_of_turn>{% endfor %}";

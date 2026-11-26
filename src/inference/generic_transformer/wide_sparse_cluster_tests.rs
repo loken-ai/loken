@@ -106,10 +106,7 @@ fn unit_file(ratios: &[u32], kv_src: &[u32], index_src: &[u32]) -> MappedGguf {
     // Unique per call: cargo runs the tests in parallel.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "loken-wide-cluster-units-{}-{seq}.gguf",
-        std::process::id()
-    ));
+    let path = crate::test_dir(&format!("loken-wide-cluster-units-{seq}")).join("model.gguf");
     write_gguf_with_metadata(&path, &md, &entries).unwrap();
     let g = open_mapped(&path).unwrap();
     let _ = std::fs::remove_file(&path);

@@ -978,10 +978,7 @@ mod tests {
             dtype: GgmlDType::F32,
             data: vec![0; 16],
         }];
-        let path = std::env::temp_dir().join(format!(
-            "loken-block-draft-meta-{}.gguf",
-            std::process::id()
-        ));
+        let path = crate::test_dir("loken-block-draft-meta").join("model.gguf");
         write_gguf_with_metadata(&path, &md, &entries).unwrap();
         let g = open_mapped(&path).unwrap();
         let _ = std::fs::remove_file(&path);

@@ -117,6 +117,45 @@ pub fn compiled_features() -> Vec<&'static str> {
         .collect()
 }
 
+/// The directory of the test `name`, under the crate's target directory.
+///
+/// The path is `target/test-tmp/<name>-<pid>`, fixed at compile time from the manifest directory.
+/// The first call of a process for `name` empties it.
+/// Later calls of the same process for `name` return the same directory untouched.
+#[cfg(test)]
+pub(crate) fn test_dir(name: &str) -> std::path::PathBuf {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-tmp")
+        .join(format!("{name}-{}", std::process::id()));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.iter().any(|n| n == name) {
+        seen.push(name.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The file `file` of the reference dumps of `model`.
+///
+/// The dumps sit in `tests/references/<model>` of the repository, which git ignores.
+/// The path is fixed at compile time from the manifest directory.
+/// A missing file fails the test with its path.
+#[cfg(test)]
+pub(crate) fn test_reference(model: &str, file: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/references"))
+        .join(model)
+        .join(file);
+    assert!(
+        path.exists(),
+        "reference dump {} is missing: write it with the reference script of {model}",
+        path.display()
+    );
+    path
+}
+
 #[cfg(test)]
 mod tests {
     /// The list names each feature once, and the build's runtimes as cargo set them.

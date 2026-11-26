@@ -465,7 +465,7 @@ impl GgufSource for SplitGguf {
 mod tests {
     #[test]
     fn a_draft_head_is_found_by_the_stem_of_the_model_or_of_its_split() {
-        let dir = std::env::temp_dir().join(format!("draft-head-{}", std::process::id()));
+        let dir = crate::test_dir("draft-head");
         std::fs::create_dir_all(&dir).unwrap();
         let head = dir.join("model-Q4.mtp.gguf");
         std::fs::write(&head, b"x").unwrap();
@@ -501,7 +501,7 @@ mod tests {
         use crate::tensor::quantized::gguf_file::Value;
         use crate::tensor::quantized::GgmlDType;
 
-        let dir = std::env::temp_dir().join(format!("loken-split-{}", std::process::id()));
+        let dir = crate::test_dir("loken-split");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (one, two) = (

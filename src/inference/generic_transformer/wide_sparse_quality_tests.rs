@@ -349,7 +349,7 @@ fn without_an_override_the_tiers_say_what_is_in_memory() {
 
 /// A directory of its own under the system's temporary directory, empty.
 fn scratch(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("loken-routing-{}-{tag}", std::process::id()));
+    let d = crate::test_dir(&format!("loken-routing-{tag}"));
     let _ = std::fs::remove_dir_all(&d);
     d
 }

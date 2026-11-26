@@ -600,10 +600,10 @@ mod tests {
         ignore = "prints the tensors of the EzAudio VAE checkpoint"
     )]
     fn probe_ezaudio_vae() {
-        let p = format!(
-            "{}/.cache/huggingface/hub/models--OpenSound--EzAudio/snapshots/main/ckpts/vae/1m.pt",
-            std::env::var("HOME").unwrap()
-        );
+        let p = crate::inference::cache::hf::hub()
+            .join("models--OpenSound--EzAudio/snapshots/main/ckpts/vae/1m.pt")
+            .to_string_lossy()
+            .into_owned();
         let t = read_pt(&p).expect("read .pt");
         println!("tensors: {}", t.len());
         let mut names: Vec<_> = t.keys().cloned().collect();

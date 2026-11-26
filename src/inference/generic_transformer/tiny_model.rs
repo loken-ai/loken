@@ -78,7 +78,7 @@ pub(crate) fn metadata(layers: usize) -> Vec<(String, Value)> {
 /// The model written under a directory of its own in the temp dir, and the path of the file.
 /// Removed by `remove` when the test is done.
 pub(crate) fn write(tag: &str, layers: usize) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("loken-tiny-{tag}-{}", std::process::id()));
+    let dir = crate::test_dir(&format!("loken-tiny-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("m.gguf");
@@ -231,7 +231,7 @@ fn write_wide_full(
         )
         .chain(extra)
         .collect();
-    let dir = std::env::temp_dir().join(format!("loken-tiny-{tag}-{}", std::process::id()));
+    let dir = crate::test_dir(&format!("loken-tiny-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("m.gguf");
@@ -528,7 +528,7 @@ pub(crate) fn write_quant_checkpoint(
 
 /// An empty directory of its own for the model `tag` in the temp dir.
 fn scratch_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("loken-tiny-{tag}-{}", std::process::id()));
+    let dir = crate::test_dir(&format!("loken-tiny-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

@@ -241,7 +241,7 @@ mod tests {
     /// gives the logits its weights define.
     #[test]
     fn a_gguf_head_is_read_with_its_labels_pooling_and_template() {
-        let dir = std::env::temp_dir().join(format!("loken-cls-head-{}", std::process::id()));
+        let dir = crate::test_dir("loken-cls-head");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("m.gguf");

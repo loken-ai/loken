@@ -514,7 +514,7 @@ fn humanize_validation_error_empty_errors_falls_back_to_generic() {
 /// projector beside its GGUF file, or a `vision_config` in its checkpoint's config.
 #[test]
 fn vision_is_read_from_the_files() {
-    let root = std::env::temp_dir().join(format!("loken-vision-{}", std::process::id()));
+    let root = crate::test_dir("loken-vision");
     let flat = root.join("flat");
     let ckpt = root.join("ckpt");
     std::fs::create_dir_all(&flat).unwrap();
@@ -539,7 +539,7 @@ fn vision_is_read_from_the_files() {
 fn audio_input_is_read_from_the_files() {
     use crate::tensor::gguf_write::write_gguf_with_metadata;
     use crate::tensor::quantized::gguf_file::Value;
-    let root = std::env::temp_dir().join(format!("loken-audio-{}", std::process::id()));
+    let root = crate::test_dir("loken-audio");
     let flat = root.join("flat");
     let ckpt = root.join("ckpt");
     std::fs::create_dir_all(&flat).unwrap();
@@ -859,14 +859,17 @@ fn a_checkpoint_a_model_source_serves_is_advertised() {
 /// The catalogue must not advertise a causal language model the text loader cannot open.
 /// A plain safetensors checkpoint of one was listed and failed at load with "model file
 /// not found"; an AWQ checkpoint loads; a model that is not a causal LM belongs to another
-/// engine and is listed as before. Judged on the real cache under HF_HOME, and skipped
-/// without one, like the tokenizer fixtures.
+/// engine and is listed as before. Judged on the configured Hugging Face store.
 #[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs a checkpoint in the model store"
+)]
 fn a_causal_lm_the_text_loader_cannot_open_is_not_advertised() {
     use crate::inference::load::model_manager::ModelMetadata;
-    let Ok(hf) = std::env::var("HF_HOME") else {
-        return;
-    };
+    let hf = crate::config::hf_models_dir()
+        .to_string_lossy()
+        .into_owned();
     let entry = |id: &str, files: &[&str]| ModelMetadata {
         id: id.into(),
         name: id.into(),

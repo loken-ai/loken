@@ -694,7 +694,7 @@ fn plan_of(spans: &[(usize, usize, usize)], total: usize) -> HeteroPlan {
 #[test]
 fn the_counted_peak_is_per_card_and_follows_the_plan() {
     let cfg = tiny_config();
-    let dir = std::env::temp_dir().join(format!("zimage_dry_placement_{}", std::process::id()));
+    let dir = crate::test_dir("zimage_dry_placement");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tiny.safetensors");
     tiny_checkpoint(&cfg, &path);
@@ -773,7 +773,7 @@ fn the_counted_peak_is_per_card_and_follows_the_plan() {
 fn a_block_on_the_host_is_weighed_at_the_host_dtype() {
     use crate::inference::place::layer_executor::HeteroSegment;
     let cfg = tiny_config();
-    let dir = std::env::temp_dir().join(format!("zimage_dry_host_{}", std::process::id()));
+    let dir = crate::test_dir("zimage_dry_host");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tiny.safetensors");
     tiny_checkpoint(&cfg, &path);
@@ -1350,7 +1350,7 @@ fn first_weight(p: &QLinear, device: &Device) -> f32 {
 #[test]
 fn a_matrix_is_charged_in_the_form_its_values_need() {
     let cfg = tiny_config();
-    let dir = std::env::temp_dir().join(format!("zimage_held_bytes_{}", std::process::id()));
+    let dir = crate::test_dir("zimage_held_bytes");
     std::fs::create_dir_all(&dir).unwrap();
     let plain = dir.join("plain.safetensors");
     let fine = dir.join("fine.safetensors");
@@ -1388,7 +1388,7 @@ fn first_output(p: &QLinear, value: f32) -> f32 {
 fn a_projection_on_the_host_keeps_every_stored_value() {
     let _reference = crate::tensor::layer::HostNarrows::enter(false);
     let cfg = tiny_config();
-    let dir = std::env::temp_dir().join(format!("zimage_held_host_{}", std::process::id()));
+    let dir = crate::test_dir("zimage_held_host");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("fine.safetensors");
     checkpoint_with_fine_values(&cfg, &path);
@@ -1419,7 +1419,7 @@ fn a_projection_on_a_card_keeps_every_stored_value() {
         return;
     };
     let cfg = tiny_config();
-    let dir = std::env::temp_dir().join(format!("zimage_held_card_{}", std::process::id()));
+    let dir = crate::test_dir("zimage_held_card");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("fine.safetensors");
     checkpoint_with_fine_values(&cfg, &path);
@@ -1465,7 +1465,7 @@ fn a_projection_on_a_card_keeps_every_stored_value() {
 #[test]
 fn the_placed_walk_weighs_the_form_the_values_need() {
     let cfg = tiny_config();
-    let dir = std::env::temp_dir().join(format!("zimage_held_walk_{}", std::process::id()));
+    let dir = crate::test_dir("zimage_held_walk");
     std::fs::create_dir_all(&dir).unwrap();
     let plain = dir.join("plain.safetensors");
     let fine = dir.join("fine.safetensors");

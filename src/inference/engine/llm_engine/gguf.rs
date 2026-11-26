@@ -1051,9 +1051,7 @@ mod spm_vocabulary_tests {
     /// user-defined tokens. The model layer is taken from the manifest by media type, not
     /// by position, because the first digest in a manifest need not be the weights.
     fn qwen3_small() -> Option<tokenizers::Tokenizer> {
-        let store = std::env::var("OLLAMA_MODELS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| crate::config::Config::default_ollama_models_dir());
+        let store = crate::config::ollama_models_dir();
         let man = store.join("manifests/registry.ollama.ai/library/qwen3/0.6b");
         let mf: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(man).ok()?).ok()?;
@@ -1076,9 +1074,7 @@ mod spm_vocabulary_tests {
     }
 
     fn ernie() -> Option<tokenizers::Tokenizer> {
-        let store = std::env::var("OLLAMA_MODELS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| crate::config::Config::default_ollama_models_dir());
+        let store = crate::config::ollama_models_dir();
         let man = store.join("manifests/registry.ollama.ai/library/ernie4-5/latest");
         let text = std::fs::read_to_string(&man).ok()?;
         let digest = text

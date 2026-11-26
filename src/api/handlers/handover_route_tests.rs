@@ -37,9 +37,8 @@ pub(super) fn models_dir() -> (std::path::PathBuf, usize) {
     use tokenizers::pre_tokenizers::whitespace::Whitespace;
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(CHECKPOINT);
-    let root = std::env::temp_dir().join(format!(
-        "loken-handover-{}-{}",
-        std::process::id(),
+    let root = crate::test_dir(&format!(
+        "loken-handover-{}",
         CALLS.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&root);

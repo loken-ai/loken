@@ -259,7 +259,7 @@ mod tests {
     /// Images given way leave the sleepers, oldest first, and report the bytes they held.
     #[test]
     fn images_give_way_oldest_first() {
-        let dir = std::env::temp_dir().join(format!("loken-sleep-way-{}", std::process::id()));
+        let dir = crate::test_dir("loken-sleep-way");
         std::fs::create_dir_all(&dir).unwrap();
         let (old, new) = (dir.join("old.gguf"), dir.join("new.gguf"));
         std::fs::write(&old, vec![1u8; 40_000]).unwrap();
@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn files_are_held_and_released() {
-        let dir = std::env::temp_dir().join(format!("loken-sleep-{}", std::process::id()));
+        let dir = crate::test_dir("loken-sleep");
         std::fs::create_dir_all(&dir).unwrap();
         let files = [dir.join("a.gguf"), dir.join("b.gguf"), dir.join("empty")];
         std::fs::write(&files[0], vec![7u8; 100_000]).unwrap();

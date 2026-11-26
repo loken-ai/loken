@@ -202,7 +202,6 @@ long-tests = []
 
 [dev-dependencies]
 criterion = "0.5"
-tempfile = "3.0"
 
 # ---------------------------------------------------------------------------
 # Binaries. `autobins = false` (see [package]): both are listed explicitly, so a stray file

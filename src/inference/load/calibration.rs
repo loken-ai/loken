@@ -273,8 +273,7 @@ mod tests {
             c.observe("blk.1.ffn_gate", &[0.5, i as f32 * 0.1], 8);
             c.observe("blk.1.ffn_down_pooled", &[1.0, i as f32], 0);
         }
-        let path =
-            std::env::temp_dir().join(format!("loken-calibration-{}.gguf", std::process::id()));
+        let path = crate::test_dir("loken-calibration").join("model.gguf");
         c.write(&path, "a test").unwrap();
         let back = read(&path).unwrap();
         let _ = std::fs::remove_file(&path);

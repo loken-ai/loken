@@ -31,9 +31,8 @@ pub(crate) fn tiny_model(tag: &str) -> TinyModel {
     use tokenizers::pre_tokenizers::whitespace::Whitespace;
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(CHECKPOINT);
-    let root = std::env::temp_dir().join(format!(
-        "loken-placement-{}-{tag}-{}",
-        std::process::id(),
+    let root = crate::test_dir(&format!(
+        "loken-placement-{tag}-{}",
         CALLS.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&root);
@@ -138,9 +137,8 @@ async fn the_preview_reports_the_layers_and_the_window_the_load_builds() {
 /// A scratch directory for the test `tag`.
 fn scratch(tag: &str) -> std::path::PathBuf {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "loken-placement-{}-{tag}-{}",
-        std::process::id(),
+    let dir = crate::test_dir(&format!(
+        "loken-placement-{tag}-{}",
         CALLS.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);

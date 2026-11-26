@@ -138,7 +138,7 @@ mod tests {
     /// Only real library files in the directory are opened, in a fixed order.
     #[test]
     fn the_bundle_lists_library_files_only() {
-        let dir = std::env::temp_dir().join(format!("loken-bundle-{}", std::process::id()));
+        let dir = crate::test_dir("loken-bundle");
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["libb.so.1", "liba.so.2", "notes.txt", "libc.a"] {
             std::fs::write(dir.join(name), b"x").unwrap();

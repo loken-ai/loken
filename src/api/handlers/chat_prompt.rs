@@ -1031,7 +1031,7 @@ mod tests {
     #[test]
     fn a_template_in_a_quantisation_folder_is_found() {
         use crate::tensor::quantized::gguf_file::Value;
-        let dir = std::env::temp_dir().join(format!("loken-quant-dir-{}", std::process::id()));
+        let dir = crate::test_dir("loken-quant-dir");
         let folder = dir.join("Q4");
         std::fs::create_dir_all(&folder).unwrap();
         let header = [
@@ -1058,7 +1058,7 @@ mod tests {
     /// instruction format its control tokens name.
     #[test]
     fn a_tekken_vocabulary_chooses_the_instruction_format() {
-        let dir = std::env::temp_dir().join(format!("loken-tekken-{}", std::process::id()));
+        let dir = crate::test_dir("loken-tekken");
         std::fs::create_dir_all(&dir).unwrap();
         let tekken = serde_json::json!({
             "special_tokens": [
@@ -1091,7 +1091,7 @@ mod tests {
     #[test]
     fn a_checkpoint_declaring_no_template_is_prompted_by_its_stop_tokens() {
         let format_with = |eos: u64| {
-            let dir = std::env::temp_dir().join(format!("loken-base-{eos}-{}", std::process::id()));
+            let dir = crate::test_dir(&format!("loken-base-{eos}"));
             std::fs::create_dir_all(&dir).unwrap();
             let config = serde_json::json!({
                 "eos_token": "<eos>",

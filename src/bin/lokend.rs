@@ -758,7 +758,7 @@ mod tests {
             "--port",
             "9000",
             "--models-dir",
-            "/tmp/models",
+            "/models",
             "--verbose",
         ];
 
@@ -772,7 +772,7 @@ mod tests {
             ..
         } = cli.command;
         assert_eq!(port, Some(9000));
-        assert_eq!(models_dir.as_deref(), Some("/tmp/models"));
+        assert_eq!(models_dir.as_deref(), Some("/models"));
         assert!(verbose);
         assert!(keep_alive.is_none());
     }

@@ -5276,9 +5276,8 @@ mod iq2_xxs_gpu_tests {
         dev.context().bind_to_thread().unwrap();
         let slab: &'static Slab = Box::leak(Box::new(Slab::empty()));
         let page = crate::tensor::mapped::page_size().unwrap_or(4096);
-        let path = std::env::temp_dir().join(format!(
-            "loken-slab-test-{}-{}",
-            std::process::id(),
+        let path = crate::test_dir("loken-slab-test").join(format!(
+            "slab-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

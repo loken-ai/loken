@@ -195,10 +195,7 @@ pub(crate) fn toy_files(
     // Unique per call: cargo runs the tests in parallel.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "loken-block-draft-{}-{seq}.gguf",
-        std::process::id()
-    ));
+    let path = crate::test_dir(&format!("loken-block-draft-{seq}")).join("model.gguf");
     write_gguf_with_metadata(&path, &md, &entries).unwrap();
     let files = (open_mapped(&path).unwrap(), open_mapped(&path).unwrap());
     let _ = std::fs::remove_file(&path);
@@ -226,10 +223,7 @@ pub(crate) fn toy_with_companion(
     // Unique per call: cargo runs the tests in parallel.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "loken-block-draft-companion-{}-{seq}",
-        std::process::id()
-    ));
+    let dir = crate::test_dir(&format!("loken-block-draft-companion-{seq}"));
     std::fs::create_dir_all(&dir).unwrap();
     let model = dir.join("model.gguf");
     write_gguf_with_metadata(&model, &md, &real_entries_for(&bands)).unwrap();

@@ -33,9 +33,8 @@ pub(super) async fn server_with_tiny_model() -> (APIServer, std::path::PathBuf, 
     use tokenizers::pre_tokenizers::whitespace::Whitespace;
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(CHECKPOINT);
-    let dir = std::env::temp_dir().join(format!(
-        "loken-request-figures-{}-{}",
-        std::process::id(),
+    let dir = crate::test_dir(&format!(
+        "loken-request-figures-{}",
         CALLS.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);

@@ -1062,8 +1062,7 @@ fn gguf_container_bytes_are_what_the_reader_expects() {
         dtype: GgmlDType::F32,
         data: data.clone(),
     }];
-    let name = format!("loken-gguf-layout-{}.gguf", std::process::id());
-    let path = std::env::temp_dir().join(name);
+    let path = crate::test_dir("loken-gguf-layout").join("model.gguf");
     write_gguf(&path, &entries).unwrap();
     let raw = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_file(&path);

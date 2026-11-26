@@ -1756,16 +1756,14 @@ mod dump_tests {
 
     // Ref-diff harness: forward the SAME fixed inputs as the official torch WanModel
     // and dump the output for offline comparison.
-    //   WAN_REF_DIFF_DIR=... cargo test -p loken --profile fast wan_dit_ref_diff -- --ignored --nocapture
+    // Inputs live in the wan reference dumps, the output in the test directory.
+    //   cargo test -p loken --profile fast wan_dit_ref_diff -- --ignored --nocapture
     #[test]
-    #[cfg_attr(
-        not(feature = "model-tests"),
-        ignore = "needs reference dumps named by WAN_REF_DIFF_DIR"
-    )]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "needs the wan reference dumps")]
     pub(super) fn wan_dit_ref_diff() {
-        let dir = std::env::var("WAN_REF_DIFF_DIR").expect("set WAN_REF_DIFF_DIR");
+        let out_dir = crate::test_dir("wan-ref-diff");
         let read_f32 = |name: &str| -> Vec<f32> {
-            let bytes = std::fs::read(format!("{dir}/{name}")).expect(name);
+            let bytes = std::fs::read(crate::test_reference("wan", name)).expect(name);
             bytes
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -1781,7 +1779,7 @@ mod dump_tests {
         let mean: f32 = out.iter().sum::<f32>() / n;
         let std = (out.iter().map(|z| (z - mean) * (z - mean)).sum::<f32>() / n).sqrt();
         let bytes: Vec<u8> = out.iter().flat_map(|z| z.to_le_bytes()).collect();
-        std::fs::write(format!("{dir}/rust_out_t500.f32"), bytes).unwrap();
+        std::fs::write(out_dir.join("rust_out_t500.f32"), bytes).unwrap();
         println!("rust out: mean={mean:.5} std={std:.5} -> rust_out_t500.f32");
     }
 }
@@ -2102,7 +2100,7 @@ mod lora_reader_tests {
     /// checkpoint's naming, and report absence rather than failing.
     #[test]
     fn adapter_parts_are_found_by_name_and_absence_is_none() {
-        let dir = std::env::temp_dir().join(format!("wan_lora_test_{}", std::process::id()));
+        let dir = crate::test_dir("wan_lora_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("adapter.safetensors");
         let (down, up, bias) = ([0u8; 2 * 3 * 4], [0u8; 4 * 2 * 4], [0u8; 4 * 4]);
@@ -2186,7 +2184,7 @@ mod held_form_tests {
 
     /// Each projection is held on `dev` in the narrowest form exact for its stored values.
     fn each_value_is_kept_on(dev: &Device, tag: &str) {
-        let dir = std::env::temp_dir().join(format!("wan_held_{tag}_{}", std::process::id()));
+        let dir = crate::test_dir(&format!("wan_held_{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let (path, adapter) = checkpoint(&dir);
         let ld = unsafe { SafeTensorsLoader::multi(&[&path]) }.unwrap();
@@ -2230,7 +2228,7 @@ mod held_form_tests {
     /// A norm or the patch embedding keeps every stored value, on the host.
     #[test]
     fn a_norm_on_the_host_keeps_every_stored_value() {
-        let dir = std::env::temp_dir().join(format!("wan_vectors_{}", std::process::id()));
+        let dir = crate::test_dir("wan_vectors");
         std::fs::create_dir_all(&dir).unwrap();
         let (path, _) = checkpoint(&dir);
         let ld = unsafe { SafeTensorsLoader::multi(&[&path]) }.unwrap();
@@ -2260,7 +2258,7 @@ mod held_form_tests {
     #[test]
     fn a_projection_of_a_float_checkpoint_is_held_in_f16_on_the_host_where_it_narrows() {
         let _narrows = crate::tensor::layer::HostNarrows::enter(true);
-        let dir = std::env::temp_dir().join(format!("wan_narrowed_{}", std::process::id()));
+        let dir = crate::test_dir("wan_narrowed");
         std::fs::create_dir_all(&dir).unwrap();
         let (path, _) = checkpoint(&dir);
         let ld = unsafe { SafeTensorsLoader::multi(&[&path]) }.unwrap();
@@ -2303,7 +2301,7 @@ mod held_form_tests {
         let w: Vec<f32> = (0..out * inp).map(|i| value(i, 0.37)).collect();
         let b: Vec<f32> = (0..out).map(|i| value(i, 0.11)).collect();
         let x: Vec<f32> = (0..rows * inp).map(|i| value(i, 0.53)).collect();
-        let dir = std::env::temp_dir().join(format!("wan_rounding_{}", std::process::id()));
+        let dir = crate::test_dir("wan_rounding");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dit.safetensors");
         let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };

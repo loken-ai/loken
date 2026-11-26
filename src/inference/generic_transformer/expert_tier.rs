@@ -5760,7 +5760,7 @@ mod tests {
             eprintln!("skipping: no usable CUDA device");
             return;
         };
-        let dir = std::env::temp_dir().join(format!("loken-tier-growth-{}", std::process::id()));
+        let dir = crate::test_dir("loken-tier-growth");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hybrid.gguf");
@@ -5893,7 +5893,7 @@ mod tests {
             eprintln!("skipping: no usable CUDA device");
             return;
         };
-        let dir = std::env::temp_dir().join(format!("loken-answer-growth-{}", std::process::id()));
+        let dir = crate::test_dir("loken-answer-growth");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hybrid.gguf");
@@ -6036,7 +6036,7 @@ mod tests {
             eprintln!("skipping: no usable CUDA device");
             return;
         };
-        let dir = std::env::temp_dir().join(format!("loken-prefill-growth-{}", std::process::id()));
+        let dir = crate::test_dir("loken-prefill-growth");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hybrid.gguf");
@@ -6187,7 +6187,7 @@ mod tests {
             eprintln!("skipping: no usable CUDA device");
             return;
         };
-        let dir = std::env::temp_dir().join(format!("loken-reload-read-{}", std::process::id()));
+        let dir = crate::test_dir("loken-reload-read");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hybrid.gguf");
@@ -6380,7 +6380,7 @@ mod tests {
             return;
         };
         // A hybrid of short convolutions and attention, every block on the card.
-        let dir = std::env::temp_dir().join(format!("loken-tier-step-{}", std::process::id()));
+        let dir = crate::test_dir("loken-tier-step");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hybrid.gguf");
@@ -6482,7 +6482,7 @@ mod tests {
             eprintln!("skipping: no usable CUDA device");
             return;
         };
-        let dir = std::env::temp_dir().join(format!("loken-tier-kept-{}", std::process::id()));
+        let dir = crate::test_dir("loken-tier-kept");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hybrid.gguf");
@@ -6564,7 +6564,7 @@ mod tests {
             return;
         };
         let ordinal = card.as_cuda_device().unwrap().0.ordinal();
-        let dir = std::env::temp_dir().join(format!("loken-tier-measure-{}", std::process::id()));
+        let dir = crate::test_dir("loken-tier-measure");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hybrid.gguf");

@@ -576,7 +576,7 @@ mod tests {
 
     #[test]
     fn a_block_round_trips_and_the_store_finds_its_prefix() {
-        let dir = std::env::temp_dir().join(format!("loken-kv-disk-{}", std::process::id()));
+        let dir = crate::test_dir("loken-kv-disk");
         let _ = std::fs::remove_dir_all(&dir);
         let store = KvDiskStore::open(dir.clone(), 0, 4).unwrap();
         let tokens: Vec<u32> = (0..10).collect();
@@ -618,8 +618,7 @@ mod tests {
     fn a_lookup_is_not_held_by_the_collector() {
         let hook_called = std::sync::Arc::new(std::sync::Mutex::new(false));
 
-        let temp_dir =
-            std::env::temp_dir().join(format!("loken-gc-no-lock-{}", std::process::id()));
+        let temp_dir = crate::test_dir("loken-gc-no-lock");
         let _ = std::fs::remove_dir_all(&temp_dir);
         let store = std::sync::Arc::new(KvDiskStore::open(temp_dir.clone(), 100, 4).unwrap());
         let store_for_hook = store.clone();
@@ -673,7 +672,7 @@ mod tests {
     fn f32_and_f16_rows_round_trip_exactly() {
         // F32 rows (dtype code 1) come back bit-for-bit; F16 rows (code 0) come back
         // exactly when the values are F16-representable, as a dequantised cache's are.
-        let dir = std::env::temp_dir().join(format!("loken-kv-exact-{}", std::process::id()));
+        let dir = crate::test_dir("loken-kv-exact");
         let _ = std::fs::remove_dir_all(&dir);
         let store = KvDiskStore::open(dir.clone(), 0, 4).unwrap();
         let hd = 32usize;

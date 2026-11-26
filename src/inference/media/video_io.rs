@@ -95,7 +95,7 @@ fn with_clip_file<T>(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("loken_clip_{}_{nanos}", std::process::id()));
+    let path = super::work_dir().join(format!("clip-{}-{nanos}", std::process::id()));
     std::fs::write(&path, bytes).map_err(|e| format!("clip: {e}"))?;
     let out = f(&path);
     let _ = std::fs::remove_file(&path);

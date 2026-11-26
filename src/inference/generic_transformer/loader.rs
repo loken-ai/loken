@@ -6807,7 +6807,7 @@ mod source_tests {
     /// length of the sequence they make.
     #[test]
     fn spliced_embeddings_stand_for_the_tokens_they_replace() {
-        let dir = std::env::temp_dir().join(format!("loken-splice-{}", std::process::id()));
+        let dir = crate::test_dir("loken-splice");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("m.gguf");
@@ -6848,7 +6848,7 @@ mod source_tests {
     /// is refused.
     #[test]
     fn a_split_set_loads_like_one_file() {
-        let dir = std::env::temp_dir().join(format!("loken-source-{}", std::process::id()));
+        let dir = crate::test_dir("loken-source");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let plan = HeteroPlan::calculate_with_kv(LAYERS, 1 << 20, &[], &[], 1.0, 0);
@@ -6913,7 +6913,7 @@ mod source_tests {
     fn a_relisted_part_reads_its_tensors_as_listed() {
         use crate::tensor::quantized::gguf_source::Relisted;
         use crate::tensor::quantized::GgmlDType;
-        let dir = std::env::temp_dir().join(format!("loken-relist-{}", std::process::id()));
+        let dir = crate::test_dir("loken-relist");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("m.gguf");

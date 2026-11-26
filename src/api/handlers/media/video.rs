@@ -48,7 +48,11 @@ pub(super) fn encode_mp4(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let out = std::env::temp_dir().join(format!("wan_api_{}_{}.mp4", std::process::id(), nanos));
+    let out = crate::inference::media::work_dir().join(format!(
+        "wan_api_{}_{}.mp4",
+        std::process::id(),
+        nanos
+    ));
     let mut child = Command::new("ffmpeg")
         .args([
             "-y",

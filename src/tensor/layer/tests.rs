@@ -320,6 +320,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
     fn varbuilder_walks_real_file() {
         // reuse any HF safetensors; just verify prefix walking + shape check
         let Some(path) = crate::tensor::safetensors_io::tests_helper_find() else {

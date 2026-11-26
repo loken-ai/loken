@@ -53,7 +53,7 @@ fn toy_on_disk((ratios, kv_src, index_src): (&[u32], &[u32], &[u32]), with_draft
     ));
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("loken-wide-load-{}-{seq}", std::process::id()));
+    let dir = crate::test_dir(&format!("loken-wide-load-{seq}"));
     std::fs::create_dir_all(&dir).unwrap();
     let model = dir.join("model.gguf");
     write_gguf_with_metadata(&model, &md, &entries).unwrap();
@@ -436,7 +436,7 @@ async fn a_wide_checkpoint_loaded_by_the_engine_answers_as_the_v41_checkpoint_pa
     use crate::inference::generic_transformer::block_scaled_oracle_tests::tokens;
 
     let made = engram_checkpoint("engine");
-    let root = std::env::temp_dir().join(format!("loken-wide-hub-{}", std::process::id()));
+    let root = crate::test_dir("loken-wide-hub");
     let snapshot = root.join("models--org--toy").join("snapshots").join("s1");
     std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
     std::fs::rename(&made, &snapshot).unwrap();
@@ -661,7 +661,7 @@ async fn a_wide_checkpoint_is_previewed_with_the_layers_and_the_window_its_load_
     use crate::inference::generic_transformer::block_scaled_engram_tests::engram_checkpoint;
 
     let made = engram_checkpoint("preview");
-    let root = std::env::temp_dir().join(format!("loken-wide-preview-{}", std::process::id()));
+    let root = crate::test_dir("loken-wide-preview");
     let snapshot = root.join("models--org--toy").join("snapshots").join("s1");
     std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
     std::fs::rename(&made, &snapshot).unwrap();

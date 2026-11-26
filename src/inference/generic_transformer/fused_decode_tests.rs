@@ -132,7 +132,7 @@ fn write(tag: &str, shape: Shape) -> std::path::PathBuf {
         ),
         ("llama.rope.freq_base".into(), Value::F32(10000.0)),
     ];
-    let dir = std::env::temp_dir().join(format!("loken-fused-{tag}-{}", std::process::id()));
+    let dir = crate::test_dir(&format!("loken-fused-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("m.gguf");

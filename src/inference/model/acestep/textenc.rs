@@ -146,8 +146,8 @@ mod tests {
     //!   cargo test --release -p loken --lib NAME -- --ignored --nocapture
     use super::*;
 
-    fn load_dump(path: &str) -> (Vec<f32>, Vec<usize>) {
-        let b = std::fs::read(path).unwrap();
+    fn load_dump(name: &str) -> (Vec<f32>, Vec<usize>) {
+        let b = std::fs::read(crate::test_reference("acestep", name)).unwrap();
         let nd = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
         let mut shape = Vec::with_capacity(nd);
         for i in 0..nd {
@@ -171,7 +171,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs Qwen3-Embedding GGUF (config.test HF hub) + /tmp/acedump_detok dumps"
+        ignore = "needs Qwen3-Embedding GGUF (config.test HF hub) + the detok reference dumps"
     )]
     fn validate_text_encoder_vs_oracle() {
         let gguf = crate::inference::cache::hf::file(
@@ -179,9 +179,9 @@ mod tests {
             "Qwen3-Embedding-0.6B-Q8_0.gguf",
         );
         let m = TextEncoder::from_gguf(gguf.to_str().unwrap()).unwrap();
-        let (ids_f, _) = load_dump("/tmp/acedump_detok/text_ids.bin");
+        let (ids_f, _) = load_dump("detok/text_ids.bin");
         let ids: Vec<u32> = ids_f.iter().map(|&x| x as u32).collect();
-        let (th, ths) = load_dump("/tmp/acedump_detok/text_hidden.bin"); // [S,1024]
+        let (th, ths) = load_dump("detok/text_hidden.bin"); // [S,1024]
         let out = m.forward(&ids).unwrap();
         assert_eq!(ths, vec![ids.len(), 1024], "shape");
         let c = cosine(&out, &th);

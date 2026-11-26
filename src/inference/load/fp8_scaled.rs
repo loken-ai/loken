@@ -623,7 +623,7 @@ mod tests {
             ),
         ];
 
-        let dir = std::env::temp_dir().join(format!("fp8_bridge_test_{}", std::process::id()));
+        let dir = crate::test_dir("fp8_bridge_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ray_flux_fixture.safetensors");
         safetensors::serialize_to_file(tensors, None, &path).unwrap();
@@ -705,7 +705,7 @@ mod tests {
                 TensorView::new(Dtype::BF16, vec![dim], &b_bytes).unwrap(),
             ),
         ];
-        let dir = std::env::temp_dir().join(format!("fp8_sidecar_test_{}", std::process::id()));
+        let dir = crate::test_dir("fp8_sidecar_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fixture.safetensors");
         safetensors::serialize_to_file(tensors, None, &path).unwrap();

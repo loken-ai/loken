@@ -268,14 +268,10 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs the separation weights and a mix at /tmp/sep/mix.wav"
+        ignore = "needs the separation weights and the melband reference mix"
     )]
     fn separates_a_real_mix_and_the_stems_sum_back() {
-        let path = std::path::Path::new("/tmp/sep/mix.wav");
-        if !path.exists() {
-            println!("no mix at {}; skipping", path.display());
-            return;
-        }
+        let path = crate::test_reference("melband", "mix.wav");
         let dir = crate::config::Config::load_test().get_hf_models_dir();
         let bytes = std::fs::read(path).expect("read mix");
         let (l, r) = decode_to_stereo_44k(&bytes).expect("decode");

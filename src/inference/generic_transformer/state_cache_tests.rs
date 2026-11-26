@@ -19,7 +19,7 @@ const BLOCK: usize = 64;
 const CHUNK: usize = 128;
 
 pub(super) fn scratch_dir(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("loken-hybrid-cache-{}-{tag}", std::process::id()));
+    let d = crate::test_dir(&format!("loken-hybrid-cache-{tag}"));
     let _ = std::fs::remove_dir_all(&d);
     d
 }

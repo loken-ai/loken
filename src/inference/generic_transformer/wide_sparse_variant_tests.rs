@@ -137,10 +137,7 @@ pub(crate) fn write_pair(model: &Path, variant: &Path, kind: Variant) {
 fn pair_dir(tag: &str, kind: Variant) -> (PathBuf, PathBuf) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "loken-wide-variants-{tag}-{}-{seq}",
-        std::process::id()
-    ));
+    let dir = crate::test_dir(&format!("loken-wide-variants-{tag}-{seq}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (model, variant) = (dir.join("model.gguf"), dir.join("variant.gguf"));

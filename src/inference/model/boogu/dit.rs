@@ -1225,17 +1225,17 @@ mod tests {
 
     // Reference-diff harness: run the SAME fixed inputs as the official torch implementation
     // (scratchpad/ref_diff/run_reference.py) and dump raw f32 outputs for offline comparison.
-    // Inputs/outputs live in the dir given by BOOGU_REF_DIFF_DIR. Run with:
-    //   BOOGU_REF_DIFF_DIR=... cargo test -p loken --release boogu_dit_ref_diff -- --ignored --nocapture
+    // Inputs live in the boogu reference dumps, outputs in the test directory. Run with:
+    //   cargo test -p loken --release boogu_dit_ref_diff -- --ignored --nocapture
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs reference dumps named by BOOGU_REF_DIFF_DIR"
+        ignore = "needs the boogu reference dumps"
     )]
     fn boogu_dit_ref_diff() {
-        let dir = std::env::var("BOOGU_REF_DIFF_DIR").expect("set BOOGU_REF_DIFF_DIR");
+        let out_dir = crate::test_dir("boogu-ref-diff");
         let read_f32 = |name: &str| -> Vec<f32> {
-            let bytes = std::fs::read(format!("{dir}/{name}")).expect(name);
+            let bytes = std::fs::read(crate::test_reference("boogu", name)).expect(name);
             bytes
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -1274,7 +1274,7 @@ mod tests {
             let std = (v.iter().map(|z| (z - mean) * (z - mean)).sum::<f32>() / n).sqrt();
             let tag = format!("{sigma}").replace('.', "p");
             let bytes: Vec<u8> = v.iter().flat_map(|z| z.to_le_bytes()).collect();
-            std::fs::write(format!("{dir}/rust_out_sigma{tag}.f32"), bytes).unwrap();
+            std::fs::write(out_dir.join(format!("rust_out_sigma{tag}.f32")), bytes).unwrap();
             println!("sigma={sigma}: mean={mean:.5} std={std:.5} -> rust_out_sigma{tag}.f32");
         }
     }
@@ -1284,12 +1284,12 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs reference dumps named by BOOGU_REF_DIFF_DIR"
+        ignore = "needs the boogu reference dumps"
     )]
     fn boogu_dit_stage_diff() {
-        let dir = std::env::var("BOOGU_REF_DIFF_DIR").expect("set BOOGU_REF_DIFF_DIR");
+        let out_dir = crate::test_dir("boogu-stage-diff");
         let read_f32 = |name: &str| -> Vec<f32> {
-            let bytes = std::fs::read(format!("{dir}/{name}")).expect(name);
+            let bytes = std::fs::read(crate::test_reference("boogu", name)).expect(name);
             bytes
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -1298,7 +1298,7 @@ mod tests {
         let dump = |name: &str, t: &NT| {
             let v = t.to_vec_f32();
             let bytes: Vec<u8> = v.iter().flat_map(|z| z.to_le_bytes()).collect();
-            std::fs::write(format!("{dir}/rust_stage_{name}.f32"), bytes).unwrap();
+            std::fs::write(out_dir.join(format!("rust_stage_{name}.f32")), bytes).unwrap();
         };
         let path = format!(
             "{}/boogu/diffusion_models/boogu_image_turbo_fp8_scaled.safetensors",

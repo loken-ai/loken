@@ -25,10 +25,7 @@ use std::path::{Path, PathBuf};
 fn scratch(tag: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "loken-wide-card-tier-{tag}-{}-{seq}",
-        std::process::id()
-    ));
+    let dir = crate::test_dir(&format!("loken-wide-card-tier-{tag}-{seq}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

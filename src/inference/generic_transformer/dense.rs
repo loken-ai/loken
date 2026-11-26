@@ -1194,8 +1194,7 @@ mod tests {
         );
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("loken-dense-names-{}-{n}", std::process::id()));
+        let dir = crate::test_dir(&format!("loken-dense-names-{n}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), text).unwrap();

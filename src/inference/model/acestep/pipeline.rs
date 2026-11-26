@@ -625,8 +625,8 @@ mod tests {
     use super::*;
     use crate::inference::model::acestep::fsq::{acestep_gguf, DetokModel};
 
-    fn load_dump(path: &str) -> (Vec<f32>, Vec<usize>) {
-        let b = std::fs::read(path).unwrap();
+    fn load_dump(name: &str) -> (Vec<f32>, Vec<usize>) {
+        let b = std::fs::read(crate::test_reference("acestep", name)).unwrap();
         let nd = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
         let mut shape = Vec::with_capacity(nd);
         for i in 0..nd {
@@ -652,7 +652,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok + /tmp/detok_codes.csv"
+        ignore = "needs DiT GGUF (config.test HF hub) + the detok reference dumps"
     )]
     fn validate_context_build_vs_oracle() {
         let m = DetokModel::from_gguf(
@@ -661,7 +661,8 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let codes: Vec<u32> = std::fs::read_to_string("/tmp/detok_codes.csv")
+        let codes_path = crate::test_reference("acestep", "detok/detok_codes.csv");
+        let codes: Vec<u32> = std::fs::read_to_string(codes_path)
             .unwrap()
             .trim()
             .split(',')
@@ -670,7 +671,7 @@ mod tests {
         let detok = m.decode(&codes).unwrap(); // [T.64]
         let t = codes.len() * 5;
         let ctx = build_context(&detok, t, t, &[]); // all-decoded (decoded_t == t)
-        let (oref, osh) = load_dump("/tmp/acedump_detok/context.bin"); // [T,128]
+        let (oref, osh) = load_dump("detok/context.bin"); // [T,128]
         assert_eq!(osh, vec![t, 128]);
         let c = cosine(&ctx, &oref);
         println!("context build cosine={c:.6}");
@@ -681,7 +682,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok dumps"
+        ignore = "needs DiT GGUF (config.test HF hub) + the detok reference dumps"
     )]
     fn validate_cond_emb_vs_oracle() {
         let dit = DitModel::from_gguf(
@@ -696,16 +697,16 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let (lyric_in, ls) = load_dump("/tmp/acedump_detok/lyric_embed.bin");
-        let (text_in, ts) = load_dump("/tmp/acedump_detok/text_hidden.bin");
-        let (timbre_in, tfs) = load_dump("/tmp/acedump_detok/timbre_feats.bin");
+        let (lyric_in, ls) = load_dump("detok/lyric_embed.bin");
+        let (text_in, ts) = load_dump("detok/text_hidden.bin");
+        let (timbre_in, tfs) = load_dump("detok/timbre_feats.bin");
         let s_ref = tfs.iter().product::<usize>() / 64;
         let (enc_hidden, s_total) = m
             .forward(&text_in, ts[0], &lyric_in, ls[0], Some((&timbre_in, s_ref)))
             .unwrap();
         let enc = cond_emb_apply(&dit, &enc_hidden, s_total).unwrap();
         // enc_after_cond_emb dumped ggml [H, S] = flat[s.H+h] = [S,H] row-major.
-        let (oref, _osh) = load_dump("/tmp/acedump_detok/enc_after_cond_emb.bin");
+        let (oref, _osh) = load_dump("detok/enc_after_cond_emb.bin");
         let c = cosine(&enc, &oref);
         println!("cond_emb cosine={c:.6} (S_total={s_total})");
         assert!(c > 0.999, "cond_emb cosine {c} too low");
@@ -718,7 +719,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs DiT GGUF (config.test HF hub) + /tmp/acedump_detok + /tmp/detok_codes.csv"
+        ignore = "needs DiT GGUF (config.test HF hub) + the detok reference dumps"
     )]
     fn validate_dit_latent_vs_oracle() {
         let dit = DitModel::from_gguf(
@@ -733,7 +734,8 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let codes: Vec<u32> = std::fs::read_to_string("/tmp/detok_codes.csv")
+        let codes_path = crate::test_reference("acestep", "detok/detok_codes.csv");
+        let codes: Vec<u32> = std::fs::read_to_string(codes_path)
             .unwrap()
             .trim()
             .split(',')
@@ -742,11 +744,11 @@ mod tests {
         let detok = detok_m.decode(&codes).unwrap();
         let t = codes.len() * 5;
         let context = build_context(&detok, t, t, &[]);
-        let (enc, esh) = load_dump("/tmp/acedump_detok/enc_after_cond_emb.bin"); // ggml [H,S]->[S,H]
+        let (enc, esh) = load_dump("detok/enc_after_cond_emb.bin"); // ggml [H,S]->[S,H]
         let enc_s = esh[1];
-        let (noise, _) = load_dump("/tmp/acedump_detok/noise.bin"); // [T,64]
+        let (noise, _) = load_dump("detok/noise.bin"); // [T,64]
         let latent = dit_latent(&dit, &context, &enc, enc_s, &noise, t).unwrap();
-        let (oref, _) = load_dump("/tmp/acedump_detok/dit_output.bin"); // [T,64]
+        let (oref, _) = load_dump("detok/dit_output.bin"); // [T,64]
         let c = cosine(&latent, &oref);
         println!("dit_latent (full 8-step Euler) cosine={c:.6} (T={t})");
         assert!(c > 0.95, "dit_latent cosine {c} too low");
@@ -758,13 +760,13 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
-        ignore = "needs VAE GGUF (config.test HF hub) + /tmp/acedump/dit_output.bin; writes results/acestep/sample.wav"
+        ignore = "needs VAE GGUF and the dit reference dumps; writes results/acestep/sample.wav"
     )]
     fn render_dumped_latent_to_wav() {
         use crate::inference::model::acestep::vae::{encode_wav_s16le, OobleckDecoder};
         let gguf = acestep_gguf("vae-BF16.gguf");
         let dec = OobleckDecoder::from_gguf(gguf.to_str().unwrap(), 1e-12, true).unwrap();
-        let (lat_tmajor, ls) = load_dump("/tmp/acedump/dit_output.bin"); // [T,64] token-major
+        let (lat_tmajor, ls) = load_dump("dit/dit_output.bin"); // [T,64] token-major
         let (t_lat, oc) = (ls[0], ls[1]);
         // -> channel-major [oc.T] for the VAE.
         let mut latent = vec![0f32; oc * t_lat];

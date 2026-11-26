@@ -568,8 +568,8 @@ mod tests {
         ignore = "needs the clip_vision_h checkpoint"
     )]
     fn embeds_a_real_image_to_the_penultimate_state() {
-        let p = std::path::Path::new(&std::env::var("HOME").unwrap_or_default())
-            .join(".cache/huggingface/hub/models--Comfy-Org--Wan_2.1_ComfyUI_repackaged")
+        let p = crate::inference::cache::hf::hub()
+            .join("models--Comfy-Org--Wan_2.1_ComfyUI_repackaged")
             .join("snapshots/main/clip_vision_h.safetensors");
         if !p.exists() {
             println!("clip_vision_h not present; skipping");
