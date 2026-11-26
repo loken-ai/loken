@@ -144,9 +144,19 @@ impl LogitsProcessor {
     }
 
     /// Draw one token in proportion to its weight. The weights need not sum to one.
+    /// A refused draw names how many weights were not a number, infinite, negative or zero.
     fn draw(&mut self, weights: &[f32]) -> Result<usize> {
-        let distribution =
-            rand::distr::weighted::WeightedIndex::new(weights).map_err(Error::msg)?;
+        let distribution = rand::distr::weighted::WeightedIndex::new(weights).map_err(|e| {
+            let count = |f: fn(f32) -> bool| weights.iter().filter(|w| f(**w)).count();
+            Error::msg(format!(
+                "{e}: of {} weights, {} not a number, {} infinite, {} negative, {} zero",
+                weights.len(),
+                count(f32::is_nan),
+                count(f32::is_infinite),
+                count(|w| w < 0.0),
+                count(|w| w == 0.0),
+            ))
+        })?;
         Ok(distribution.sample(&mut self.rng))
     }
 
