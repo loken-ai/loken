@@ -517,9 +517,8 @@ pub(super) fn load_wide_checkpoint(
         qwen35_vision: Vec::new(),
         image_embed_cache: super::image_cache::ImageEmbedCache::new(),
         grammar_factory: std::sync::OnceLock::new(),
-        // Whether the loaded GGUF declares `{architecture}.pooling_type`: the model is an
-        // embedding model and reranks by late interaction over token vectors.
         pools: false,
+        multi_vector: None,
         classifier: None,
         generation_defaults,
     })
@@ -1249,8 +1248,12 @@ pub(crate) struct LoadedModelState {
     /// across requests on the same loaded model.
     pub(super) grammar_factory: std::sync::OnceLock<std::sync::Arc<llguidance::ParserFactory>>,
     /// Whether the loaded GGUF declares `{architecture}.pooling_type`: the model is an
-    /// embedding model and reranks by late interaction over token vectors.
+    /// embedding model.
     pub(super) pools: bool,
+    /// The multi-vector head of the checkpoint: the model gives one vector per token and
+    /// scores by late interaction.
+    pub(super) multi_vector:
+        Option<std::sync::Arc<crate::inference::model::embedding::multi_vector::MultiVector>>,
     /// The classification head the checkpoint holds after its final norm.
     pub(super) classifier:
         Option<std::sync::Arc<crate::inference::model::reranker::head::ClassifierHead>>,
@@ -2230,5 +2233,73 @@ mod tower_tests {
         let model = model.unwrap();
         assert!(model.is_qwen35_vision(), "the model reads images");
         assert_eq!(model.qwen35_image_token(), Some(PLACEHOLDER.1));
+    }
+
+    /// The dense llama toy checkpoint, placed on the host.
+    fn dense_text() -> GenericHeteroTransformer {
+        use crate::inference::load::awq_loader as awql;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/vectors/dense_llama/plain");
+        let cfg = awql::parse_config_json(root.to_str().unwrap()).unwrap();
+        let shards = vec![root.join("model.safetensors").to_string_lossy().to_string()];
+        let header = awql::synth_gguf_content(&cfg, awql::AwqTensorPresence::default());
+        let ck =
+            crate::inference::generic_transformer::DenseCheckpoint::open(&header, &shards, &cfg)
+                .unwrap();
+        let plan = crate::inference::place::layer_executor::HeteroPlan::calculate_with_kv(
+            cfg.n_layers,
+            1 << 20,
+            &[],
+            &[],
+            1.0,
+            0,
+        );
+        GenericHeteroTransformer::from_dense_checkpoint(
+            &ck,
+            &HashMap::new(),
+            &plan,
+            KvQuant::Off,
+            None,
+            false,
+            false,
+        )
+        .unwrap()
+    }
+
+    /// The hidden states of a spliced prompt give one row per position, the image's placeholder
+    /// expanded to its merged grid, and leave no state: a second read gives the same rows.
+    #[test]
+    fn a_spliced_prompt_gives_one_row_per_position() {
+        let text = dense_text();
+        let hidden = text.hidden_size();
+        let dir = crate::test_dir("loken-tower-rows");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mmproj.gguf");
+        write_projector(&path, hidden);
+        let model = try_wrap_with_vision(text, Some(&path), 0, &[PLACEHOLDER]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut model = model.unwrap();
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(32, 32, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 5) as u8, 40])
+        }));
+        let item = crate::inference::media::image_processor::preprocess_qwen35vl(
+            &image,
+            crate::inference::engine::llm_engine::QWEN35_IMAGE_PREPROC,
+            &Device::Cpu,
+        )
+        .unwrap();
+        let (gh, gw) = item.1;
+        let prompt = [1, PLACEHOLDER.1, 2];
+        let rows = model
+            .embed_all_hidden_vision(&prompt, std::slice::from_ref(&item))
+            .unwrap();
+        assert_eq!(rows.len(), 2 + (gh / 2) * (gw / 2));
+        assert!(rows
+            .iter()
+            .all(|r| r.len() == hidden && r.iter().all(|x| x.is_finite())));
+        let again = model
+            .embed_all_hidden_vision(&prompt, std::slice::from_ref(&item))
+            .unwrap();
+        assert_eq!(rows, again);
     }
 }

@@ -219,6 +219,18 @@ pub struct StreamStats {
     pub context_tokens: Vec<u32>,
 }
 
+/// How an image is cut into patches for a model that splices images into its text stream.
+pub(crate) const QWEN35_IMAGE_PREPROC:
+    crate::inference::media::image_processor::Qwen35VisionPreproc =
+    crate::inference::media::image_processor::Qwen35VisionPreproc {
+        patch_size: 16,
+        merge_size: 2,
+        temporal: 2,
+        channels: 3,
+        shortest_edge: 65536,
+        longest_edge: 1_000_000,
+    };
+
 pub struct LlmEngine {
     config: InferenceConfig,
     model_state: Arc<Mutex<Option<LoadedModelState>>>,
@@ -1024,17 +1036,9 @@ impl LlmEngine {
             if state.model.is_qwen35_vision() {
                 if let Some(b64) = images_owned.first() {
                     let img = crate::inference::media::image_processor::decode_base64_image(b64)?;
-                    let pp = crate::inference::media::image_processor::Qwen35VisionPreproc {
-                        patch_size: 16,
-                        merge_size: 2,
-                        temporal: 2,
-                        channels: 3,
-                        shortest_edge: 65536,
-                        longest_edge: 1_000_000,
-                    };
                     let (px, grid) = crate::inference::media::image_processor::preprocess_qwen35vl(
                         &img,
-                        pp,
+                        QWEN35_IMAGE_PREPROC,
                         &state.device,
                     )?;
                     state.qwen35_vision = vec![(px, grid)];
@@ -1896,6 +1900,8 @@ mod block_draft_tests;
 mod kept_pool_tests;
 #[cfg(all(test, feature = "gpu"))]
 mod multi_model_card_tests;
+#[cfg(test)]
+mod multi_vector_tests;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod quality;
 #[cfg(test)]

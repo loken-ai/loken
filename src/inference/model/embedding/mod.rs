@@ -13,6 +13,8 @@
 use crate::inference::model::acestep::textenc::TextEncoder;
 use tokenizers::Tokenizer;
 
+pub mod multi_vector;
+
 /// How the per-token hidden states `[S, H]` are reduced to one `[H]` vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pooling {

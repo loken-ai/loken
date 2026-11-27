@@ -3,6 +3,7 @@
 //! `/pooling`. Each reads its own request shape, runs the engine work that serves it, and writes
 //! its own response shape.
 
+use super::late_interaction::ScoreInput;
 use super::*;
 use crate::inference::model::reranker::head;
 use axum::response::IntoResponse;
@@ -303,23 +304,24 @@ fn truncation(body: &serde_json::Value, window: Option<usize>) -> Result<Option<
     }
 }
 
-/// The pairs a score request names: `text_1` against each of `text_2` when one is a string, or
-/// element by element when both are lists of the same length.
+/// The pairs a score request names: `text_1` against each of `text_2` when one is a single
+/// input, or element by element when both are lists of the same length.
+///
+/// An input is a string, or vLLM's `{content}` of text and image parts.
 pub(crate) fn score_pairs(
     first: &serde_json::Value,
     second: &serde_json::Value,
-) -> Result<Vec<(String, String)>, String> {
-    let list = |v: &serde_json::Value| -> Option<Vec<String>> {
+) -> Result<Vec<(ScoreInput, ScoreInput)>, String> {
+    let list = |v: &serde_json::Value| -> Option<Vec<ScoreInput>> {
         match v {
-            serde_json::Value::String(s) => Some(vec![s.clone()]),
-            serde_json::Value::Array(a) => {
-                a.iter().map(|x| x.as_str().map(str::to_string)).collect()
-            }
-            _ => None,
+            serde_json::Value::Null => None,
+            v => super::late_interaction::score_inputs(v).ok(),
         }
     };
     let (Some(a), Some(b)) = (list(first), list(second)) else {
-        return Err("`text_1` and `text_2` must be strings or arrays of strings".into());
+        return Err(
+            "`text_1` and `text_2` must be strings, `content` lists, or arrays of them".into(),
+        );
     };
     if a.is_empty() || b.is_empty() {
         return Err("`text_1` and `text_2` must not be empty".into());
@@ -524,22 +526,31 @@ pub(crate) async fn pooled_classes(
 pub(crate) enum Scorer {
     /// The sigmoid of its classification head's single logit, the pair read together.
     Head,
+    /// The late interaction of the token vectors of the 2 inputs.
+    LateInteraction,
     /// The cosine of the embeddings of the 2 texts.
     Cosine,
     /// The probability of `yes` against `no` after the reranker prompt.
     YesNo,
 }
 
-/// The scorer of a model whose head has `labels` labels (`None` without a head), that
-/// `embeds` texts, and whose vocabulary has the `yes` and `no` tokens when `yes_no`.
+/// The scorer of a model whose head has `labels` labels (`None` without a head), that is
+/// `multi_vector`, that `embeds` texts, and whose vocabulary has the `yes` and `no` tokens
+/// when `yes_no`.
 ///
 /// An error names why the model cannot score.
-pub(crate) fn scorer(labels: Option<usize>, embeds: bool, yes_no: bool) -> Result<Scorer, String> {
+pub(crate) fn scorer(
+    labels: Option<usize>,
+    multi_vector: bool,
+    embeds: bool,
+    yes_no: bool,
+) -> Result<Scorer, String> {
     match labels {
         Some(1) => Ok(Scorer::Head),
         Some(n) => Err(format!(
             "its classification head has {n} labels and a score needs 1"
         )),
+        None if multi_vector => Ok(Scorer::LateInteraction),
         None if embeds => Ok(Scorer::Cosine),
         None if yes_no => Ok(Scorer::YesNo),
         None => Err(
@@ -554,6 +565,7 @@ pub(crate) fn scorer(labels: Option<usize>, embeds: bool, yes_no: bool) -> Resul
 /// per pair, `{id, object: "list", model, data: [{index, object: "score", score}], usage}`.
 ///
 /// A model with a 1-label classification head scores each pair as a cross-encoder.
+/// A multi-vector model scores by late interaction, for texts and page images.
 /// An embedding model scores the cosine of the 2 embeddings.
 /// Another model scores `yes` against `no` after the reranker prompt.
 pub(crate) async fn score(
@@ -573,17 +585,71 @@ pub(crate) async fn score(
     };
     let labels = engine.classifier_labels().await.map(|l| l.len());
     let embeds = engine.pools().await || engine.embeds_images();
-    let scorer = match scorer(labels, embeds, engine.answers_yes_no().await) {
+    let scorer = match scorer(
+        labels,
+        engine.is_multi_vector().await,
+        embeds,
+        engine.answers_yes_no().await,
+    ) {
         Ok(s) => s,
         Err(why) => {
             return ApiError::Validation(format!("model '{model_name}' cannot score: {why}"))
                 .into_response()
         }
     };
+    if scorer != Scorer::LateInteraction
+        && pairs
+            .iter()
+            .any(|(q, d)| q.text().is_none() || d.text().is_none())
+    {
+        return ApiError::Validation(format!(
+            "model '{model_name}' is not multi-vector and scores texts only"
+        ))
+        .into_response();
+    }
+    let images = pairs.iter().any(|(q, d)| q.has_image() || d.has_image());
+    if let Some(why) = super::late_interaction::refuse_images(&engine, &model_name, images).await {
+        return ApiError::Validation(why).into_response();
+    }
     let mut embedded: std::collections::HashMap<String, Vec<f32>> = Default::default();
+    // The token vectors of each input, read as a query when the flag is set.
+    let mut vectors: std::collections::HashMap<(bool, ScoreInput), Vec<Vec<f32>>> =
+        Default::default();
     let mut data = Vec::with_capacity(pairs.len());
     let mut tokens = 0usize;
-    for (i, (query, document)) in pairs.into_iter().enumerate() {
+    for (i, (query_input, document_input)) in pairs.into_iter().enumerate() {
+        if scorer == Scorer::LateInteraction {
+            for (is_query, input) in [(true, &query_input), (false, &document_input)] {
+                let key = (is_query, input.clone());
+                if vectors.contains_key(&key) {
+                    continue;
+                }
+                match super::late_interaction::input_vectors(
+                    &state,
+                    &engine,
+                    input,
+                    is_query,
+                    i + 1,
+                )
+                .await
+                {
+                    Ok(v) => {
+                        vectors.insert(key, v);
+                    }
+                    Err(e) => {
+                        return ApiError::Internal(format!("score (idx={i}): {e}")).into_response()
+                    }
+                }
+            }
+            let q = &vectors[&(true, query_input)];
+            let d = &vectors[&(false, document_input)];
+            tokens += q.len() + d.len();
+            let s = crate::inference::model::embedding::late_interaction(q, d);
+            data.push(serde_json::json!({"index": i, "object": "score", "score": s}));
+            continue;
+        }
+        let query = query_input.text().unwrap_or_default();
+        let document = document_input.text().unwrap_or_default();
         tokens += engine.count_tokens(&query).await.unwrap_or(0)
             + engine.count_tokens(&document).await.unwrap_or(0);
         let scored: Result<f32, String> = match scorer {
@@ -596,7 +662,7 @@ pub(crate) async fn score(
                 .rerank_score(query, document, String::new())
                 .await
                 .map_err(|e| e.to_string()),
-            Scorer::Cosine => {
+            Scorer::Cosine | Scorer::LateInteraction => {
                 let mut vectors = Vec::with_capacity(2);
                 for text in [query, document] {
                     if !embedded.contains_key(&text) {
@@ -682,12 +748,17 @@ mod tests {
 
     #[test]
     fn a_score_pairs_one_text_with_each_of_the_others() {
+        let t = |s: &str| ScoreInput::Text(s.into());
         let p = score_pairs(&json!("q"), &json!(["a", "b"])).unwrap();
-        assert_eq!(p, [("q".into(), "a".into()), ("q".into(), "b".into())]);
+        assert_eq!(p, [(t("q"), t("a")), (t("q"), t("b"))]);
         let p = score_pairs(&json!(["q1", "q2"]), &json!("d")).unwrap();
-        assert_eq!(p, [("q1".into(), "d".into()), ("q2".into(), "d".into())]);
+        assert_eq!(p, [(t("q1"), t("d")), (t("q2"), t("d"))]);
         let p = score_pairs(&json!(["q1", "q2"]), &json!(["a", "b"])).unwrap();
-        assert_eq!(p, [("q1".into(), "a".into()), ("q2".into(), "b".into())]);
+        assert_eq!(p, [(t("q1"), t("a")), (t("q2"), t("b"))]);
+        let page = json!({"content": [{"type": "image_url", "image_url": {"url": "u"}}]});
+        let p = score_pairs(&json!("q"), &json!([page, "b"])).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].1.text(), None);
         assert!(score_pairs(&json!(["q1", "q2"]), &json!(["a", "b", "c"])).is_err());
         assert!(score_pairs(&json!([]), &json!("a")).is_err());
         assert!(score_pairs(&json!(1), &json!("a")).is_err());
@@ -715,16 +786,18 @@ mod tests {
         assert!((p - 1.0 / (1.0 + 1f64.exp())).abs() < 1e-6);
     }
 
-    /// A 1-label head scores first, then the embeddings, then the yes and no tokens.
+    /// A 1-label head scores first, then the token vectors of a multi-vector model, then the
+    /// embeddings, then the yes and no tokens.
     #[test]
     fn the_scorer_follows_what_the_model_has() {
-        assert_eq!(scorer(Some(1), true, true), Ok(Scorer::Head));
-        assert!(scorer(Some(2), true, true)
+        assert_eq!(scorer(Some(1), true, true, true), Ok(Scorer::Head));
+        assert!(scorer(Some(2), false, true, true)
             .unwrap_err()
             .contains("2 labels"));
-        assert_eq!(scorer(None, true, true), Ok(Scorer::Cosine));
-        assert_eq!(scorer(None, false, true), Ok(Scorer::YesNo));
-        assert!(scorer(None, false, false)
+        assert_eq!(scorer(None, true, true, true), Ok(Scorer::LateInteraction));
+        assert_eq!(scorer(None, false, true, true), Ok(Scorer::Cosine));
+        assert_eq!(scorer(None, false, false, true), Ok(Scorer::YesNo));
+        assert!(scorer(None, false, false, false)
             .unwrap_err()
             .contains("no classification head"));
     }

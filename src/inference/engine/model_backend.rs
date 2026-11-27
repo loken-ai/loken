@@ -1615,6 +1615,19 @@ pub(crate) trait ModelBackend: Send {
         ))
     }
 
+    /// Embedding: every position's final hidden state for `prompt_tokens` with its image
+    /// placeholders expanded as [`Self::forward_qwen35_vision`] expands them, one `Vec<f32>`
+    /// per position in order.
+    /// The call leaves no state in the cache.
+    /// The caller L2-normalizes each vector.
+    fn embed_all_hidden_vision(
+        &mut self,
+        _prompt_tokens: &[u32],
+        _items: &[(Tensor, (usize, usize))],
+    ) -> crate::tensor::Result<Vec<Vec<f32>>> {
+        crate::tensor::bail!("this model splices no images into its text")
+    }
+
     // --- Misc capabilities ----------------------------------------------
 
     fn set_early_exit_threshold(&mut self, _val: Option<f32>) {}
@@ -3105,6 +3118,14 @@ impl ModelBackend for GenericBackend {
         _device: &Device,
     ) -> crate::tensor::Result<(Tensor, usize)> {
         self.0.forward_spliced_vision(prompt_tokens, items)
+    }
+
+    fn embed_all_hidden_vision(
+        &mut self,
+        prompt_tokens: &[u32],
+        items: &[(Tensor, (usize, usize))],
+    ) -> crate::tensor::Result<Vec<Vec<f32>>> {
+        self.0.spliced_vision_rows(prompt_tokens, items)
     }
 
     fn generic_mut(&mut self) -> Option<&mut GenericHeteroTransformer> {

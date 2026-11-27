@@ -97,6 +97,40 @@ impl GenericHeteroTransformer {
         prompt: &[u32],
         items: &[(Tensor, (usize, usize))],
     ) -> Result<(Tensor, usize)> {
+        let (logits, next) =
+            self.spliced_vision_with(prompt, items, super::hetero::Outputs::Logits)?;
+        let logits = logits.ok_or_else(|| crate::tensor::Error::msg("empty spliced prefill"))?;
+        Ok((logits, next))
+    }
+
+    /// Every position's final hidden state after [`Self::forward_spliced_vision`]'s prefill of
+    /// `prompt` and `items`, one `Vec<f32>` per expanded position, in order.
+    ///
+    /// The caches are emptied before and after, so the call leaves no state.
+    /// No head runs.
+    pub fn spliced_vision_rows(
+        &mut self,
+        prompt: &[u32],
+        items: &[(Tensor, (usize, usize))],
+    ) -> Result<Vec<Vec<f32>>> {
+        self.trim_kv(0);
+        let out = self.spliced_vision_with(prompt, items, super::hetero::Outputs::NormedRows);
+        self.trim_kv(0);
+        let (rows, _) = out?;
+        let rows = rows.ok_or_else(|| crate::tensor::Error::msg("empty spliced prefill"))?;
+        rows.to_vec2::<f32>()
+    }
+
+    /// The spliced prefill of [`Self::forward_spliced_vision`], giving back the last chunk's
+    /// logits for [`super::hetero::Outputs::Logits`], or the normed rows of every chunk,
+    /// F32 `[rows, hidden]`, for [`super::hetero::Outputs::NormedRows`].
+    /// The second value is the next decode position.
+    fn spliced_vision_with(
+        &mut self,
+        prompt: &[u32],
+        items: &[(Tensor, (usize, usize))],
+        outputs: super::hetero::Outputs,
+    ) -> Result<(Option<Tensor>, usize)> {
         let vision = self
             .spliced_vision
             .as_ref()
@@ -167,6 +201,8 @@ impl GenericHeteroTransformer {
             + 1;
         let chunk = crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS;
         let mut logits = None;
+        // The normed rows of every chunk, when they are asked for.
+        let mut rows = Vec::new();
         let mut off = 0;
         while off < ids.len() {
             let n = chunk.min(ids.len() - off);
@@ -188,15 +224,23 @@ impl GenericHeteroTransformer {
                     ));
                 }
             }
-            let out =
-                self.forward_layers_and_output(spliced.narrow(1, off, n)?, None, off, n, false);
+            let out = self
+                .run_layers(spliced.narrow(1, off, n)?, None, off, n)
+                .and_then(|(hidden, on_cuda)| {
+                    self.output_stage_with(hidden, on_cuda, n, false, outputs)
+                });
             for layer in self.layers.iter_mut() {
                 layer.rope_rows = None;
             }
-            logits = Some(out?);
+            let (chunk_logits, normed) = out?;
+            logits = chunk_logits;
+            rows.extend(normed);
             off += n;
         }
-        let logits = logits.ok_or_else(|| crate::tensor::Error::msg("empty spliced prefill"))?;
+        if outputs == super::hetero::Outputs::NormedRows {
+            let all = Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0)?;
+            return Ok((Some(all), next));
+        }
         Ok((logits, next))
     }
 }

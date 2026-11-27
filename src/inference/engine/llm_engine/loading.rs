@@ -1242,11 +1242,23 @@ impl LlmEngine {
                 image_embed_cache: super::image_cache::ImageEmbedCache::new(),
                 grammar_factory: std::sync::OnceLock::new(),
                 // Whether the loaded GGUF declares `{architecture}.pooling_type`: the model is an
-                // embedding model and reranks by late interaction over token vectors.
+                // embedding model.
                 pools: crate::inference::engine::llm_engine::load::declares_pooling(
                     content.metadata.keys().map(|k| k.as_str()),
                     &arch,
                 ),
+                multi_vector: super::embed::read_multi_vector(
+                    &content, &arch, &mmap, &awq, &split, hidden_size,
+                )
+                .map(|h| {
+                    info!(
+                        "multi-vector head: {} projection layers, prefixes {:?} {:?}",
+                        h.layers.len(),
+                        h.query_prefix,
+                        h.document_prefix
+                    );
+                    std::sync::Arc::new(h)
+                }),
                 classifier: super::classify::read_classifier(&content, &arch, &mmap, &awq, &split)
                     .map(|h| {
                         info!("classification head: {} labels", h.num_labels());

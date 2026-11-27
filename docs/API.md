@@ -39,14 +39,14 @@ With `[server] require_auth` on, every route needs a key, as `Authorization: Bea
 | `POST /v1/chat/completions/batch` | vLLM's batch of conversations. `messages` is a list of conversations, each answered as its own chat completion, 1 choice per conversation. No `stream`, no `tools`, no `n` above 1. |
 | `POST /v1/completions` | Text completion. Takes `suffix` (fill-in-the-middle), `echo`, an array of prompts, `logprobs`, `logit_bias`, `response_format` and [vLLM's extensions](#vllms-extensions). `prompt_embeds` sends the prompt as embedding rows of the model's width, in a form listed under [Prompt embeddings](#prompt-embeddings). It is refused while the model batches concurrent requests. |
 | `POST /v1/responses` | The Responses API, lowered to a chat completion and lifted back into output items. `GET` and `DELETE /v1/responses/{id}` read and drop a stored response. `previous_response_id` continues one. `input_image` (`image_url` as a base64 data URL, or the `file_id` of an upload) and `input_audio` (`data`, `format`) parts become the `image_url` and `input_audio` parts of a chat completion. Another part type answers 400 naming it. |
-| `POST /v1/embeddings` | Embeddings, loading the model on demand. `encoding_format` is `float` or `base64`, `dimensions` cuts the vector. `input` is a string, strings or 1 conversation. `messages` is 1 conversation or a list, as vLLM takes them. A conversation is 1 vector: its text parts joined by newlines, or its single `image_url` part for a CLIP or SigLIP model. The image is a base64 data URL or an http(s) URL from a host in `image_fetch_hosts`. Text beside an image is refused. A CLIP or SigLIP checkpoint is named by its Hugging Face id, such as `openai/clip-vit-large-patch14`. See [the embeddings guide](https://loken-ai.github.io/loken/embeddings/). |
-| `POST /v1/rerank`, `POST /rerank` | Score documents against a query with a cross-encoder. A model with a 1-label [classification head](#classification-heads) reads each pair together and scores the sigmoid of its logit. When the model declares `{architecture}.pooling_type` (an embedding model), ranks by late interaction over token vectors (the query's vector is compared with each document's vectors, the best match per query vector summed). The `instruction` field is ignored for embedding models. |
+| `POST /v1/embeddings` | Embeddings, loading the model on demand. `encoding_format` is `float` or `base64`, `dimensions` cuts the vector. `input` is a string, strings or 1 conversation. `messages` is 1 conversation or a list, as vLLM takes them. A conversation is 1 vector: its text parts joined by newlines, or its single `image_url` part for a CLIP or SigLIP model. The image is a base64 data URL or an http(s) URL from a host in `image_fetch_hosts`. Text beside an image is refused. A CLIP or SigLIP checkpoint is named by its Hugging Face id, such as `openai/clip-vit-large-patch14`. A [multi-vector model](#multi-vector-models) answers one vector per token. See [the embeddings guide](https://loken-ai.github.io/loken/embeddings/). |
+| `POST /v1/rerank`, `POST /rerank` | Score documents against a query with a cross-encoder. A model with a 1-label [classification head](#classification-heads) reads each pair together and scores the sigmoid of its logit. A [multi-vector model](#multi-vector-models) ranks by late interaction, for texts and page images. A model that declares `{architecture}.pooling_type` ranks by the cosine of the 2 embeddings. The `instruction` field is ignored for these 2 kinds of model. |
 | `POST /v2/rerank` | Cohere's shape. `documents` are strings or `{text}` objects, with `top_n` and `return_documents`. Answers `{id, results, meta}`. |
 | `POST /v2/embed` | Cohere's shape. Takes exactly 1 of `texts`, `images` (data URIs) or `inputs` (`content` lists of `text` and `image_url` parts), and `output_dimension`. Answers `embeddings.float`, `embeddings.base64`, `embeddings.int8`, `embeddings.uint8`, `embeddings.binary`, `embeddings.ubinary` as `embedding_types` asks, `float` by default. Images need a CLIP or SigLIP model. |
-| `POST /score`, `POST /v1/score` | vLLM's pair scoring: `text_1` against `text_2`, 1 score per pair in `data[].score`. A string is scored against each entry of a list, 2 lists of the same length pair by position. A model with a 1-label [classification head](#classification-heads) scores as a cross-encoder: the pair is read together and the score is the sigmoid of the logit. An embedding model scores the cosine of the 2 embeddings. Another model scores the probability of `yes` against `no` after the reranker prompt. A head with several labels answers 400, as does a model with no head, no pooling and no `yes` and `no` tokens. |
+| `POST /score`, `POST /v1/score` | vLLM's pair scoring: `text_1` against `text_2`, 1 score per pair in `data[].score`. A string is scored against each entry of a list, 2 lists of the same length pair by position. A model with a 1-label [classification head](#classification-heads) scores as a cross-encoder: the pair is read together and the score is the sigmoid of the logit. A [multi-vector model](#multi-vector-models) scores by late interaction, for texts and page images. An embedding model scores the cosine of the 2 embeddings. Another model scores the probability of `yes` against `no` after the reranker prompt. A head with several labels answers 400, as does a model with no head, no pooling and no `yes` and `no` tokens. |
 | `POST /classify`, `POST /v1/classify` | vLLM's classification. Takes `model` and `input`, a string or a list of strings. Answers `data[]` with `index`, `label`, `probs` and `num_classes`, from the model's [classification head](#classification-heads). `probs` is the softmax of the logits, the sigmoid for a single label. `label` names the most probable class. A model without a head answers 400. `truncate_prompt_tokens` keeps the last k tokens of each input, -1 the model's context. |
-| `POST /pooling` | vLLM's pooling shape. `task` is `embed` (the default), `token_embed`, `classify` or `token_classify`. `input` is a string or a list of strings. `embed` answers the pooled vector in `data[].data`, from the embeddings route. `token_embed` answers 1 vector per token as `[[...], ...]`, with `usage.total_tokens` the number of vectors. `classify` answers the class probabilities of each input, as `/classify` gives them. `token_classify` answers the class probabilities of each token. Another task answers 400. |
-| `POST /v1/multi-vector` | Jina's multi-vector shape. Takes `model` and `input` (a list of strings, or a list of `{text: ...}` objects). Answers `data[].embeddings` as `[[...], ...]` vectors, one per token. `usage.total_tokens` is the total number of vectors. |
+| `POST /pooling` | vLLM's pooling shape. `task` is `embed` (the default), `token_embed`, `classify` or `token_classify`. `input` is a string or a list of strings. `embed` answers the pooled vector in `data[].data`, from the embeddings route. `token_embed` answers 1 vector per token as `[[...], ...]`, with `usage.total_tokens` the number of vectors. It also takes `messages`, as `/v1/embeddings` reads them. `classify` answers the class probabilities of each input, as `/classify` gives them. `token_classify` answers the class probabilities of each token. Another task answers 400. |
+| `POST /v1/multi-vector` | Jina's multi-vector shape. Takes `model` and `input` (a list of strings, or a list of `{text: ...}` or `{image: ...}` objects). Answers `data[].embeddings` as `[[...], ...]` vectors, one per token. `usage.total_tokens` is the total number of vectors. |
 | `POST /tokenize` | vLLM's tokenizer. Takes a `prompt`, or chat `messages` rendered by the model's template (`add_generation_prompt`, `continue_final_message`, `chat_template_kwargs`, `tools`), with `add_special_tokens` and `return_token_strs`. Answers `count`, `max_model_len`, `tokens`, `token_strs`. |
 | `POST /detokenize` | `tokens` back to `prompt`, special tokens kept. |
 | `POST /invocations` | SageMaker's route, as vLLM serves it. A body with `messages` goes to chat, `prompt` to completions, `input` to embeddings. |
@@ -134,6 +134,43 @@ A `{base}ForSequenceClassification` checkpoint loads as `{base}ForCausalLM` with
 
 A pair is written in the GGUF template `tokenizer.chat_template.rerank` when the file has one, with `{query}` and `{document}` replaced.
 Without it the tokenizer encodes the 2 texts as a pair.
+
+### Multi-vector models
+
+A multi-vector model gives one vector per token.
+It scores a query against a document by late interaction: each query vector takes its largest dot product with a document vector, and the score sums them.
+
+The checkpoint's files make a model multi-vector:
+
+| Checkpoint | Multi-vector when | Projection |
+|---|---|---|
+| GGUF | `{architecture}.pooling_type` is 0, or is absent and the file holds `dense_2` | `dense_2`, then `dense_3`, as llama.cpp converts them |
+| sentence-transformers directory | `modules.json` lists a `Dense` module and no `Pooling` module, as PyLate saves a ColBERT model | the `linear` layer of each `Dense` folder, with an identity or tanh activation |
+| safetensors | the weights hold a top-level `linear` or `colbert_linear` (ColBERT), or `custom_text_proj` or `embedding_proj_layer` (ColPali) | that layer |
+
+Each token's final hidden state goes through the projection and is then L2-normalised.
+A projection that does not read the model's hidden size is not served, and the model loads as a plain one.
+The `query_prefix` and `document_prefix` of `config_sentence_transformers.json` go before a text query and a text document on the rerank and score routes, as PyLate reads them.
+
+| Route | Answer of a multi-vector model |
+|---|---|
+| `POST /v1/embeddings` | `data[].embedding` is `[[...], ...]`, 1 vector per token. `usage` counts the vectors. `encoding_format` is `float` only. `dimensions` is refused. |
+| `POST /pooling` with `token_embed`, `POST /v1/multi-vector` | the same vectors |
+| `POST /v1/rerank`, `POST /rerank`, `POST /score` | the late-interaction score of each pair |
+
+A query or a document of the rerank and score routes is a string, or `{"content": [...]}` of `text` and `image_url` parts.
+An embeddings item is a page image as a conversation with 1 `image_url` part.
+`/pooling` takes the same conversations in `messages`, and `/v1/multi-vector` takes `{image: ...}` items.
+The image is a base64 data URL or an http(s) URL from a host in `image_fetch_hosts`.
+
+A page image needs a model whose vision tower splices images into its text, such as a Qwen3-VL GGUF with its `mmproj` file.
+The image stands in the prompt as the tower's placeholder, with the parts joined by nothing.
+It gives 1 vector per row the tower writes.
+A model without such a tower answers 400.
+`/v1/rerank` answers a document that holds an image as `{"multi_modal": [...]}`, its parts.
+
+The shapes follow vLLM 0.33's pooling API: the token embedding answer of `/v1/embeddings`, the `{"content": [...]}` score input and the rerank document.
+The checkpoint conventions follow llama.cpp's GGUF conversion, PyLate's sentence-transformers modules, ColBERT's `linear` projection and ColPali's `custom_text_proj`.
 
 ### Adapters per request
 

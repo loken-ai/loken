@@ -710,8 +710,10 @@ pub(crate) fn texts_of(input: Option<&serde_json::Value>) -> Result<Vec<String>,
     }
 }
 
-/// One L2-normalized vector per token for each text of the body's `input`, with the total
-/// number of vectors.
+/// One L2-normalized vector per token for each item of the body's `input` or `messages`, with
+/// the total number of vectors.
+///
+/// An image item is read by the model's vision tower, one vector per row it writes.
 async fn token_vectors(
     state: &APIServer,
     body: &serde_json::Value,
@@ -721,13 +723,18 @@ async fn token_vectors(
         .and_then(serde_json::Value::as_str)
         .filter(|m| !m.is_empty())
         .ok_or_else(|| invalid("`model` is required"))?;
-    let texts = texts_of(body.get("input")).map_err(invalid)?;
+    let items = super::late_interaction::token_items(body).map_err(invalid)?;
     let engine = state.get_engine(model).await?;
     state.reset_expiration(model).await;
-    let mut all = Vec::with_capacity(texts.len());
-    for (i, text) in texts.iter().enumerate() {
-        let vectors = engine
-            .generate_token_embeddings(text)
+    let images = items
+        .iter()
+        .any(|i| matches!(i, super::EmbedItem::Image(_)));
+    if let Some(why) = super::late_interaction::refuse_images(&engine, model, images).await {
+        return Err(invalid(why));
+    }
+    let mut all = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let vectors = super::late_interaction::item_vectors(state, &engine, item, i + 1)
             .await
             .map_err(|e| ApiError::Internal(format!("token embeddings of input {i}: {e}")))?;
         all.push(vectors);

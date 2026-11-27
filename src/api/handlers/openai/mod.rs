@@ -32,33 +32,6 @@ fn time_to_first_token_ms(
     first_token_at.map_or(0, |t| t.duration_since(stream_started).as_millis())
 }
 
-/// Score a list of documents against a query using late interaction over token vectors.
-/// This is used for embedding models that declare `{architecture}.pooling_type`.
-/// The query vectors are computed once and reused for all documents.
-async fn score_with_late_interaction(
-    query: String,
-    documents: &[String],
-    engine: &LlmEngine,
-) -> Result<Vec<(usize, f32)>, String> {
-    // Compute query token embeddings once
-    let query_vectors = engine
-        .generate_token_embeddings(&query)
-        .await
-        .map_err(|e| format!("query embedding: {e}"))?;
-
-    let mut scored: Vec<(usize, f32)> = Vec::with_capacity(documents.len());
-    for (i, doc) in documents.iter().enumerate() {
-        let doc_vectors = engine
-            .generate_token_embeddings(doc)
-            .await
-            .map_err(|e| format!("document {i} embedding: {e}"))?;
-        let score =
-            crate::inference::model::embedding::late_interaction(&query_vectors, &doc_vectors);
-        scored.push((i, score));
-    }
-    Ok(scored)
-}
-
 /// The decode rate to append to a stream's summary line, or nothing to append.
 ///
 /// Measured from the first token onward, for the reason above. A stream that produced one
@@ -2060,11 +2033,14 @@ pub(crate) async fn openai_retrieve_model(
         .into_response()
 }
 
-/// Cohere/Jina-style `/v1/rerank` (+ `/rerank`). Scores each document against the
-/// query with the loaded model used as a cross-encoder reranker (Qwen3-Reranker
-/// recipe) and returns results sorted by descending relevance, optionally capped
-/// to `top_n`. Body: `{model, query, documents:[..], top_n?, instruction?,
-/// return_documents?}`.
+/// Cohere/Jina-style `/v1/rerank` (+ `/rerank`): each document scored against the query,
+/// sorted by descending relevance, optionally capped to `top_n`.
+/// Body: `{model, query, documents:[..], top_n?, instruction?, return_documents?}`.
+///
+/// A model with a 1-label classification head reads each pair together.
+/// A multi-vector model scores by late interaction, for texts and page images.
+/// A pooling embedding model scores the cosine of the 2 embeddings.
+/// Another model scores the pair with the reranker prompt (Qwen3-Reranker recipe).
 pub(crate) async fn openai_rerank(
     State(state): State<APIServer>,
     headers: axum::http::HeaderMap,
@@ -2099,24 +2075,36 @@ pub(crate) async fn openai_rerank(
     };
 
     let model = text_field(&body, "model");
-    let query = match body.get("query").and_then(|v| v.as_str()) {
-        Some(q) if !q.trim().is_empty() => q.to_string(),
+    // A query or a document is a string, or vLLM's `{content}` of text and image parts.
+    let query = match body.get("query").map(late_interaction::ScoreInput::parse) {
+        Some(Ok(q)) if !q.is_blank() => q,
         _ => {
             return err(
                 axum::http::StatusCode::BAD_REQUEST,
-                "`query` must be a non-empty string".into(),
+                "`query` must be a non-empty string or a `content` list".into(),
             )
         }
     };
-    let documents: Vec<String> = match body.get("documents") {
-        Some(serde_json::Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
+    let documents: Vec<late_interaction::ScoreInput> = match body.get("documents") {
+        Some(serde_json::Value::Array(arr)) => {
+            match arr
+                .iter()
+                .map(late_interaction::ScoreInput::parse)
+                .collect()
+            {
+                Ok(d) => d,
+                Err(why) => {
+                    return err(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        format!("`documents`: {why}"),
+                    )
+                }
+            }
+        }
         _ => {
             return err(
                 axum::http::StatusCode::BAD_REQUEST,
-                "`documents` must be an array of strings".into(),
+                "`documents` must be an array of strings or `content` lists".into(),
             )
         }
     };
@@ -2162,30 +2150,21 @@ pub(crate) async fn openai_rerank(
         .classifier_labels()
         .await
         .is_some_and(|l| l.len() == 1);
-    // An embedding model declares `{architecture}.pooling_type`.
+    // A multi-vector model scores by late interaction over token vectors.
+    let multi_vector = engine.is_multi_vector().await;
+    // An embedding model declares `{architecture}.pooling_type` and scores by the cosine.
     let is_embedding_model = engine.pools().await;
 
     let t0 = std::time::Instant::now();
     let mut scored: Vec<(usize, f32)> = Vec::with_capacity(documents.len());
 
-    if scores_with_head {
-        use crate::inference::model::reranker::head::sigmoid;
-        for (i, doc) in documents.iter().enumerate() {
-            match engine.classify_pair(&query, doc).await {
-                Ok(l) => scored.push((i, sigmoid(l[0]))),
-                Err(e) => {
-                    return err(
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("rerank (idx={i}): {e}"),
-                    )
-                }
-            }
+    if multi_vector && !scores_with_head {
+        let images = query.has_image() || documents.iter().any(|d| d.has_image());
+        if let Some(why) = late_interaction::refuse_images(&engine, &model_name, images).await {
+            return err(axum::http::StatusCode::BAD_REQUEST, why);
         }
-    } else if is_embedding_model {
-        // Use late interaction for embedding models - instruction field does not apply
-        let late_result = score_with_late_interaction(query, &documents, &engine).await;
-        match late_result {
-            Ok(s) => scored = s,
+        match late_interaction::late_interaction_scores(&state, &engine, &query, &documents).await {
+            Ok(s) => scored = s.into_iter().enumerate().collect(),
             Err(e) => {
                 return err(
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -2194,18 +2173,77 @@ pub(crate) async fn openai_rerank(
             }
         }
     } else {
-        // Use cross-encoder for non-embedding models
-        for (i, doc) in documents.iter().enumerate() {
-            match engine
-                .rerank_score(query.clone(), doc.clone(), instruction.clone())
-                .await
-            {
-                Ok(s) => scored.push((i, s)),
+        // The other scorers read texts.
+        let Some(query) = query.text() else {
+            return err(
+                axum::http::StatusCode::BAD_REQUEST,
+                format!("model '{model_name}' is not multi-vector and ranks texts only"),
+            );
+        };
+        let mut texts = Vec::with_capacity(documents.len());
+        for d in &documents {
+            match d.text() {
+                Some(t) => texts.push(t),
+                None => {
+                    return err(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        format!("model '{model_name}' is not multi-vector and ranks texts only"),
+                    )
+                }
+            }
+        }
+        if scores_with_head {
+            use crate::inference::model::reranker::head::sigmoid;
+            for (i, doc) in texts.iter().enumerate() {
+                match engine.classify_pair(&query, doc).await {
+                    Ok(l) => scored.push((i, sigmoid(l[0]))),
+                    Err(e) => {
+                        return err(
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("rerank (idx={i}): {e}"),
+                        )
+                    }
+                }
+            }
+        } else if is_embedding_model {
+            // The cosine of the pooled embeddings; the instruction field does not apply.
+            let query_vector = match engine.generate_embeddings(&query).await {
+                Ok(v) => v,
                 Err(e) => {
                     return err(
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("rerank (idx={i}): {e}"),
+                        format!("rerank query: {e}"),
                     )
+                }
+            };
+            for (i, doc) in texts.iter().enumerate() {
+                match engine.generate_embeddings(doc).await {
+                    Ok(v) => scored.push((
+                        i,
+                        crate::inference::model::reranker::head::cosine(&query_vector, &v),
+                    )),
+                    Err(e) => {
+                        return err(
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("rerank (idx={i}): {e}"),
+                        )
+                    }
+                }
+            }
+        } else {
+            // The cross-encoder prompt of a generative reranker.
+            for (i, doc) in texts.iter().enumerate() {
+                match engine
+                    .rerank_score(query.clone(), doc.clone(), instruction.clone())
+                    .await
+                {
+                    Ok(s) => scored.push((i, s)),
+                    Err(e) => {
+                        return err(
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("rerank (idx={i}): {e}"),
+                        )
+                    }
                 }
             }
         }
@@ -2220,7 +2258,7 @@ pub(crate) async fn openai_rerank(
         .map(|&(idx, score)| {
             let mut o = serde_json::json!({ "index": idx, "relevance_score": score });
             if return_documents {
-                o["document"] = serde_json::json!({ "text": documents[idx] });
+                o["document"] = documents[idx].document();
             }
             o
         })
@@ -2400,6 +2438,17 @@ pub(crate) async fn openai_embeddings(
         }
     };
     state.reset_expiration(&model_name).await;
+    // A multi-vector model answers one vector per token, as vLLM's token embedding route.
+    if engine.is_multi_vector().await {
+        return late_interaction::token_embeddings_response(
+            &state,
+            &engine,
+            &model_name,
+            &items,
+            &body,
+        )
+        .await;
+    }
     let images = items.len() - inputs.len();
     if images > 0 && !engine.embeds_images() {
         return err(
@@ -2493,6 +2542,7 @@ pub(crate) async fn openai_embeddings(
 mod embed_items;
 use embed_items::{embed_items, image_bytes, EmbedItem};
 mod files;
+pub(crate) mod late_interaction;
 pub(crate) use files::*;
 mod moderation;
 pub(crate) use moderation::*;

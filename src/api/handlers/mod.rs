@@ -3939,6 +3939,8 @@ mod logprob_route_tests;
 #[cfg(test)]
 mod multi_model_tests;
 #[cfg(test)]
+mod multi_vector_route_tests;
+#[cfg(test)]
 mod pooling_route_tests;
 #[cfg(test)]
 mod request_figures_tests;
