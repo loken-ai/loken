@@ -2358,6 +2358,8 @@ impl ModelBackend for GenericBackend {
             self.0.drop_kv_snapshots_for(u64::MAX);
         }
         self.0.begin_context_need(from + tokens);
+        // The states kept in host memory give way to the prefill as those on the cards do.
+        self.0.yield_host_states();
         self.make_room_for_prefill(from, tokens);
         self.0.reserve_context(from + tokens);
         let t = std::time::Instant::now();

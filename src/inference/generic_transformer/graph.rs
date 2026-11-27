@@ -3357,6 +3357,125 @@ impl GenericHeteroTransformer {
         (keep, pinned)
     }
 
+    /// Moves to host memory the states whose first rows were set aside for a read that has
+    /// written nothing yet; returns how many went.
+    /// The cache still holds every row such a state left, when its buffers did not move since:
+    /// the state goes to host memory from those rows, and the copy of its first rows goes.
+    /// A state the host does not take keeps its rows set aside, as does every state once the
+    /// read wrote rows, `len` of them.
+    pub(super) fn carry_untouched_asides(&mut self, len: usize) -> usize {
+        if len > 0 {
+            return 0;
+        }
+        let ticks: Vec<u64> = self
+            .kv_snapshots
+            .iter()
+            .filter(|s| {
+                s.resident
+                    .as_ref()
+                    .and_then(|r| r.aside.as_ref())
+                    .is_some_and(|a| a.rows < s.kv_len)
+            })
+            .map(|s| s.tick)
+            .collect();
+        let mut carried = 0;
+        for tick in ticks {
+            let Some(index) = self.kv_snapshots.iter().position(|s| s.tick == tick) else {
+                continue;
+            };
+            let Some(aside) = self.kv_snapshots[index]
+                .resident
+                .as_mut()
+                .and_then(|r| r.aside.take())
+            else {
+                continue;
+            };
+            let kv_len = self.kv_snapshots[index].kv_len;
+            // A layer whose rows were set aside moved when its buffers were made anew since.
+            let moved = aside.layers.len() != self.layers.len()
+                || self
+                    .layers
+                    .iter()
+                    .zip(aside.layers.iter().zip(&aside.moves))
+                    .enumerate()
+                    .any(|(i, (l, (copy, &moves)))| {
+                        let held = copy.is_some() || aside.host.get(i).is_some_and(Option::is_some);
+                        held && buffer_moves(l) != moves
+                    });
+            // The layers that left rows reach over them for the copy, and come back after it.
+            let left: Vec<bool> = self.kv_snapshots[index]
+                .resident
+                .as_ref()
+                .map_or_else(Vec::new, |r| r.left.clone());
+            let reached = !moved
+                && self
+                    .layers
+                    .iter_mut()
+                    .zip(&left)
+                    .all(|(l, &left)| !left || stretch_rows(l, kv_len));
+            let why = if moved {
+                Some("its cache buffers were made anew")
+            } else if !reached {
+                Some("the cache does not reach its rows")
+            } else if !self.holds_resident(&self.kv_snapshots[index]) {
+                Some("the cache no longer holds its rows")
+            } else {
+                self.state_to_host_alone(index).unwrap_or_else(|e| {
+                    tracing::debug!("conversation state: no host copy: {e}");
+                    Some("its copy to the host failed")
+                })
+            };
+            for (l, &left) in self.layers.iter_mut().zip(&left) {
+                if left {
+                    l.trim_kv_to(len);
+                }
+            }
+            match why {
+                None => carried += 1,
+                Some(why) => {
+                    tracing::info!(
+                        "conversation state at token {kv_len} keeps its first rows set aside: {why}"
+                    );
+                    if let Some(r) = self
+                        .kv_snapshots
+                        .iter_mut()
+                        .find(|s| s.tick == tick)
+                        .and_then(|s| s.resident.as_mut())
+                    {
+                        r.aside = Some(aside);
+                    }
+                }
+            }
+        }
+        carried
+    }
+
+    /// Drops the conversation states whose rows the caches hold past position `len`, the least
+    /// likely to come back first, as the last resort of a read the cards do not hold beside
+    /// them; returns how many went.
+    pub(super) fn drop_states_in_caches(&mut self, len: usize) -> usize {
+        let mut order: Vec<(u64, u64)> = self
+            .kv_snapshots
+            .iter()
+            .filter(|s| s.resident.is_some() && s.kv_len > len)
+            .map(|s| (s.rank(), s.tick))
+            .collect();
+        order.sort_unstable();
+        let mut dropped = 0;
+        for (_, tick) in order {
+            if let Some(i) = self.kv_snapshots.iter().position(|s| s.tick == tick) {
+                let snap = self.kv_snapshots.swap_remove(i);
+                tracing::info!(
+                    "conversation state at token {} dropped as the last resort: the host does not \
+                     take it, and the read needs the cards' room",
+                    snap.kv_len
+                );
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
     /// Moves to host memory the conversation states whose rows the caches still hold, the least
     /// likely to come back first; returns how many went.
     /// A state the host does not take stays, its rows in the caches.
@@ -3563,6 +3682,32 @@ impl GenericHeteroTransformer {
     /// A state held in host memory holds no card memory and stays.
     /// A state that set rows aside for the prompt being read goes last: the cut before that
     /// prompt kept it for the conversation's next turn.
+    /// Drops the states held in host memory alone, the least recently used first, while the
+    /// host has less free than the headroom it keeps for a burst.
+    /// The memory they held goes back to the kernel.
+    /// Returns how many states were dropped.
+    pub(crate) fn yield_host_states(&mut self) -> usize {
+        let mut dropped = 0;
+        while crate::inference::place::layer_executor::host_spill_budget_bytes() == 0 {
+            let Some(i) = (0..self.kv_snapshots.len())
+                .filter(|&i| self.kv_snapshots[i].on_host)
+                .min_by_key(|&i| self.kv_snapshots[i].tick)
+            else {
+                break;
+            };
+            let gone = self.kv_snapshots.swap_remove(i);
+            tracing::info!(
+                "conversation state at token {} dropped from host memory: the host has less \
+                 free than the headroom it keeps for a burst",
+                gone.kv_len
+            );
+            drop(gone);
+            crate::inference::place::heap::release_over(0);
+            dropped += 1;
+        }
+        dropped
+    }
+
     pub(crate) fn drop_kv_snapshots_for(&mut self, bytes: u64) {
         let mut freed = 0u64;
         while freed < bytes {

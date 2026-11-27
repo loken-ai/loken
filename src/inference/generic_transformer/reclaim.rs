@@ -511,9 +511,11 @@ impl GenericHeteroTransformer {
     /// The caches first keep the rows of the states beside the request.
     /// When that does not let the cards hold `need`, the states go to host memory and the caches
     /// give back their rows too, when that does.
-    /// A state the host does not take keeps its rows in the caches.
-    /// A state whose rows past those it set aside sit in the buffers keeps the buffers where they
-    /// are: the caches then give back nothing.
+    /// A state the host does not take is dropped then, as the last resort.
+    /// A state whose first rows a read set aside before writing any row holds its rows whole in
+    /// the cache: it goes to host memory from there first.
+    /// A state whose rows past those it set aside sit in the buffers, under rows a read wrote,
+    /// keeps the buffers where they are: the caches then give back nothing.
     /// A buffer made anew moves: the graphs and the step buffers recorded against the old ones
     /// are made again.
     /// Returns the card bytes given back.
@@ -526,7 +528,12 @@ impl GenericHeteroTransformer {
         if self.largest_card_cache() <= uses || self.capturing() {
             return 0;
         }
-        let (keep, pinned) = self.rows_kept_in_caches(len);
+        let (mut keep, mut pinned) = self.rows_kept_in_caches(len);
+        // A state whose rows the read has not written over yet holds them whole in the cache:
+        // it goes to host memory from there.
+        if pinned && self.carry_untouched_asides(len) > 0 {
+            (keep, pinned) = self.rows_kept_in_caches(len);
+        }
         if pinned {
             tracing::info!(
                 "the caches keep their size: a conversation state needs its rows past those it set \
@@ -539,7 +546,12 @@ impl GenericHeteroTransformer {
             self.shrink_caches(beside, keep)
         } else if keep > len && self.shrink_holds(uses, need) {
             self.carry_resident_states();
-            let (keep, _) = self.rows_kept_in_caches(len);
+            let (mut keep, _) = self.rows_kept_in_caches(len);
+            // A read in the cards' room costs less than a state its client may not come back to.
+            if keep > len && !self.shrink_holds(uses.max(keep.saturating_add(1)), need) {
+                self.drop_states_in_caches(len);
+                keep = self.rows_kept_in_caches(len).0;
+            }
             self.shrink_caches(uses.max(keep.saturating_add(1)), keep)
         } else {
             0
