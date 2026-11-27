@@ -1,5 +1,5 @@
 // The formats whose values come out of a codebook: IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S,
-// IQ2_XXS and Q2_0.
+// IQ2_XXS, IQ1_S and IQ1_M, and the ternary formats Q2_0 and TQ2_0.
 //
 // Each format is one function that gives the value of a weight (or of a run of them) from its
 // block, and both the decode dot and the prefill dequantiser are written over it. A dot reads a
@@ -89,6 +89,35 @@ typedef struct {
     uint8_t qs[QK_Q2_0 / 4];
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == 18, "wrong q2_0 block size/padding");
+
+#define QK_IQ1_S QK_K
+#define QI_IQ1_S QI_IQ_RUNS
+#define VDR_IQ1_S_Q8_1_MMVQ VDR_IQ_RUN_Q8_1_MMVQ
+typedef struct {
+    half     d;
+    uint8_t  qs[QK_K / 8];
+    uint16_t qh[QK_K / 32];
+} block_iq1_s;
+static_assert(sizeof(block_iq1_s) == 50, "wrong iq1_s block size/padding");
+
+#define QK_IQ1_M QK_K
+#define QI_IQ1_M QI_IQ_RUNS
+#define VDR_IQ1_M_Q8_1_MMVQ VDR_IQ_RUN_Q8_1_MMVQ
+typedef struct {
+    uint8_t qs[QK_K / 8];
+    uint8_t qh[QK_K / 16];
+    uint8_t scales[QK_K / 32];
+} block_iq1_m;
+static_assert(sizeof(block_iq1_m) == 56, "wrong iq1_m block size/padding");
+
+#define QK_TQ2_0 QK_K
+#define QI_TQ2_0 QI_IQ_RUNS
+#define VDR_TQ2_0_Q8_1_MMVQ VDR_IQ_RUN_Q8_1_MMVQ
+typedef struct {
+    uint8_t qs[QK_K / 4];
+    half    d;
+} block_tq2_0;
+static_assert(sizeof(block_tq2_0) == 66, "wrong tq2_0 block size/padding");
 
 // ------------------------------------------------------------------------------------------
 // The values of a run
@@ -214,6 +243,122 @@ static __device__ __forceinline__ void iq2_xxs_run(const block_iq2_xxs * b, int 
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             y[8 * l + j] = db * (float) ((grid >> (8 * j)) & 0xFF) * sign_of(signs, j);
+        }
+    }
+}
+
+/// 4 bytes from `p`, little-endian, as 2 reads of 16 bits.
+/// `p` is 2-byte aligned: a tq2_0 block is an even number of bytes and its codes start it.
+static __device__ __forceinline__ uint32_t le_word(const uint8_t * p) {
+    const uint16_t * h = (const uint16_t *) p;
+    return (uint32_t) h[0] | ((uint32_t) h[1] << 16);
+}
+
+// The IQ1 values are `dl * (g + delta)`, with `g` in {-1, 0, 1} and `delta` = +-1/8.
+// Eight times a value over `dl` is the integer `8 g +- 1`, which the dots below sum.
+
+/// The shift of an IQ1 value, as a fraction of its scale.
+#define IQ1_DELTA 0.125f
+
+/// Value `j` (0 to 7) of IQ1 grid point `index`, -1, 0 or 1, from the packed grid.
+static __device__ __forceinline__ float iq1_grid_value(int index, int j) {
+    const uint32_t w = IQ1S_GRID_PACKED[index];
+    return (float) ((int) ((w >> (8 * (j % 4) + 4 * (j / 4))) & 0x0F) - 1);
+}
+
+/// The grid index of group `l` of run `ib` of an iq1_s block: 8 low bits in `qs`, 3 high bits in
+/// the run's `qh` word at bit `3 l`.
+static __device__ __forceinline__ int iq1_s_index(const block_iq1_s * b, int ib, int l) {
+    return b->qs[4 * ib + l] | (((b->qh[ib] >> (3 * l)) & 7) << 8);
+}
+
+/// Run `ib` of an iq1_s block: 4 groups of 8 grid values under the run's odd multiplier, all
+/// shifted by one delta whose sign is bit 15 of the run's `qh` word.
+static __device__ __forceinline__ void iq1_s_run(const block_iq1_s * b, int ib, float (&y)[32]) {
+    const uint32_t qh = b->qh[ib];
+    const float dl = __half2float(b->d) * (float) (2 * ((qh >> 12) & 7) + 1);
+    const float delta = (qh & 0x8000) ? -IQ1_DELTA : IQ1_DELTA;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int index = iq1_s_index(b, ib, l);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            y[8 * l + j] = dl * (iq1_grid_value(index, j) + delta);
+        }
+    }
+}
+
+/// The 4 scale words of an iq1_m block, read little-endian.
+static __device__ __forceinline__ void iq1_m_words(const block_iq1_m * b, uint32_t (&sc)[4]) {
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        sc[w] = (uint32_t) b->scales[2 * w] | ((uint32_t) b->scales[2 * w + 1] << 8);
+    }
+}
+
+/// The f16 scale of an iq1_m block, gathered from the top nibble of each scale word.
+static __device__ __forceinline__ float iq1_m_scale(const uint32_t (&sc)[4]) {
+    const uint32_t h = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) |
+                       (sc[3] & 0xF000);
+    const uint32_t sign = (h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1F;
+    const uint32_t man = h & 0x3FF;
+    // A subnormal f16 is its mantissa in steps of 2^-24.
+    if (exp == 0) {
+        const float v = (float) man * 5.9604644775390625e-08f;
+        return sign ? -v : v;
+    }
+    // The f32 exponent is the f16 one rebased from 15 to 127; an all-ones exponent stays one.
+    const uint32_t e32 = exp == 31 ? 255u : exp + 112u;
+    return __uint_as_float(sign | (e32 << 23) | (man << 13));
+}
+
+/// The odd multiplier of half `h` (16 values) of run `ib` of an iq1_m block.
+static __device__ __forceinline__ int iq1_m_multiplier(const uint32_t (&sc)[4], int ib, int h) {
+    return 2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3 * h)) & 7) + 1;
+}
+
+/// Group `l` of run `ib` of an iq1_m block: its 4 high bits, the grid index's top 3 and above
+/// them the sign of its delta.
+static __device__ __forceinline__ int iq1_m_high(const block_iq1_m * b, int ib, int l) {
+    return (b->qh[2 * ib + l / 2] >> (4 * (l % 2))) & 0x0F;
+}
+
+/// Run `ib` of an iq1_m block: 4 groups of 8 grid values, each half of the run under its own odd
+/// multiplier and each group shifted by a delta of its own sign.
+static __device__ __forceinline__ void iq1_m_run(const block_iq1_m * b, int ib, float (&y)[32]) {
+    uint32_t sc[4];
+    iq1_m_words(b, sc);
+    const float d = iq1_m_scale(sc);
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int h = iq1_m_high(b, ib, l);
+        const float dl = d * (float) iq1_m_multiplier(sc, ib, l / 2);
+        const float delta = (h & 8) ? -IQ1_DELTA : IQ1_DELTA;
+        const int index = b->qs[4 * ib + l] | ((h & 7) << 8);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            y[8 * l + j] = dl * (iq1_grid_value(index, j) + delta);
+        }
+    }
+}
+
+/// The 4 values `4 i`..`4 i + 3` of run `ib` of a tq2_0 block, as 4 signed bytes.
+/// Byte `m` of the 32 bytes of group `ib / 4` holds value `m` of run `ib` at bits `2 (ib % 4)`.
+static __device__ __forceinline__ int tq2_0_int(const block_tq2_0 * b, int ib, int i) {
+    const uint32_t word = le_word(b->qs + 32 * (ib / 4) + 4 * i);
+    return __vsubss4((int) ((word >> (2 * (ib % 4))) & 0x03030303u), 0x01010101);
+}
+
+/// Run `ib` of a tq2_0 block: 32 codes `q` read as `(q - 1) d`.
+static __device__ __forceinline__ void tq2_0_run(const block_tq2_0 * b, int ib, float (&y)[32]) {
+    const float d = __half2float(b->d);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int v = tq2_0_int(b, ib, i);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            y[4 * i + j] = d * (float) (int8_t) ((v >> (8 * j)) & 0xFF);
         }
     }
 }
@@ -413,6 +558,77 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     return __half2float(b->d) * __low2float(q8->ds) * (float) sum;
 }
 
+/// The 8 values of IQ1 grid point `index` as 2 ints of signed bytes `8 g + s`, values 0 to 3
+/// in `lo` and 4 to 7 in `hi`.
+/// A packed nibble is `g + 1`, at most 2, so shifting it by 3 stays inside its byte.
+/// `eight_minus_s` is `8 - s` in every byte: 0x07070707 for a positive delta, 0x09090909 for a
+/// negative one.
+static __device__ __forceinline__ void iq1_eight_g(int index, int eight_minus_s, int & lo, int & hi) {
+    const uint32_t w = IQ1S_GRID_PACKED[index];
+    lo = __vsubss4((int) ((w & 0x0F0F0F0Fu) << 3), eight_minus_s);
+    hi = __vsubss4((int) (((w >> 4) & 0x0F0F0F0Fu) << 3), eight_minus_s);
+}
+
+/// Eight times the sum of a group of 8 IQ1 values over their scale, against 8 activations:
+/// `sum (8 g + s) a`, with `s` the sign of the group's delta.
+static __device__ __forceinline__ int iq1_group_dot(int index, bool negative, const int * act) {
+    int lo, hi;
+    iq1_eight_g(index, negative ? 0x09090909 : 0x07070707, lo, hi);
+    return __dp4a(hi, act[1], __dp4a(lo, act[0], 0));
+}
+
+/// iq1_s, run `iqs` against its q8_1 block: the run's groups summed in integers, eight times
+/// over, then scaled once.
+static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const block_iq1_s * b = (const block_iq1_s *) vbq;
+    const block_q8_1 * q8 = bq8_1 + iqs;
+    const int * act = (const int *) q8->qs;
+    const uint32_t qh = b->qh[iqs];
+    const bool negative = (qh & 0x8000) != 0;
+    int sum = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        sum += iq1_group_dot(iq1_s_index(b, iqs, l), negative, act + 2 * l);
+    }
+    const float dl = __half2float(b->d) * (float) (2 * ((qh >> 12) & 7) + 1);
+    return dl * IQ1_DELTA * (float) sum * __low2float(q8->ds);
+}
+
+/// iq1_m, run `iqs` against its q8_1 block: each half summed in integers, eight times over,
+/// under its own odd multiplier, then scaled once.
+static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const block_iq1_m * b = (const block_iq1_m *) vbq;
+    const block_q8_1 * q8 = bq8_1 + iqs;
+    const int * act = (const int *) q8->qs;
+    uint32_t sc[4];
+    iq1_m_words(b, sc);
+    int sum = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int h = iq1_m_high(b, iqs, l);
+        const int index = b->qs[4 * iqs + l] | ((h & 7) << 8);
+        sum += iq1_m_multiplier(sc, iqs, l / 2) * iq1_group_dot(index, (h & 8) != 0, act + 2 * l);
+    }
+    return iq1_m_scale(sc) * IQ1_DELTA * (float) sum * __low2float(q8->ds);
+}
+
+/// tq2_0, run `iqs` against its q8_1 block: 32 codes widened to signed bytes, dotted in integers
+/// and scaled once.
+static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const block_tq2_0 * b = (const block_tq2_0 *) vbq;
+    const block_q8_1 * q8 = bq8_1 + iqs;
+    const int * act = (const int *) q8->qs;
+    int sum = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sum = __dp4a(tq2_0_int(b, iqs, i), act[i], sum);
+    }
+    return __half2float(b->d) * (float) sum * __low2float(q8->ds);
+}
+
 // ------------------------------------------------------------------------------------------
 // The dequantisers: one block into `yy`, by the threads of a block of the prefill kernel
 
@@ -432,6 +648,9 @@ DEQUANTISE_RUNS(iq3_xxs, block_iq3_xxs, iq3_xxs_run, QK_K)
 DEQUANTISE_RUNS(iq3_s,   block_iq3_s,   iq3_s_run,   QK_K)
 DEQUANTISE_RUNS(iq2_s,   block_iq2_s,   iq2_s_run,   QK_K)
 DEQUANTISE_RUNS(iq2_xxs, block_iq2_xxs, iq2_xxs_run, QK_K)
+DEQUANTISE_RUNS(iq1_s,   block_iq1_s,   iq1_s_run,   QK_K)
+DEQUANTISE_RUNS(iq1_m,   block_iq1_m,   iq1_m_run,   QK_K)
+DEQUANTISE_RUNS(tq2_0,   block_tq2_0,   tq2_0_run,   QK_K)
 #undef DEQUANTISE_RUNS
 
 template<typename dst_t>

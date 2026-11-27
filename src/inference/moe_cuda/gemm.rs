@@ -20,7 +20,7 @@ use half::{bf16, f16};
 /// `cuda/moe/moe_gguf.cu` dispatches on that number and its table is these same rows  -
 /// the entry points used to carry a copy each, differing by a row or two, which is how a
 /// format came to be accepted here and unhandled there.
-const EXPERT_QUANT_CODES: [(GgmlDType, i32); 16] = [
+const EXPERT_QUANT_CODES: [(GgmlDType, i32); 19] = [
     (GgmlDType::Q8_0, 0),
     (GgmlDType::Q4K, 1),
     (GgmlDType::Q2K, 2),
@@ -37,6 +37,9 @@ const EXPERT_QUANT_CODES: [(GgmlDType, i32); 16] = [
     (GgmlDType::Iq2S, 13),
     (GgmlDType::Q2_0, 14),
     (GgmlDType::Iq2Xxs, 15),
+    (GgmlDType::Iq1S, 16),
+    (GgmlDType::Iq1M, 17),
+    (GgmlDType::Tq2_0, 18),
 ];
 
 /// Whether the expert kernels serve this weight format at all.

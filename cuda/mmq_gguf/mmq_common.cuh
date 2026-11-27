@@ -56,6 +56,9 @@
     X(IQ3_S,   21, QK_IQ3_S,   1, QI_IQ3_S)    \
     X(IQ2_S,   22, QK_IQ2_S,   1, QI_IQ2_S)    \
     X(IQ4_XS,  23, QK_IQ4_XS,  1, QI_IQ4_XS)   \
+    X(IQ1_S,   19, QK_IQ1_S,   1, QI_IQ1_S)    \
+    X(IQ1_M,   29, QK_IQ1_M,   1, QI_IQ1_M)    \
+    X(TQ2_0,   35, QK_TQ2_0,   1, QI_TQ2_0)    \
     X(MXFP4, 39, QK_MXFP4, QR_MXFP4, QI_MXFP4)  \
     X(Q2_0,  42, QK_Q2_0,  4,        QI_Q2_0)
 

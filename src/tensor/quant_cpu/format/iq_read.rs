@@ -346,6 +346,19 @@ mod tests {
             KSIGNS_IQ2XS.iter().map(|&v| v as i64).collect(),
         );
         same("KVALUES_IQ4NL", LEVELS.iter().map(|&v| v as i64).collect());
+        // Byte `k` of a packed point holds value `k` plus 1 in its low nibble and value `k + 4`
+        // plus 1 in its high nibble.
+        let packed = |point: u64| -> i64 {
+            let g = |j: usize| ((point >> (8 * j)) as u8 as i8 + 1) as i64;
+            (0..4).fold(0i64, |w, k| w | ((g(k) | (g(k + 4) << 4)) << (8 * k)))
+        };
+        same(
+            "IQ1S_GRID_PACKED",
+            super::super::iq1_grid::IQ1S_GRID
+                .iter()
+                .map(|&v| packed(v))
+                .collect(),
+        );
     }
 
     /// What each read-only format's dot costs on one thread, in bytes of weight per second. Not a gate.

@@ -685,17 +685,20 @@ impl<'a> TensorSource<'a> {
     }
 }
 
-/// Whether `dtype` is one of the formats read from a codebook, which the card reads in the
-/// experts' kernels only.
+/// Whether `dtype` is one of the formats read from a codebook or of the ternary formats, which
+/// the card reads in the experts' kernels only.
 fn codebook_format(dtype: crate::tensor::quantized::GgmlDType) -> bool {
     use crate::tensor::quantized::GgmlDType::*;
-    matches!(dtype, Iq4Nl | Iq4Xs | Iq3Xxs | Iq3S | Iq2S | Q2_0)
+    matches!(
+        dtype,
+        Iq4Nl | Iq4Xs | Iq3Xxs | Iq3S | Iq2S | Q2_0 | Iq1S | Iq1M | Tq2_0
+    )
 }
 
-/// Whether `dtype` is a format only the host reads: IQ1, the ternary formats and NVFP4.
+/// Whether `dtype` is a format only the host reads: TQ1_0 and NVFP4.
 fn host_only_format(dtype: crate::tensor::quantized::GgmlDType) -> bool {
     use crate::tensor::quantized::GgmlDType::*;
-    matches!(dtype, Iq1S | Iq1M | Tq1_0 | Tq2_0 | NvFp4)
+    matches!(dtype, Tq1_0 | NvFp4)
 }
 
 /// Whether a card holds a tensor stored in `dtype` requantised to Q8_0, the widest block format
@@ -7143,7 +7146,10 @@ mod card_format_tests {
 
         assert!(card_requantises(GgmlDType::Iq4Nl, false));
         assert!(!card_requantises(GgmlDType::Iq4Nl, true));
-        assert!(card_requantises(GgmlDType::Iq1S, true));
+        assert!(card_requantises(GgmlDType::Iq1S, false));
+        assert!(!card_requantises(GgmlDType::Iq1S, true));
+        assert!(card_requantises(GgmlDType::Tq1_0, true));
+        assert!(card_requantises(GgmlDType::NvFp4, true));
         assert!(!card_requantises(GgmlDType::Q8_0, false));
     }
 }

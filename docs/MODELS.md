@@ -42,15 +42,15 @@ On the host, they need AVX2 (see [Building](BUILDING.md)).
 | Ternary | `TQ1_0`, `TQ2_0` |
 | Others | `MXFP4`, `NVFP4`, `I8` (raw bytes, the fp8 engram rows and their scales) |
 
-The codebook formats from `IQ2_XXS` on run on a card for the experts, in decode and prefill.  
-On the host, they run through integer dot products that need AVX2.
+The codebook formats from `IQ2_XXS` on, `IQ1_S`, `IQ1_M` and `TQ2_0` run on a card for the experts, in decode and prefill.  
+On the host, the formats from `IQ2_XXS` on run through integer dot products that need AVX2.
 
-A dense projection stored in a codebook format is requantised once at load to `Q8_0` for a card.
+A dense projection stored in one of these formats is requantised once at load to `Q8_0` for a card.
 The experts keep their format.
 
-`IQ1_S`, `IQ1_M`, `TQ1_0`, `TQ2_0` and `NVFP4` have no card kernel.  
-On the host, they run through scalar integer dot products.  
-For a card, the transformer loader requantises each tensor in one of them once at load to `Q8_0`, the experts included.  
+`TQ1_0` and `NVFP4` have no card kernel.  
+On the host, `IQ1_S`, `IQ1_M`, `TQ1_0`, `TQ2_0` and `NVFP4` run through scalar integer dot products.  
+For a card, the transformer loader requantises each tensor in `TQ1_0` or `NVFP4` once at load to `Q8_0`, the experts included.  
 Another model family decodes such a weight to `F32` on the card at its first product.
 
 A file that stores a tensor in another format is refused with the format's id.

@@ -142,6 +142,26 @@ The loader reads:
 - AWQ safetensors.
 - The vendor's native layout (`params.json` and `consolidated*.safetensors`), dense or with routed experts.
 
+### IQ1, ternary and NVFP4 weights
+
+How each backend reads a GGUF tensor in one of these types:
+
+| Type | Host | CUDA and ROCm | Vulkan | OpenCL |
+|---|---|---|---|---|
+| `IQ1_S` | Exact | Experts in their type, dense weights as `Q8_0` | Not placed | Not placed |
+| `IQ1_M` | Exact | Experts in their type, dense weights as `Q8_0` | Not placed | Not placed |
+| `TQ1_0` | Exact | `Q8_0` | Not placed | Not placed |
+| `TQ2_0` | Exact | Experts in their type, dense weights as `Q8_0` | Not placed | Not placed |
+| `NVFP4` | Blocks exact, weight scale not applied | `Q8_0`, weight scale not applied | Not placed | Not placed |
+
+- Exact: the host decodes the blocks and dots them against its activation blocks bit for bit as ggml's CPU backend does.
+- Experts in their type: the decode kernels and the expert-batched tile kernels read the blocks as stored.
+  `prefill_parity.rs` and `mmq_parity.rs` hold them to the host's decoding.
+- `Q8_0`: the loader decodes the tensor once at load and requantises it to `Q8_0`.
+- Not placed: the placement keeps a layer that holds such a tensor off the device, as it does for every codebook type.
+- An `NVFP4` tensor of a ggml converter comes with a `.scale` tensor that multiplies its product.
+  The loader does not read that tensor.
+
 ### Layout rules
 
 A checkpoint's `architectures[0]` selects a row of the class table in `src/inference/load/hf_config.rs`.

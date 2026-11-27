@@ -28,6 +28,8 @@ cuda/marlin/marlin_template.h	0.0%	0	vllm/csrc/libtorch_stable/moe/marlin_moe_wn
 cuda/marlin/scalar_type.hpp	0.0%	0	-
 cuda/mmq_gguf/mmq_common.cuh	0.0%	0	candle/candle-kernels/src/mmq_gguf/mmq_common.cuh
 cuda/mmq_gguf/mmq_gguf.cuh	4.4%	31	candle/candle-kernels/src/mmq_gguf/mmq_gguf.cuh
+cuda/mmq_gguf/mmq_instance_iq1_m.cu	0.0%	0	-
+cuda/mmq_gguf/mmq_instance_iq1_s.cu	0.0%	0	-
 cuda/mmq_gguf/mmq_instance_iq2_s.cu	0.0%	0	-
 cuda/mmq_gguf/mmq_instance_iq3_s.cu	0.0%	0	-
 cuda/mmq_gguf/mmq_instance_iq3_xxs.cu	0.0%	0	-
@@ -45,6 +47,7 @@ cuda/mmq_gguf/mmq_instance_q5_1.cu	0.0%	0	-
 cuda/mmq_gguf/mmq_instance_q5_k.cu	0.0%	0	-
 cuda/mmq_gguf/mmq_instance_q6_k.cu	0.0%	0	-
 cuda/mmq_gguf/mmq_instance_q8_0.cu	0.0%	0	-
+cuda/mmq_gguf/mmq_instance_tq2_0.cu	0.0%	0	-
 cuda/mmq_gguf/mmq_launch.cuh	0.0%	0	candle/candle-kernels/src/mmq_gguf/mmq_instance_q8_0.cu
 cuda/mmq_gguf/mmq_mma.cuh	14.3%	20	candle/candle-kernels/src/mmq_gguf/mmq_mma.cuh
 cuda/mmq_gguf/mmq_quantize.cu	0.0%	0	candle/candle-kernels/src/mmq_gguf/mmq_quantize.cu

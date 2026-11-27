@@ -356,6 +356,115 @@ fn the_expert_gemms_read_the_low_bit_formats_as_the_host_decodes_them() {
     }
 }
 
+/// The expert GEMMs over the IQ1 and ternary formats, against the weights decoded on the host.
+///
+/// The blocks come from the host's encoders, so their scales are the ones a file holds.
+/// Decode is judged on every card.
+/// Prefill is judged on a card with bf16 matrix instructions, the only card it runs apart from decode on.
+#[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+fn the_expert_gemms_read_the_iq1_and_ternary_formats_as_the_host_decodes_them() {
+    let cards = crate::inference::place::device_probe::card_count();
+    if cards == 0 {
+        eprintln!("no card; the IQ1 and ternary expert formats are NOT covered by this run");
+    }
+    for ordinal in 0..cards {
+        iq1_and_ternary_experts_read_as_the_host_decodes_them_on(ordinal);
+    }
+}
+
+/// [`the_expert_gemms_read_the_iq1_and_ternary_formats_as_the_host_decodes_them`] on card
+/// `ordinal`.
+fn iq1_and_ternary_experts_read_as_the_host_decodes_them_on(ordinal: usize) {
+    let Some(dev) = crate::tensor::cuda::CudaDevice::new(ordinal)
+        .ok()
+        .map(Device::Cuda)
+    else {
+        eprintln!(
+            "card {ordinal} does not open; the IQ1 and ternary expert formats are NOT covered on it"
+        );
+        return;
+    };
+    let matrix = dev.as_cuda_device().unwrap().has_bf16_matrix_cores();
+    if !matrix {
+        eprintln!("no bf16 fragments on card {ordinal}; prefill is NOT judged on it");
+    }
+    let (n_tokens, topk, experts, rows, k) = (5usize, 2usize, 4usize, 64usize, 512usize);
+    let mut pairs: Vec<(u32, u32)> = (0..n_tokens * topk)
+        .map(|t| (((t * 5 + 1) % experts) as u32, t as u32))
+        .collect();
+    pairs.sort_by_key(|p| p.0);
+    let sti: Vec<u32> = pairs.iter().map(|p| p.1).collect();
+    let eid: Vec<u32> = pairs.iter().map(|p| p.0).collect();
+    let x: Vec<f32> = (0..n_tokens * k)
+        .map(|i| (((i * 13 + 7) % 47) as f32) * 0.04 - 0.9)
+        .collect();
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let values: Vec<f32> = (0..experts * rows * k)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.1
+        })
+        .collect();
+    let values = Tensor::from_vec(values, (experts, rows, k), &Device::Cpu).unwrap();
+    for dtype in [GgmlDType::Iq1S, GgmlDType::Iq1M, GgmlDType::Tq2_0] {
+        let host = QTensor::quantize(&values, dtype).unwrap();
+        let w = host
+            .dequantize(&Device::Cpu)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let mut want = vec![0f32; n_tokens * topk * rows];
+        for (pos, &t) in sti.iter().enumerate() {
+            let e = eid[pos] as usize;
+            let row = &x[(t as usize / topk) * k..(t as usize / topk + 1) * k];
+            for r in 0..rows {
+                let wr = &w[(e * rows + r) * k..(e * rows + r + 1) * k];
+                want[t as usize * rows + r] = wr.iter().zip(row).map(|(a, b)| a * b).sum();
+            }
+        }
+        let peak = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        assert!(peak > 0.0, "{dtype:?}: the host decodes zeros");
+        let card = host.to_device(&dev).unwrap();
+        let input = Tensor::from_vec(x.clone(), (n_tokens, k), &dev).unwrap();
+        let sti_t = Tensor::from_vec(sti.clone(), sti.len(), &dev).unwrap();
+        let eid_t = Tensor::from_vec(eid.clone(), eid.len(), &dev).unwrap();
+        let paths: &[bool] = if matrix { &[false, true] } else { &[false] };
+        for &prefill in paths {
+            let got = super::gemm::moe_gemm_gguf(
+                &input,
+                &card,
+                &None,
+                &sti_t,
+                &eid_t,
+                topk,
+                prefill,
+                DType::F16,
+            )
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+            let worst = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                worst < 0.03 * peak,
+                "{dtype:?} {} on card {ordinal}: the card differs from the host's decoding by \
+                 {worst} of {peak}",
+                if prefill { "prefill" } else { "decode" }
+            );
+        }
+    }
+}
+
 /// The same judgement, from several threads at once.
 ///
 /// Every caller of the expert GEMM quantises its activation into one staging buffer per stream,

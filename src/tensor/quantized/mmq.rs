@@ -286,11 +286,11 @@ mmq_formats! {
 }
 
 /// The formats only a mixture stores, which have no dense entry point: each is declared once
-/// here, with the expert-batched launcher built for it and the block it quantises its
-/// activation by.
+/// here, with the expert-batched launcher built for it and the quantiser of the activation it
+/// reads.
 #[cfg(feature = "gpu")]
 macro_rules! expert_only_formats {
-    ($($dtype:ident => $launcher:ident;)+) => {
+    ($($dtype:ident => $launcher:ident, $quantize:ident;)+) => {
         #[cfg(feature = "gpu")]
         crate::tensor::gpu_runtime::aot_kernels! {
             extern "C" {
@@ -328,18 +328,31 @@ macro_rules! expert_only_formats {
                 _ => None,
             }
         }
+
+        /// The activation quantiser of a format only mixtures store.
+        #[cfg(feature = "gpu")]
+        fn expert_only_quantizer(dtype: GgmlDType) -> Option<MmqQuantizeLauncher> {
+            match dtype {
+                $(GgmlDType::$dtype => Some($quantize),)+
+                _ => None,
+            }
+        }
     };
 }
 
 #[cfg(feature = "gpu")]
 expert_only_formats! {
-    MxFp4  => launch_mmq_moe_gguf_mxfp4;
-    Iq4Nl  => launch_mmq_moe_gguf_iq4_nl;
-    Iq4Xs  => launch_mmq_moe_gguf_iq4_xs;
-    Iq3Xxs => launch_mmq_moe_gguf_iq3_xxs;
-    Iq3S   => launch_mmq_moe_gguf_iq3_s;
-    Iq2S   => launch_mmq_moe_gguf_iq2_s;
-    Q2_0   => launch_mmq_moe_gguf_q2_0;
+    MxFp4  => launch_mmq_moe_gguf_mxfp4,   launch_mmq_quantize_q8_1_D4;
+    Iq4Nl  => launch_mmq_moe_gguf_iq4_nl,  launch_mmq_quantize_q8_1_D4;
+    Iq4Xs  => launch_mmq_moe_gguf_iq4_xs,  launch_mmq_quantize_q8_1_D4;
+    Iq3Xxs => launch_mmq_moe_gguf_iq3_xxs, launch_mmq_quantize_q8_1_D4;
+    Iq3S   => launch_mmq_moe_gguf_iq3_s,   launch_mmq_quantize_q8_1_D4;
+    Iq2S   => launch_mmq_moe_gguf_iq2_s,   launch_mmq_quantize_q8_1_D4;
+    Q2_0   => launch_mmq_moe_gguf_q2_0,    launch_mmq_quantize_q8_1_D4;
+    Iq1S   => launch_mmq_moe_gguf_iq1_s,   launch_mmq_quantize_q8_1_D4;
+    // IQ1_M's tile holds `t` for its odd values `2 t + 1`: its products read the activation's sum.
+    Iq1M   => launch_mmq_moe_gguf_iq1_m,   launch_mmq_quantize_q8_1_DS4;
+    Tq2_0  => launch_mmq_moe_gguf_tq2_0,   launch_mmq_quantize_q8_1_D4;
 }
 
 /// Whether an expert-batched tile kernel exists for this weight format: every format the
@@ -359,14 +372,12 @@ pub(crate) fn mmq_moe_qk(dtype: GgmlDType) -> usize {
     }
 }
 
-/// The activation quantiser an expert stack of `dtype` reads: the formats only mixtures store
-/// are symmetric, one scale per 32 values.
+/// The activation quantiser an expert stack of `dtype` reads.
 #[cfg(feature = "gpu")]
 pub(crate) fn mmq_moe_quantize_launcher(dtype: GgmlDType) -> Result<MmqQuantizeLauncher> {
-    if expert_only_launcher(dtype).is_some() {
-        Ok(launch_mmq_quantize_q8_1_D4)
-    } else {
-        mmq_quantize_launcher(dtype)
+    match expert_only_quantizer(dtype) {
+        Some(quantize) => Ok(quantize),
+        None => mmq_quantize_launcher(dtype),
     }
 }
 

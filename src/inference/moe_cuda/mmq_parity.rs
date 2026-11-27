@@ -30,6 +30,28 @@ fn card(what: &str) -> Option<Device> {
     }
 }
 
+/// Writes the f16 scale `scale` where a block of `dtype` keeps its scale.
+/// TQ2_0 keeps it last.
+/// IQ1_M keeps its 4 nibbles in the top nibbles of its 4 scale words, the low nibble first.
+/// Every other format keeps it first.
+fn put_scale(dtype: GgmlDType, block: &mut [u8], scale: [u8; 2]) {
+    match dtype {
+        GgmlDType::Tq2_0 => {
+            let at = block.len() - 2;
+            block[at..].copy_from_slice(&scale);
+        }
+        GgmlDType::Iq1M => {
+            let bits = u16::from_le_bytes(scale);
+            let words = block.len() - 8;
+            for w in 0..4 {
+                let at = words + 2 * w + 1;
+                block[at] = (block[at] & 0x0F) | ((((bits >> (4 * w)) & 0x0F) as u8) << 4);
+            }
+        }
+        _ => block[..2].copy_from_slice(&scale),
+    }
+}
+
 /// A deterministic stream of values in `[0, 1)`.
 struct Lcg(u64);
 
@@ -198,7 +220,7 @@ impl Block {
                 } else {
                     SCALE_NAN
                 };
-                block[..2].copy_from_slice(&scale);
+                put_scale(dtype, block, scale);
             }
             Arc::new(QTensor::from_ggml_bytes(dtype, &data, vec![e, rows, k], dev).unwrap())
         };
@@ -506,6 +528,39 @@ fn the_expert_batched_matmul_serves_the_codebook_formats() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The IQ1 and ternary formats through the expert-batched tile kernels on every card, judged as
+/// the codebook formats are.
+#[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+fn the_expert_batched_matmul_serves_the_iq1_and_ternary_formats() {
+    let cards = crate::inference::place::device_probe::card_count();
+    if cards == 0 {
+        eprintln!("no card; the IQ1 and ternary formats are NOT covered by this run");
+    }
+    let mut failures = Vec::new();
+    for ordinal in 0..cards {
+        let dev = Device::Cuda(crate::tensor::cuda::CudaDevice::new(ordinal).unwrap());
+        let mut rng = Lcg(29);
+        for dtype in [GgmlDType::Iq1S, GgmlDType::Iq1M, GgmlDType::Tq2_0] {
+            for &(tokens, topk, e) in &[(1usize, 2usize, 4usize), (45, 6, 16), (300, 8, 32)] {
+                let b = Block::build_from_blocks(&dev, &mut rng, dtype, tokens, topk, e, 512, 256);
+                let want = b.float();
+                let decode = gap(&want, &b.decode());
+                for tile in [0, 8, 32, 128] {
+                    let mmq = gap(&want, &b.mmq(false, tile));
+                    if mmq.is_nan() || mmq > 1.25 * decode + 0.005 {
+                        failures.push(format!(
+                            "card {ordinal} {dtype:?} tokens={tokens} topk={topk} E={e} \
+                             tile={tile}: {mmq} from the float answer, the decode kernels {decode}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A format whose block is shorter than a pass of the tile kernel, on a row that is not a whole
 /// number of passes: the pass reads past the row's end, into experts the routing does not pick and
 /// whose scales are not finite, and must add nothing.
@@ -613,6 +668,91 @@ fn expert_batched_matmul_timings() {
                     "{dtype:?} tokens={tokens:>5} tile={tile:>3}: decode gate_up {dec_gu:8.3} ms \
                      down {dec_dn:8.3} ms | mmq gate_up {mmq_gu:8.3} ms down {mmq_dn:8.3} ms \
                      plan {mmq_plan:6.3} ms"
+                );
+            }
+        }
+    }
+}
+
+/// Gate and up times of the IQ1 and ternary formats against Q8_0 on every card, on the same
+/// layer shape: the decode kernels for one token, the expert-batched path for a prompt chunk.
+/// The stacks are random blocks of each format. The formats take turns over 5 counted rounds, so
+/// each meets the card in the same state, and a format's time is the median of its rounds.
+/// Run with `--ignored --nocapture`.
+#[test]
+#[cfg_attr(not(feature = "long-tests"), ignore = "a measurement, not a check")]
+fn the_iq1_and_ternary_gate_up_timings() {
+    let cards = crate::inference::place::device_probe::card_count();
+    let (e, topk, hidden, inter) = (128usize, 8usize, 2048usize, 768usize);
+    let formats = [
+        GgmlDType::Q8_0,
+        GgmlDType::Iq1S,
+        GgmlDType::Iq1M,
+        GgmlDType::Tq2_0,
+    ];
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    for ordinal in 0..cards {
+        let dev = Device::Cuda(crate::tensor::cuda::CudaDevice::new(ordinal).unwrap());
+        let cuda = dev.as_cuda_device().unwrap();
+        // The mean of 10 launches, the median of 5 such means, in microseconds.
+        let time = |f: &dyn Fn()| -> f64 {
+            f();
+            cuda.synchronize().unwrap();
+            median(
+                (0..5)
+                    .map(|_| {
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..10 {
+                            f();
+                        }
+                        cuda.synchronize().unwrap();
+                        t0.elapsed().as_secs_f64() * 1e6 / 10.0
+                    })
+                    .collect(),
+            )
+        };
+        let mut rng = Lcg(5);
+        for tokens in [1usize, 512, 4096] {
+            let blocks: Vec<Block> = formats
+                .iter()
+                .map(|&d| {
+                    Block::build_from_blocks(&dev, &mut rng, d, tokens, topk, e, hidden, inter)
+                })
+                .collect();
+            let plans: Vec<MmqRouting> = blocks
+                .iter()
+                .map(|b| MmqRouting::new(&b.slots, &b.experts, topk, e).unwrap())
+                .collect();
+            let mut rounds = vec![Vec::new(); formats.len()];
+            // A first round brings the card to the clocks a sustained load holds, and is not
+            // counted.
+            for round in 0..6 {
+                for (f, (b, plan)) in blocks.iter().zip(&plans).enumerate() {
+                    let us = if tokens == 1 {
+                        time(&|| {
+                            super::gemm::moe_gemm_gguf_gate_up_silu_mul(
+                                &b.x, &b.gate, &b.up, &b.slots, &b.experts, topk,
+                            )
+                            .unwrap();
+                        })
+                    } else {
+                        time(&|| {
+                            plan.gate_up_silu(&b.x, &b.gate, Some(&b.up)).unwrap();
+                        })
+                    };
+                    if round > 0 {
+                        rounds[f].push(us);
+                    }
+                }
+            }
+            let what = if tokens == 1 { "decode" } else { "mmq" };
+            for (dtype, r) in formats.iter().zip(rounds) {
+                println!(
+                    "card {ordinal} {dtype:?} tokens={tokens:>5}: {what} gate_up {:10.1} us",
+                    median(r)
                 );
             }
         }

@@ -161,7 +161,7 @@ const KERNELS: [&str; 31] = [
 
 /// The quantised matrix products, one translation unit per weight format.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-const KERNELS_MMQ: [&str; 18] = [
+const KERNELS_MMQ: [&str; 21] = [
     "cuda/mmq_gguf/mmq_quantize.cu",
     "cuda/mmq_gguf/mmq_instance_q4_0.cu",
     "cuda/mmq_gguf/mmq_instance_q4_1.cu",
@@ -180,6 +180,9 @@ const KERNELS_MMQ: [&str; 18] = [
     "cuda/mmq_gguf/mmq_instance_iq3_xxs.cu",
     "cuda/mmq_gguf/mmq_instance_iq2_s.cu",
     "cuda/mmq_gguf/mmq_instance_iq4_xs.cu",
+    "cuda/mmq_gguf/mmq_instance_iq1_s.cu",
+    "cuda/mmq_gguf/mmq_instance_iq1_m.cu",
+    "cuda/mmq_gguf/mmq_instance_tq2_0.cu",
 ];
 
 /// The AMD targets a portable ROCm build carries code for, oldest first: CDNA (MFMA), RDNA2,

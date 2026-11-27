@@ -7,6 +7,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 ### Added
 
 - Vulkan: run gated attention, shared experts, sigmoid routing and Q5_K weights.
+- Models: run IQ1_S, IQ1_M and TQ2_0 experts on a card in their own type.
 - Audio: time each word and cut long recordings at their silences.
 - API: preview a model's placement in any weight format with loken fit and /api/models/plan.
 - Speech: spell acronyms, take inline pronunciations and read PLS lexicons.

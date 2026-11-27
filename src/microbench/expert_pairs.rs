@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The formats the expert tier serves, by the name a file spells them with.
-const SERVED: [GgmlDType; 15] = [
+const SERVED: [GgmlDType; 18] = [
     GgmlDType::Q8_0,
     GgmlDType::Q4K,
     GgmlDType::Q2K,
@@ -32,6 +32,9 @@ const SERVED: [GgmlDType; 15] = [
     GgmlDType::Iq3S,
     GgmlDType::Iq2S,
     GgmlDType::Q2_0,
+    GgmlDType::Iq1S,
+    GgmlDType::Iq1M,
+    GgmlDType::Tq2_0,
 ];
 
 /// Pairs a row routes to when no file states it.
