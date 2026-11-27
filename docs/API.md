@@ -44,8 +44,8 @@ With `[server] require_auth` on, every route needs a key, as `Authorization: Bea
 | `POST /v2/rerank` | Cohere's shape. `documents` are strings or `{text}` objects, with `top_n` and `return_documents`. Answers `{id, results, meta}`. |
 | `POST /v2/embed` | Cohere's shape. Takes exactly 1 of `texts`, `images` (data URIs) or `inputs` (`content` lists of `text` and `image_url` parts), and `output_dimension`. Answers `embeddings.float`, `embeddings.base64`, `embeddings.int8`, `embeddings.uint8`, `embeddings.binary`, `embeddings.ubinary` as `embedding_types` asks, `float` by default. Images need a CLIP or SigLIP model. |
 | `POST /score`, `POST /v1/score` | vLLM's pair scoring: `text_1` against `text_2`, 1 score per pair in `data[].score`. A string is scored against each entry of a list, 2 lists of the same length pair by position. A model with a 1-label [classification head](#classification-heads) scores as a cross-encoder: the pair is read together and the score is the sigmoid of the logit. A [multi-vector model](#multi-vector-models) scores by late interaction, for texts and page images. An embedding model scores the cosine of the 2 embeddings. Another model scores the probability of `yes` against `no` after the reranker prompt. A head with several labels answers 400, as does a model with no head, no pooling and no `yes` and `no` tokens. |
-| `POST /classify`, `POST /v1/classify` | vLLM's classification. Takes `model` and `input`, a string or a list of strings. Answers `data[]` with `index`, `label`, `probs` and `num_classes`, from the model's [classification head](#classification-heads). `probs` is the softmax of the logits, the sigmoid for a single label. `label` names the most probable class. A model without a head answers 400. `truncate_prompt_tokens` keeps the last k tokens of each input, -1 the model's context. |
-| `POST /pooling` | vLLM's pooling shape. `task` is `embed` (the default), `token_embed`, `classify` or `token_classify`. `input` is a string or a list of strings. `embed` answers the pooled vector in `data[].data`, from the embeddings route. `token_embed` answers 1 vector per token as `[[...], ...]`, with `usage.total_tokens` the number of vectors. It also takes `messages`, as `/v1/embeddings` reads them. `classify` answers the class probabilities of each input, as `/classify` gives them. `token_classify` answers the class probabilities of each token. Another task answers 400. |
+| `POST /classify`, `POST /v1/classify` | vLLM's classification. Takes `model` and `input`, a string or a list of strings. Answers `data[]` with `index`, `label`, `probs` and `num_classes`, from the model's [classification head](#classification-heads). `probs` is the softmax of the logits, the sigmoid for a single label. `label` names the most probable class. A model without a head answers 400, as the other kinds in [Pooling by kind of model](#pooling-by-kind-of-model). `truncate_prompt_tokens` keeps the last k tokens of each input, -1 the model's context. |
+| `POST /pooling` | vLLM's pooling shape. `task` is `embed` (the default), `token_embed`, `classify` or `token_classify`. `input` is a string or a list of strings. `embed` answers the pooled vector in `data[].data`, from the embeddings route. `token_embed` answers 1 vector per token as `[[...], ...]`, with `usage.total_tokens` the number of vectors. It also takes `messages`, as `/v1/embeddings` reads them. `classify` answers the class probabilities of each input, as `/classify` gives them. `token_classify` answers the class probabilities of each token. Another task answers 400. [Pooling by kind of model](#pooling-by-kind-of-model) gives what each model serves. |
 | `POST /v1/multi-vector` | Jina's multi-vector shape. Takes `model` and `input` (a list of strings, or a list of `{text: ...}` or `{image: ...}` objects). Answers `data[].embeddings` as `[[...], ...]` vectors, one per token. `usage.total_tokens` is the total number of vectors. |
 | `POST /tokenize` | vLLM's tokenizer. Takes a `prompt`, or chat `messages` rendered by the model's template (`add_generation_prompt`, `continue_final_message`, `chat_template_kwargs`, `tools`), with `add_special_tokens` and `return_token_strs`. Answers `count`, `max_model_len`, `tokens`, `token_strs`. |
 | `POST /detokenize` | `tokens` back to `prompt`, special tokens kept. |
@@ -171,6 +171,27 @@ A model without such a tower answers 400.
 
 The shapes follow vLLM 0.33's pooling API: the token embedding answer of `/v1/embeddings`, the `{"content": [...]}` score input and the rerank document.
 The checkpoint conventions follow llama.cpp's GGUF conversion, PyLate's sentence-transformers modules, ColBERT's `linear` projection and ColPali's `custom_text_proj`.
+
+### Pooling by kind of model
+
+The classify, score and pooling routes answer what the loaded model can give.
+A route the model cannot serve answers 400 with the reason, in vLLM's error shape: `{"error": {"message", "type": "BadRequestError", "param": null, "code": 400}}`.
+The same shape carries the 404 of a model that is not found.
+
+| Model | `/classify`, `classify` and `token_classify` | `/score` | `embed` | `token_embed` |
+|---|---|---|---|---|
+| Language model without a head, GGUF or safetensors | 400, no head | cosine when it declares a pooling type, else `yes` against `no` when its vocabulary has both, else 400 | the last token's state | 1 vector per token |
+| Embedding model | 400, no head | cosine of the 2 embeddings | the pooled vector | 1 vector per token |
+| Model with a classification head | the head's classes | 1 label: the sigmoid of the logit, the pair read together. Several labels: 400 | the last token's state | 1 vector per token |
+| Generative reranker | 400, no head | `yes` against `no` | the last token's state | 1 vector per token |
+| [Multi-vector model](#multi-vector-models) | 400, no head | late interaction, for texts and page images | 1 vector per token | 1 vector per token |
+| Text-image pair (CLIP, SigLIP) | 400, no head | cosine of the texts | the text vector, or the image vector for an image | 400 |
+| Language model with a vision tower | as its language model | as its language model | as its language model | as its language model |
+| Model split over a pipeline of nodes | 400, no hidden states | `yes` against `no` when its vocabulary has both, else 400 | 400 | 400 |
+| Encoder-decoder, speech, audio, image and other models placed whole | 400 | 400 | 400 | 400 |
+
+A model that batches concurrent requests leaves its batch worker for these reads, as it does for a request only the serial path serves.
+The read waits for the requests the worker serves to end, then runs on the serial path.
 
 ### Adapters per request
 
@@ -718,6 +739,8 @@ The name resolves as a load resolves it: a GGUF file or split set, an Ollama pac
 The plan comes from the function the load runs.
 It holds the same offer of the cards, the same context choice, the same host plan for routed experts, the same cut by card speed and the same host tier of the cache.
 The cards are read as they are, under the load admission.
+A Vulkan or OpenCL device is offered only when its layers run the model, as the header says: its configuration, its heads, and the format and columns of each layer tensor.
+A machine without cards, or a daemon whose cards are off, previews a plan on the host.
 A load that runs out of memory takes a later rung, which the preview does not show.
 
 Each kind of model is previewed from its own load:
@@ -727,6 +750,7 @@ Each kind of model is previewed from its own load:
 | A model the language model route places by layers | The plan of that route. |
 | A wide residual of that route | The plan, and the routed experts the load then keeps in the room each card leaves. |
 | A wide-residual checkpoint directory | The plan its load builds from the shards' bytes and its own offer of the cards. |
+| An encoder-decoder checkpoint directory | The plan its load builds for both stacks from its own demand. Its cache is F32, for the positions its configuration declares. |
 | A file its own loader places whole | One block of the file's bytes, on the device the ladder builds it on. |
 | A text-image pair | One block of its weights. The pair is offered no card and runs on the host. |
 
@@ -739,8 +763,6 @@ It does not count its pools, its recorded graphs or its extra expert slots, so a
 A busy model gives nothing back in the count.
 
 | Field | What it holds |
-A Vulkan or OpenCL device is offered only when its layers run the model, as the header says: its configuration, its heads, and the format and columns of each layer tensor.
-A machine without cards, or a daemon whose cards are off, previews a plan on the host.
 |---|---|
 | `model`, `architecture` | The name asked for and the architecture the header declares. |
 | `layers` | The repeating blocks the plan divides. |
@@ -750,7 +772,6 @@ A machine without cards, or a daemon whose cards are off, previews a plan on the
 | `devices` | Each device the layers cross, in order: `device` (`CUDA`, `Vulkan`, `OpenCL` or `CPU`), `index`, `layers` as `[first, end)` ranges with the end excluded, `weight_bytes`, `kv_bytes` at the planned context, and `offered_bytes` for a device other than the host. |
 | `devices[].expert_bytes` | Present for a wide residual: the bytes of routed experts the card keeps in the room the plan leaves, counted in its `weight_bytes`. A card the plan gives no layer is listed with these experts alone. |
 | `host` | What stays in host memory: `layers` it runs, `weight_bytes` no device holds and `share` of all the weights, from 0 to 1. The routed experts the plan keeps in host memory count here, not on the card of their layer. |
-| An encoder-decoder checkpoint directory | The plan its load builds for both stacks from its own demand. Its cache is F32, for the positions its configuration declares. |
 | `refused` | Present when the allowed backends refuse every plan. |
 | `warnings` | Present when a device's `weight_bytes` exceed its `offered_bytes`, 1 line per device. |
 | `reclaimed` | Present when the load would take room back first: `models`, the idle models it unloads in order, and `cards`, each card's `index` and the `bytes` it gets back. |

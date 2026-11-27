@@ -191,3 +191,92 @@ async fn a_model_without_a_tower_reads_no_page_image() {
         .unwrap_err();
     assert!(err.contains("reads no images"), "{err}");
 }
+
+/// A batch worker that holds no request of its own.
+#[cfg(feature = "gpu")]
+struct IdleServer;
+
+#[cfg(feature = "gpu")]
+impl crate::inference::serve::continuous_serve::BatchedServer for IdleServer {
+    fn submit_cb(
+        &self,
+        _prompt: Vec<u32>,
+        _max_new: usize,
+        _sampling: crate::inference::serve::continuous_batch::SamplingParams,
+        _probe: Option<Arc<crate::request_metrics::RequestProbe>>,
+        _cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> std::sync::mpsc::Receiver<crate::inference::serve::continuous_serve::CbToken> {
+        std::sync::mpsc::channel().1
+    }
+
+    fn cache_tokens(&self) -> usize {
+        0
+    }
+}
+
+/// The generic model of the small file served by a batch worker.
+/// The worker hands the model back only once `busy` is down.
+#[cfg(feature = "gpu")]
+struct InWorker {
+    model: GenericHeteroTransformer,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "gpu")]
+impl ModelBackend for InWorker {
+    fn forward(&mut self, _: &Tensor, _: usize) -> crate::tensor::Result<Tensor> {
+        crate::tensor::bail!("the batch worker runs the forwards")
+    }
+
+    fn batched_server(
+        &self,
+    ) -> Option<Arc<dyn crate::inference::serve::continuous_serve::BatchedServer>> {
+        Some(Arc::new(IdleServer))
+    }
+
+    fn take_generic(self: Box<Self>) -> Result<GenericHeteroTransformer, BoxedModelBackend> {
+        Err(self)
+    }
+
+    fn into_serial(self: Box<Self>) -> Result<BoxedModelBackend, BoxedModelBackend> {
+        match self.busy.load(std::sync::atomic::Ordering::Acquire) {
+            true => Err(self),
+            false => Ok(Box::new(GenericBackend(self.model))),
+        }
+    }
+}
+
+/// A read of the token vectors waits for the requests the batch worker serves to end, then
+/// reads them on the serial path.
+#[cfg(feature = "gpu")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_waits_for_the_batch_worker_to_end_its_requests() {
+    let (file, _) = toy_files(LAYOUT, false);
+    let model = generic_of(file);
+    let num_layers = model.segment_layers();
+    let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let backend = InWorker {
+        model,
+        busy: busy.clone(),
+    };
+    let (engine, _) = engine_holding(Box::new(backend), num_layers).await;
+    let engine = Arc::new(engine);
+    let request = engine.admit_request().await;
+    let reading = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .generate_token_embeddings("t1 t2 t3")
+                .await
+                .map_err(|e| e.to_string())
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!reading.is_finished(), "the read ran beside the worker");
+    assert!(engine.is_continuous().await);
+    busy.store(false, std::sync::atomic::Ordering::Release);
+    drop(request);
+    let vectors = reading.await.unwrap().unwrap();
+    assert_eq!(vectors.len(), 3);
+    assert!(!engine.is_continuous().await);
+}

@@ -21,6 +21,8 @@ impl LlmEngine {
             let input = input.to_string();
             return Ok(tokio::task::spawn_blocking(move || pair.embed_text(&input)).await??);
         }
+        // A model a batch worker serves waits for its requests, then leaves for the serial path.
+        self.serve_serially_for_read().await;
         // Route through the ALREADY-LOADED model (last-token hidden + L2 norm), exactly
         // as rerank routes through its logits. Works with any dense llama-arch GGUF  -
         // an embedding model (qwen3-embedding, e5-mistral, ...) or a chat model as a
@@ -73,6 +75,7 @@ impl LlmEngine {
         if self.dual_encoder().is_some() {
             return Err("token embeddings need a text model".into());
         }
+        self.serve_serially_for_read().await;
         let model_state = self.model_state.clone();
         let input = input.to_string();
         let inner = tokio::task::spawn_blocking(move || -> AnyResult<Vec<Vec<f32>>> {
@@ -132,6 +135,7 @@ impl LlmEngine {
         prompt: String,
         images: Vec<Vec<u8>>,
     ) -> Result<Vec<Vec<f32>>, String> {
+        self.serve_serially_for_read().await;
         let model_state = self.model_state.clone();
         tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>, String> {
             let mut guard = model_state.blocking_lock();
@@ -164,6 +168,23 @@ impl LlmEngine {
         })
         .await
         .map_err(|e| e.to_string())?
+    }
+
+    /// Whether the loaded language model gives its final hidden states to the embedding,
+    /// token vector and classification reads.
+    /// Returns false when no language model is loaded.
+    pub async fn reads_hidden_states(&self) -> bool {
+        self.model_state
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|s| s.model.reads_hidden_states())
+    }
+
+    /// Whether the loaded model embeds texts: a language model that gives its final hidden
+    /// states, or a text-image pair with its own text tower.
+    pub async fn embeds_texts(&self) -> bool {
+        self.dual_encoder().is_some() || self.reads_hidden_states().await
     }
 
     /// Whether the loaded model is an embedding model (GGUF declares `{architecture}.pooling_type`).

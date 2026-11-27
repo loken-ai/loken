@@ -369,6 +369,62 @@ fn no_head(model: &str, task: &str) -> ApiError {
     ))
 }
 
+/// The refusal of a read of hidden states by a model whose load does not give them.
+pub(crate) async fn no_hidden_states(
+    engine: &LlmEngine,
+    model: &str,
+    task: &str,
+) -> Option<String> {
+    (!engine.reads_hidden_states().await).then(|| refusal_without_states(model, task))
+}
+
+/// The reason a model that gives no hidden states cannot `task`.
+pub(crate) fn refusal_without_states(model: &str, task: &str) -> String {
+    format!(
+        "model '{model}' cannot {task}: its load does not give the hidden states of a \
+         language model"
+    )
+}
+
+/// `response` with the error body of vLLM's shape: `{error: {message, type, param, code}}`,
+/// `type` the name of the status and `code` the status.
+/// A successful response is returned as it is.
+pub(crate) async fn in_vllm_shape(response: Response) -> Response {
+    let status = response.status();
+    if status.is_success() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    let found: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let message = found["error"]["message"]
+        .as_str()
+        .or_else(|| found["message"].as_str())
+        .map_or_else(
+            || String::from_utf8_lossy(&bytes).into_owned(),
+            str::to_string,
+        );
+    let kind = match status.as_u16() {
+        400 => "BadRequestError".to_string(),
+        404 => "NotFoundError".to_string(),
+        500 => "InternalServerError".to_string(),
+        _ => format!(
+            "{}Error",
+            status
+                .canonical_reason()
+                .unwrap_or("Unknown")
+                .replace(' ', "")
+        ),
+    };
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    let shaped = serde_json::json!({
+        "error": {"message": message, "type": kind, "param": null, "code": status.as_u16()}
+    });
+    (parts, Json(shaped)).into_response()
+}
+
 /// One classified input: the probabilities of the head's `logits` and the label of the most
 /// probable class.
 pub(crate) fn classification(index: usize, logits: &[f32], labels: &[String]) -> serde_json::Value {
@@ -376,7 +432,6 @@ pub(crate) fn classification(index: usize, logits: &[f32], labels: &[String]) ->
     let label = labels.get(head::argmax(&probs)).cloned();
     serde_json::json!({
         "index": index,
-        "object": "classify",
         "label": label,
         "probs": probs,
         "num_classes": probs.len(),
@@ -390,6 +445,10 @@ pub(crate) async fn classify(
     State(state): State<APIServer>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
+    in_vllm_shape(classify_texts(state, body).await).await
+}
+
+async fn classify_texts(state: APIServer, body: serde_json::Value) -> Response {
     let texts = match super::vllm::texts_of(body.get("input")) {
         Ok(t) => t,
         Err(why) => return ApiError::Validation(why).into_response(),
@@ -405,6 +464,9 @@ pub(crate) async fn classify(
     let Some(labels) = engine.classifier_labels().await else {
         return no_head(&model_name, "classify").into_response();
     };
+    if let Some(why) = no_hidden_states(&engine, &model_name, "classify").await {
+        return ApiError::Validation(why).into_response();
+    }
     let trunc_k = match truncation(&body, engine.context_window().await) {
         Ok(t) => t,
         Err(why) => return ApiError::Validation(why).into_response(),
@@ -486,6 +548,9 @@ pub(crate) async fn pooled_classes(
     };
     if engine.classifier_labels().await.is_none() {
         return no_head(&model_name, task).into_response();
+    }
+    if let Some(why) = no_hidden_states(&engine, &model_name, task).await {
+        return ApiError::Validation(why).into_response();
     }
     let mut data = Vec::with_capacity(texts.len());
     let mut tokens = 0usize;
@@ -572,6 +637,10 @@ pub(crate) async fn score(
     State(state): State<APIServer>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
+    in_vllm_shape(score_pairs_of(state, body).await).await
+}
+
+async fn score_pairs_of(state: APIServer, body: serde_json::Value) -> Response {
     let pairs = match score_pairs(
         body.get("text_1").unwrap_or(&serde_json::Value::Null),
         body.get("text_2").unwrap_or(&serde_json::Value::Null),
@@ -597,6 +666,19 @@ pub(crate) async fn score(
                 .into_response()
         }
     };
+    // A head and the token vectors read hidden states, and the cosine reads an embedding.
+    let missing = match scorer {
+        Scorer::Head | Scorer::LateInteraction => {
+            no_hidden_states(&engine, &model_name, "score").await
+        }
+        Scorer::Cosine => {
+            (!engine.embeds_texts().await).then(|| refusal_without_states(&model_name, "score"))
+        }
+        Scorer::YesNo => None,
+    };
+    if let Some(why) = missing {
+        return ApiError::Validation(why).into_response();
+    }
     if scorer != Scorer::LateInteraction
         && pairs
             .iter()
@@ -691,6 +773,7 @@ pub(crate) async fn score(
     Json(serde_json::json!({
         "id": format!("score-{}", request_id()),
         "object": "list",
+        "created": crate::timestamp::now_secs(),
         "model": model_name,
         "data": data,
         "usage": {"prompt_tokens": tokens, "total_tokens": tokens},

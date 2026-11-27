@@ -388,6 +388,10 @@ impl ModelBackend for PipelineHeadBackend {
         self.exchange(x, index_pos, true)
     }
 
+    fn reads_all_logits(&self) -> bool {
+        true
+    }
+
     /// The chunks stream down the pipeline one behind the other.
     /// The rows count as read once the last chunk's logits are back: a failure leaves `done`
     /// where it was, and every segment is cut back to it.

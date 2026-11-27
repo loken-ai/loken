@@ -12,7 +12,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - API: score texts and page images by late interaction with multi-vector models.
 - API: return one vector per token on /v1/embeddings, /pooling and /v1/multi-vector.
 - API: return Cohere embeddings as int8, uint8, binary and ubinary vectors.
-- API: classify texts and score pairs with a model's classification head.
+- API: classify, score and pool with the loaded models, and refuse the others as vLLM does.
 - Models: load GGUF tensors in IQ1_S, IQ1_M, TQ1_0, TQ2_0 and NVFP4.
 - Cluster: copy a model from a peer that holds it, resuming after a cut.
 - Models: generate text with T5, BART and mBART encoder-decoder checkpoints.

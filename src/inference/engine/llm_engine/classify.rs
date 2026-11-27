@@ -144,14 +144,15 @@ impl LlmEngine {
         rows.pop().ok_or_else(|| "classify: no logits".into())
     }
 
-    /// Whether the vocabulary holds the `yes` and `no` tokens the generative reranker reads.
+    /// Whether the loaded language model answers the generative reranker: its vocabulary
+    /// holds the `yes` and `no` tokens, and it gives the logits of every position.
     pub async fn answers_yes_no(&self) -> bool {
         let guard = self.model_state.lock().await;
         guard.as_ref().is_some_and(|s| {
             let has = |w: &str, ws: &str| {
                 s.tokenizer.token_to_id(w).is_some() || s.tokenizer.token_to_id(ws).is_some()
             };
-            has("yes", "Ġyes") && has("no", "Ġno")
+            s.model.reads_all_logits() && has("yes", "Ġyes") && has("no", "Ġno")
         })
     }
 
@@ -162,6 +163,8 @@ impl LlmEngine {
         input: HeadInput,
         per_token: bool,
     ) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
+        // A model a batch worker serves waits for its requests, then leaves for the serial path.
+        self.serve_serially_for_read().await;
         let model_state = self.model_state.clone();
         let inner = tokio::task::spawn_blocking(move || -> AnyResult<Vec<Vec<f32>>> {
             let mut guard = model_state.blocking_lock();

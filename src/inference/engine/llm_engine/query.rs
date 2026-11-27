@@ -28,6 +28,8 @@ impl LlmEngine {
         instruction: String,
     ) -> Result<f32, Box<dyn std::error::Error>> {
         use crate::inference::model::reranker::{build_prompt, relevance_from_logits};
+        // A model a batch worker serves waits for its requests, then leaves for the serial path.
+        self.serve_serially_for_read().await;
         let model_state = self.model_state.clone();
         let prompt = build_prompt(&instruction, &query, &document);
         let inner = tokio::task::spawn_blocking(move || -> AnyResult<f32> {

@@ -16,6 +16,7 @@ backend ContinuousBackend
 backend TakenBackend
 backend SplicedToy
 backend ReadyToy
+backend InWorker
 debt-backend MoondreamBackend
 family acestep
 family audio_in

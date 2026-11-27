@@ -3,7 +3,9 @@
 //! and a model without a head is refused with the reason.
 
 use super::model_manager::LoadedModelEntry;
-use super::request_figures_tests::{body_text, server_with_tiny_model, MODEL};
+use super::request_figures_tests::{
+    body_text, server_with_tiny_model, server_with_tiny_vocabulary, MODEL,
+};
 use super::*;
 use crate::inference::engine::llm_engine::InferenceConfig;
 use serde_json::{json, Value};
@@ -315,5 +317,131 @@ async fn truncate_prompt_tokens_keeps_last_k_tokens() {
         "{probs_truncated:?} vs {probs_pooled:?}"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The name the server knows the encoder-decoder checkpoint by.
+const ENCODER_DECODER_MODEL: &str = "test/encoder-decoder";
+
+/// A server serving the tiny encoder-decoder checkpoint, and the scratch directory it was
+/// written to.
+async fn server_with_encoder_decoder() -> (APIServer, std::path::PathBuf) {
+    let dir = crate::test_dir("loken-pooling-encoder-decoder");
+    let _ = std::fs::remove_dir_all(&dir);
+    // The checkpoint sits where the Hugging Face cache keeps a repository.
+    let snapshot = dir.join("models--test--t5/snapshots/main");
+    crate::inference::model::encoder_decoder::tests::write_tiny_checkpoint(&snapshot);
+    let engine = Arc::new(LlmEngine::with_config(InferenceConfig {
+        model_id: "test/t5".to_string(),
+        models_dir: Some(dir.clone()),
+        ..InferenceConfig::default()
+    }));
+    engine
+        .load_model()
+        .await
+        .expect("the tiny encoder-decoder loads");
+    let state = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        "/nonexistent-hf-models".to_string(),
+    );
+    state.engines.write().await.push(LoadedModelEntry::new(
+        ENCODER_DECODER_MODEL.to_string(),
+        engine,
+        Some(1),
+    ));
+    (state, dir)
+}
+
+/// The error of an answer has vLLM's shape: a message, the name of the status as the type, no
+/// parameter and the status as the code.
+fn assert_vllm_error(status: axum::http::StatusCode, v: &Value, kind: &str) {
+    let error = v["error"].as_object().unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(error.len(), 4, "{v}");
+    assert!(error["message"].is_string(), "{v}");
+    assert_eq!(error["type"], kind, "{v}");
+    assert!(error["param"].is_null(), "{v}");
+    assert_eq!(error["code"], status.as_u16(), "{v}");
+}
+
+/// A model whose load gives no hidden states of a language model refuses each route with a 400
+/// in vLLM's error shape that names the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_gives_no_hidden_states_is_refused_by_every_route() {
+    let (state, dir) = server_with_encoder_decoder().await;
+    let bad = axum::http::StatusCode::BAD_REQUEST;
+    let model = ENCODER_DECODER_MODEL;
+    let mut answers = vec![
+        classify(&state, json!({"model": model, "input": "t1 t2"})).await,
+        score(
+            &state,
+            json!({"model": model, "text_1": "t1", "text_2": "t2"}),
+        )
+        .await,
+    ];
+    for task in ["embed", "token_embed", "classify", "token_classify"] {
+        answers.push(pooling(&state, json!({"model": model, "task": task, "input": "t1"})).await);
+    }
+    for (status, v) in &answers {
+        assert_eq!(*status, bad, "{v}");
+        assert_vllm_error(*status, v, "BadRequestError");
+        assert!(v.to_string().contains(model), "{v}");
+    }
+    let headers = axum::http::HeaderMap::new();
+    let embedded = answer(
+        openai::openai_embeddings(
+            State(state.clone()),
+            headers,
+            Json(json!({"model": model, "input": "t1"})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(embedded.0, bad, "{}", embedded.1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A language model of the generic route without a head serves the embedding tasks and scores
+/// by `yes` against `no`, and refuses the classification tasks in vLLM's error shape.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generic_language_model_serves_what_its_hidden_states_and_logits_allow() {
+    let (state, dir, _) = server_with_tiny_vocabulary(&[(1, "yes"), (2, "no")]).await;
+    let (status, v) = pooling(&state, json!({"model": MODEL, "input": ["t3 t4", "t5"]})).await;
+    assert!(status.is_success(), "{v}");
+    assert_eq!(v["object"], "list");
+    assert_eq!(v["data"].as_array().unwrap().len(), 2);
+    assert!(floats(&v["data"][0]["data"]).len() > 1);
+    let (status, v) = pooling(
+        &state,
+        json!({"model": MODEL, "task": "token_embed", "input": "t3 t4 t5"}),
+    )
+    .await;
+    assert!(status.is_success(), "{v}");
+    assert_eq!(v["data"][0]["data"].as_array().unwrap().len(), 3);
+    assert_eq!(v["usage"]["total_tokens"], 3);
+    let (status, v) = score(
+        &state,
+        json!({"model": MODEL, "text_1": "t3", "text_2": ["t4", "t5"]}),
+    )
+    .await;
+    assert!(status.is_success(), "{v}");
+    assert!(v["created"].is_u64(), "{v}");
+    for d in v["data"].as_array().unwrap() {
+        assert!((0.0..=1.0).contains(&d["score"].as_f64().unwrap()), "{v}");
+    }
+    let (status, v) = classify(&state, json!({"model": MODEL, "input": "t3"})).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{v}");
+    assert_vllm_error(status, &v, "BadRequestError");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A classification is answered with the fields vLLM gives and no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classification_has_the_fields_vllm_gives() {
+    let (state, dir) = server_with_head(&["negative", "positive"]).await;
+    let (status, v) = classify(&state, json!({"model": HEAD_MODEL, "input": "t3 t5"})).await;
+    assert!(status.is_success(), "{v}");
+    let mut keys: Vec<&String> = v["data"][0].as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["index", "label", "num_classes", "probs"]);
     let _ = std::fs::remove_dir_all(&dir);
 }

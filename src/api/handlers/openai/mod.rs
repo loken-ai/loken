@@ -2438,6 +2438,10 @@ pub(crate) async fn openai_embeddings(
         }
     };
     state.reset_expiration(&model_name).await;
+    if !engine.embeds_texts().await {
+        return ApiError::Validation(pooling::refusal_without_states(&model_name, "embed"))
+            .into_response();
+    }
     // A multi-vector model answers one vector per token, as vLLM's token embedding route.
     if engine.is_multi_vector().await {
         return late_interaction::token_embeddings_response(

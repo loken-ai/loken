@@ -729,6 +729,9 @@ async fn token_vectors(
     let images = items
         .iter()
         .any(|i| matches!(i, super::EmbedItem::Image(_)));
+    if let Some(why) = super::pooling::no_hidden_states(&engine, model, "token_embed").await {
+        return Err(invalid(why));
+    }
     if let Some(why) = super::late_interaction::refuse_images(&engine, model, images).await {
         return Err(invalid(why));
     }
@@ -781,6 +784,14 @@ pub(crate) async fn pooling(
     State(state): State<APIServer>,
     headers: axum::http::HeaderMap,
     Json(body): Json<serde_json::Value>,
+) -> Response {
+    super::pooling::in_vllm_shape(pooled(state, headers, body).await).await
+}
+
+async fn pooled(
+    state: APIServer,
+    headers: axum::http::HeaderMap,
+    body: serde_json::Value,
 ) -> Response {
     let task = body
         .get("task")

@@ -911,6 +911,16 @@ pub(crate) trait ModelBackend: Send {
         crate::tensor::bail!("embeddings require a dense llama-arch (GenericHetero) model")
     }
 
+    /// Whether `embed_last_hidden` and `embed_all_hidden` read the final hidden states.
+    fn reads_hidden_states(&self) -> bool {
+        false
+    }
+
+    /// Whether `forward_all` answers the logits of every position.
+    fn reads_all_logits(&self) -> bool {
+        false
+    }
+
     // --- KV-cache management --------------------------------------------
 
     /// Trim every layer's KV cache to `new_len` valid positions. Used by
@@ -2586,6 +2596,14 @@ impl ModelBackend for GenericBackend {
         self.0.embed_all_hidden(x)
     }
 
+    fn reads_hidden_states(&self) -> bool {
+        true
+    }
+
+    fn reads_all_logits(&self) -> bool {
+        true
+    }
+
     fn trim_kv(&mut self, new_len: usize) {
         self.0.trim_kv(new_len)
     }
@@ -3169,6 +3187,14 @@ impl ModelBackend for GenericVisionBackend {
         self.text.embed_all_hidden(x)
     }
 
+    fn reads_hidden_states(&self) -> bool {
+        true
+    }
+
+    fn reads_all_logits(&self) -> bool {
+        true
+    }
+
     fn trim_kv(&mut self, new_len: usize) {
         self.text.trim_kv(new_len)
     }
@@ -3424,6 +3450,16 @@ impl ModelBackend for ContinuousBackend {
         &self,
     ) -> Option<std::sync::Arc<dyn crate::inference::serve::continuous_serve::BatchedServer>> {
         Some(self.0.clone())
+    }
+
+    // The worker serves a generic model: a read of its states first takes it back to the
+    // serial path.
+    fn reads_hidden_states(&self) -> bool {
+        true
+    }
+
+    fn reads_all_logits(&self) -> bool {
+        true
     }
 
     fn running_format(&self) -> Option<String> {

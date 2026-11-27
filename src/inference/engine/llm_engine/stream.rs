@@ -150,6 +150,23 @@ impl LlmEngine {
         }
     }
 
+    /// Takes the model out of its batch worker for a read of its hidden states or its logits,
+    /// which only the serial path gives.
+    ///
+    /// The read waits for the requests the worker serves to end.
+    /// New requests enter the worker meanwhile, and the read waits for them too.
+    /// It returns with the model in the worker when the worker keeps it with no request
+    /// admitted.
+    pub async fn serve_serially_for_read(&self) {
+        while self.is_continuous().await {
+            self.serve_serially().await;
+            if !self.is_continuous().await || self.in_flight() == 0 {
+                return;
+            }
+            self.until_worker_idle().await;
+        }
+    }
+
     /// Keeps lone requests on one path: the batch worker when `batched`, the serial path
     /// otherwise.
     /// The other path is recorded as the slowest decode a rate can say.
