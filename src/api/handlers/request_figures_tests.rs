@@ -29,6 +29,14 @@ pub(super) use crate::request_metrics::PREFILL_PAUSE_LOCK as ROUTES;
 /// A server serving the tiny checkpoint as [`MODEL`], with a word-level vocabulary of its
 /// size, and the scratch directory it was copied to.
 pub(super) async fn server_with_tiny_model() -> (APIServer, std::path::PathBuf, usize) {
+    server_with_tiny_vocabulary(&[]).await
+}
+
+/// [`server_with_tiny_model`] with the words of some tokens renamed, as `(token, word)`.
+/// The model writes the same tokens for the same prompt: only their text changes.
+pub(super) async fn server_with_tiny_vocabulary(
+    names: &[(u32, &str)],
+) -> (APIServer, std::path::PathBuf, usize) {
     use tokenizers::models::wordlevel::WordLevel;
     use tokenizers::pre_tokenizers::whitespace::Whitespace;
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -47,7 +55,13 @@ pub(super) async fn server_with_tiny_model() -> (APIServer, std::path::PathBuf, 
     let vocab_size = config["vocab_size"].as_u64().unwrap() as usize;
     let context_length = config["max_position_embeddings"].as_u64().unwrap() as usize;
     let vocab: ahash::AHashMap<String, u32> = (0..vocab_size as u32)
-        .map(|i| (format!("t{i}"), i))
+        .map(|i| {
+            let word = names
+                .iter()
+                .find(|(t, _)| *t == i)
+                .map_or_else(|| format!("t{i}"), |(_, w)| w.to_string());
+            (word, i)
+        })
         .collect();
     let model = WordLevel::builder()
         .vocab(vocab)

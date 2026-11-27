@@ -63,6 +63,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Serving: read again eagerly a decoded step whose logits are not finite.
 - Serving: keep an expert's weights in place while a recorded step may still read them.
 - API: accept a max_tokens that fills a window wider than 131072 tokens.
+- API: keep the reasoning in the answer when an Ollama request sets think to false.
 
 ## [0.5.3] - 2026-11-20
 

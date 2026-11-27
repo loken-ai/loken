@@ -424,6 +424,11 @@ pub(crate) async fn ollama_chat(
 
     // Check if streaming is requested
     if request.stream {
+        // `think: false` keeps a `<think>` block in the answer, as Ollama does.
+        let splitter = crate::api::thinking::ThinkSplit::for_ollama(
+            request.thinking_preference(),
+            thinking_opened,
+        );
         let max_tokens_cap = params.max_tokens;
         // The request's own counts come back through its probe.
         let probe = std::sync::Arc::new(crate::request_metrics::RequestProbe::default());
@@ -450,7 +455,7 @@ pub(crate) async fn ollama_chat(
                     } else {
                         None
                     };
-                    let mut splitter = crate::api::thinking::ThinkSplit::opened(thinking_opened);
+                    let mut splitter = splitter;
                     let mut thought = false;
                     let mut thinking_ns: Option<u64> = None;
                     let mut holdback =
@@ -689,8 +694,11 @@ pub(crate) async fn ollama_chat(
                     &result.finish_reason,
                     false,
                 );
-                let (chat_thinking, chat_body) =
-                    crate::api::thinking::split_thinking_opened(thinking_opened, &text);
+                let (chat_thinking, chat_body) = crate::api::thinking::split_thinking_for_ollama(
+                    request.thinking_preference(),
+                    thinking_opened,
+                    &text,
+                );
                 let (chat_thinking, msg) = if tools_active {
                     let (thinking, parsed) = crate::api::tool_calls::parse_reply_tool_calls(
                         tool_format,
@@ -1250,6 +1258,11 @@ pub(crate) async fn ollama_generate(
 
     // Check if streaming is requested
     if request.stream {
+        // `think: false` keeps a `<think>` block in the answer, as Ollama does.
+        let splitter = crate::api::thinking::ThinkSplit::for_ollama(
+            request.thinking_preference(),
+            thinking_opened,
+        );
         let max_tokens_cap_gen = params.max_tokens;
         // The request's own counts come back through its probe.
         let probe = std::sync::Arc::new(crate::request_metrics::RequestProbe::default());
@@ -1274,7 +1287,7 @@ pub(crate) async fn ollama_generate(
                 let stream = async_stream::stream! {
                     let _admitted = admission;
                     let _cancel = cancel; // released when the stream ends
-                    let mut splitter = crate::api::thinking::ThinkSplit::opened(thinking_opened);
+                    let mut splitter = splitter;
                     let mut thought = false;
                     let mut thinking_ns: Option<u64> = None;
                     let mut accumulated_text = String::new();
@@ -1468,8 +1481,11 @@ pub(crate) async fn ollama_generate(
                     &result.finish_reason,
                     false,
                 );
-                let (thinking, answer) =
-                    crate::api::thinking::split_thinking_opened(thinking_opened, &text);
+                let (thinking, answer) = crate::api::thinking::split_thinking_for_ollama(
+                    request.thinking_preference(),
+                    thinking_opened,
+                    &text,
+                );
                 let mut response = OllamaGenerateResponse::new(model_name, answer);
                 if !result.logprobs.is_empty() {
                     response.logprobs = Some(ollama_logprobs(&result.logprobs));

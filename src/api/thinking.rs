@@ -72,6 +72,9 @@ pub struct ThinkSplit {
     /// Whitespace that arrived before anything else, held until it is known to precede an
     /// answer (kept) or a reasoning block (dropped).
     held: String,
+    /// A `<think>` block stays in the answer, tags included.
+    /// The channel families still split.
+    keep_think: bool,
 }
 
 impl ThinkSplit {
@@ -87,6 +90,22 @@ impl ThinkSplit {
         }
     }
 
+    /// The splitter an Ollama request asks for.
+    ///
+    /// `think: false` leaves a `<think>` block in the answer, tags included, as Ollama does.
+    /// Any other preference, or none, splits it out.
+    /// `by_prompt` holds as in [`Self::opened`] when the block is split.
+    pub fn for_ollama(thinking: Option<&str>, by_prompt: bool) -> Self {
+        if keeps_think_block(thinking) {
+            Self {
+                keep_think: true,
+                ..Self::default()
+            }
+        } else {
+            Self::opened(by_prompt)
+        }
+    }
+
     pub fn push(&mut self, chunk: &str) -> Vec<Segment> {
         self.pending.push_str(chunk);
         let mut out = Vec::new();
@@ -96,6 +115,8 @@ impl ThinkSplit {
             let closing = [self.close];
             let candidates: &[&str] = if self.inside {
                 &closing
+            } else if self.keep_think {
+                &[OPEN_HARMONY, OPEN_GEMMA]
             } else {
                 &[OPEN, OPEN_HARMONY, OPEN_GEMMA]
             };
@@ -216,10 +237,29 @@ pub fn prompt_opens_thinking(prompt: &str) -> bool {
     prompt.trim_end().ends_with(OPEN)
 }
 
+/// Whether an Ollama thinking preference keeps a `<think>` block in the answer.
+/// Only `think: false` does: Ollama reads the block out on any other value.
+pub fn keeps_think_block(thinking: Option<&str>) -> bool {
+    thinking == Some("disabled")
+}
+
 /// The whole-text form: the reasoning, if any, and the answer. `by_prompt` is true when the
 /// rendered prompt already opened the thinking block, so the answer starts inside it.
 pub fn split_thinking_opened(by_prompt: bool, text: &str) -> (Option<String>, String) {
-    let mut split = ThinkSplit::opened(by_prompt);
+    split_whole(ThinkSplit::opened(by_prompt), text)
+}
+
+/// The whole-text form of [`ThinkSplit::for_ollama`].
+pub fn split_thinking_for_ollama(
+    thinking: Option<&str>,
+    by_prompt: bool,
+    text: &str,
+) -> (Option<String>, String) {
+    split_whole(ThinkSplit::for_ollama(thinking, by_prompt), text)
+}
+
+/// The reasoning, if any, and the answer that `split` reads out of a whole text.
+fn split_whole(mut split: ThinkSplit, text: &str) -> (Option<String>, String) {
     let mut segments = split.push(text);
     segments.extend(split.finish());
     let mut thinking = String::new();
@@ -382,6 +422,61 @@ mod tests {
             .collect();
         assert_eq!(thinking, "plan");
         assert_eq!(content, "answer");
+    }
+
+    /// Ollama reads a `<think>` block out only when the request asks for thinking.
+    /// `think: false` gets the block back in the answer, tags included.
+    #[test]
+    fn think_false_keeps_a_think_block_in_the_answer() {
+        let text = "<think>\nplan\n</think>\n\nanswer";
+        assert_eq!(
+            split_thinking_for_ollama(Some("disabled"), false, text),
+            (None, text.to_string())
+        );
+        for preference in [None, Some("enabled"), Some("high")] {
+            assert_eq!(
+                split_thinking_for_ollama(preference, false, text),
+                (Some("plan".to_string()), "answer".to_string()),
+                "{preference:?}"
+            );
+        }
+        // A prompt that opened the block does not open it for an answer that keeps it.
+        assert_eq!(
+            split_thinking_for_ollama(Some("disabled"), true, "plan</think>answer"),
+            (None, "plan</think>answer".to_string())
+        );
+        // Streamed, with the tags cut across chunks, nothing is held back or dropped.
+        let mut s = ThinkSplit::for_ollama(Some("disabled"), false);
+        let mut segs = Vec::new();
+        for c in ["<thi", "nk>", "\nplan</th", "ink>", " answer"] {
+            segs.extend(s.push(c));
+        }
+        segs.extend(s.finish());
+        let content: String = segs
+            .iter()
+            .map(|x| match x {
+                Segment::Content(c) => c.as_str(),
+                Segment::Thinking(t) => panic!("reasoning {t:?} split out"),
+            })
+            .collect();
+        assert_eq!(content, "<think>\nplan</think> answer");
+    }
+
+    /// The channel families still split with `think: false`: their markers are never an
+    /// answer.
+    #[test]
+    fn think_false_still_splits_the_channels() {
+        let (thinking, content) = split_thinking_for_ollama(
+            Some("disabled"),
+            false,
+            "<|channel|>analysis<|message|>We must classify.<|end|><|start|>assistant<|channel|>final<|message|>ok<|return|>",
+        );
+        assert_eq!(thinking.as_deref(), Some("We must classify."));
+        assert_eq!(content, "ok");
+        let (thinking, content) =
+            split_thinking_for_ollama(Some("disabled"), false, "<|channel>thought\n<channel|>A.");
+        assert_eq!(thinking, None);
+        assert_eq!(content, "A.");
     }
 
     /// qwen3.5 writes the opener into the generation prompt when reasoning is on, so the

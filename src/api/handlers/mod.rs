@@ -3944,6 +3944,8 @@ mod pooling_route_tests;
 mod request_figures_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod thinking_route_tests;
 
 /// Renders in flight, by identifier.
 async fn list_renders() -> impl IntoResponse {
