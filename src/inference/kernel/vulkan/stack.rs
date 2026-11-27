@@ -119,6 +119,21 @@ pub struct DenseSpec {
     pub attn_softcap: Option<f32>,
     /// The experts' gate and up combine through the clamped SwiGLU, `(alpha, limit)`.
     pub swiglu_clamp: Option<(f32, f32)>,
+    /// The width of the shared expert a routed FFN runs beside its routed ones; 0 for none.
+    pub shared_ffn: usize,
+    /// How the router scores and weighs the experts.
+    pub routing: Routing,
+}
+
+/// How a router turns its logits into the chosen experts and their weights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Routing {
+    /// The softmax of the logits, the chosen weights renormalised with
+    /// [`DenseSpec::norm_topk`].
+    Softmax,
+    /// The sigmoid of each logit, the experts chosen on it plus each layer's choice bias, the
+    /// chosen weights renormalised with `normalize`, then multiplied by `scale`.
+    Sigmoid { normalize: bool, scale: f32 },
 }
 
 /// A weight as the file stores it.
@@ -149,7 +164,19 @@ pub enum FfnTensors<'a> {
         gate_bias: Option<Vec<f32>>,
         up_bias: Option<Vec<f32>>,
         down_bias: Option<Vec<f32>>,
+        /// Added to the sigmoid scores for the choice only, one an expert.
+        choice_bias: Option<Vec<f32>>,
+        shared: Option<SharedTensors<'a>>,
     },
+}
+
+/// The expert every token runs beside its routed ones: a SwiGLU FFN whose output is weighed by
+/// the sigmoid of `x . scalar_gate` when the file gives that gate.
+pub struct SharedTensors<'a> {
+    pub gate: RawTensor<'a>,
+    pub up: RawTensor<'a>,
+    pub down: RawTensor<'a>,
+    pub scalar_gate: Option<Vec<f32>>,
 }
 
 /// One layer's tensors, read from the file.
@@ -157,6 +184,8 @@ pub struct LayerTensors<'a> {
     /// The RMS norm that opens the attention, or none when the attention reads the residual.
     pub attn_norm: Option<Vec<f32>>,
     pub q: RawTensor<'a>,
+    /// The projection whose sigmoid gates the attention output, lane by lane of every head.
+    pub q_gate: Option<RawTensor<'a>>,
     pub k: RawTensor<'a>,
     pub v: RawTensor<'a>,
     pub q_bias: Option<Vec<f32>>,
@@ -187,6 +216,7 @@ pub fn runs_format(dtype: GgmlDType) -> bool {
     matches!(
         dtype,
         GgmlDType::Q4K
+            | GgmlDType::Q5K
             | GgmlDType::Q6K
             | GgmlDType::Q8_0
             | GgmlDType::Q5_0
@@ -247,6 +277,8 @@ impl Matrix {
         let (kernel, mat_mat, bytes): (&'static str, Option<&'static str>, Cow<[u8]>) =
             match t.dtype {
                 GgmlDType::Q4K => ("mv_q4k", Some("mm_q4k"), Cow::Borrowed(&t.bytes)),
+                // Q5_K runs the mat-vec at every token count: it has no mat-mat.
+                GgmlDType::Q5K => ("mv_q5k", None, Cow::Borrowed(&t.bytes)),
                 GgmlDType::F16 => ("mv_f16", Some("mm_f16"), Cow::Borrowed(&t.bytes)),
                 // BF16 and F32 run the mat-vec at every token count: they have no mat-mat.
                 GgmlDType::BF16 => ("mv_bf16", None, Cow::Borrowed(&t.bytes)),
@@ -346,12 +378,24 @@ enum Ffn {
         gate_bias: Option<Buffer>,
         up_bias: Option<Buffer>,
         down_bias: Option<Buffer>,
+        choice_bias: Option<Buffer>,
+        shared: Option<Shared>,
     },
+}
+
+/// The shared expert of a routed FFN on the device.
+struct Shared {
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
+    /// The scalar gate as a matrix of one row, read by the f32 mat-vec.
+    scalar_gate: Option<Matrix>,
 }
 
 struct Layer {
     attn_norm: Option<Buffer>,
     q: Matrix,
+    q_gate: Option<Matrix>,
     k: Matrix,
     v: Matrix,
     q_bias: Option<Buffer>,
@@ -431,10 +475,14 @@ pub struct VulkanStack {
     v_raw: Buffer,
     q: Buffer,
     attn: Buffer,
+    /// The logits of the attention output's gate.
+    attn_gate: Buffer,
     /// The output of a block that a post norm closes.
     block: Buffer,
     gate: Buffer,
     up: Buffer,
+    /// The logit of the shared expert's scalar gate for each token.
+    shared_logit: Buffer,
     /// What the chosen experts of every token give: gate, up and down products.
     moe_gate: Buffer,
     moe_up: Buffer,
@@ -476,12 +524,13 @@ impl std::fmt::Debug for VulkanStack {
 }
 
 impl VulkanStack {
-    /// Uploads `layers` to Vulkan device `device`. `tables` are the RoPE tables as cosines and
-    /// sines, rows of `table_half` values per position.
-    pub fn new(
+    /// Uploads `layers` to Vulkan device `device`, each as it comes, so the host holds the
+    /// tensors of one layer at a time. `tables` are the RoPE tables as cosines and sines, rows
+    /// of `table_half` values per position.
+    pub fn new<'a>(
         device: usize,
         spec: DenseSpec,
-        layers: Vec<LayerTensors<'_>>,
+        layers: impl IntoIterator<Item = anyhow::Result<LayerTensors<'a>>>,
         tables: &[(Vec<f32>, Vec<f32>)],
         table_half: usize,
     ) -> anyhow::Result<Self> {
@@ -497,17 +546,28 @@ impl VulkanStack {
                 table_half
             );
         }
-        if tables.is_empty() || layers.iter().any(|l| l.rope >= tables.len()) {
-            anyhow::bail!("vulkan: a layer names a RoPE table the stack lacks");
+        if tables.is_empty() {
+            anyhow::bail!("vulkan: a stack without a RoPE table");
         }
         let f32buf = |v: &[f32]| ctx.upload(&f32_bytes(v));
         let opt = |v: &Option<Vec<f32>>| v.as_deref().map(f32buf).transpose();
         let cache_bytes = (s.ctx * s.n_kv * s.head_dim * 2) as u64;
-        let mut built = Vec::with_capacity(layers.len());
-        for l in &layers {
+        let mut built = Vec::new();
+        let mut gated = false;
+        for l in layers {
+            let l = l?;
+            if l.rope >= tables.len() {
+                anyhow::bail!("vulkan: a layer names a RoPE table the stack lacks");
+            }
+            gated |= l.q_gate.is_some();
             built.push(Layer {
                 attn_norm: opt(&l.attn_norm)?,
                 q: Matrix::upload(&ctx, &l.q, ctx.coop())?,
+                q_gate: l
+                    .q_gate
+                    .as_ref()
+                    .map(|g| Matrix::upload(&ctx, g, ctx.coop()))
+                    .transpose()?,
                 k: Matrix::upload(&ctx, &l.k, ctx.coop())?,
                 v: Matrix::upload(&ctx, &l.v, ctx.coop())?,
                 q_bias: opt(&l.q_bias)?,
@@ -534,6 +594,8 @@ impl VulkanStack {
                         gate_bias,
                         up_bias,
                         down_bias,
+                        choice_bias,
+                        shared,
                     } => Ffn::Experts {
                         router: f32buf(router)?,
                         gate: Matrix::upload(&ctx, gate, false)?,
@@ -543,6 +605,33 @@ impl VulkanStack {
                         gate_bias: opt(gate_bias)?,
                         up_bias: opt(up_bias)?,
                         down_bias: opt(down_bias)?,
+                        choice_bias: opt(choice_bias)?,
+                        shared: shared
+                            .as_ref()
+                            .map(|sh| -> anyhow::Result<Shared> {
+                                Ok(Shared {
+                                    gate: Matrix::upload(&ctx, &sh.gate, ctx.coop())?,
+                                    up: Matrix::upload(&ctx, &sh.up, ctx.coop())?,
+                                    down: Matrix::upload(&ctx, &sh.down, ctx.coop())?,
+                                    scalar_gate: sh
+                                        .scalar_gate
+                                        .as_ref()
+                                        .map(|w| {
+                                            Matrix::upload(
+                                                &ctx,
+                                                &RawTensor {
+                                                    dtype: GgmlDType::F32,
+                                                    rows: 1,
+                                                    cols: w.len(),
+                                                    bytes: Cow::Owned(f32_bytes(w)),
+                                                },
+                                                false,
+                                            )
+                                        })
+                                        .transpose()?,
+                                })
+                            })
+                            .transpose()?,
                     },
                 },
                 qk_full: s.n_head * s.head_dim != s.head_dim
@@ -562,7 +651,8 @@ impl VulkanStack {
         let t = MAX_TOKENS;
         let qd = s.n_head * s.head_dim;
         let kvd = s.n_kv * s.head_dim;
-        let kmax = s.hidden.max(qd).max(s.ffn);
+        let ffn = s.ffn.max(s.shared_ffn);
+        let kmax = s.hidden.max(qd).max(ffn);
         let pairs = t * s.used;
         // Rows the quantiser holds: a step's tokens, or with experts, every chosen pair.
         let act = (t * kmax).max(pairs * s.expert_ffn);
@@ -584,9 +674,11 @@ impl VulkanStack {
             v_raw: card(t * kvd)?,
             q: card(t * qd)?,
             attn: card(t * qd)?,
+            attn_gate: card(if gated { t * qd } else { 4 })?,
             block: card(t * s.hidden)?,
-            gate: card(t * s.ffn)?,
-            up: card(t * s.ffn)?,
+            gate: card(t * ffn)?,
+            up: card(t * ffn)?,
+            shared_logit: card(t)?,
             moe_gate: card(pairs * s.expert_ffn + 4)?,
             moe_up: card(pairs * s.expert_ffn + 4)?,
             moe_down: card(pairs * s.hidden + 4)?,
@@ -968,6 +1060,8 @@ impl VulkanStack {
             gate_bias,
             up_bias,
             down_bias,
+            choice_bias,
+            shared,
         } = &l.ffn
         else {
             return;
@@ -976,19 +1070,30 @@ impl VulkanStack {
         let pairs = (tokens * s.used) as u32;
         let grouped = |w: &Matrix| grouped_for(w, s, tokens);
         // The router reads the f32 copy.
+        // The shared expert's gate and up read the same activations as the routed ones.
+        let shared_flags = shared
+            .as_ref()
+            .map_or(0, |sh| quant_flags(&[&sh.gate, &sh.up], tokens));
         ops.push(self.opening_quant(
             l.ffn_norm.as_ref(),
             tokens,
-            1 | reader_flags(&[gate, up], grouped),
+            1 | reader_flags(&[gate, up], grouped) | shared_flags,
         ));
+        let (sigmoid, normalize, scale) = match s.routing {
+            Routing::Softmax => (false, s.norm_topk, 1.0f32),
+            Routing::Sigmoid { normalize, scale } => (true, normalize, scale),
+        };
         let mut a = [0u32; 16];
-        a[..6].copy_from_slice(&[
+        a[..9].copy_from_slice(&[
             tokens as u32,
             s.hidden as u32,
             s.experts as u32,
             s.used as u32,
-            u32::from(s.norm_topk),
+            u32::from(normalize),
             u32::from(router_bias.is_some()),
+            u32::from(sigmoid),
+            scale.to_bits(),
+            u32::from(choice_bias.is_some()),
         ]);
         ops.push(self.op(
             super::shaders::router_kernel(s.experts),
@@ -997,11 +1102,16 @@ impl VulkanStack {
                 router,
                 &self.route,
                 router_bias.as_ref().unwrap_or(&self.dummy),
+                choice_bias.as_ref().unwrap_or(&self.dummy),
             ],
             a,
             [tokens as u32, 1, 1],
             true,
         ));
+        // The scalar gate reads the f32 copy before a later quantiser overwrites it.
+        if let Some(w) = shared.as_ref().and_then(|sh| sh.scalar_gate.as_ref()) {
+            self.matvec(ops, w, &self.shared_logit, None, false, None, tokens, false);
+        }
         if [gate, up, down].iter().any(|&w| grouped(w).is_some()) {
             let mut a = [0u32; 16];
             a[..3].copy_from_slice(&[pairs, s.experts as u32, MM_TOKENS]);
@@ -1084,6 +1194,10 @@ impl VulkanStack {
             rows_per,
             false,
         ));
+        if let Some(sh) = shared {
+            self.matvec(ops, &sh.gate, &self.gate, None, false, None, tokens, false);
+            self.matvec(ops, &sh.up, &self.up, None, false, None, tokens, false);
+        }
         let mode = match (s.swiglu_clamp, s.gelu) {
             (Some(_), _) => 4,
             (None, true) => 3,
@@ -1111,16 +1225,40 @@ impl VulkanStack {
             s.hidden,
             true,
         ));
+        // The shared expert's activation waits for the routed down projection, which reads the
+        // quantiser's last rows.
+        if let Some(sh) = shared {
+            ops.push(self.quant(
+                2,
+                &self.gate,
+                &self.up,
+                tokens,
+                s.shared_ffn,
+                0,
+                quant_flags(&[&sh.down], tokens),
+            ));
+            self.matvec(ops, &sh.down, &self.block, None, false, None, tokens, true);
+        }
+        let flags = shared
+            .as_ref()
+            .map_or(0, |sh| 1 | (u32::from(sh.scalar_gate.is_some()) << 1));
         let mut a = [0u32; 16];
-        a[..4].copy_from_slice(&[
+        a[..5].copy_from_slice(&[
             tokens as u32,
             s.hidden as u32,
             s.residual_scale.unwrap_or(1.0).to_bits(),
             s.used as u32,
+            flags,
         ]);
         ops.push(self.op(
             "moe_combine",
-            &[&self.moe_down, &self.route, &self.x],
+            &[
+                &self.moe_down,
+                &self.route,
+                &self.x,
+                &self.block,
+                &self.shared_logit,
+            ],
             a,
             [tokens as u32, 1, 1],
             true,
@@ -1199,8 +1337,9 @@ impl VulkanStack {
     }
 
     /// Quantises `rows` rows of `n` values of `a`, from float `src_off`, into `xq` and `xm`:
-    /// as they are (mode 0), RMS normed with weight `b` (1), or as `silu(a) * b` (2). `flags`
-    /// are the quantiser's (see [`quant_flags`]).
+    /// as they are (mode 0), RMS normed with weight `b` (1), as `silu(a) * b` (2), or by
+    /// another transform of the shader's list. `flags` are the quantiser's (see
+    /// [`quant_flags`]).
     fn quant(
         &self,
         mode: u32,
@@ -1246,20 +1385,22 @@ impl VulkanStack {
         let mut ops = Vec::new();
         for (li, l) in self.layers.iter().enumerate().take(to).skip(from) {
             let qkv = [low_rank::Q, low_rank::K, low_rank::V];
+            let mut opening = vec![&l.q, &l.k, &l.v];
+            opening.extend(&l.q_gate);
             ops.push(self.opening_quant(
                 l.attn_norm.as_ref(),
                 tokens,
-                quant_flags(&[&l.q, &l.k, &l.v], tokens) | self.low_rank_flag(li, &qkv),
+                quant_flags(&opening, tokens) | self.low_rank_flag(li, &qkv),
             ));
-            self.products(
-                &mut ops,
-                tokens,
-                &[
-                    (&l.q, &self.q_raw, l.q_bias.as_ref(), false),
-                    (&l.k, &self.k_raw, l.k_bias.as_ref(), false),
-                    (&l.v, &self.v_raw, l.v_bias.as_ref(), false),
-                ],
-            );
+            let mut projections = vec![
+                (&l.q, &self.q_raw, l.q_bias.as_ref(), false),
+                (&l.k, &self.k_raw, l.k_bias.as_ref(), false),
+                (&l.v, &self.v_raw, l.v_bias.as_ref(), false),
+            ];
+            if let Some(g) = &l.q_gate {
+                projections.push((g, &self.attn_gate, None, false));
+            }
+            self.products(&mut ops, tokens, &projections);
             for (site, y) in qkv.into_iter().zip([&self.q_raw, &self.k_raw, &self.v_raw]) {
                 self.low_rank_ops(&mut ops, li, site, y, 1.0, tokens);
             }
@@ -1394,10 +1535,15 @@ impl VulkanStack {
                     true,
                 ));
             }
+            // A gated output is the attention times the sigmoid of its gate.
+            let (mode, gate) = match &l.q_gate {
+                Some(_) => (5, &self.attn_gate),
+                None => (0, &self.dummy),
+            };
             ops.push(self.quant(
-                0,
+                mode,
                 &self.attn,
-                &self.dummy,
+                gate,
                 tokens,
                 s.n_head * s.head_dim,
                 0,

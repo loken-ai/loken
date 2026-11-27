@@ -18,9 +18,8 @@ pub(super) const MM_TOKENS: u32 = 8 * MM_TT;
 /// and the format's loads are narrow enough to want the extra requests in flight.
 pub(super) fn lanes_per_row(kernel: &str) -> u32 {
     match kernel {
-        "mv_q4k" | "mv_f16" | "mv_bf16" | "mv_f32" | "mx_q4k" | "mx_f16" | "mx_bf16" | "mx_f32" => {
-            32
-        }
+        "mv_q4k" | "mv_q5k" | "mv_f16" | "mv_bf16" | "mv_f32" | "mx_q4k" | "mx_q5k" | "mx_f16"
+        | "mx_bf16" | "mx_f32" => 32,
         _ => 16,
     }
 }
@@ -66,7 +65,8 @@ fn mxw(qs: u32, hf: u32) -> u32 {
 /// With flag 2 and `n` a multiple of 128, the 4 blocks of each 128 values share one scale.
 /// Args: rows, n, src_off, eps, flags (1: also write the transformed values as f32 to `xn`,
 /// 2: share the scale across 128 values), mode (0 copy, 1 RMS norm with weight `b`,
-/// 2 `silu(a) * b`, 3 the same with GELU, 4 the clamped SwiGLU), alpha, limit.
+/// 2 `silu(a) * b`, 3 the same with GELU, 4 the clamped SwiGLU, 5 `a * sigmoid(b)`), alpha,
+/// limit.
 /// The clamped SwiGLU is `g * sigmoid(alpha * g) * (1 + u)`.
 /// `g` is `a` capped at `limit`, `u` is `b` clamped to `[-limit, limit]`.
 /// One workgroup per row; eight values a lane, four lanes a block.
@@ -96,6 +96,7 @@ fn val(i: u32, base: u32, mode: u32, scale: f32) -> vec4<f32> {
         let u = clamp(b[base + i], vec4<f32>(-lim), vec4<f32>(lim));
         return g / (vec4<f32>(1.0) + exp(-argf(6u) * g)) * (vec4<f32>(1.0) + u);
     }
+    if (mode == 5u) { return v / (vec4<f32>(1.0) + exp(-b[base + i])); }
     return v;
 }
 @compute @workgroup_size(256)
@@ -250,15 +251,25 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 "#;
 
 /// The router of a mixture of experts: for each token, the logits of every expert over the
-/// normed activations, their softmax, and the `K` best with their weights, written to `route` as
+/// normed activations, their scores, and the `K` best with their weights, written to `route` as
 /// (expert, weight bits). One workgroup of 256 lanes a token; `256 / EP` lanes an expert, `EP`
-/// the experts rounded up to a power of two. Args: tokens, hidden, experts, K, flag (1: the
-/// chosen weights are renormalised), flag (1: `bias` is added to the logits).
+/// the experts rounded up to a power of two.
+///
+/// A score is the softmax of the logits, or with flag 6 the sigmoid of each.
+/// The experts are chosen on their scores, plus `lean` with flag 8.
+/// A chosen expert weighs by its score.
+/// The weights are renormalised over the chosen ones with flag 4, a sigmoid sum floored at the
+/// smallest normal f16, and then multiplied by argument 7.
+///
+/// Args: tokens, hidden, experts, K, flag (1: renormalise), flag (1: `bias` is added to the
+/// logits), flag (1: sigmoid scores), scale, flag (1: `lean` is added to the scores for the
+/// choice).
 const ROUTER: &str = r#"
 @group(0) @binding(0) var<storage, read> xnorm: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> rw: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> route: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read> lean: array<f32>;
 var<workgroup> logit: array<f32, EP>;
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -275,30 +286,40 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     if (part == 0u && e < ne) { logit[e] = s + select(0.0, bias[e], arg(5u) == 1u); }
     workgroupBarrier();
     if (li == 0u) {
-        var m = -3.0e38;
-        for (var j = 0u; j < ne; j = j + 1u) { m = max(m, logit[j]); }
-        var tot = 0.0;
-        for (var j = 0u; j < ne; j = j + 1u) {
-            let p = exp(logit[j] - m);
-            logit[j] = p;
-            tot = tot + p;
+        let sig = arg(6u) == 1u;
+        var tot = 1.0;
+        if (sig) {
+            for (var j = 0u; j < ne; j = j + 1u) { logit[j] = 1.0 / (1.0 + exp(-logit[j])); }
+        } else {
+            var m = -3.0e38;
+            for (var j = 0u; j < ne; j = j + 1u) { m = max(m, logit[j]); }
+            tot = 0.0;
+            for (var j = 0u; j < ne; j = j + 1u) {
+                let p = exp(logit[j] - m);
+                logit[j] = p;
+                tot = tot + p;
+            }
         }
+        let leans = arg(8u) == 1u;
         var chosen = 0.0;
         var picks: array<u32, 16>;
         var weights: array<f32, 16>;
+        // A score is never negative: a chosen expert is marked by a negative one.
         for (var c = 0u; c < kk; c = c + 1u) {
-            var best = -1.0;
+            var best = -3.0e38;
             var at = 0u;
             for (var j = 0u; j < ne; j = j + 1u) {
-                if (logit[j] > best) { best = logit[j]; at = j; }
+                let v = logit[j] + select(0.0, lean[j], leans);
+                if (logit[j] >= 0.0 && v > best) { best = v; at = j; }
             }
             picks[c] = at;
-            weights[c] = best / tot;
-            chosen = chosen + best / tot;
+            weights[c] = logit[at] / tot;
+            chosen = chosen + logit[at] / tot;
             logit[at] = -2.0;
         }
+        let sum = select(chosen, max(chosen, 6.1035156e-5), sig);
         for (var c = 0u; c < kk; c = c + 1u) {
-            let w = select(weights[c], weights[c] / chosen, arg(4u) == 1u);
+            let w = select(weights[c], weights[c] / sum, arg(4u) == 1u) * argf(7u);
             route[wid.x * kk + c] = vec2<u32>(picks[c], bitcast<u32>(w));
         }
     }
@@ -306,20 +327,30 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 "#;
 
 /// The experts' outputs weighed into the residual: `x[t] += s * sum_c w[t, c] * y[t * K + c]`.
-/// Args: tokens, hidden, s, K. One workgroup of 256 lanes a token.
+///
+/// With flag 1 the shared expert's output `ys[t]` joins the sum.
+/// With flag 2 it is weighed by the sigmoid of its gate's logit `sl[t]`.
+///
+/// Args: tokens, hidden, s, K, flags. One workgroup of 256 lanes a token.
 const MOE_COMBINE: &str = r#"
 @group(0) @binding(0) var<storage, read> yd: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> route: array<vec2<u32>>;
 @group(0) @binding(2) var<storage, read_write> x: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> ys: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> sl: array<f32>;
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let h4 = arg(1u) / 4u;
     let kk = arg(3u);
+    let flags = arg(4u);
+    var g = 1.0;
+    if ((flags & 2u) != 0u) { g = 1.0 / (1.0 + exp(-sl[wid.x])); }
     for (var i = li; i < h4; i = i + 256u) {
         var acc = vec4<f32>(0.0);
         for (var c = 0u; c < kk; c = c + 1u) {
             acc = acc + bitcast<f32>(route[wid.x * kk + c].y) * yd[(wid.x * kk + c) * h4 + i];
         }
+        if ((flags & 1u) != 0u) { acc = acc + g * ys[wid.x * h4 + i]; }
         x[wid.x * h4 + i] = x[wid.x * h4 + i] + argf(2u) * acc;
     }
 }
@@ -484,6 +515,47 @@ const Q4K_ITEM: (&str, &str, &str) = (
         let ml1 = dm.y * f32(sm1.y);
         let lo = wv & M4;
         let hi = (wv >> vec4<u32>(4u)) & M4;
+        let blk = b * 8u + 2u * j;
+        for (var t = 0u; t < nt; t = t + 1u) {
+            let xi = (tb + t) * (k / 16u) + blk * 2u + h;
+            let xa = xq[xi];
+            let xb = xq[xi + 2u];
+            let ma = xm[(tb + t) * (k / 32u) + blk];
+            let mb = xm[(tb + t) * (k / 32u) + blk + 1u];
+            let sa = dot4(lo, xa);
+            let sc = dot4(hi, xb);
+            acc[t] = acc[t] + ma.x * (dl0 * f32(sa) - ml0 * select(ma.y, ma.z, h == 1u))
+                + mb.x * (dl1 * f32(sc) - ml1 * select(mb.y, mb.z, h == 1u));
+        }
+"#,
+);
+
+/// Q5_K, as stored: 11 vectors a block of 256 (d and dmin, 12 bytes of 6-bit scales and mins,
+/// 32 bytes of fifth bits, 128 bytes of nibbles). An item is sixteen bytes of nibbles of one
+/// group of 64 values, as for Q4_K.
+/// Byte `l` of the fifth bits holds bit `2 j` of the low nibble of byte `l` of group `j`, and
+/// bit `2 j + 1` of its high nibble.
+const Q5K_ITEM: (&str, &str, &str) = (
+    "vec4<u32>",
+    "(k / 256u) * 8u",
+    r#"
+        let b = it >> 3u;
+        let j = (it >> 1u) & 3u;
+        let h = it & 1u;
+        let sb = (row * (k / 256u) + b) * 11u;
+        let head = w[sb];
+        let qh = w[sb + 1u + h];
+        let wv = w[sb + 3u + 2u * j + h];
+        let dm = unpack2x16float(head.x);
+        let sm0 = q4k_sm(2u * j, head.y, head.z, head.w);
+        let sm1 = q4k_sm(2u * j + 1u, head.y, head.z, head.w);
+        let dl0 = dm.x * f32(sm0.x);
+        let ml0 = dm.y * f32(sm0.y);
+        let dl1 = dm.x * f32(sm1.x);
+        let ml1 = dm.y * f32(sm1.y);
+        let b1 = vec4<u32>(0x01010101u);
+        let lo = (wv & M4) | (((qh >> vec4<u32>(2u * j)) & b1) << vec4<u32>(4u));
+        let hi = ((wv >> vec4<u32>(4u)) & M4) | (((qh >> vec4<u32>(2u * j + 1u)) & b1) << vec4<u32>(4u));
         let blk = b * 8u + 2u * j;
         for (var t = 0u; t < nt; t = t + 1u) {
             let xi = (tb + t) * (k / 16u) + blk * 2u + h;
@@ -1526,6 +1598,7 @@ pub(super) fn router_kernel(experts: usize) -> &'static str {
 pub(super) fn expert_kernel(mv: &str) -> &'static str {
     match mv {
         "mv_q4k" => "mx_q4k",
+        "mv_q5k" => "mx_q5k",
         "mv_q6k" => "mx_q6k",
         "mv_q8_0" => "mx_q8_0",
         "mv_q5_0" => "mx_q5_0",
@@ -1673,6 +1746,7 @@ fn source(name: &str, wg: u32) -> anyhow::Result<String> {
         "low_rank_down" => LOW_RANK_DOWN.to_string(),
         "low_rank_up" => LOW_RANK_UP.to_string(),
         "mv_q4k" | "mx_q4k" => matvec(Q4K_ITEM),
+        "mv_q5k" | "mx_q5k" => matvec(Q5K_ITEM),
         "mv_q6k" | "mx_q6k" => matvec(Q6K_ITEM),
         "mv_q8_0" | "mx_q8_0" => matvec(Q8_0_ITEM),
         "mv_q5_0" | "mx_q5_0" => matvec(Q5_0_ITEM),

@@ -147,8 +147,11 @@ The build above has no other runtime, so every GPU is offered.
 A runtime that `--backends` leaves out drives no card, so its GPUs are offered too.
 `--features vulkan` on the default build adds Vulkan beside CUDA and OpenCL, and needs the CUDA toolkit.
 
-The layers of a decoder in `Q4_K`, `Q6_K`, `Q8_0`, `Q5_0`, `MXFP4`, `BF16`, `F16` or `F32` run on Vulkan, with the output head when the last layer does.
-The routed experts of a mixture run there when the router is a softmax over experts held as 1 stack each of gate, up and down.
+The layers of a decoder in `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_0`, `MXFP4`, `BF16`, `F16` or `F32` run on Vulkan, with the output head when the last layer does.
+An attention output gated by the sigmoid of a gate the query projection carries runs there too.
+The routed experts of a mixture run there when they are held as 1 stack each of gate, up and down, at most 256 of them.
+The router scores the experts by a softmax, or by a sigmoid with a bias for the choice, a renormalisation and a scale.
+A shared SwiGLU expert runs beside them, weighed by the sigmoid of its scalar gate when the file gives one.
 A recurrent layer of a hybrid model runs on the host between them.
 Their weights count in the `size_vram` that `/api/ps` reports.
 A model of another shape stays off Vulkan and loads on the host.

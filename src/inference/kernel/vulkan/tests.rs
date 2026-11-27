@@ -91,6 +91,16 @@ fn matvec_q4k() {
 }
 
 #[test]
+fn matvec_q5k() {
+    check(GgmlDType::Q5K, 3, false);
+}
+
+#[test]
+fn many_tokens_q5k() {
+    check(GgmlDType::Q5K, 40, false);
+}
+
+#[test]
 fn matvec_q6k() {
     check(GgmlDType::Q6K, 3, false);
 }

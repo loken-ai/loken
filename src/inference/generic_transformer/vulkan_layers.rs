@@ -322,13 +322,18 @@ impl VulkanLayers {
     }
 }
 
-/// Whether the experts of a layer need more than a softmax router over experts held as one
-/// stack each of gate, up and down, gated by silu or by the clamped SwiGLU, with biases or
-/// without.
+/// Whether the experts of a layer need more than a softmax or sigmoid router over experts held
+/// as one stack each of gate, up and down, gated by silu or by the clamped SwiGLU, with biases
+/// or without, beside a shared SwiGLU expert or none.
 #[cfg(feature = "vulkan")]
 fn unsupported_experts(m: &super::moe_weights::MoeWeights) -> bool {
-    m.sigmoid_routing.is_some()
-        || m.shared_expert.is_some()
+    use super::moe_weights::RouterScore;
+    m.sigmoid_routing
+        .as_ref()
+        .is_some_and(|r| r.score != RouterScore::Sigmoid)
+        || m.shared_expert
+            .as_ref()
+            .is_some_and(|sh| sh.gate.is_none() || sh.swiglu_limit.is_some())
         || m.up_relu2
         || m.gelu
         || m.swiglu_limit.is_some()
@@ -360,6 +365,9 @@ pub(crate) fn header_refusal(
         if let Some(why) = heads_refusal(config.n_head, config.n_kv_head, config.head_dim) {
             return Some(why);
         }
+        if let Some(why) = experts_refusal(config, stored) {
+            return Some(format!("the Vulkan layers do not run {why}"));
+        }
         (0..config.n_layers)
             .flat_map(|il| LAYER_TENSORS.map(|t| format!("blk.{il}.{t}.weight")))
             .find_map(|name| {
@@ -374,9 +382,42 @@ pub(crate) fn header_refusal(
     }
 }
 
+/// Why the stack cannot run the routed experts or the layer shapes the header lists, or `None`
+/// when it can.
+#[cfg(feature = "vulkan")]
+fn experts_refusal(
+    config: &GenericTransformerConfig,
+    stored: &dyn Fn(&str) -> Option<(crate::tensor::quantized::GgmlDType, usize)>,
+) -> Option<&'static str> {
+    if config.flags.is_moe && config.flags.n_experts > 256 {
+        return Some("more than 256 experts");
+    }
+    if config.flags.is_moe && config.expert_sqrt_softplus_gating.is_some() {
+        return Some("routing by sqrt-softplus scores");
+    }
+    (0..config.n_layers).find_map(|il| {
+        let has = |t: &str| stored(&format!("blk.{il}.{t}.weight")).is_some();
+        let checks = [
+            (
+                has("ffn_gate_inp") && !has("ffn_gate_exps"),
+                "routed experts without a separate gate",
+            ),
+            (
+                has("ffn_up_shexp") && !has("ffn_gate_shexp"),
+                "a shared expert without a gate",
+            ),
+            (
+                has("attn_q") && !has("ffn_up") && !has("ffn_gate_inp"),
+                "a layer that attends without an FFN",
+            ),
+        ];
+        checks.iter().find(|(on, _)| *on).map(|(_, why)| *why)
+    })
+}
+
 /// The tensors of a layer the stack reads in their own format, a dense or a routed FFN.
 #[cfg(feature = "vulkan")]
-const LAYER_TENSORS: [&str; 10] = [
+const LAYER_TENSORS: [&str; 13] = [
     "attn_q",
     "attn_k",
     "attn_v",
@@ -387,15 +428,24 @@ const LAYER_TENSORS: [&str; 10] = [
     "ffn_gate_exps",
     "ffn_up_exps",
     "ffn_down_exps",
+    "ffn_gate_shexp",
+    "ffn_up_shexp",
+    "ffn_down_shexp",
 ];
 
 /// Why the stack cannot run a model of `config`, whatever its layers hold, or `None` when it
 /// can.
 #[cfg(feature = "vulkan")]
 fn config_refusal(config: &GenericTransformerConfig) -> Option<&'static str> {
+    config_refusals(config).into_iter().next()
+}
+
+/// Every reason the stack cannot run a model of `config`, whatever its layers hold.
+#[cfg(feature = "vulkan")]
+fn config_refusals(config: &GenericTransformerConfig) -> Vec<&'static str> {
     let c = config;
     let f = &c.flags;
-    let checks: [(bool, &str); 11] = [
+    let checks: [(bool, &str); 10] = [
         (f.fused_qkv, "a fused QKV projection"),
         (
             f.fused_ffn_gate_up || f.is_phi2_simple_ffn,
@@ -410,11 +460,14 @@ fn config_refusal(config: &GenericTransformerConfig) -> Option<&'static str> {
             c.hyper.is_some() || c.ngram.is_some(),
             "wide residual streams",
         ),
-        (c.attn_output_gate, "a gated attention output"),
         (c.indexer.is_some(), "sparse attention"),
         (c.max_alibi_bias.is_some(), "an ALiBi position bias"),
     ];
-    checks.iter().find(|(on, _)| *on).map(|(_, why)| *why)
+    checks
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, why)| *why)
+        .collect()
 }
 
 /// Why the stack cannot run this model's layers, or `None` when it can.
@@ -459,6 +512,42 @@ fn refusal(
     None
 }
 
+/// The rows of `t` split head by head into its first half and its second half: `heads` runs
+/// of rows, each a run of the first half then one of the second.
+#[cfg(feature = "vulkan")]
+fn split_heads(
+    t: crate::inference::kernel::vulkan::stack::RawTensor<'static>,
+    heads: usize,
+) -> anyhow::Result<(
+    crate::inference::kernel::vulkan::stack::RawTensor<'static>,
+    crate::inference::kernel::vulkan::stack::RawTensor<'static>,
+)> {
+    use crate::inference::kernel::vulkan::stack::RawTensor;
+    if heads == 0 || !t.rows.is_multiple_of(2 * heads) {
+        anyhow::bail!(
+            "{} rows do not split into 2 halves of {heads} heads",
+            t.rows
+        );
+    }
+    let run = t.rows / (2 * heads) * t.bytes.len() / t.rows;
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    for head in t.bytes.chunks_exact(2 * run) {
+        first.extend_from_slice(&head[..run]);
+        second.extend_from_slice(&head[run..]);
+    }
+    let half = |bytes: Vec<u8>| RawTensor {
+        dtype: t.dtype,
+        rows: t.rows / 2,
+        cols: t.cols,
+        bytes: std::borrow::Cow::Owned(bytes),
+    };
+    Ok((half(first), half(second)))
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+#[path = "vulkan_kinds_tests.rs"]
+mod kinds_tests;
+
 #[cfg(feature = "vulkan")]
 fn build_stack(
     device: usize,
@@ -471,7 +560,17 @@ fn build_stack(
     head_norm: Option<&Tensor>,
 ) -> anyhow::Result<crate::inference::kernel::vulkan::VulkanStack> {
     use crate::inference::kernel::vulkan::stack::{
-        matrix_refusal, runs_format, DenseSpec, FfnTensors, LayerTensors, RawTensor,
+        matrix_refusal, runs_format, DenseSpec, FfnTensors, LayerTensors, RawTensor, Routing,
+        SharedTensors,
+    };
+    let routing_of = |m: Option<&super::moe_weights::MoeWeights>| match m
+        .and_then(|m| m.sigmoid_routing.as_ref())
+    {
+        Some(r) => Routing::Sigmoid {
+            normalize: r.normalize,
+            scale: r.scale as f32,
+        },
+        None => Routing::Softmax,
     };
     if let Some(why) = refusal(config, layers) {
         anyhow::bail!("the Vulkan layers do not run {why}");
@@ -536,119 +635,16 @@ fn build_stack(
             .find_map(|l| l.moe.as_ref())
             .and_then(|m| m.swiglu_clamp)
             .map(|(alpha, limit)| (alpha as f32, limit as f32)),
+        shared_ffn: 0,
+        routing: routing_of(layers.iter().find_map(|l| l.moe.as_ref())),
     };
-    let mut tensors = Vec::with_capacity(layers.len());
-    // The width of a dense FFN is the rows of its gate, the same in every layer.
-    let mut dense_ffn = None;
-    for (i, l) in layers.iter().enumerate() {
-        let p = format!("blk.{}", first + i);
-        let norm_of =
-            |n: &Option<crate::tensor::layer::RmsNorm>| -> anyhow::Result<Option<Vec<f32>>> {
-                n.as_ref().map(|n| host(n.weight())).transpose()
-            };
-        let bias = |b: &Option<Tensor>| -> anyhow::Result<Option<Vec<f32>>> {
-            b.as_ref().map(host).transpose()
-        };
-        let ffn = match &l.moe {
-            Some(m) => {
-                let (dtype, rows, cols, bytes) = read(&format!("{p}.ffn_gate_inp.weight"))?
-                    .ok_or_else(|| anyhow::anyhow!("missing the router of {p}"))?;
-                if rows != m.n_experts || cols != spec.hidden {
-                    anyhow::bail!("{p}: a router of {rows}x{cols}");
-                }
-                let router = match dtype {
-                    GgmlDType::F32 => bytes
-                        .chunks_exact(4)
-                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                        .collect(),
-                    GgmlDType::F16 => bytes
-                        .chunks_exact(2)
-                        .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
-                        .collect(),
-                    other => anyhow::bail!("{p}: a router in {}", other.gguf_name()),
-                };
-                FfnTensors::Experts {
-                    router,
-                    gate: raw(format!("{p}.ffn_gate_exps.weight"))?,
-                    up: raw(format!("{p}.ffn_up_exps.weight"))?,
-                    down: raw(format!("{p}.ffn_down_exps.weight"))?,
-                    router_bias: bias(&m.gate_inp_bias)?,
-                    gate_bias: bias(&m.gate_exps_bias)?,
-                    up_bias: bias(&m.up_exps_bias)?,
-                    down_bias: bias(&m.down_exps_bias)?,
-                }
-            }
-            None => {
-                let gate = raw(format!("{p}.ffn_gate.weight"))?;
-                let width = *dense_ffn.get_or_insert(gate.rows);
-                if gate.rows != width {
-                    anyhow::bail!(
-                        "{p}: an FFN of {} rows where another layer has {width}",
-                        gate.rows
-                    );
-                }
-                FfnTensors::Dense {
-                    gate,
-                    up: raw(format!("{p}.ffn_up.weight"))?,
-                    down: raw(format!("{p}.ffn_down.weight"))?,
-                }
-            }
-        };
-        // A block without a norm before it reads the residual as it is.
-        let pre_norm = |n: &super::config::WeightedNorm| -> anyhow::Result<Option<Vec<f32>>> {
-            match n {
-                super::config::WeightedNorm::Identity(_) => Ok(None),
-                n => host(n.weight()).map(Some),
-            }
-        };
-        tensors.push(LayerTensors {
-            attn_norm: pre_norm(&l.attn_norm)?,
-            q: raw(format!("{p}.attn_q.weight"))?,
-            k: raw(format!("{p}.attn_k.weight"))?,
-            v: raw(format!("{p}.attn_v.weight"))?,
-            q_bias: bias(&l.attn_q_bias)?,
-            k_bias: bias(&l.attn_k_bias)?,
-            v_bias: bias(&l.attn_v_bias)?,
-            q_norm: norm_of(&l.attn_q_norm)?,
-            k_norm: norm_of(&l.attn_k_norm)?,
-            // The output projection is stored under either stem.
-            o: match read(&format!("{p}.attn_output.weight"))? {
-                Some(_) => raw(format!("{p}.attn_output.weight"))?,
-                None => raw(format!("{p}.attn_out.weight"))?,
-            },
-            o_bias: bias(&l.attn_output_bias)?,
-            sinks: bias(&l.attn_sinks)?,
-            ffn_norm: pre_norm(
-                l.ffn_norm
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("{p}: no FFN norm"))?,
-            )?,
-            ffn,
-            post_attn_norm: norm_of(&l.post_attn_norm)?,
-            post_ffn_norm: norm_of(&l.post_ffn_norm)?,
-            window: l.sliding_window.unwrap_or(0),
-            prefill_window: l.prefill_mask_window.unwrap_or(0),
-            rope: 0,
-        });
-    }
-    if let Some(width) = dense_ffn {
-        spec.ffn = width;
-    }
-    // The key heads are the rows of the key projection, the same in every layer.
-    // A file may give a count for each layer, which the config does not read.
-    let kv_rows = tensors.first().map_or(0, |t| t.k.rows);
-    if tensors.iter().any(|t| t.k.rows != kv_rows) || !kv_rows.is_multiple_of(spec.head_dim) {
-        anyhow::bail!("key projections of different heads across the layers");
-    }
-    spec.n_kv = kv_rows / spec.head_dim;
-    // The width of an expert is the columns of its down projection.
-    spec.expert_ffn = tensors
+    if layers
         .iter()
-        .find_map(|t| match &t.ffn {
-            FfnTensors::Experts { down, .. } => Some(down.cols),
-            FfnTensors::Dense { .. } => None,
-        })
-        .unwrap_or(0);
+        .filter_map(|l| l.moe.as_ref())
+        .any(|m| routing_of(Some(m)) != spec.routing)
+    {
+        anyhow::bail!("routers of different kinds across the layers");
+    }
     let _ = sin;
     // The tables the layers rotate by, one for each distinct set of phases.
     let mut tables: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
@@ -670,12 +666,174 @@ fn build_stack(
         };
         table_of.push(at);
     }
-    for (t, at) in tensors.iter_mut().zip(table_of) {
-        t.rope = at;
+    // The widths every layer shares, read from the first layer that holds each tensor.
+    let shape = |il: usize, t: &str| -> anyhow::Result<(usize, usize)> {
+        let name = format!("blk.{}.{t}.weight", first + il);
+        let (_, rows, cols, _) =
+            read(&name)?.ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
+        Ok((rows, cols))
+    };
+    // The key heads are the rows of the key projection, the same in every layer.
+    // A file may give a count for each layer, which the config does not read.
+    let kv_rows = shape(0, "attn_k")?.0;
+    if !kv_rows.is_multiple_of(spec.head_dim) {
+        anyhow::bail!("a key projection of {kv_rows} rows");
     }
+    spec.n_kv = kv_rows / spec.head_dim;
+    // The width of a dense FFN is the rows of its gate.
+    if let Some(il) = layers.iter().position(|l| l.moe.is_none()) {
+        spec.ffn = shape(il, "ffn_gate")?.0;
+    }
+    // The width of an expert is the columns of its down projection, and so is the width of
+    // the shared expert.
+    if let Some(il) = layers.iter().position(|l| l.moe.is_some()) {
+        spec.expert_ffn = shape(il, "ffn_down_exps")?.1;
+    }
+    if let Some(il) = layers
+        .iter()
+        .position(|l| l.moe.as_ref().is_some_and(|m| m.shared_expert.is_some()))
+    {
+        spec.shared_ffn = shape(il, "ffn_down_shexp")?.1;
+    }
+    let tensors_of =
+        |i: usize, l: &GenericTransformerLayer| -> anyhow::Result<LayerTensors<'static>> {
+            let p = format!("blk.{}", first + i);
+            let norm_of =
+                |n: &Option<crate::tensor::layer::RmsNorm>| -> anyhow::Result<Option<Vec<f32>>> {
+                    n.as_ref().map(|n| host(n.weight())).transpose()
+                };
+            let bias = |b: &Option<Tensor>| -> anyhow::Result<Option<Vec<f32>>> {
+                b.as_ref().map(host).transpose()
+            };
+            let ffn = match &l.moe {
+                Some(m) => {
+                    let (dtype, rows, cols, bytes) = read(&format!("{p}.ffn_gate_inp.weight"))?
+                        .ok_or_else(|| anyhow::anyhow!("missing the router of {p}"))?;
+                    if rows != m.n_experts || cols != spec.hidden {
+                        anyhow::bail!("{p}: a router of {rows}x{cols}");
+                    }
+                    let router = match dtype {
+                        GgmlDType::F32 => bytes
+                            .chunks_exact(4)
+                            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                            .collect(),
+                        GgmlDType::F16 => bytes
+                            .chunks_exact(2)
+                            .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
+                            .collect(),
+                        other => anyhow::bail!("{p}: a router in {}", other.gguf_name()),
+                    };
+                    FfnTensors::Experts {
+                        router,
+                        gate: raw(format!("{p}.ffn_gate_exps.weight"))?,
+                        up: raw(format!("{p}.ffn_up_exps.weight"))?,
+                        down: raw(format!("{p}.ffn_down_exps.weight"))?,
+                        router_bias: bias(&m.gate_inp_bias)?,
+                        gate_bias: bias(&m.gate_exps_bias)?,
+                        up_bias: bias(&m.up_exps_bias)?,
+                        down_bias: bias(&m.down_exps_bias)?,
+                        choice_bias: bias(
+                            &m.sigmoid_routing
+                                .as_ref()
+                                .and_then(|r| r.selection_bias.clone()),
+                        )?,
+                        shared: match &m.shared_expert {
+                            Some(sh) => Some(SharedTensors {
+                                gate: raw(format!("{p}.ffn_gate_shexp.weight"))?,
+                                up: raw(format!("{p}.ffn_up_shexp.weight"))?,
+                                down: raw(format!("{p}.ffn_down_shexp.weight"))?,
+                                scalar_gate: bias(&sh.scalar_gate)?,
+                            }),
+                            None => None,
+                        },
+                    }
+                }
+                None => {
+                    let gate = raw(format!("{p}.ffn_gate.weight"))?;
+                    if gate.rows != spec.ffn {
+                        anyhow::bail!(
+                            "{p}: an FFN of {} rows where another layer has {}",
+                            gate.rows,
+                            spec.ffn
+                        );
+                    }
+                    FfnTensors::Dense {
+                        gate,
+                        up: raw(format!("{p}.ffn_up.weight"))?,
+                        down: raw(format!("{p}.ffn_down.weight"))?,
+                    }
+                }
+            };
+            // A block without a norm before it reads the residual as it is.
+            let pre_norm = |n: &super::config::WeightedNorm| -> anyhow::Result<Option<Vec<f32>>> {
+                match n {
+                    super::config::WeightedNorm::Identity(_) => Ok(None),
+                    n => host(n.weight()).map(Some),
+                }
+            };
+            // A gated output's query projection holds each head's query rows, then its gate rows.
+            let q = raw(format!("{p}.attn_q.weight"))?;
+            let (q, q_gate) = match config.attn_output_gate {
+                true => {
+                    let (q, gate) = split_heads(q, config.n_head)?;
+                    (q, Some(gate))
+                }
+                false => (q, None),
+            };
+            let layer = LayerTensors {
+                attn_norm: pre_norm(&l.attn_norm)?,
+                q,
+                q_gate,
+                k: raw(format!("{p}.attn_k.weight"))?,
+                v: raw(format!("{p}.attn_v.weight"))?,
+                q_bias: bias(&l.attn_q_bias)?,
+                k_bias: bias(&l.attn_k_bias)?,
+                v_bias: bias(&l.attn_v_bias)?,
+                q_norm: norm_of(&l.attn_q_norm)?,
+                k_norm: norm_of(&l.attn_k_norm)?,
+                // The output projection is stored under either stem.
+                o: match read(&format!("{p}.attn_output.weight"))? {
+                    Some(_) => raw(format!("{p}.attn_output.weight"))?,
+                    None => raw(format!("{p}.attn_out.weight"))?,
+                },
+                o_bias: bias(&l.attn_output_bias)?,
+                sinks: bias(&l.attn_sinks)?,
+                ffn_norm: pre_norm(
+                    l.ffn_norm
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("{p}: no FFN norm"))?,
+                )?,
+                ffn,
+                post_attn_norm: norm_of(&l.post_attn_norm)?,
+                post_ffn_norm: norm_of(&l.post_ffn_norm)?,
+                window: l.sliding_window.unwrap_or(0),
+                prefill_window: l.prefill_mask_window.unwrap_or(0),
+                rope: table_of[i],
+            };
+            if layer.k.rows != kv_rows {
+                anyhow::bail!("{p}: key projections of different heads across the layers");
+            }
+            if let FfnTensors::Experts { down, shared, .. } = &layer.ffn {
+                if down.cols != spec.expert_ffn {
+                    anyhow::bail!("{p}: experts of different widths across the layers");
+                }
+                if shared
+                    .as_ref()
+                    .is_some_and(|sh| sh.down.cols != spec.shared_ffn)
+                {
+                    anyhow::bail!("{p}: shared experts of different widths across the layers");
+                }
+            }
+            Ok(layer)
+        };
     let half = cos.dim(1)?;
-    let mut stack =
-        crate::inference::kernel::vulkan::VulkanStack::new(device, spec, tensors, &tables, half)?;
+    let mut stack = crate::inference::kernel::vulkan::VulkanStack::new(
+        device,
+        spec.clone(),
+        layers.iter().enumerate().map(|(i, l)| tensors_of(i, l)),
+        &tables,
+        half,
+    )?;
     // The head goes with the last layer when the file's projection is in a format the
     // mat-vec reads; otherwise the host keeps it.
     if let Some(norm) = head_norm {

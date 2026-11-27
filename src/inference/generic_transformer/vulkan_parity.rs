@@ -164,6 +164,18 @@ fn prompt_of(n: usize) -> Vec<u32> {
     (0..n as u32).map(|i| 1000 + (i * 37) % 20000).collect()
 }
 
+/// Gives the OS the host memory of the copies of a model already dropped: the host's expert
+/// cache and the heap the allocator keeps.
+/// A model of more than half the test's memory then loads again after its host copy.
+fn release_host() {
+    #[cfg(feature = "gpu")]
+    crate::inference::moe_cpu::clear_expert_cache();
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// The greedy continuation of the prompt, and the decode rate in tokens per second.
 fn greedy(m: &mut GenericHeteroTransformer, prompt: &[u32]) -> (Vec<u32>, f64) {
     let mut tokens = vec![argmax(&m.forward(&ids(prompt), 0).unwrap())];
@@ -336,7 +348,18 @@ fn whole_on(
     tag: &str,
     d: &crate::inference::kernel::vulkan::DeviceInfo,
 ) -> Option<GenericHeteroTransformer> {
-    match fx.try_build(&fx.on_vulkan(d.index, fx.n_layers)) {
+    first_on(fx, tag, d, fx.n_layers)
+}
+
+/// The model with its first `layers` layers on Vulkan device `d`, the rest on the host, or
+/// `None` when the device cannot hold them.
+fn first_on(
+    fx: &Fixture,
+    tag: &str,
+    d: &crate::inference::kernel::vulkan::DeviceInfo,
+    layers: usize,
+) -> Option<GenericHeteroTransformer> {
+    match fx.try_build(&fx.on_vulkan(d.index, layers)) {
         Ok(model) => Some(model),
         Err(why) if why.contains("out of memory") => {
             println!("{tag} vulkan {}: the model does not fit, skipped", d.name);
@@ -350,7 +373,13 @@ fn whole_on(
 /// Vulkan argmax is the host's, or the native card's leaves the host's too. The
 /// free-running answers and the decode rates are printed beside.
 fn greedy_text_matches(tag: &str) {
+    greedy_text_matches_on(tag, None);
+}
+
+/// [`greedy_text_matches`] with the first `layers` layers on Vulkan, or all of them for `None`.
+fn greedy_text_matches_on(tag: &str, layers: Option<usize>) {
     let fx = Fixture::open_tag(tag);
+    let layers = layers.unwrap_or(fx.n_layers);
     let tokenizer =
         crate::inference::engine::llm_engine::build_tokenizer_from_gguf(&self_content(&fx.mmap))
             .unwrap();
@@ -358,10 +387,12 @@ fn greedy_text_matches(tag: &str) {
     let decode = |t: &[u32]| tokenizer.decode(t, false).unwrap_or_default();
     let (want, host_rate) = greedy(&mut fx.build(&fx.host()), &prompt);
     println!("{tag}: host {host_rate:.1} tok/s {:?}", decode(&want));
+    release_host();
     let host = fx.host_rows(&prompt, STEPS);
     let mut picks = Vec::new();
     for d in crate::inference::kernel::vulkan::devices() {
-        let Some(mut whole) = whole_on(&fx, tag, &d) else {
+        release_host();
+        let Some(mut whole) = first_on(&fx, tag, &d, layers) else {
             continue;
         };
         // One copy serves both runs.
@@ -453,12 +484,15 @@ fn first_layers_match(tag: &str, layers: usize, tolerance: f32) {
         .run_layers_in(h.clone(), None, 0, prompt.len(), 0, layers)
         .unwrap();
     let want = host_vec(&want);
+    // A large model's host copy is freed before each device copy loads.
+    drop(host);
     let embed = host_vec(&h);
     let change = want
         .iter()
         .zip(&embed)
         .fold(0f32, |m, (w, e)| m.max((w - e).abs()));
     for d in crate::inference::kernel::vulkan::devices() {
+        release_host();
         let mut m = fx.build(&fx.on_vulkan(d.index, layers));
         let (got, _) = m
             .run_layers_in(h.clone(), None, 0, prompt.len(), 0, layers)
@@ -706,6 +740,100 @@ mod lfm2 {
             assert!(want.iter().any(|w| w.0 == "Vulkan"), "{}", d.name);
             assert_eq!(m.device_layer_distribution(), want, "{}", d.name);
         }
+    }
+}
+
+/// The first layer that attends in the model of `fx`, which the host builds.
+fn first_attending(fx: &Fixture) -> usize {
+    let host = fx.build(&fx.host());
+    let first = (0..fx.n_layers)
+        .find(|&i| host.layers[i].attends())
+        .unwrap();
+    drop(host);
+    release_host();
+    first
+}
+
+/// A gated attention output between gated delta-net layers: the host runs the recurrent layers,
+/// Vulkan the ones that attend.
+mod qwen35 {
+    const TAG: &str = "qwen3.5:0.8b";
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
+    fn greedy_text() {
+        super::greedy_text_matches(TAG);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
+    fn first_layers() {
+        let fx = super::Fixture::open_tag(TAG);
+        super::first_layers_match(TAG, super::first_attending(&fx) + 1, 0.1);
+    }
+}
+
+/// A shared expert weighed by the sigmoid of its scalar gate beside the routed experts, behind a
+/// gated attention output: the first layers on Vulkan, as many as a 16 GB card holds.
+mod qwen35_moe {
+    const TAG: &str = "qwen3.5:35b";
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
+    fn first_layers() {
+        let fx = super::Fixture::open_tag(TAG);
+        super::first_layers_match(TAG, super::first_attending(&fx) + 1, 0.1);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
+    fn greedy_text() {
+        let fx = super::Fixture::open_tag(TAG);
+        super::greedy_text_matches_on(TAG, Some(fx.n_layers / 2));
+    }
+}
+
+/// Experts routed by the sigmoid of their logits and a choice bias, between short convolutions
+/// the host runs.
+mod lfm2_moe {
+    const TAG: &str = "lfm2:latest";
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
+    fn greedy_text() {
+        super::greedy_text_matches(TAG);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
+    fn first_layers() {
+        let fx = super::Fixture::open_tag(TAG);
+        let host = fx.build(&fx.host());
+        // The first layer that attends and routes its tokens to experts.
+        let first = (0..fx.n_layers)
+            .find(|&i| host.layers[i].attends() && host.layers[i].moe.is_some())
+            .unwrap();
+        drop(host);
+        super::release_host();
+        super::first_layers_match(TAG, first + 1, 0.1);
     }
 }
 
