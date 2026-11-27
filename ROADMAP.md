@@ -196,6 +196,7 @@ Smaller, by state then by priority:
 | Learned expert prediction | Speculation | A small network predicts the experts the next layer routes, the predicted ones are read ahead, and a streamed model decodes faster than with the previous layer's routing as the guess. | Planned |
 | Learned cluster placement | Cluster | A small network trained on the cluster's measured runs chooses the nodes, the layer cut and the tensor parallelism of a model, and the placement it picks is at least as fast as the one the measured cost model picks. | Planned |
 | Learned serving choices | Serving | The choice of path, chunk and product route for a request comes from a model trained on loken's measurements, and no request is slower than with the rules it replaces. | Planned |
+| GLM-5.4 | Models | GLM-5.4 loads from its published checkpoint and answers as the reference implementation does, its looped block of layers run on the generic route and its experts read from disk when they do not fit. | Planned |
 
 Fixes, by state then by priority:
 
