@@ -44,7 +44,8 @@ fn product() -> Vec<f32> {
     ignore = "needs a card and a checkpoint in the model store"
 )]
 async fn a_model_loaded_at_balanced_leaves_the_exact_products_exact() {
-    if crate::inference::place::device_probe::card_count() == 0 {
+    // The products below run on card 0: a process that cannot open it has nothing to check.
+    if Device::new_cuda(0).is_err() {
         return;
     }
     let (root, _) = models_dir();

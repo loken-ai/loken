@@ -363,6 +363,7 @@ async fn a_request_for_logprobs_behind_a_busy_worker_spells_its_answer() {
     let (state, dir, vocab) = server_with_tiny_model().await;
     let engine = state.get_engine(MODEL).await.expect("the model is loaded");
     engine.hold_lone_requests_on(true);
+    let batches = engine.batches_where_it_sits().await;
     // A short request moves the model into its batch worker, as a server on a card does.
     plain_completion(&state, prompt(PROMPT_WORDS, vocab, 5), 2).await;
     let busy = plain_completion(&state, prompt(PROMPT_WORDS, vocab, 70), MAX_TOKENS);
@@ -377,13 +378,15 @@ async fn a_request_for_logprobs_behind_a_busy_worker_spells_its_answer() {
     };
     let (busy, (in_worker, answer)) = tokio::join!(busy, asking);
     let _ = std::fs::remove_dir_all(&dir);
-    #[cfg(feature = "gpu")]
+    // The worker holds the model where it batches, unless the card refused it the pool.
     assert!(
-        crate::inference::place::device_probe::card_count() == 0 || in_worker,
-        "the model was not in its batch worker when the request for log-probabilities came"
+        !batches || in_worker || engine.batch_worker_refused(),
+        "the model sits where it batches, was not in its batch worker and was not refused one"
     );
-    #[cfg(not(feature = "gpu"))]
-    let _ = in_worker;
+    assert!(
+        batches || !in_worker,
+        "the model sits where it does not batch and is in a batch worker"
+    );
     assert!(!busy.is_empty(), "the busy request was not answered");
     answer.assert_spelled("the request for log-probabilities");
 }
