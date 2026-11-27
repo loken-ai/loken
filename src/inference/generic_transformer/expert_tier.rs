@@ -33,6 +33,15 @@ use crate::tensor::{Device, Result, Tensor};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// The copies into a layer's cache claimed by its holder, given back when it is dropped.
+struct CopiesClaimed<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for CopiesClaimed<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// What the tier knows of each expert and slot, under one lock: every access is one token's
 /// bookkeeping, short next to the launches around it.
 struct TierState {
@@ -190,6 +199,13 @@ pub struct LayerTier {
     copy: Arc<crate::tensor::gpu_runtime::driver::CudaStream>,
     /// A copy into the cache is queued or running.
     promoting: std::sync::atomic::AtomicBool,
+    /// The copy of the promotions a recorded step's request chose, held until the step that
+    /// may have read the slots before their experts left them has ended (see
+    /// [`LayerTier::promote_after_step`]).
+    held_copy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The request the card had posted once the held copy's experts had left the card's table,
+    /// while a copy is held: the copy may go once the card has posted 2 more.
+    held_from: Mutex<Option<u32>>,
     /// Microseconds a decoded token took here, smoothed: what a batch's rows cost one by one.
     decode_us: AtomicU64,
     /// What a decoded token moves, made on the first.
@@ -1278,10 +1294,25 @@ impl super::GenericHeteroTransformer {
         Ok(())
     }
 
+    /// Queue the copies into the caches held for the end of a recorded step: no step runs.
+    pub fn release_held_copies(&self) {
+        let draft = self.draft.as_ref().map(|d| &d.layer);
+        for tier in self
+            .layers
+            .iter()
+            .chain(draft)
+            .filter_map(|l| l.moe.as_ref().and_then(|m| m.tier.as_ref()))
+        {
+            tier.release_held_copy();
+        }
+    }
+
     /// A decode ends: each card records what the decode took of it since the slots came back,
     /// before another request's prefill moves the card's memory.
     /// The copies of the recurrent states kept for its steps go.
     pub fn note_decode_end(&mut self) {
+        // No step runs any more: the copies held for the end of one go.
+        self.release_held_copies();
         for stager in self.card_stagers() {
             stager.note_decode(self.routed_on(&stager));
         }
@@ -1751,6 +1782,8 @@ impl LayerTier {
             resident: false,
             copy,
             promoting: std::sync::atomic::AtomicBool::new(false),
+            held_copy: Mutex::new(None),
+            held_from: Mutex::new(None),
             decode_us: AtomicU64::new(0),
             scratch: Mutex::new(None),
             prompt_ids: Mutex::new(None),
@@ -1889,7 +1922,9 @@ impl LayerTier {
         }
         // The copies on their way look their slots up under the stacks' lock: they land before
         // the lock is taken to free the stacks, and one queued after it finds the slots lent.
-        self.settle();
+        // No promotion starts until the slots are lent.
+        self.claim_copies();
+        let _claimed = CopiesClaimed(&self.promoting);
         let mut extra = self.extra.lock().unwrap_or_else(|e| e.into_inner());
         if extra.is_none() {
             return false;
@@ -1993,8 +2028,7 @@ impl LayerTier {
             order.truncate(n);
             order
         };
-        self.settle();
-        self.promoting.store(true, Ordering::Release);
+        self.claim_copies();
         let tier = self.clone();
         let count = wanted.len();
         copier(self.dev.as_cuda_device().map_or(0, |d| d.0.ordinal()))
@@ -2029,9 +2063,44 @@ impl LayerTier {
     }
 
     /// Wait for the copy in flight, if any, to land.
+    /// A copy held for the end of a step is queued first: no step runs while the cache settles.
     pub fn settle(&self) {
+        self.release_held_copy();
         while self.promoting.load(Ordering::Acquire) {
             std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+    }
+
+    /// [`Self::settle`], then the copies into the cache are this caller's until it stores
+    /// `promoting` back to false: no promotion starts between the wait and the claim.
+    fn claim_copies(&self) {
+        loop {
+            self.release_held_copy();
+            if self
+                .promoting
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+    }
+
+    /// Queue the copy held for the end of a step, if any.
+    /// Called once the steps that may read the slots its promotions emptied have ended.
+    pub fn release_held_copy(&self) {
+        *self.held_from.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let held = self
+            .held_copy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(job) = held {
+            let sent = copier(self.dev.as_cuda_device().map_or(0, |d| d.0.ordinal())).send(job);
+            if sent.is_err() {
+                self.promoting.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -3431,7 +3500,7 @@ impl LayerTier {
     /// Every request ends here with the experts the card missed.
     /// Those not promoted have their pages dropped where memory is short (`drop_after_use`).
     pub(super) fn promote_up_to(self: &Arc<Self>, missing: &[u32], in_use: &[bool], most: usize) {
-        let promoted = self.promote_some(missing, in_use, most);
+        let promoted = self.promote_some(missing, in_use, most, false);
         let left: Vec<u32> = missing
             .iter()
             .copied()
@@ -3440,8 +3509,38 @@ impl LayerTier {
         self.drop_after_use(&left);
     }
 
-    /// [`Self::promote_up_to`] without the drop: the experts handed to the copy worker.
-    fn promote_some(self: &Arc<Self>, missing: &[u32], in_use: &[bool], most: usize) -> Vec<usize> {
+    /// [`Self::promote_up_to`] for the request of a recorded step: the experts leave their slots
+    /// in the card's table now, and the copy into those slots waits until the step that may
+    /// have read the table before ends.
+    /// A recorded step plans its slots on the card and is not waited for when its experts are
+    /// all cached: one planned before the table changed can still read a slot when the
+    /// promotion is chosen, and a copy into that slot would hand it bytes of two experts.
+    /// The steps end before the next one starts, so the copy is queued at the next step's start
+    /// ([`Self::release_held_copy`]), at the end of the decode, or when the cache settles.
+    pub(super) fn promote_after_step(
+        self: &Arc<Self>,
+        missing: &[u32],
+        in_use: &[bool],
+        most: usize,
+    ) {
+        let promoted = self.promote_some(missing, in_use, most, true);
+        let left: Vec<u32> = missing
+            .iter()
+            .copied()
+            .filter(|&e| !promoted.contains(&(e as usize)))
+            .collect();
+        self.drop_after_use(&left);
+    }
+
+    /// [`Self::promote_up_to`] without the drop: the experts handed to the copy worker, or held
+    /// for the end of the step when `after_step`.
+    fn promote_some(
+        self: &Arc<Self>,
+        missing: &[u32],
+        in_use: &[bool],
+        most: usize,
+        after_step: bool,
+    ) -> Vec<usize> {
         if most == 0 || self.promoting.swap(true, Ordering::AcqRel) {
             return Vec::new();
         }
@@ -3488,47 +3587,91 @@ impl LayerTier {
         }
         let promoted: Vec<usize> = chosen.iter().map(|&(expert, _)| expert).collect();
         let tier = self.clone();
-        copier(self.dev.as_cuda_device().map_or(0, |d| d.0.ordinal()))
-            .send(Box::new(move || {
-                let started = std::time::Instant::now();
-                let landed = (|| -> Result<()> {
-                    for &(expert, slot) in &chosen {
-                        tier.copy_in_async(expert, slot)?;
-                    }
-                    tier.copy
-                        .synchronize()
-                        .map_err(|e| crate::tensor::Error::msg(format!("slot copy: {e:?}")))
-                })();
-                // The job copied its experts one after the other: each took its share.
-                let upload_ns = started.elapsed().as_nanos() as u64 / chosen.len() as u64;
-                crate::inference::stage_prof::prof_record("tier slot upload", upload_ns);
-                let mut st = tier.state.lock().unwrap_or_else(|e| e.into_inner());
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let started = std::time::Instant::now();
+            let landed = (|| -> Result<()> {
                 for &(expert, slot) in &chosen {
-                    match &landed {
-                        Ok(()) => {
-                            st.owner[slot] = expert as i32;
-                            st.set_slot(expert, slot as i32);
-                            let count = st.counts[expert];
-                            st.admitted[expert] = Some(count);
-                            if let Some(a) = tier.admission.get() {
-                                a.note_upload(upload_ns);
-                            }
-                            tier.promotions.fetch_add(1, Ordering::Relaxed);
-                            graph::note_promotion();
+                    tier.copy_in_async(expert, slot)?;
+                }
+                tier.copy
+                    .synchronize()
+                    .map_err(|e| crate::tensor::Error::msg(format!("slot copy: {e:?}")))
+            })();
+            // The job copied its experts one after the other: each took its share.
+            let upload_ns = started.elapsed().as_nanos() as u64 / chosen.len() as u64;
+            crate::inference::stage_prof::prof_record("tier slot upload", upload_ns);
+            let mut st = tier.state.lock().unwrap_or_else(|e| e.into_inner());
+            for &(expert, slot) in &chosen {
+                match &landed {
+                    Ok(()) => {
+                        st.owner[slot] = expert as i32;
+                        st.set_slot(expert, slot as i32);
+                        let count = st.counts[expert];
+                        st.admitted[expert] = Some(count);
+                        if let Some(a) = tier.admission.get() {
+                            a.note_upload(upload_ns);
                         }
-                        Err(e) => {
-                            tracing::warn!(
-                                "expert tier: copying expert {expert} to slot {slot}: {e}"
-                            );
-                            st.owner[slot] = -1;
-                        }
+                        tier.promotions.fetch_add(1, Ordering::Relaxed);
+                        graph::note_promotion();
+                    }
+                    Err(e) => {
+                        tracing::warn!("expert tier: copying expert {expert} to slot {slot}: {e}");
+                        st.owner[slot] = -1;
                     }
                 }
-                drop(st);
-                tier.promoting.store(false, Ordering::Release);
-            }))
-            .ok();
+            }
+            drop(st);
+            tier.promoting.store(false, Ordering::Release);
+        });
+        match after_step {
+            true => {
+                *self.held_copy.lock().unwrap_or_else(|e| e.into_inner()) = Some(job);
+                // The table's new entries reach the card before the posted request is read.
+                std::sync::atomic::fence(Ordering::SeqCst);
+                *self.held_from.lock().unwrap_or_else(|e| e.into_inner()) = self.posted_request();
+            }
+            false => {
+                copier(self.dev.as_cuda_device().map_or(0, |d| d.0.ordinal()))
+                    .send(job)
+                    .ok();
+            }
+        }
         promoted
+    }
+
+    /// The expert each slot holds, as [`TierState::owner`] says.
+    #[cfg(test)]
+    fn owners_for_test(&self) -> Vec<i32> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owner
+            .clone()
+    }
+
+    /// Whether slot `slot` of the card's three stacks holds the bytes of expert `expert`.
+    #[cfg(test)]
+    fn slot_holds_for_test(&self, slot: usize, expert: usize) -> Result<bool> {
+        let cd = self.dev.as_cuda_device()?;
+        cd.0.context()
+            .bind_to_thread()
+            .map_err(|e| crate::tensor::Error::msg(format!("bind context: {e:?}")))?;
+        for i in 0..3 {
+            let eb = self.expert_bytes[i];
+            let want = &self.host[i].native_qtensor().data()[expert * eb..(expert + 1) * eb];
+            let mut got = vec![0u8; eb];
+            driver("slot read", unsafe {
+                crate::tensor::gpu_runtime::driver::sys::cuMemcpyDtoH_v2(
+                    got.as_mut_ptr() as *mut std::ffi::c_void,
+                    self.slot_addr(i, slot)?,
+                    eb,
+                )
+            })?;
+            if got != want {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Expert `expert` of the host stacks into slot `slot` of the card's, queued on the copy
@@ -7446,6 +7589,90 @@ mod tests {
             .fold(0f32, f32::max);
         assert!(worst <= 2e-2 * peak, "max diff {worst} of {peak}");
         drop(worker);
+    }
+
+    /// A promotion chosen by the request of a recorded step empties its slot in the card's
+    /// table at once, but copies nothing into it while a step planned before may still read
+    /// it: the slot keeps the bytes of the expert that left until the steps have ended.
+    /// A step that read the old table between the answer and the copy would otherwise read
+    /// another expert's bytes, their block scales among them, under the expert it named.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+    fn a_slot_a_recorded_step_may_still_read_takes_no_copy_before_the_step_ends() {
+        let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("skipping: no usable CUDA device");
+            return;
+        };
+        let (experts, used, hidden, ffn) = (32usize, 4usize, 64usize, 64usize);
+        let mut tiered = layer(&card, experts, used, hidden, ffn);
+        let widest = [0, 1, 2].map(|i| {
+            [
+                tiered.gate_exps_sep.as_ref().unwrap(),
+                tiered.up_exps_sep.as_ref().unwrap(),
+                &tiered.down_exps,
+            ][i]
+                .native_qtensor()
+                .data()
+                .len()
+        });
+        let stager = CardStager::holding(&card, widest, experts, used).unwrap();
+        let built = LayerTier::new(&tiered, &card, 6)
+            .unwrap()
+            .with_stage(&stager, 0, false)
+            .unwrap();
+        tiered.tier = Some(Arc::new(built));
+        let tier = tiered.tier.clone().unwrap();
+        tier.enable_graph(&tiered, 4).unwrap();
+        let worker = TierWorker::start(&card, vec![("layer 0".into(), tier.clone())]).unwrap();
+        GRAPH_WITHOUT_CAPTURE.store(true, Ordering::Relaxed);
+        // Tokens of their own route to experts the cache lacks, until a request's promotion
+        // takes a slot an expert held.
+        let mut seen = 0usize;
+        let mut read_wrong = Vec::new();
+        for round in 0..64u64 {
+            let before = tier.owners_for_test();
+            let x = values(hidden, 300 + round % 8, 1.0);
+            let on_card = Tensor::from_vec(x, (1, 1, hidden), &card).unwrap();
+            let _ = tiered
+                .forward(&on_card, &on_card, hidden, 1e-5, false)
+                .unwrap();
+            card.synchronize().unwrap();
+            tier.wait_answered();
+            // The worker chooses its promotion once it has answered; a copy sent at once has
+            // landed well within the wait.
+            let mut taken = Vec::new();
+            for _ in 0..50 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let now = tier.owners_for_test();
+                taken = (0..now.len())
+                    .filter(|&s| before[s] >= 0 && now[s] != before[s])
+                    .collect();
+                if !taken.is_empty() {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            for &s in &taken {
+                seen += 1;
+                if !tier.slot_holds_for_test(s, before[s] as usize).unwrap() {
+                    read_wrong.push((round, s, before[s]));
+                }
+            }
+            // No step runs: the held copies go, and land.
+            tier.settle();
+            if seen >= 3 {
+                break;
+            }
+        }
+        GRAPH_WITHOUT_CAPTURE.store(false, Ordering::Relaxed);
+        drop(worker);
+        assert!(seen > 0, "no promotion took a slot an expert held");
+        assert!(
+            read_wrong.is_empty(),
+            "slots copied into before the step that may read them ended (round, slot, expert \
+             that left): {read_wrong:?}"
+        );
     }
 
     #[test]

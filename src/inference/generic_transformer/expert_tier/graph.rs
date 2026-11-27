@@ -1373,12 +1373,34 @@ impl LayerTier {
         )
     }
 
+    /// The request number the card last posted for this layer, `None` for a layer whose steps
+    /// are not recorded.
+    pub(super) fn posted_request(&self) -> Option<u32> {
+        self.graph.get().map(|g| g.mail.request())
+    }
+
+    /// Queue the copy held for the end of a step once the card has posted `request`, 2 past
+    /// the one it had posted when the copy's experts left the table.
+    /// A plan posted after that reads the table as it stands since, and the card ran the
+    /// kernels of the plan before it, the last one that may have read the slots, first.
+    fn release_held_copy_once_passed(&self, request: u32) {
+        let passed = self
+            .held_from
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|from| request.wrapping_sub(from) as i32 >= 2);
+        if passed {
+            self.release_held_copy();
+        }
+    }
+
     /// Answer the layer's request if the card posted one since the last answer. Whether it did.
     /// `beat` tells the worker's health which step it is at.
     pub(super) fn serve_graph_request(self: &Arc<Self>, beat: &dyn Fn(usize)) -> Result<bool> {
         let Some(g) = self.graph.get() else {
             return Ok(false);
         };
+        self.release_held_copy_once_passed(g.mail.request());
         if g.mail.request() == g.done.load(Ordering::Relaxed) {
             return Ok(false);
         }
@@ -1666,7 +1688,7 @@ impl LayerTier {
         g.done.store(req.seq, Ordering::Relaxed);
         laps.mark("tier worker: answer");
         beat(PROMOTING);
-        self.promote_up_to(&missing, &in_use, super::ADAPT_SWAPS_A_REQUEST);
+        self.promote_after_step(&missing, &in_use, super::ADAPT_SWAPS_A_REQUEST);
         laps.mark("tier worker: promote");
         // The leader says what a request costs the host, once per window of requests.
         let us = started.elapsed().as_nanos() as u64;

@@ -318,7 +318,9 @@ impl GenericHeteroTransformer {
 
     /// Before a token runs through the expert caches' layers: an error while a card's tier
     /// worker stands stalled or failed, a stall being lifted once the worker serves again.
+    /// The steps before have ended, so the copies into the caches held for their end go.
     pub fn tier_check(&self) -> crate::tensor::Result<()> {
+        self.release_held_copies();
         self.tier_workers.iter().try_for_each(|w| w.check())
     }
 

@@ -164,6 +164,9 @@ impl super::GenericHeteroTransformer {
     /// No card holds a cache of the experts: no decode to measure.
     pub fn note_decode_end(&mut self) {}
 
+    /// No card holds a cache of the experts: no copy into one is held.
+    pub fn release_held_copies(&self) {}
+
     /// No card holds a cache of the experts: the step runs as it is.
     pub fn step_within_card_room<T>(
         &mut self,
