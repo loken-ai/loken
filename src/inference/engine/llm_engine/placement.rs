@@ -36,6 +36,8 @@ pub(crate) struct Ask {
     /// The most positions a request of this model asked the cache to hold, 0 before any.
     /// A window nobody asked for is not cut below it for speed while the cards hold it.
     pub(crate) longest_context: u64,
+    /// The file of the routing counts the model's runs wrote.
+    pub(crate) expert_profile: Option<String>,
 }
 
 impl LlmEngine {
@@ -61,6 +63,7 @@ impl LlmEngine {
                 .kept()
                 .longest_context
                 .max(pace::Pace::load(&self.config.model_id).map_or(0, |k| k.longest_context)),
+            expert_profile: self.config.expert_profile.clone(),
         }
     }
 
@@ -1422,12 +1425,46 @@ pub(crate) fn plan(
     // Whether the routed experts left on the host can have a cache of them on the cards: the
     // file says, from its stacks' formats.
     let cached_experts = crate::inference::generic_transformer::expert_tier::header_serves(content);
-    let expert_split = generic_weights
+    let layer_bytes = generic_weights
         .layer_dense_and_expert_bytes(content, num_layers)
-        .filter(|_| layer_share.is_none() && card_mixers.is_none())
-        .and_then(|layers| {
-            demand.plan_host_experts(&first_plan, &cuda_devices, &layers, cached_experts)
-        });
+        .filter(|_| layer_share.is_none() && card_mixers.is_none());
+    let expert_split = layer_bytes.as_ref().and_then(|layers| {
+        demand.plan_host_experts(&first_plan, &cuda_devices, layers, cached_experts)
+    });
+    // Layers whose experts all live in host memory run on cards of unequal speeds: the cut
+    // follows the speeds as far as each card's room and its cache of experts allow.
+    let expert_split = match (expert_split, &layer_bytes, routed) {
+        (Some(p), Some(layers), Some(r)) if cached_experts => {
+            let hits = routing_hits(ask.expert_profile.as_deref(), num_layers, r.experts);
+            match hits {
+                Some(hits) => {
+                    let widest = layers.iter().map(|l| l.1).max().unwrap_or(0);
+                    let stack = crate::inference::place::speed_cut::CutStack {
+                        layers,
+                        kv_bytes_per_layer: demand.kv_bytes_per_layer,
+                        head_bytes: demand.head_bytes,
+                        experts: r.experts,
+                        used: r.used,
+                        row_flops,
+                        prompt_rows: (ctx_for_planning as usize).max(super::PREFILL_CHUNK_TOKENS),
+                        hits: &hits,
+                        staged_bytes: crate::inference::place::speed_cut::staged_bytes(widest),
+                        host_locks_experts: layers.iter().map(|l| l.1).sum::<u64>()
+                            <= crate::inference::place::expert_cache::host_pin_budget(),
+                    };
+                    Some(crate::inference::place::speed_cut::by_speed(
+                        &p,
+                        &stack,
+                        &cuda_devices,
+                        demand.runtime_reserve,
+                        crate::inference::place::ladder::card_speed,
+                    ))
+                }
+                None => Some(p),
+            }
+        }
+        (p, _, _) => p,
+    };
     if let Some(p) = &expert_split {
         info!(
             "📦 routed experts of layers {}-{} kept in host memory; every layer's attention stays on a card",
@@ -1480,6 +1517,37 @@ pub(crate) fn plan(
             kv_tier,
         }),
     })
+}
+
+/// For each of the `layers` layers, the share of its routes its most routed experts take, read
+/// from the routing counts at `profile`.
+/// `None` without a profile, or with one of another shape.
+fn routing_hits(profile: Option<&str>, layers: usize, experts: usize) -> Option<Vec<Vec<f64>>> {
+    use crate::inference::generic_transformer::expert_profile::ExpertProfile;
+    let path = profile?;
+    let read = match ExpertProfile::read_if_present(std::path::Path::new(path)) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            info!("layers stay cut by memory: no routing profile at {path} yet");
+            return None;
+        }
+        Err(e) => {
+            info!("layers stay cut by memory: {e}");
+            return None;
+        }
+    };
+    if read.layers != layers || read.experts != experts {
+        info!(
+            "layers stay cut by memory: the routing profile counts {} layers of {} experts, the model has {layers} of {experts}",
+            read.layers, read.experts
+        );
+        return None;
+    }
+    Some(
+        (0..layers)
+            .map(|l| crate::inference::place::speed_cut::hits_from_counts(read.layer(l)))
+            .collect(),
+    )
 }
 
 impl Layers {

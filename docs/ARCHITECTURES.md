@@ -744,6 +744,7 @@ It was measured before the head moved to the native tensor substrate.
 | File | Role |
 |---|---|
 | `src/inference/place/plan.rs` | Heterogeneous plan of every block stack: pack the fastest card first, spill card to card to host, never run out of memory. |
+| `src/inference/place/speed_cut.rs` | Cuts a mixture's layers across cards of unequal speeds when its experts live in host memory. The cut follows each card's measured read, product and link rates, its room and its cache of experts. |
 | `src/inference/place/tensor_parallel.rs` | Splits every layer across a group of cards, a mixture's experts by range, when the model does not fit 1 card and the measured reads, links and sums predict it faster. |
 | `src/inference/place/vram_manager.rs` | The one place placement reads card state from. Trims pools before the probe, keeps a reclaim registry for idle media residents, reserves headroom for a hot component before it loads. |
 | `src/tensor/dry.rs`, `src/tensor/heap.rs`, `src/inference/place/dry_plan.rs` | Break the circularity. They measure a request's peak by running the forward on a device that allocates nothing, then replay the allocator's chunk and hole behaviour on it. |

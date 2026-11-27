@@ -409,6 +409,43 @@ pub fn card_link(idx: usize) -> Option<f64> {
     }
 }
 
+/// A card's matrix product rate in GFLOP/s, read once: what the probe timed, or two operations
+/// per core per cycle where it could not time one.
+/// `None` where the probe has no figure.
+pub fn card_product_rate(idx: usize) -> Option<f64> {
+    #[cfg(feature = "gpu")]
+    {
+        static RATE: std::sync::OnceLock<Vec<(usize, u64)>> = std::sync::OnceLock::new();
+        RATE.get_or_init(|| {
+            super::device_probe::probe_cuda_gpus()
+                .iter()
+                .map(|g| (g.index, g.perf_score))
+                .collect()
+        })
+        .iter()
+        .find(|(i, _)| *i == idx)
+        .map(|(_, r)| *r as f64)
+        .filter(|r| *r > 0.0)
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = idx;
+        None
+    }
+}
+
+/// A card's speeds as the cut of layers by speed reads them: its memory read rate, its product
+/// rate and its link to the host.
+/// `None` when one of them is not known.
+pub fn card_speed(idx: usize) -> Option<super::speed_cut::CardSpeed> {
+    // GB/s and GFLOP/s are thousands of bytes and operations a microsecond.
+    Some(super::speed_cut::CardSpeed {
+        read_bytes_per_us: card_bandwidth(idx)? * 1e3,
+        flops_per_us: card_product_rate(idx)? * 1e3,
+        link_bytes_per_us: card_link(idx)? * 1e3,
+    })
+}
+
 /// The card a plan's first block runs on, when it runs on a card.
 fn first_card(plan: &HeteroPlan) -> Option<usize> {
     plan.segments.first().and_then(|s| match s.kind {

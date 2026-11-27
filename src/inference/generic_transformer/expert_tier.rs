@@ -4026,7 +4026,7 @@ impl CardStager {
 
     /// Bytes the rooms of a wide batch take on the card at their widest: a layer's whole stacks.
     pub fn full_bytes(&self) -> u64 {
-        2 * self.widest.iter().sum::<usize>() as u64
+        crate::inference::place::speed_cut::staged_bytes(self.widest.iter().sum::<usize>() as u64)
     }
 
     /// Bytes the rooms of a wide batch take on the card with `stacks` bytes in each arena.
