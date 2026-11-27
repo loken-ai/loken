@@ -874,7 +874,17 @@ impl PiperModel {
 }
 
 // -- High-level voice: text -> phonemes (espeak) -> ids -> waveform ---------------------------------
+use crate::inference::media::speech_text::Piece;
 use std::collections::HashMap;
+
+/// The symbols of the IPA `ipa` that the voice's `pmap` holds, one per character, in order.
+/// A space stays a word boundary.
+fn ipa_symbols(ipa: &str, pmap: &HashMap<String, Vec<u32>>) -> Vec<String> {
+    ipa.chars()
+        .map(|c| c.to_string())
+        .filter(|c| pmap.contains_key(c) || c == " ")
+        .collect()
+}
 
 pub struct PiperVoice {
     model: PiperModel,
@@ -981,9 +991,29 @@ impl PiperVoice {
         ids
     }
 
-    /// Full text->speech: returns f32 PCM at `sample_rate`, peak-normalized to a usable level.
-    pub fn tts(&self, text: &str, o: SynthOpts) -> Result<Vec<f32>> {
-        let phonemes = self.phonemize(text)?;
+    /// The phoneme symbols of the prepared runs `pieces`, a space between 2 runs.
+    /// A run of words is phonemised by `phonemize`.
+    /// A pronunciation gives its own IPA symbols, through `ipa_symbols`.
+    fn phonemize_pieces(&self, pieces: &[Piece]) -> Result<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        for piece in pieces {
+            let symbols = match piece {
+                Piece::Text(text) if text.trim().is_empty() => continue,
+                Piece::Text(text) => self.phonemize(text)?,
+                Piece::Ipa { ipa, .. } => ipa_symbols(ipa, &self.pmap),
+            };
+            if !out.is_empty() {
+                out.push(" ".into());
+            }
+            out.extend(symbols);
+        }
+        Ok(out)
+    }
+
+    /// Full text->speech of the prepared runs `pieces`: f32 PCM at `sample_rate`,
+    /// peak-normalized to a usable level.
+    pub fn tts(&self, pieces: &[Piece], o: SynthOpts) -> Result<Vec<f32>> {
+        let phonemes = self.phonemize_pieces(pieces)?;
         if phonemes.is_empty() {
             return Err(err("piper: no phonemes for input"));
         }
@@ -1321,6 +1351,33 @@ fn randn_seeded(shape: (usize, usize, usize), seed: u64, dev: &Device) -> Result
         i += 2;
     }
     Tensor::from_vec_f32(v, shape)?.to_device(dev)
+}
+
+#[cfg(test)]
+mod ipa_tests {
+    use super::ipa_symbols;
+    use std::collections::HashMap;
+
+    /// An inline pronunciation reaches the voice symbol by symbol, stress marks included.
+    #[test]
+    fn an_inline_pronunciation_reaches_the_voice_intact() {
+        let ipa = "lˈoʊkən ɹˈʌn";
+        let pmap: HashMap<String, Vec<u32>> = ipa
+            .chars()
+            .filter(|c| *c != ' ')
+            .enumerate()
+            .map(|(i, c)| (c.to_string(), vec![i as u32]))
+            .collect();
+        let symbols: String = ipa_symbols(ipa, &pmap).concat();
+        assert_eq!(symbols, ipa);
+    }
+
+    /// A symbol the voice does not know is dropped, like the symbols espeak gives.
+    #[test]
+    fn an_unknown_symbol_is_dropped() {
+        let pmap: HashMap<String, Vec<u32>> = [("a".to_string(), vec![1])].into();
+        assert_eq!(ipa_symbols("aʔa", &pmap), ["a", "a"]);
+    }
 }
 
 #[cfg(test)]

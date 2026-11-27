@@ -724,6 +724,39 @@ fn split_into_sentences_empty_and_whitespace_only_yield_empty_vec() {
     assert!(split_into_sentences("\n\n  ").is_empty());
 }
 
+/// The dots of an IPA pronunciation are no sentence end, and the sentence after it is cut.
+#[test]
+fn split_into_sentences_keeps_a_pronunciation_whole() {
+    let out = split_into_sentences(
+        r#"Say <phoneme ph="ˈtoʊ.mɑː.toʊ">tomato</phoneme> now. Then [it](/ɪ.t/) stops."#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            r#"Say <phoneme ph="ˈtoʊ.mɑː.toʊ">tomato</phoneme> now."#,
+            "Then [it](/ɪ.t/) stops.",
+        ]
+    );
+}
+
+/// The speech route cuts a `<speak>` document into well-formed inline chunks.
+#[tokio::test]
+async fn the_speech_route_cuts_a_speak_document_into_inline_chunks() {
+    let engine = crate::inference::engine::TtsEngine::default();
+    let chunks = super::decode::speech_chunks(
+        &engine,
+        r#"<speak>The KV cache filled. <p>Free <phoneme alphabet="ipa" ph="ˈvi.ræm">VRAM</phoneme>.</p></speak>"#,
+    )
+    .await;
+    assert_eq!(
+        chunks,
+        vec![
+            "The KV cache filled.".to_string(),
+            r#"Free <phoneme alphabet="ipa" ph="ˈvi.ræm">VRAM</phoneme>."#.to_string(),
+        ]
+    );
+}
+
 #[test]
 fn split_into_sentences_text_without_terminator_falls_back_to_whole_text() {
     // The trailing-tail branch handles inputs with no terminator
@@ -1914,5 +1947,61 @@ async fn a_recording_longer_than_a_window_returns_the_time_of_each_word() {
         last_start > window,
         "words are timed after the first window"
     );
+    let _ = std::fs::remove_dir_all(&hf);
+}
+
+/// A sentence holding VRAM, KV, MoE, OOM and TP is spoken, then transcribed back with the same
+/// words.
+/// The words are compared by their letters alone, since a transcript writes a spelt acronym
+/// with or without spaces, dots and hyphens.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the CustomVoice and whisper-large-v3-turbo checkpoints in the test store"
+)]
+async fn a_sentence_of_acronyms_is_transcribed_back_with_the_same_words() {
+    const SPEECH: &str = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice";
+    const ASR: &str = "openai/whisper-large-v3-turbo";
+    let source = crate::config::Config::load_test()
+        .get_hf_models_dir()
+        .join("hub");
+    let hf = crate::inference::generic_transformer::class_load::tests::scratch("acronyms");
+    std::fs::create_dir_all(hf.join("hub")).unwrap();
+    for repo in [SPEECH, ASR] {
+        let dir = format!("models--{}", repo.replace('/', "--"));
+        if !source.join(&dir).is_dir() {
+            eprintln!("{repo} is not in the test store");
+            return;
+        }
+        std::os::unix::fs::symlink(source.join(&dir), hf.join("hub").join(&dir)).unwrap();
+    }
+    let state = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        hf.to_string_lossy().to_string(),
+    );
+    let text =
+        "The MoE model ran out of VRAM, so the KV cache hit an OOM, and TP fixed the problem.";
+    let spoken = super::decode::audio_speech(
+        axum::extract::State(state.clone()),
+        axum::http::HeaderMap::new(),
+        Json(serde_json::json!({
+            "model": SPEECH, "voice": "ryan", "language": "en", "input": text,
+        })),
+    )
+    .await;
+    assert_eq!(spoken.status().as_u16(), 200);
+    let wav = axum::body::to_bytes(spoken.into_body(), 1 << 28)
+        .await
+        .unwrap()
+        .to_vec();
+    let heard = transcribe_wav(&state, ASR, "en", wav).await;
+    let letters = |text: &str| -> String {
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    eprintln!("heard: {heard}");
+    assert_eq!(letters(&heard), letters(text), "heard: {heard}");
     let _ = std::fs::remove_dir_all(&hf);
 }

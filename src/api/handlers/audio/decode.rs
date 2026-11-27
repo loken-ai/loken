@@ -2531,25 +2531,38 @@ pub(super) fn seed_of_text(text: &str) -> u64 {
 
 /// The texts `input` is synthesised in, one engine call each: the chunks of a model whose
 /// family splits a text itself, the sentences otherwise.
+/// A `<speak>` document is first reduced to its inline form, so each chunk stays well formed.
 pub(super) async fn speech_chunks(
     engine: &crate::inference::engine::TtsEngine,
     input: &str,
 ) -> Vec<String> {
-    match engine.own_chunks(input).await {
+    let input = crate::inference::media::speech_text::inline_form(input);
+    match engine.own_chunks(&input).await {
         Some(chunks) => chunks,
-        None => split_into_sentences(input),
+        None => split_into_sentences(&input),
     }
 }
 
 /// Split text into rough sentence chunks (period/!/?). Falls back to a
 /// length cap so a single very long "sentence" still streams in
 /// pieces. Used by streaming TTS to lower latency-to-first-byte.
+///
+/// No cut falls inside an inline pronunciation or an inline SSML element.
 pub(super) fn split_into_sentences(text: &str) -> Vec<String> {
     const HARD_CAP_CHARS: usize = 240;
+    let spans = crate::inference::media::speech_text::markup_spans(text);
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
-    for ch in text.chars() {
+    for (at, ch) in text.char_indices() {
         cur.push(ch);
+        // A cut after this character would fall inside a markup.
+        let next = at + ch.len_utf8();
+        if spans
+            .iter()
+            .any(|span| span.start < next && next < span.end)
+        {
+            continue;
+        }
         // Sentence terminators across major scripts:
         //   ASCII (en/fr/de/es/...): . ! ?
         //   CJK (zh/ja/ko):          。 ！ ？  ︒ (small variants)

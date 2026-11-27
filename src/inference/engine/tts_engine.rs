@@ -565,12 +565,12 @@ impl TtsEngine {
         out: tokio::sync::mpsc::UnboundedSender<Vec<f32>>,
     ) -> AnyResult<()> {
         // Every speech model reads the prepared text.
-        // Acronyms are spelt, the lexicon's words replaced, inline pronunciations read as their word.
-        let text = crate::inference::media::speech_text::prepare(
+        // A phonemiser takes the runs, a model that reads letters takes their text.
+        let prepared = crate::inference::media::speech_text::prepare(
             &text,
             crate::inference::media::speech_text::lexicon(),
-            false,
         );
+        let text = prepared.text();
         if !self.is_loaded().await {
             self.load_parler(None).await?;
         }
@@ -594,7 +594,7 @@ impl TtsEngine {
                             .map_err(|_| anyhow!("tts: the listener is gone"))
                     }),
                     _ => {
-                        let r = synthesize_blocking(s, &text, &params)?;
+                        let r = synthesize_blocking(s, &prepared, &params)?;
                         out.send(r.pcm)
                             .map_err(|_| anyhow!("tts: the listener is gone"))
                     }
@@ -630,11 +630,10 @@ impl TtsEngine {
     /// checkpoint's native rate (see `TtsResult.sample_rate`).
     pub async fn synthesize(&self, text: String, params: TtsSynthParams) -> AnyResult<TtsResult> {
         // Every speech model reads the prepared text.
-        // Acronyms are spelt, the lexicon's words replaced, inline pronunciations read as their word.
-        let text = crate::inference::media::speech_text::prepare(
+        // A phonemiser takes the runs, a model that reads letters takes their text.
+        let prepared = crate::inference::media::speech_text::prepare(
             &text,
             crate::inference::media::speech_text::lexicon(),
-            false,
         );
         if !self.is_loaded().await {
             self.load_parler(None).await?;
@@ -653,7 +652,7 @@ impl TtsEngine {
                 let s = guard
                     .as_mut()
                     .ok_or_else(|| anyhow!("tts unloaded mid-synthesize"))?;
-                synthesize_blocking(s, &text, &params)
+                synthesize_blocking(s, &prepared, &params)
             })
         })
         .await
@@ -1320,11 +1319,14 @@ pub fn qwen3_clone_streamed(
 // Internal: synthesis pipeline
 // ------------------------------------------------------------
 
+/// Speaks the prepared text `prepared`.
+/// A phonemiser takes its runs, any other model its text.
 fn synthesize_blocking(
     s: &mut TtsModelState,
-    text: &str,
+    prepared: &crate::inference::media::speech_text::Prepared,
     params: &TtsSynthParams,
 ) -> AnyResult<TtsResult> {
+    let text = &prepared.text();
     let sample_rate = s.sample_rate;
     match &mut s.backend {
         Backend::Parler(inner) => synthesize_parler(inner, &s.device, sample_rate, text, params),
@@ -1337,7 +1339,7 @@ fn synthesize_blocking(
                 ..SynthOpts::default()
             };
             let pcm = voice
-                .tts(text, opts)
+                .tts(prepared.pieces(), opts)
                 .map_err(|e| anyhow!("piper synth: {e}"))?;
             Ok(TtsResult { pcm, sample_rate })
         }
@@ -1708,7 +1710,11 @@ mod qwen3_tts_tests {
             language: Some("english".to_string()),
             ..TtsSynthParams::default()
         };
-        synthesize_blocking(state, text, &params).unwrap()
+        let prepared = crate::inference::media::speech_text::prepare(
+            text,
+            crate::inference::media::speech_text::lexicon(),
+        );
+        synthesize_blocking(state, &prepared, &params).unwrap()
     }
 
     /// The published checkpoint speaks the fixture text at its rate, gives the same samples for

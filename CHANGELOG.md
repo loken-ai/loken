@@ -8,7 +8,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 - Audio: time each word and cut long recordings at their silences.
 - API: preview a model's placement with loken fit and /api/models/plan.
-- Speech: spell acronyms and read pronunciation lexicons, PLS files included.
+- Speech: spell acronyms, take inline pronunciations and read PLS lexicons.
 - API: rank documents by late interaction when the rerank model is an embedding model.
 - API: return one vector per token on /pooling with token_embed and on /v1/multi-vector.
 - API: return Cohere embeddings as int8, uint8, binary and ubinary vectors.

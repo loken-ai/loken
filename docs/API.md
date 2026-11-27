@@ -328,6 +328,43 @@ Every speech engine answers every format, at the rate and channel count it produ
 - `stream` sends each sentence as it is spoken.
 - `stream_format` `sse` answers every format as a base64 clip in its `done` event.
 
+#### How the text is read
+
+Every speech model reads `input` through 1 preparation step, before its own tokens or phonemes.
+
+| In the text | Read as |
+|---|---|
+| A word of 2 capitals or more, with more capitals than small letters: `KV`, `MoE`, `RTX4090` | Its letters, a run of digits kept as 1 number: `K V`, `M O E`, `R T X 4090` |
+| Capitals with a final `s`: `GPUs` | Its letters, then `'s`: `G P U's` |
+| A camel-case part of 2 capitals or more: `OpenAI`, `macOS` | That part spelt: `Open A I`, `mac O S` |
+| `<phoneme alphabet="ipa" ph="lˈoʊkən">loken</phoneme>` | The IPA of `ph`. `alphabet` defaults to `ipa`. `x-arpabet` is converted to IPA |
+| The inline form of misaki, the word in brackets then the IPA between slashes in parentheses | The IPA between the slashes |
+| `<sub alias="kilobyte">KB</sub>` | The alias, as written |
+| `<say-as interpret-as="characters">abc</say-as>`, or `spell-out` | Its letters |
+| A word of the lexicon | Its entry |
+| A `<speak>` document | Its text and the elements above. A `break` becomes a space. Any other element is read as its content |
+
+- The inline syntax is the `phoneme`, `sub` and `say-as` elements of SSML 1.1.
+- The 2 forms of a pronunciation:
+
+```text
+Say <phoneme alphabet="ipa" ph="lˈoʊkən">loken</phoneme> or [loken](/lˈoʊkən/).
+```
+
+- A model that takes phonemes, such as a Piper voice, takes the IPA as written.
+- A model that reads text takes an English respelling of the IPA: `lˈoʊkən` is read as `lohkuhn`.
+- A word written in capitals is spelt. Write it in small letters, or give it a lexicon entry, to have it read as a word.
+- A markup that does not parse is read as text.
+
+The lexicon:
+
+- The built-in English lexicon is [`speech_lexicon.tsv`](../src/inference/media/speech_lexicon.tsv), carried by the binary.
+- A line is `TERM<TAB>say<TAB>TEXT` or `TERM<TAB>ipa<TAB>IPA`.
+- The files `speech_lexicons` names in the [configuration](CONFIGURATION.md) are read on top of it, in PLS, this format or CMUdict.
+- A later file wins over an earlier one and over the built-in entries.
+- A term matches its own spelling, and that spelling with a capital first letter.
+- A term written in capitals alone matches the word in any case.
+
 #### pocket-tts
 
 - It speaks a long text in the chunks its reference generates apart: its sentences grouped up to the reference's chunk of tokens, a longer sentence cut at its clauses.
