@@ -316,6 +316,8 @@ fn decode_on_selection(
     let mut detok = StreamDetokenizer::default();
     let mut finish = FinishReason::MaxTokens;
     let decode_start = std::time::Instant::now();
+    // A decoded step whose logits are not finite is read again once a request.
+    let mut read_again = false;
 
     while generated.len() < max_tokens {
         crate::request_metrics::note_decoded(generated.len());
@@ -327,6 +329,22 @@ fn decode_on_selection(
         let mut row = apply_repeat_penalty(&row, &recent_tokens, repeat_penalty, repeat_last_n)?
             .to_dtype(crate::tensor::DType::F32)?
             .to_vec1::<f32>()?;
+        // A NaN or a positive infinite logit leaves the draw no weight to read.
+        // The step is then read again without its recording, from a state of known origin.
+        // The rows of a prompt with media are not tokens to read again.
+        if !generated.is_empty()
+            && !read_again
+            && pos == recent_tokens.len()
+            && row.iter().any(|v| v.is_nan() || *v == f32::INFINITY)
+        {
+            read_again = true;
+            #[cfg(feature = "gpu")]
+            step_graph.give_up(&mut state.model);
+            if let Some(again) = read_step_again(state, &recent_tokens)? {
+                logits = again;
+                continue;
+            }
+        }
         match grammar.as_mut() {
             Some(Grammar::Whole(c)) => {
                 let res = c.compute_mask().map_err(|e| anyhow!("compute_mask: {e}"))?;
@@ -430,6 +448,47 @@ fn decode_on_selection(
         finish_reason: finish,
         logprobs: Vec::new(),
     })
+}
+
+/// The logits of the last of `inputs`, the tokens a decode has read, read again without a
+/// recorded step.
+/// The model takes back the longest state it kept for `inputs` but the last, and reads the
+/// rest of them; without such a state it starts its cache cold and reads them from the start.
+/// The last token then runs eagerly, the output of each layer checked: the first that is not
+/// finite is reported with its position, once.
+/// `None` when the cache of the model cannot start cold.
+fn read_step_again(state: &mut LoadedModelState, inputs: &[u32]) -> AnyResult<Option<Tensor>> {
+    let (&last, head) = inputs
+        .split_last()
+        .ok_or_else(|| anyhow!("a step read again has a token"))?;
+    let at = head.len();
+    let device = state.device.clone();
+    state.model.set_prefix_boundary(None);
+    if state.model.try_restore_prefix(head)?.is_none() {
+        state.model.reset_kv_from(0);
+        if state.model.kv_len().is_some_and(|n| n > 0) {
+            warn!(
+                "the step at position {at} gave logits that are not finite; the model cannot \
+                 read it again"
+            );
+            return Ok(None);
+        }
+        let x = Tensor::new(head, &device)?.unsqueeze(0)?;
+        state.model.forward_prefill_chunked(&x, 0)?;
+    }
+    let scan = crate::inference::generic_transformer::hetero::NonFiniteScan::begin();
+    let x = Tensor::new(&[last], &device)?.unsqueeze(0)?;
+    let logits = state.forward(&x, at)?;
+    let found = scan
+        .finding()
+        .map_or("every layer's output is finite".to_string(), |stage| {
+            format!("the first output that is not finite is at {stage}")
+        });
+    warn!(
+        "the step at position {at} gave logits that are not finite and was read again eagerly: \
+         {found}"
+    );
+    Ok(Some(logits))
 }
 
 /// The logits after `token` at `*pos`, which moves past it.
@@ -952,6 +1011,41 @@ mod tests {
         }
     }
 
+    /// A request of `model` held to the call grammar of a tool, whose replayed step at position
+    /// `at` gives logits that are not a number, writes the tokens of the eager decode: the step
+    /// is read again eagerly and the request goes on.
+    /// Whether a replayed step at `at` gave those logits.
+    #[cfg(feature = "gpu")]
+    async fn poisoned_step_request(model: &CardModel, at: usize) -> bool {
+        use super::super::step_graph::POISON_REPLAY_AT;
+        use crate::api::tool_calls::ToolFormat;
+        let tools: Vec<crate::api::Tool> = serde_json::from_value(serde_json::json!([
+            {"type": "function", "function": {"name": "read_file", "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }}}
+        ]))
+        .unwrap();
+        let end = model.no_token();
+        let want = model.eager_tokens(&CARD_PROMPT, CARD_NEW, end, 0);
+        let engine = model.engine(end).await;
+        let mut p = params(CARD_NEW);
+        let spec = crate::api::tool_grammar::lazy_tool_spec(ToolFormat::Hermes, &tools, false)
+            .expect("a call grammar for the tool");
+        p.grammar = Some(spec.to_spec());
+        *POISON_REPLAY_AT.lock().unwrap() = Some(at);
+        let got = engine.generate(&words(&CARD_PROMPT), p).await;
+        let poisoned = POISON_REPLAY_AT.lock().unwrap().take().is_none();
+        let got = got.unwrap_or_else(|e| panic!("the request failed: {e}"));
+        assert_eq!(
+            &got.tokens[CARD_PROMPT.len()..],
+            &want[..],
+            "the eager tokens"
+        );
+        poisoned
+    }
+
     /// A request of `model` with a minimum length writes the tokens of the eager decode: the
     /// minimum holds the end token back on a replayed row as on an eager one.
     /// The recorded step is kept when `records`.
@@ -1020,6 +1114,26 @@ mod tests {
             call_grammar_request(&model, false).await;
             minimum_length_request(&model, false).await;
         }
+    }
+
+    /// On a card, a replayed step whose logits are not a number is read again eagerly: the
+    /// request writes the tokens of the eager decode instead of failing, for the dense llama
+    /// whose step records and for the qwen4exp toy through its recurrent, indexed and n-gram
+    /// layers.
+    #[cfg(feature = "gpu")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
+    async fn on_a_card_a_replayed_step_that_is_not_finite_is_read_again_eagerly() {
+        use super::super::multi_model_card_tests::{model_on_disk, NARROW};
+        let at = CARD_PROMPT.len() + GRAPH_CHECKED + 2;
+        let dir = model_on_disk(NARROW);
+        let poisoned = poisoned_step_request(&CardModel::dense(dir.clone()), at).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            poisoned,
+            "the replayed step gave logits that are not a number"
+        );
+        poisoned_step_request(&CardModel::qwen4exp(), at).await;
     }
 
     /// On a card, the step a plain request kept is replayed by the sequential request that reads

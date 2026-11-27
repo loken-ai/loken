@@ -12,27 +12,113 @@ use super::*;
 pub static SCAN_FOR_NON_FINITE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Report the first layer whose output is not finite, once.
-fn note_if_non_finite(stage: &str, x: &Tensor) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !SCAN_FOR_NON_FINITE.load(Relaxed) {
-        return;
+/// What a scan of one step on this thread found: the sublayer of the current layer whose
+/// output was not finite, and the first stage named with it.
+#[derive(Default)]
+struct StepScan {
+    sublayer: Option<&'static str>,
+    first: Option<String>,
+}
+
+thread_local! {
+    /// The scan of the forwards this thread runs, while a [`NonFiniteScan`] lives.
+    static STEP_SCAN: std::cell::RefCell<Option<StepScan>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Names the first layer whose output is not finite in the forwards this thread runs while it
+/// lives, with the sublayer of a wide layer.
+/// Each scanned output is read on the host: a step read again to find a fault pays it, no
+/// other forward does.
+pub struct NonFiniteScan(());
+
+impl NonFiniteScan {
+    /// Starts the scan on this thread.
+    pub fn begin() -> Self {
+        STEP_SCAN.with(|s| *s.borrow_mut() = Some(StepScan::default()));
+        Self(())
     }
-    // One number for the whole tensor: a NaN anywhere poisons the sum, which is all this
-    // needs to answer. Read on the host, so it costs a device sync - paid only when armed.
+
+    /// The first stage whose output was not finite; `None` while every output was finite.
+    pub fn finding(&self) -> Option<String> {
+        STEP_SCAN.with(|s| s.borrow().as_ref().and_then(|st| st.first.clone()))
+    }
+}
+
+impl Drop for NonFiniteScan {
+    fn drop(&mut self) {
+        STEP_SCAN.with(|s| *s.borrow_mut() = None);
+    }
+}
+
+/// Whether a scan of the step runs on this thread and has found nothing yet.
+fn step_scan_open() -> bool {
+    STEP_SCAN.with(|s| s.borrow().as_ref().is_some_and(|st| st.first.is_none()))
+}
+
+/// The sum of `x` when a value of it is not finite; `None` when every value is finite.
+/// One number for the whole tensor: a NaN anywhere poisons the sum.
+/// Read on the host, so it costs a device sync.
+fn non_finite_sum(x: &Tensor) -> Option<f32> {
     let sum = x
         .to_dtype(crate::tensor::DType::F32)
         .and_then(|t| t.flatten_all())
         .and_then(|t| t.sum(0))
         .and_then(|t| t.to_scalar_f32());
     match sum {
-        Ok(v) if !v.is_finite() => {
-            tracing::error!("non-finite hidden state first seen at {stage} (sum {v})");
-            SCAN_FOR_NON_FINITE.store(false, Relaxed);
+        Ok(v) if !v.is_finite() => Some(v),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!("non-finite scan could not read the hidden state: {e}");
+            None
         }
-        Ok(_) => {}
-        Err(e) => tracing::warn!("non-finite scan could not read the hidden state: {e}"),
     }
+}
+
+/// Report the first layer whose output is not finite, once.
+/// Under a scan of the step, the first such stage is kept for the scan, with the sublayer
+/// [`note_sublayer_if_non_finite`] found in it.
+fn note_if_non_finite(stage: &str, x: &Tensor) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let armed = SCAN_FOR_NON_FINITE.load(Relaxed);
+    let scan = step_scan_open();
+    if !armed && !scan {
+        return;
+    }
+    let Some(v) = non_finite_sum(x) else {
+        return;
+    };
+    if scan {
+        STEP_SCAN.with(|s| {
+            if let Some(st) = s.borrow_mut().as_mut() {
+                st.first = Some(match st.sublayer.take() {
+                    Some(sub) => format!("{stage}, {sub}"),
+                    None => stage.to_string(),
+                });
+            }
+        });
+    }
+    if armed {
+        tracing::error!("non-finite hidden state first seen at {stage} (sum {v})");
+        SCAN_FOR_NON_FINITE.store(false, Relaxed);
+    }
+}
+
+/// Under a scan of the step, keeps `sublayer` when its output `x` is the first one of the
+/// current layer that is not finite: the layer's own report names it.
+pub(super) fn note_sublayer_if_non_finite(sublayer: &'static str, x: &Tensor) {
+    let open = STEP_SCAN.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|st| st.first.is_none() && st.sublayer.is_none())
+    });
+    if !open || non_finite_sum(x).is_none() {
+        return;
+    }
+    STEP_SCAN.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.sublayer = Some(sublayer);
+        }
+    });
 }
 
 /// Records the time since `since` as stage `name` of a forward, then restarts `since`.

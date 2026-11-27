@@ -157,6 +157,7 @@ impl GenericTransformerLayer {
         }
         if let (Some(ple), Some(emb)) = (self.ngram.as_mut(), ngram) {
             let add = staged("ngram", &dev, settle, || ple.forward(&r, emb, index_pos))?;
+            super::hetero::note_sublayer_if_non_finite("n-gram features", &add);
             r = (r + add)?;
         }
         #[cfg(feature = "gpu")]
@@ -173,7 +174,9 @@ impl GenericTransformerLayer {
             let (mixed, inj) = hc.attn.mix(&r)?;
             Ok((mixed.to_dtype(sublayer_dtype(&mixed))?, inj))
         })?;
+        super::hetero::note_sublayer_if_non_finite("mix before the token mixer", &mixed);
         let out = self.token_mixer(&mixed, mask, index_pos, &dev)?;
+        super::hetero::note_sublayer_if_non_finite("token mixer", &out);
         let inj = inj.expect("the token mixer's mixer writes back");
         r = staged("combine", &dev, settle, || combine(&r, &out, &inj))?;
         if self.kv_only {
@@ -184,7 +187,9 @@ impl GenericTransformerLayer {
             let (mixed, inj) = hc.ffn.mix(&r)?;
             Ok((mixed.to_dtype(sublayer_dtype(&mixed))?, inj))
         })?;
+        super::hetero::note_sublayer_if_non_finite("mix before the feed-forward", &mixed);
         let out = self.feed_forward(&mixed, &dev)?;
+        super::hetero::note_sublayer_if_non_finite("feed-forward", &out);
         staged("combine", &dev, settle, || {
             combine(
                 &r,
@@ -638,6 +643,7 @@ impl GenericTransformerLayer {
             let xn = hc.attn.normed_on_card(&r)?;
             hc.attn.mix_on_card(&xn, f16)
         })?;
+        super::hetero::note_sublayer_if_non_finite("mix before the token mixer", &mixed);
         // A probe of the first chunk's stages, layer by layer in call order.
         let probe = if index_pos == 0 {
             super::draft_head::probe_dir().map(|dir| {
@@ -653,6 +659,7 @@ impl GenericTransformerLayer {
         let out = staged("token mixer", dev, settle, || {
             self.token_mixer(&mixed, mask, index_pos, dev)
         })?;
+        super::hetero::note_sublayer_if_non_finite("token mixer", &out);
         if let Some((dir, k)) = &probe {
             super::draft_head::dump_rows(dir, &format!("w{k}_b_mixer"), &out);
         }
@@ -678,11 +685,13 @@ impl GenericTransformerLayer {
             hc.ffn
                 .mix_on_card(&xn.expect("the norm was asked for"), ffn_f16)
         })?;
+        super::hetero::note_sublayer_if_non_finite("mix before the feed-forward", &mixed);
         if let Some((dir, k)) = &probe {
             super::draft_head::dump_rows(dir, &format!("w{k}_c_after_mixer"), &r);
             super::draft_head::dump_rows(dir, &format!("w{k}_d_ffn_in"), &mixed);
         }
         let out = self.feed_forward(&mixed, dev)?;
+        super::hetero::note_sublayer_if_non_finite("feed-forward", &out);
         if let Some((dir, k)) = &probe {
             super::draft_head::dump_rows(dir, &format!("w{k}_e_ffn_out"), &out);
         }

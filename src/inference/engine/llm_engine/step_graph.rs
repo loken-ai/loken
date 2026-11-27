@@ -32,6 +32,25 @@ pub(super) fn hold_kept_graphs(state: &mut LoadedModelState) -> bool {
     false
 }
 
+/// The position whose replayed step the next replay there gives logits that are not finite.
+#[cfg(all(test, feature = "gpu"))]
+pub(super) static POISON_REPLAY_AT: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+/// `logits`, or logits that are not a number when the replayed step at `pos` was asked for
+/// them by [`POISON_REPLAY_AT`].
+#[cfg(all(test, feature = "gpu"))]
+fn poisoned_if_asked(logits: Tensor, pos: usize) -> crate::tensor::Result<Tensor> {
+    let asked = POISON_REPLAY_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_if(|at| *at == pos)
+        .is_some();
+    match asked {
+        true => logits.affine(1.0, f32::NAN),
+        false => Ok(logits),
+    }
+}
+
 /// What a step through the recording gave.
 #[cfg(feature = "gpu")]
 pub(super) enum Stepped {
@@ -203,6 +222,15 @@ impl StepGraph {
         if self.warmed {
             model.sync_kv_len_for_graph(pos);
         }
+    }
+
+    /// Forgets the recorded step, and replays none for the rest of the request: the step that
+    /// follows runs eagerly from the state the model is read back to.
+    pub(super) fn give_up(&mut self, model: &mut BoxedModelBackend) {
+        self.drop_recording(model);
+        self.kept = false;
+        self.warmed = false;
+        self.disabled = true;
     }
 
     /// Forgets the recorded step and its verifies, with the model's graph state.
@@ -416,6 +444,8 @@ impl StepGraph {
                     *pos += 1;
                     // Host KV bookkeeping for the device-side append.
                     model.sync_kv_len_for_graph(*pos);
+                    #[cfg(test)]
+                    let logits_ref = poisoned_if_asked(logits_ref, *pos - 1)?;
                     return Ok(Stepped::Logits(logits_ref));
                 }
                 Err(e) => {
