@@ -439,6 +439,12 @@ pub fn l2norm_gqa(
 }
 
 // Helper: iterate the contiguous expert runs in the sorted routing.
+/// The output scale of row `row` of expert `expert` of a stack, 1 for a stack without them.
+#[inline]
+fn row_scale(scale: Option<&crate::tensor::quantized::OutScale>, expert: usize, row: usize) -> f32 {
+    scale.map_or(1.0, |s| s.at(expert, row))
+}
+
 fn expert_runs(eid: &[u32]) -> Vec<(usize, usize, usize)> {
     // returns (expert, j0, j1) runs over the sorted expert-id slice.
     let mut runs = Vec::new();
@@ -479,12 +485,14 @@ fn fused_gate_up_silu_cpu(
         return Ok(None);
     }
     let (n, k) = (dims[1], dims[2]);
+    // A stack with output scales takes the per-column path, which applies them.
+    let scaled = gate_weights.out_scale().is_some() || up_weights.out_scale().is_some();
     // PREFILL: route Q4_K experts through the tiled per-expert GEMM (weight reuse
     // across the routed-token batch) when the batch amortizes the repack (avg
     // tokens/expert >= 4). Bit-identical to the per-column path below; decode and
     // tiny batches stay per-column (the repack would not pay off).
     #[cfg(target_arch = "x86_64")]
-    if crate::cpu::dispatch_avx2() {
+    if crate::cpu::dispatch_avx2() && !scaled {
         let runs = expert_runs(eid);
         if dt == GgmlDType::Q4K && !runs.is_empty() {
             if sti.len() / runs.len() >= 4 {
@@ -581,6 +589,7 @@ fn fused_gate_up_silu_t<T: crate::tensor::quant_cpu::BlockFormat>(
     // One unit of work is an output row over every expert of the routing: an expert's row is
     // decoded once for all the tokens routed to it.
     let runs = expert_runs(eid);
+    let (gs, us) = (gate_weights.out_scale(), up_weights.out_scale());
     let mut h = vec![0f32; m * n];
     let out = RowsOut(h.as_mut_ptr());
     let mut rows = vec![(); n];
@@ -602,9 +611,11 @@ fn fused_gate_up_silu_t<T: crate::tensor::quant_cpu::BlockFormat>(
                 T::dot_many(&gw[row..row + blocks_per_row], &acts, &mut g);
                 T::dot_many(&uw[row..row + blocks_per_row], &acts, &mut u);
             }
+            let (sg, su) = (row_scale(gs, e, r), row_scale(us, e, r));
             for (i, j) in (j0..j1).enumerate() {
+                let (g, u) = (g[i] * sg, u[i] * su);
                 // SAFETY: unit `r` alone writes column `r` of every row.
-                unsafe { *out.0.add(j * n + r) = u[i] * (g[i] / (1.0 + (-g[i]).exp())) };
+                unsafe { *out.0.add(j * n + r) = u * (g / (1.0 + (-g).exp())) };
             }
         }
     });
@@ -896,8 +907,9 @@ fn fused_gate_up_silu_fused_cpu(
     let (n, k) = (dims[1] / 2, dims[2]);
     // Decode / few-tokens-per-expert: interleaved 8x8 GEMV on the fused stack (same ported
     // llama.cpp kernel as the separate-stack path; bit-identical to the dot below).
+    // A stack with output scales takes the per-column path, which applies them.
     #[cfg(target_arch = "x86_64")]
-    if crate::cpu::dispatch_avx2() {
+    if crate::cpu::dispatch_avx2() && gate_up_weights.out_scale().is_none() {
         let runs = expert_runs(eid);
         if dt == GgmlDType::Q4K && !runs.is_empty() && sti.len() / runs.len() < 4 {
             if let Some(h) =
@@ -958,6 +970,7 @@ fn fused_gate_up_silu_fused_t<T: crate::tensor::quant_cpu::BlockFormat>(
             q
         })
         .collect();
+    let ws = gate_up_weights.out_scale();
     let mut h = vec![0f32; m * n];
     // NOTE: a two-single-stream variant (sweep all gate rows, then all
     // up rows, to avoid the two far-apart gate/up DRAM streams per output element)
@@ -971,8 +984,8 @@ fn fused_gate_up_silu_fused_t<T: crate::tensor::quant_cpu::BlockFormat>(
         let g_row = (e * two_n + r) * blocks_per_row; // gate row r
         let u_row = (e * two_n + n + r) * blocks_per_row; // up row r
         let x = &xq[t];
-        let g = T::dot(&w[g_row..g_row + blocks_per_row], x);
-        let u = T::dot(&w[u_row..u_row + blocks_per_row], x);
+        let g = T::dot(&w[g_row..g_row + blocks_per_row], x) * row_scale(ws, e, r);
+        let u = T::dot(&w[u_row..u_row + blocks_per_row], x) * row_scale(ws, e, n + r);
         *out = u * (g / (1.0 + (-g).exp()));
     });
     Ok(Some(Tensor::from_vec(h, (m, n), &input.device())?))
@@ -1057,6 +1070,7 @@ fn fused_gate_up_oai_t<T: crate::tensor::quant_cpu::BlockFormat>(
             q
         })
         .collect();
+    let (gs, us) = (gate_weights.out_scale(), up_weights.out_scale());
     let mut h = vec![0f32; m * n];
     crate::tensor::quant_cpu::pool_for_each_mut(&mut h, 64, &|i, out| {
         let (j, r) = (i / n, i % n);
@@ -1064,8 +1078,8 @@ fn fused_gate_up_oai_t<T: crate::tensor::quant_cpu::BlockFormat>(
         let t = (sti[j] as usize) / topk;
         let row = (e * n + r) * blocks_per_row;
         let x = &xq[t];
-        let g = T::dot(&gw[row..row + blocks_per_row], x) + gb[e * n + r];
-        let u = T::dot(&uw[row..row + blocks_per_row], x) + ub[e * n + r];
+        let g = T::dot(&gw[row..row + blocks_per_row], x) * row_scale(gs, e, r) + gb[e * n + r];
+        let u = T::dot(&uw[row..row + blocks_per_row], x) * row_scale(us, e, r) + ub[e * n + r];
         let xg = g.min(limit);
         let gg = u.clamp(-limit, limit);
         let act = xg * (1.0 / (1.0 + (-(xg * alpha)).exp()));
@@ -1243,6 +1257,7 @@ fn fused_gate_up_limited_t<T: crate::tensor::quant_cpu::BlockFormat>(
             q
         })
         .collect();
+    let (gs, us) = (gate_weights.out_scale(), up_weights.out_scale());
     let mut h = vec![0f32; m * n];
     crate::tensor::quant_cpu::pool_for_each_mut(&mut h, 64, &|i, out| {
         let (j, r) = (i / n, i % n);
@@ -1250,8 +1265,8 @@ fn fused_gate_up_limited_t<T: crate::tensor::quant_cpu::BlockFormat>(
         let t = (sti[j] as usize) / topk;
         let row = (e * n + r) * blocks_per_row;
         let x = &xq[t];
-        let g = T::dot(&gw[row..row + blocks_per_row], x);
-        let u = T::dot(&uw[row..row + blocks_per_row], x);
+        let g = T::dot(&gw[row..row + blocks_per_row], x) * row_scale(gs, e, r);
+        let u = T::dot(&uw[row..row + blocks_per_row], x) * row_scale(us, e, r);
         *out = crate::tensor::ops::bounded_swiglu::swiglu(g, u, limit);
     });
     Ok(Some(Tensor::from_vec(h, (m, n), &input.device())?))
@@ -1400,13 +1415,14 @@ fn fused_up_relu2_t<T: crate::tensor::quant_cpu::BlockFormat>(
             q
         })
         .collect();
+    let ws = weights.out_scale();
     let mut h = vec![0f32; m * n];
     crate::tensor::quant_cpu::pool_for_each_mut(&mut h, 64, &|i, out| {
         let (j, r) = (i / n, i % n);
         let e = eid[j] as usize;
         let t = (sti[j] as usize) / topk;
         let row = (e * n + r) * blocks_per_row;
-        let u = T::dot(&w[row..row + blocks_per_row], &xq[t]);
+        let u = T::dot(&w[row..row + blocks_per_row], &xq[t]) * row_scale(ws, e, r);
         let rl = if u > 0.0 { u } else { 0.0 };
         *out = rl * rl;
     });
@@ -1509,8 +1525,9 @@ fn fused_down_reduce_cpu(
     let (hidden, k) = (dims[1], dims[2]);
     // PREFILL: tiled per-expert down GEMM (see gate_up rationale). lfm2moe ships
     // both Q4_K and Q6_K `ffn_down` expert stacks across its layers, so tile both.
+    // A stack with output scales takes the per-column path, which applies them.
     #[cfg(target_arch = "x86_64")]
-    if crate::cpu::dispatch_avx2() {
+    if crate::cpu::dispatch_avx2() && weights.out_scale().is_none() {
         let runs = expert_runs(eid);
         if !runs.is_empty() && sti.len() / runs.len() >= 4 {
             let tiled = match dt {
@@ -1644,6 +1661,7 @@ fn fused_down_reduce_t<T: crate::tensor::quant_cpu::BlockFormat>(
     // One unit of work is an output column over every expert of the routing: an expert's row
     // is decoded once for all the pairs routed to it, and the pairs of a token join its column
     // in the order of the routing.
+    let ws = weights.out_scale();
     let sum = RowsOut(out.as_mut_ptr());
     let mut columns = vec![(); hidden];
     crate::tensor::quant_cpu::pool_for_each_mut(&mut columns, 16, &|r, _| {
@@ -1660,11 +1678,12 @@ fn fused_down_reduce_t<T: crate::tensor::quant_cpu::BlockFormat>(
             } else {
                 T::dot_many(&w[row..row + blocks_per_row], &acts, &mut d);
             }
+            let sd = row_scale(ws, e, r);
             for (i, j) in (j0..j1).enumerate() {
                 let t = (sti[j] as usize) / topk;
                 if t < n_real_tokens {
                     // SAFETY: unit `r` alone writes column `r` of every token's row.
-                    unsafe { *sum.0.add(t * hidden + r) += tw[sti[j] as usize] * d[i] };
+                    unsafe { *sum.0.add(t * hidden + r) += tw[sti[j] as usize] * (d[i] * sd) };
                 }
             }
         }

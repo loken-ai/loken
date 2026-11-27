@@ -141,6 +141,8 @@ mod moe_weights;
 #[cfg(all(test, any(feature = "vulkan", feature = "opencl")))]
 mod native_judge;
 pub mod ngram;
+#[cfg(test)]
+mod nvfp4_scale_tests;
 mod opencl_layers;
 #[cfg(all(test, feature = "opencl"))]
 mod opencl_parity;

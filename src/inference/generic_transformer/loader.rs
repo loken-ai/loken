@@ -521,13 +521,9 @@ impl<'a> TensorSource<'a> {
             return Ok(None);
         };
         if let Some((to, stored_rows)) = self.split.and_then(|s| s.held(name)) {
-            return Ok(Some(quantised_as_read(
-                part,
-                info,
-                stored_rows,
-                to,
-                device,
-            )?));
+            let held = quantised_as_read(part, info, stored_rows, to, device)?;
+            let scale = self.out_scale_of(name, info.ggml_dtype, held.shape().dims())?;
+            return scaled_onto(held, scale, to, device).map(Some);
         }
         if self.split.is_some_and(|s| s.stored_one_less(name)) {
             // CONVERSION: a norm stored as the checkpoint keeps it is read as the model's own
@@ -620,16 +616,52 @@ impl<'a> TensorSource<'a> {
             device,
             part.owner.as_ref(),
         )?;
+        let scale = self.out_scale_of(name, info.ggml_dtype, info.shape.dims())?;
         if device.runs_as_card() && card_requantises(qt.dtype(), name.contains("_exps")) {
             // CONVERSION: no card kernel reads the format: dequantised, then held Q8_0.
-            let values = qt.dequantize(&Device::Cpu)?;
-            return QTensor::quantize_onto(
-                &values,
-                crate::tensor::quantized::GgmlDType::Q8_0,
-                device,
-            );
+            return scaled_onto(qt, scale, crate::tensor::quantized::GgmlDType::Q8_0, device);
         }
-        Ok(qt)
+        qt.with_out_scale(scale)
+    }
+
+    /// The output scales of the weight `name` stored in `dtype`, of `dims`; `None` for none.
+    ///
+    /// An NVFP4 weight `<stem>.weight` reads them from the F32 tensor `<stem>.scale`.
+    /// Its products are the products through its blocks times those scales.
+    /// A weight in another format reads none: a family that scales one applies its own.
+    fn out_scale_of(
+        &self,
+        name: &str,
+        dtype: crate::tensor::quantized::GgmlDType,
+        dims: &[usize],
+    ) -> crate::tensor::Result<Option<crate::tensor::quantized::OutScale>> {
+        if dtype != crate::tensor::quantized::GgmlDType::NvFp4 {
+            return Ok(None);
+        }
+        let Some(stem) = name.strip_suffix(".weight") else {
+            return Ok(None);
+        };
+        let scale_name = format!("{stem}.scale");
+        let Some(part) = self.part_of(&scale_name) else {
+            return Ok(None);
+        };
+        let Some(info) = part.content.tensor_infos.get(&scale_name) else {
+            return Ok(None);
+        };
+        let stored = info.read_slice_owned(
+            part.bytes,
+            part.content.tensor_data_offset,
+            &Device::Cpu,
+            None,
+        )?;
+        // CONVERSION: the scales are a small vector, read once as F32 values.
+        let values = stored
+            .dequantize(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        self.count.read(&scale_name, info);
+        crate::tensor::quantized::OutScale::new(values, dims).map(Some)
     }
 
     /// `name` on `device`; a name no part carries is an error that says so.
@@ -683,6 +715,30 @@ impl<'a> TensorSource<'a> {
             }
         }
     }
+}
+
+/// `qt` with the output scales `scale`, on `device`.
+///
+/// The host holds the scales beside the blocks.
+/// A card holds the weight decoded, multiplied by the scales and held in `to`.
+fn scaled_onto(
+    qt: QTensor,
+    scale: Option<crate::tensor::quantized::OutScale>,
+    to: crate::tensor::quantized::GgmlDType,
+    device: &Device,
+) -> crate::tensor::Result<QTensor> {
+    if !device.runs_as_card() {
+        return qt.with_out_scale(scale);
+    }
+    if scale.is_none() && qt.dtype() == to {
+        return Ok(qt);
+    }
+    // CONVERSION: decoded on the host, the output scales folded in, held in `to` on the card.
+    let mut values = qt.dequantize(&Device::Cpu)?;
+    if let Some(s) = &scale {
+        values = s.fold(&values)?;
+    }
+    QTensor::quantize_onto(&values, to, device)
 }
 
 /// Whether `dtype` is one of the formats read from a codebook or of the ternary formats, which
@@ -812,9 +868,32 @@ fn split_q_gate(
         gb.extend_from_slice(&bytes[at + head_bytes..at + 2 * head_bytes]);
     }
     let dtype = q.dtype();
+    // Each half keeps the output scales of its rows.
+    let half_scale = |gate: bool| {
+        q.out_scale().map(|s| {
+            let head = rows / (2 * n_head);
+            let values: Vec<f32> = (0..n_head)
+                .flat_map(|h| (0..head).map(move |r| (2 * h + usize::from(gate)) * head + r))
+                .map(|row| s.at(0, row))
+                .collect();
+            crate::tensor::quantized::OutScale::new(values, &[rows / 2, cols])
+        })
+    };
+    let build = |bytes: &[u8], scale: Option<crate::tensor::quantized::OutScale>| {
+        let Some(scale) = scale else {
+            return qtensor_from_bytes(bytes, dtype, rows / 2, cols, device);
+        };
+        let half = qtensor_from_bytes(bytes, dtype, rows / 2, cols, &Device::Cpu)?
+            .with_out_scale(Some(scale))?;
+        // A card reads the half with its scales folded into its blocks.
+        match device.runs_as_card() {
+            true => card_readable(half)?.to_device(device),
+            false => Ok(half),
+        }
+    };
     Ok((
-        qtensor_from_bytes(&qb, dtype, rows / 2, cols, device)?,
-        qtensor_from_bytes(&gb, dtype, rows / 2, cols, device)?,
+        build(&qb, half_scale(false).transpose()?)?,
+        build(&gb, half_scale(true).transpose()?)?,
     ))
 }
 
@@ -1289,7 +1368,10 @@ fn tp_share(
     rank: usize,
     card: &Device,
 ) -> Result<RawGenericLayer> {
-    let host = |qt: &QTensor| QTensor::from_native(qt.native_qtensor().clone(), &Device::Cpu);
+    let host = |qt: &QTensor| {
+        QTensor::from_native(qt.native_qtensor().clone(), &Device::Cpu)?
+            .with_out_scale(qt.out_scale().cloned())
+    };
     let whole = |qt: &Option<QTensor>| qt.as_ref().map(host).transpose();
     // A share goes to its card in a format the card reads.
     let rows = |qt: &QTensor, (from, per): (usize, usize)| -> Result<QTensor> {
@@ -1883,10 +1965,12 @@ fn build_generic_layer(
         // CPU and CUDA. On CPU it replaces 3 separate q/k/v GEMVs with one
         // [q;k;v] GEMV per decode token (1 activation-quantize + 1 rayon
         // region instead of 3) - the dispatch-overhead lever.
+        // A weight with output scales keeps its own projection, which applies them.
         let can_fuse = q.dtype() == k.dtype()
             && k.dtype() == v.dtype()
             && q.shape().dims().len() == 2
             && q.shape().dims()[1] == k.shape().dims()[1]
+            && [&q, &k, &v].iter().all(|t| t.out_scale().is_none())
             && host_copy_fits(on_gpu, &[&q, &k, &v]);
         if can_fuse {
             let dtype = q.dtype();
@@ -2020,6 +2104,8 @@ fn build_generic_layer(
         let can_fuse = gate_opt.as_ref().is_some_and(|g| {
             host_copy_fits(on_gpu, &[g, &up])
                 && g.dtype() == up.dtype()
+                && g.out_scale().is_none()
+                && up.out_scale().is_none()
                 && matches!(
                     g.dtype(),
                     crate::tensor::quantized::GgmlDType::Q4K
@@ -4938,7 +5024,11 @@ impl GenericHeteroTransformer {
             } else {
                 None
             };
-            let moe_down_exps_scale_qt = if f.is_moe {
+            // An NVFP4 down stack carries its scales itself: the stack applies them.
+            let down_carries_scale = source
+                .info(&format!("{prefix}.ffn_down_exps.weight"))
+                .is_some_and(|i| i.ggml_dtype == crate::tensor::quantized::GgmlDType::NvFp4);
+            let moe_down_exps_scale_qt = if f.is_moe && !down_carries_scale {
                 opt_cpu!(&format!("{prefix}.ffn_down_exps.scale"))?
             } else {
                 None

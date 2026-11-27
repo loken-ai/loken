@@ -300,7 +300,12 @@ impl QMatMul {
                 // `x` is already a concrete tensor::Tensor: the native
                 // QMatMul forward handles its own layout/offset (any
                 // zero-copy narrow view is encoded in the native tensor).
-                Ok(qt.native_qmm()?.forward(x)?)
+                let y = qt.native_qmm()?.forward(x)?;
+                // The product through the blocks, times the weight's output scales.
+                match qt.out_scale() {
+                    Some(s) => s.apply(&y),
+                    None => Ok(y),
+                }
             }
             // dense fallbacks: w is [n, k] -> x @ w^T.
             // DIRECT transb=T gemm on the untransposed weight - `w.t()`
@@ -408,7 +413,12 @@ impl QMatMul {
     /// `Ok(None)` for any non-fast-path case -> caller runs the unfused path.
     pub fn gate_up_silu_f16(&self, up: &QMatMul, x: &Tensor) -> Result<Option<Tensor>> {
         match (self, up) {
-            (Self::QTensor(g), Self::QTensor(u)) if !host_half_view(g) && !host_half_view(u) => {
+            (Self::QTensor(g), Self::QTensor(u))
+                if !host_half_view(g)
+                    && !host_half_view(u)
+                    && g.out_scale().is_none()
+                    && u.out_scale().is_none() =>
+            {
                 g.native_qmm()?.gate_up_silu_f16(u.native_qmm()?, x)
             }
             _ => Ok(None),
@@ -420,7 +430,11 @@ impl QMatMul {
     /// (Tensor/F16) weights -> caller falls back to `forward`.
     pub fn forward_slice_cpu(&self, x: &[f32], out: &mut [f32]) -> Result<bool> {
         match self {
-            Self::QTensor(qt) if !host_half_view(qt) => qt.native_qmm()?.forward_slice_cpu(x, out),
+            Self::QTensor(qt) if !host_half_view(qt) => {
+                let done = qt.native_qmm()?.forward_slice_cpu(x, out)?;
+                scale_outputs(qt, done, out);
+                Ok(done)
+            }
             _ => Ok(false),
         }
     }
@@ -429,7 +443,11 @@ impl QMatMul {
     /// one-row call. `Ok(false)` where the one-row call declines.
     pub fn forward_rows_cpu(&self, x: &[f32], out: &mut [f32]) -> Result<bool> {
         match self {
-            Self::QTensor(qt) if !host_half_view(qt) => qt.native_qmm()?.forward_rows_cpu(x, out),
+            Self::QTensor(qt) if !host_half_view(qt) => {
+                let done = qt.native_qmm()?.forward_rows_cpu(x, out)?;
+                scale_outputs(qt, done, out);
+                Ok(done)
+            }
             _ => Ok(false),
         }
     }
@@ -443,13 +461,21 @@ impl QMatMul {
         outs: &mut [&mut [f32]],
     ) -> Result<bool> {
         let mut inner = Vec::with_capacity(mats.len());
+        let mut weights = Vec::with_capacity(mats.len());
         for m in mats {
             match m {
-                Self::QTensor(qt) if !host_half_view(qt) => inner.push(qt.native_qmm()?),
+                Self::QTensor(qt) if !host_half_view(qt) => {
+                    inner.push(qt.native_qmm()?);
+                    weights.push(qt);
+                }
                 _ => return Ok(false),
             }
         }
-        QKernelMatMul::forward_slice_cpu_shared(x, &inner, outs)
+        let done = QKernelMatMul::forward_slice_cpu_shared(x, &inner, outs)?;
+        for (qt, out) in weights.iter().zip(outs.iter_mut()) {
+            scale_outputs(qt, done, out);
+        }
+        Ok(done)
     }
 
     /// Output dim (`n`) - to size decode-arena buffers.
@@ -490,7 +516,9 @@ impl QMatMul {
     /// The kernel matmul `forward` runs, `None` for a dense weight.
     pub(crate) fn kernel(&self) -> Option<&super::QKernelMatMul> {
         match self {
-            Self::QTensor(qt) if !host_half_view(qt) => qt.native_qmm().ok(),
+            Self::QTensor(qt) if !host_half_view(qt) && qt.out_scale().is_none() => {
+                qt.native_qmm().ok()
+            }
             _ => None,
         }
     }
@@ -498,11 +526,23 @@ impl QMatMul {
     /// Raw CPU quantized weight `(dtype, k, n, bytes)` for fused multi-weight
     /// regions (MoE flat `matmul_bytes_multi`). Forwards to the kernel matmul
     /// (the borrow lives as long as `self` - `native_qmm` caches a reference).
+    ///
+    /// `None` for a weight with output scales: the blocks alone do not give its products.
     pub fn cpu_raw(&self) -> Option<(GgmlDType, usize, usize, &[u8])> {
         match self {
-            Self::QTensor(qt) if !host_half_view(qt) => qt.native_qmm().ok()?.cpu_raw(),
+            Self::QTensor(qt) if !host_half_view(qt) && qt.out_scale().is_none() => {
+                qt.native_qmm().ok()?.cpu_raw()
+            }
             _ => None,
         }
+    }
+}
+
+/// The products `out` of the 2-D weight `qt`, in rows of its outputs, multiplied by its output
+/// scales once `done` says the kernel wrote them.
+fn scale_outputs(qt: &QTensor, done: bool, out: &mut [f32]) {
+    if let (true, Some(s)) = (done, qt.out_scale()) {
+        s.apply_rows(out, qt.shape().dims()[0]);
     }
 }
 

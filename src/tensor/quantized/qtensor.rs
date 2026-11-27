@@ -21,6 +21,11 @@ pub struct QTensor {
     /// drop, so the value carries nothing a caller would want.
     #[allow(dead_code)]
     dry: Option<crate::tensor::dry::DryStorage>,
+    /// The factors every product through this weight is multiplied by, read from the file
+    /// beside the weight.
+    /// `None` leaves the products as the blocks give them.
+    /// A weight on a card never holds them: its blocks carry them.
+    out_scale: Option<OutScale>,
 }
 
 impl std::fmt::Debug for QTensor {
@@ -64,6 +69,7 @@ impl QTensor {
             storage,
             qmm: std::sync::OnceLock::new(),
             dry,
+            out_scale: None,
         })
     }
 
@@ -82,6 +88,7 @@ impl QTensor {
             storage: QStorage::Cuda(storage),
             qmm: std::sync::OnceLock::new(),
             dry: None,
+            out_scale: None,
         }
     }
 
@@ -139,6 +146,11 @@ impl QTensor {
     /// Same device in, same tensor out (a fresh handle over the same host blocks), so
     /// callers can ask unconditionally.
     pub fn to_device(&self, device: &Device) -> Result<Self> {
+        if self.out_scale.is_some() && device.runs_as_card() {
+            return Err(Error::msg(
+                "a weight with output scales goes to a card with the scales folded into its blocks",
+            ));
+        }
         #[cfg(feature = "gpu")]
         if self.inner.is_card_only() {
             if let (QStorage::Cuda(c), true) = (&self.storage, self.device.same_device(device)) {
@@ -149,13 +161,34 @@ impl QTensor {
                     storage: QStorage::Cuda(c.share()),
                     qmm: std::sync::OnceLock::new(),
                     dry: None,
+                    out_scale: None,
                 });
             }
             let bytes = self.host_blocks()?;
             let host = QHostTensor::from_bytes(&bytes, self.inner.dtype, self.inner.dims.clone())?;
             return Self::from_native(Arc::new(host), device);
         }
-        Self::from_native(self.inner.clone(), device)
+        Self::from_native(self.inner.clone(), device)?.with_out_scale(self.out_scale.clone())
+    }
+
+    /// The same weight, each product through it multiplied by the factors `scale`.
+    ///
+    /// Factors that are all 1 are dropped.
+    /// A weight on a card takes none: an error says so.
+    pub fn with_out_scale(mut self, scale: Option<OutScale>) -> Result<Self> {
+        let scale = scale.filter(|s| !s.is_unit());
+        if scale.is_some() && self.device.runs_as_card() {
+            return Err(Error::msg(
+                "a weight on a card holds no output scales: they are folded into its blocks",
+            ));
+        }
+        self.out_scale = scale;
+        Ok(self)
+    }
+
+    /// The factors every product through this weight is multiplied by, `None` for none.
+    pub fn out_scale(&self) -> Option<&OutScale> {
+        self.out_scale.as_ref()
     }
 
     /// The block bytes on the host: borrowed when the host holds them, downloaded from the
@@ -189,6 +222,7 @@ impl QTensor {
             storage: storage.storage,
             qmm: std::sync::OnceLock::new(),
             dry,
+            out_scale: None,
         })
     }
 
@@ -268,7 +302,7 @@ impl QTensor {
         }
         // A 16-bit float tensor decoded on the host keeps its width.
         // Its words are copied once, with no F32 buffer in between.
-        if matches!(device, tensor::Device::Cpu) {
+        if matches!(device, tensor::Device::Cpu) && self.out_scale.is_none() {
             let words = match self.dtype() {
                 GgmlDType::F16 => Some(Tensor::from_vec(
                     halves(&self.host_blocks()?, half::f16::from_bits),
@@ -286,7 +320,7 @@ impl QTensor {
                 return Ok(t);
             }
         }
-        let f = if self.inner.is_card_only() {
+        let mut f = if self.inner.is_card_only() {
             let mut out = vec![0f32; self.inner.elem_count()];
             crate::tensor::quant_cpu::to_float_bytes(
                 self.inner.dtype,
@@ -298,6 +332,10 @@ impl QTensor {
             // CONVERSION: a dense decode is what dequantize returns.
             self.inner.dequantize_f32()?
         };
+        // The decoded weight is the blocks times the factors of their rows.
+        if let Some(s) = &self.out_scale {
+            s.apply_decoded(&mut f, self.shape.dims());
+        }
         let t = Tensor::from_vec(f, self.shape.clone(), &tensor::Device::Cpu)?;
         let t = match (self.dtype(), device) {
             (GgmlDType::F16, tensor::Device::Cpu) => t.to_dtype(crate::tensor::DType::F16)?,
@@ -317,6 +355,7 @@ impl QTensor {
         // A 16-bit float tensor turns into F16 word by word.
         // The host holds 1 F16 buffer and no F32 one.
         let words = match self.dtype() {
+            _ if self.out_scale.is_some() => None,
             GgmlDType::F16 => Some(halves(&self.host_blocks()?, half::f16::from_bits)),
             GgmlDType::BF16 => Some(halves(&self.host_blocks()?, |b| {
                 half::f16::from_f32(half::bf16::from_bits(b).to_f32())
@@ -343,6 +382,7 @@ impl QTensor {
         #[cfg(feature = "gpu")]
         if let tensor::Device::Cuda(dev) = device {
             let from_bits: Option<fn(u16) -> half::f16> = match self.dtype() {
+                _ if self.out_scale.is_some() => None,
                 GgmlDType::F16 => Some(half::f16::from_bits),
                 GgmlDType::BF16 => Some(|b| half::f16::from_f32(half::bf16::from_bits(b).to_f32())),
                 _ => None,

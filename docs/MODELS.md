@@ -51,6 +51,7 @@ The experts keep their format.
 `TQ1_0` and `NVFP4` have no card kernel.  
 On the host, `IQ1_S`, `IQ1_M`, `TQ1_0`, `TQ2_0` and `NVFP4` run through scalar integer dot products.  
 For a card, the transformer loader requantises each tensor in `TQ1_0` or `NVFP4` once at load to `Q8_0`, the experts included.  
+An `NVFP4` weight runs times the `.scale` tensor stored beside it: the host multiplies its products, a card holds it with the scale folded in.  
 Another model family decodes such a weight to `F32` on the card at its first product.
 
 A file that stores a tensor in another format is refused with the format's id.

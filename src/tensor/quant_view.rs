@@ -136,7 +136,9 @@ pub fn expert_view(
         e,
     )
     .map_err(|e| crate::tensor::Error::msg(e.0))?;
-    crate::tensor::quantized::QTensor::from_native(Arc::new(nqt), &crate::tensor::Device::Cpu)
+    // The expert takes its own output scales.
+    crate::tensor::quantized::QTensor::from_native(Arc::new(nqt), &crate::tensor::Device::Cpu)?
+        .with_out_scale(parent.out_scale().map(|s| s.expert(e)))
 }
 
 /// Zero-copy facade view of rows `[start, start + count)` of a CPU `[R, C]` quantised tensor.
@@ -173,7 +175,9 @@ pub fn rows_view(
         )
     }
     .map_err(|e| crate::tensor::Error::msg(e.0))?;
-    crate::tensor::quantized::QTensor::from_native(Arc::new(nqt), &crate::tensor::Device::Cpu)
+    // The rows take their own output scales.
+    crate::tensor::quantized::QTensor::from_native(Arc::new(nqt), &crate::tensor::Device::Cpu)?
+        .with_out_scale(parent.out_scale().map(|s| s.rows(start, count)))
 }
 
 /// The columns `start..start + count` of a 2-D quantised matrix `[R, C]` as a matrix `[R, count]`
@@ -212,7 +216,9 @@ pub fn columns_copy(
     }
     let nqt = nquant::QHostTensor::from_bytes(&bytes, dtype, vec![n_rows, count])
         .map_err(|e| crate::tensor::Error::msg(e.0))?;
-    crate::tensor::quantized::QTensor::from_native(Arc::new(nqt), &crate::tensor::Device::Cpu)
+    // Every row keeps its output scale: a scale multiplies each column's share of a product.
+    crate::tensor::quantized::QTensor::from_native(Arc::new(nqt), &crate::tensor::Device::Cpu)?
+        .with_out_scale(parent.out_scale().cloned())
 }
 
 /// `native_expert_view` with an explicit owner to pin.

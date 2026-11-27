@@ -63,6 +63,7 @@ pub use kernel_matmul::matvec_rows;
 pub use kernel_matmul::DecodeOrder;
 mod matmul;
 mod mmq;
+mod out_scale;
 mod qtensor;
 mod storage;
 mod varbuilder;
@@ -105,6 +106,7 @@ pub use kernel_matmul::QKernelMatMul;
 #[cfg(feature = "gpu")]
 pub use kernel_matmul::QuantizedActivation;
 pub use matmul::{half_head, set_half_rows, QMatMul};
+pub use out_scale::OutScale;
 #[cfg(feature = "gpu")]
 pub use mmq::release_mmq_workspaces;
 #[cfg(feature = "gpu")]

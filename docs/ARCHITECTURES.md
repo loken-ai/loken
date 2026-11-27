@@ -152,15 +152,18 @@ How each backend reads a GGUF tensor in one of these types:
 | `IQ1_M` | Exact | Experts in their type, dense weights as `Q8_0` | Not placed | Not placed |
 | `TQ1_0` | Exact | `Q8_0` | Not placed | Not placed |
 | `TQ2_0` | Exact | Experts in their type, dense weights as `Q8_0` | Not placed | Not placed |
-| `NVFP4` | Blocks exact, weight scale not applied | `Q8_0`, weight scale not applied | Not placed | Not placed |
+| `NVFP4` | Exact, times the weight scale | `Q8_0` with the weight scale folded in | Not placed | Not placed |
 
 - Exact: the host decodes the blocks and dots them against its activation blocks bit for bit as ggml's CPU backend does.
 - Experts in their type: the decode kernels and the expert-batched tile kernels read the blocks as stored.
   `prefill_parity.rs` and `mmq_parity.rs` hold them to the host's decoding.
 - `Q8_0`: the loader decodes the tensor once at load and requantises it to `Q8_0`.
 - Not placed: the placement keeps a layer that holds such a tensor off the device, as it does for every codebook type.
-- An `NVFP4` tensor of a ggml converter comes with a `.scale` tensor that multiplies its product.
-  The loader does not read that tensor.
+- An `NVFP4` weight `<stem>.weight` comes with an F32 tensor `<stem>.scale`, as ggml's converter writes it.
+  It holds 1 value for the weight, 1 per output row, 1 per expert or 1 per output row of each expert.
+- Times the weight scale: the host multiplies each product through the blocks by the scale of its output, as ggml does.
+- With the weight scale folded in: the loader multiplies the decoded values by their scale before it requantises them.
+- The loader does not read `<stem>.input_scale`, which ggml's CPU backend does not apply either.
 
 ### Layout rules
 

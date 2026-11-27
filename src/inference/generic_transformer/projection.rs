@@ -909,11 +909,12 @@ impl QMatMul {
     /// a term to the weight's answer.
     ///
     /// `None` sends the caller to `forward`, which adds the adapters.
+    /// A weight with output scales is `None` too: `forward` applies them.
     pub fn bare_qtensor(&self) -> Option<&std::sync::Arc<crate::tensor::quantized::QTensor>> {
         if self.adapted() {
             return None;
         }
-        self.qtensor()
+        self.qtensor().filter(|q| q.out_scale().is_none())
     }
 
     /// The kernel matmul `forward` runs when nothing is added on top of it.

@@ -326,9 +326,9 @@ pub(super) fn rotated_lanes(head_dim: usize, rope_dim: Option<usize>, no_rope: b
 ///
 /// `input_norm` is the norm the projections read their input through, `None` for none.
 /// `rotated` lanes of each head rotate, in adjacent pairs with `adjacent`.
-/// `None` when a weight is not on the host, when the shapes do not fit, when the quantised key
-/// kernels do not serve the head shape, when no lane takes a factor, or when a weight cannot
-/// take its factors exactly.
+/// `None` when a weight is not on the host, when a weight has output scales, when the shapes do
+/// not fit, when the quantised key kernels do not serve the head shape, when no lane takes a
+/// factor, or when a weight cannot take its factors exactly.
 pub(super) fn fold_projections(
     q: &QTensor,
     k: &QTensor,
@@ -337,7 +337,10 @@ pub(super) fn fold_projections(
     n_head: usize,
     rope: (Option<usize>, bool, bool),
 ) -> Result<Option<ProjectionFold>> {
-    if !(q.device().is_cpu() && k.device().is_cpu()) {
+    if !(q.device().is_cpu() && k.device().is_cpu())
+        || q.out_scale().is_some()
+        || k.out_scale().is_some()
+    {
         return Ok(None);
     }
     let (q_dims, k_dims) = (q.shape().dims(), k.shape().dims());
