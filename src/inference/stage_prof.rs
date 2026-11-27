@@ -141,3 +141,106 @@ pub fn stage_prof_snapshot() -> Vec<(&'static str, u64, u64)> {
         .map(|(k, v)| (*k, v.0, v.1))
         .collect()
 }
+
+#[cfg(all(test, feature = "gpu"))]
+mod tests {
+    use super::{mark_stage_in_capture, take_capture_marks, StageMark};
+    use crate::tensor::cuda::CudaDevice;
+    use crate::tensor::cuda_ext::{begin_capture, end_capture, CapturedGraph};
+    use crate::tensor::{DType, Device, Tensor};
+    use std::sync::Arc;
+
+    /// The part of the step card 0 runs: `out0 = 2 x0 + 1`.
+    fn scale(x0: &Tensor, out0: &Tensor) {
+        out0.slice_set(&x0.affine(2.0, 1.0).unwrap(), 0, 0).unwrap();
+    }
+
+    /// The part of the step card 1 runs: `out1` is the rows of `in1` that `ids` names, less a
+    /// half.
+    fn choose(in1: &Tensor, ids: &Tensor, out1: &Tensor) {
+        let rows = in1.index_select(ids, 0).unwrap();
+        out1.slice_set(&rows.affine(1.0, -0.5).unwrap(), 0, 0).unwrap();
+    }
+
+    /// Records `f` on `dev` with its stage marks.
+    fn record(dev: &Arc<CudaDevice>, f: impl FnOnce()) -> (CapturedGraph, Vec<StageMark>) {
+        let stream = dev.card_stream().clone();
+        begin_capture(&stream).unwrap();
+        mark_stage_in_capture("step part", &dev.stream().clone(), f);
+        let graph = end_capture(&stream).unwrap().expect("a graph");
+        (graph, take_capture_marks())
+    }
+
+    /// A step recorded as one graph on each of 2 cards, with stage marks in both graphs.
+    /// Both graphs upload, the step replays to the bits of its eager run, and every stage mark
+    /// reads.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs 2 CUDA cards")]
+    fn a_step_over_two_cards_with_stage_marks_replays_and_reads_its_marks() {
+        let (Ok(first), Ok(second)) = (CudaDevice::get(0), CudaDevice::get(1)) else {
+            eprintln!(
+                "skipping: 2 usable CUDA cards are needed; the 2-card step with stage marks is NOT covered by this run"
+            );
+            return;
+        };
+        step_with_marks(first, second);
+    }
+
+    /// The same step with both of its graphs on one card.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a CUDA card")]
+    fn a_step_on_one_card_with_stage_marks_replays_and_reads_its_marks() {
+        let Ok(card) = CudaDevice::get(0) else {
+            eprintln!("skipping: no usable CUDA card; the step with stage marks is NOT covered by this run");
+            return;
+        };
+        step_with_marks(card.clone(), card);
+    }
+
+    /// Runs the step eagerly on `first` then `second`, records each part as a graph with its
+    /// stage marks, and checks the replay and the marks.
+    fn step_with_marks(first: Arc<CudaDevice>, second: Arc<CudaDevice>) {
+        let (card0, card1) = (Device::Cuda(first.clone()), Device::Cuda(second.clone()));
+        let (rows, width) = (4usize, 64usize);
+        let x: Vec<f32> = (0..rows * width)
+            .map(|i| ((i * 37) % 101) as f32 / 7.0)
+            .collect();
+        let x0 = Tensor::from_vec(x, (rows, width), &card0).unwrap();
+        let ids = Tensor::from_vec(vec![3u32, 0, 2, 1], (rows,), &card1).unwrap();
+        let out0 = Tensor::zeros_on((rows, width), DType::F32, &card0).unwrap();
+        let in1 = Tensor::zeros_on((rows, width), DType::F32, &card1).unwrap();
+        let out1 = Tensor::zeros_on((rows, width), DType::F32, &card1).unwrap();
+        let hop = || {
+            card0.synchronize().unwrap();
+            in1.slice_set(&out0.to_device(&card1).unwrap(), 0, 0)
+                .unwrap();
+        };
+        scale(&x0, &out0);
+        hop();
+        choose(&in1, &ids, &out1);
+        let eager: Vec<Vec<f32>> = out1.to_vec2().unwrap();
+
+        let (graph0, marks0) = record(&first, || scale(&x0, &out0));
+        let (graph1, marks1) = record(&second, || choose(&in1, &ids, &out1));
+        assert!(!marks0.is_empty() && !marks1.is_empty(), "each graph holds its marks");
+        for graph in [&graph0, &graph1] {
+            graph.upload().unwrap();
+        }
+
+        out1.slice_set(
+            &Tensor::zeros_on((rows, width), DType::F32, &card1).unwrap(),
+            0,
+            0,
+        )
+        .unwrap();
+        graph0.launch().unwrap();
+        hop();
+        graph1.launch().unwrap();
+        card1.synchronize().unwrap();
+        assert_eq!(out1.to_vec2::<f32>().unwrap(), eager, "the replay matches the eager step");
+        for mark in marks0.iter().chain(&marks1) {
+            let ms = mark.start.elapsed_ms(&mark.end).unwrap();
+            assert!(ms.is_finite() && ms >= 0.0, "{}: {ms} ms", mark.name);
+        }
+    }
+}

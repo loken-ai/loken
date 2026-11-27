@@ -1320,6 +1320,10 @@ fn capture_op(
 /// With the stage profile on, say what each kernel of a graph costs the card: the graph is
 /// launched with every node of one kernel switched off, and the fall in its time is that
 /// kernel's. The launches write into the model's state, so the request is not one to keep.
+///
+/// A graph that allocates memory is not measured.
+/// A kernel switched off leaves its output in such memory unwritten.
+/// A kernel that reads it as indices then reads outside its buffers.
 #[cfg(feature = "gpu")]
 fn report_kernel_costs(
     g: &crate::tensor::cuda_ext::CapturedGraph,
@@ -1348,6 +1352,23 @@ fn report_kernel_costs(
     let Ok(names) = g.kernel_names(&nodes) else {
         return;
     };
+    use crate::tensor::cuda_ext::CUgraphNodeType;
+    let allocations = match g.node_types(&nodes) {
+        Ok(types) => types
+            .iter()
+            .filter(|t| matches!(t, CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEM_ALLOC))
+            .count(),
+        Err(_) => return,
+    };
+    if allocations > 0 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            info!(
+                "kernel costs not measured: the graph allocates memory in {allocations} nodes, which a kernel switched off would leave unwritten for the kernels that read it"
+            );
+        }
+        return;
+    }
     let Some(whole) = time(g) else { return };
     let mut by_name: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
     for (at, name) in names.iter().enumerate() {
