@@ -103,10 +103,6 @@ pub(crate) fn kernels_of_a_recording(on: bool) {
     GRAPH_WITHOUT_CAPTURE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The hit rate from which a layer's extra slots are not given back to it after a prefill:
-/// of ten routed experts it misses half of one.
-const REFILL_BELOW_HIT_RATE: f64 = 0.95;
-
 /// How the cache follows the routing. An expert's heat counts the tokens that routed to it, and
 /// every `ADAPT_EVERY_TOKENS` tokens the counts are multiplied by `ADAPT_DECAY`. A missing expert
 /// takes a slot only once its heat reaches `ADAPT_MIN_HEAT` and exceeds the coldest slot's by
@@ -405,9 +401,10 @@ pub struct CardStager {
     buffers: [StageBuffer; 2],
     /// What each buffer holds, for the layer it was filled for.
     held: [Mutex<super::expert_ahead::Held>; 2],
-    /// The room of a wide batch, wide enough for a layer's whole stacks, which holds the experts
-    /// its rows route to and the card misses: from the memory the caches lend while a prefill
-    /// runs.
+    /// The room of a wide batch, which holds the experts its rows route to and the card misses:
+    /// from the memory the caches lend while a prefill runs.
+    /// It is as wide as the most experts a layer of the card can miss, at most a layer's whole
+    /// stacks.
     full: Mutex<Option<[FullBuffer; 2]>>,
     /// The most a decode has taken of the card between a prefill's end and the next prefill,
     /// measured; `None` until one has run. The extra slots come back only within what it leaves.
@@ -435,8 +432,9 @@ struct StageBuffer {
     arenas: [Arc<crate::tensor::gpu_runtime::driver::CudaSlice<u8>>; 3],
 }
 
-/// [`StageBuffer`] wide enough for the whole stacks of the widest layer: the room of a wide
-/// batch, which holds the experts its rows route to and the card misses.
+/// [`StageBuffer`] for the room of a wide batch, which holds the experts its rows route to and
+/// the card misses.
+/// Each arena holds its stack's share of those experts and the blocks' tail pad.
 struct FullBuffer {
     arenas: [Arc<crate::tensor::gpu_runtime::driver::CudaSlice<u8>>; 3],
     /// Recorded when the layer that read the buffer last has queued all its kernels: the next
@@ -451,8 +449,8 @@ struct Stage {
     buffer: usize,
     /// The transit room as stacks of `transit` experts.
     compact: [QTensor; 3],
-    /// The room of a wide batch as stacks of the layer's shape, while there is one.
-    full: Mutex<Option<Arc<[QTensor; 3]>>>,
+    /// The layer reads the room of a wide batch: a prefill made it for the layer's card.
+    attached: std::sync::atomic::AtomicBool,
     /// The experts in the room of a wide batch, in the order of their places there.
     /// Empty while the room holds nothing of this layer.
     placed: Mutex<Vec<u32>>,
@@ -1054,11 +1052,14 @@ impl super::GenericHeteroTransformer {
     }
 
     /// Take the memory the caches lent to a prefill of `tokens` rows back to the cards, when the
-    /// prefill needs more than they have free: every layer's extra slots are freed. How many
-    /// layers lent.
+    /// prefill needs more than they have free: on each card, the layers whose extra slots hold
+    /// the least heat free them first, until the card holds the prefill's chunk and its room.
+    /// How many layers lent.
     /// The conversation states are kept.
     /// The prefill needs its chunk's buffers and the `history` bytes a layer reads its cache
     /// back into.
+    /// The room of a wide batch holds the experts a layer of the card can miss: those no slot
+    /// holds, more of them once a layer lends its slots.
     pub fn lend_expert_cache(&mut self, tokens: usize, history: u64) -> usize {
         for stager in self.card_stagers() {
             stager.note_lend();
@@ -1076,57 +1077,98 @@ impl super::GenericHeteroTransformer {
             .iter()
             .filter_map(|l| l.moe.as_ref())
             .any(|m| m.tier.is_some() && tokens * m.n_experts_used >= m.n_experts);
-        let room = if wide {
-            self.layers
-                .iter()
-                .filter_map(|l| l.moe.as_ref().and_then(|m| m.tier.as_ref()))
-                .filter_map(|t| t.stager())
-                .map(|s| s.full_bytes())
-                .max()
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let need = ((rows * shape.bytes_per_token + shape.fixed_bytes) as u64)
+        let chunk = ((rows * shape.bytes_per_token + shape.fixed_bytes) as u64)
             .saturating_mul(shape.share.max(1) as u64)
-            .saturating_add(room)
             .saturating_add(history);
-        // A lent slot comes back as the prefill ends.
-        // A dropped conversation state costs a read of all its tokens: no state is asked here.
-        let free = crate::inference::place::vram_manager::tightest_free_on_cards(shape.cards);
-        let lent = if free >= need {
-            0
-        } else {
-            self.layers
-                .iter()
-                .filter_map(|l| l.moe.as_ref().and_then(|m| m.tier.as_ref()))
-                .filter(|t| t.lend_extra())
-                .count()
-        };
-        if lent > 0 {
-            crate::inference::place::ladder::release_pools();
-            crate::inference::place::vram_manager::residency_changed();
-        }
-        // The room of a wide batch is taken from what the card has free, and a chunk's
-        // activations come out of what is left. A card that cannot give both keeps the room
-        // unmade: the prompt then reads chunk by chunk, each bringing the experts it routes
-        // to, where a room that left no memory for a chunk would fail whatever the chunk's size.
-        let free_now = crate::inference::place::vram_manager::tightest_free_on_cards(shape.cards);
         let smallest_chunk = ((crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS
             * shape.bytes_per_token
             + shape.fixed_bytes) as u64)
             .saturating_mul(shape.share.max(1) as u64);
-        let made = self
-            .card_stagers()
+        let tiers: Vec<Arc<LayerTier>> = self
+            .layers
             .iter()
-            .all(|s| s.full.lock().unwrap_or_else(|e| e.into_inner()).is_some());
-        let wide = wide && (made || free_now >= room.saturating_add(smallest_chunk));
-        if wide {
-            for tier in self
-                .layers
+            .filter_map(|l| l.moe.as_ref().and_then(|m| m.tier.clone()))
+            .collect();
+        // The copies on their way into the slots land first: the slots then say what each layer
+        // can miss.
+        for tier in &tiers {
+            tier.settle();
+        }
+        // What the pools keep cached is free for the prefill.
+        crate::inference::place::ladder::release_pools();
+        let mut lent = 0;
+        let mut rooms = Vec::new();
+        for stager in self.card_stagers() {
+            let here: Vec<&Arc<LayerTier>> = tiers
                 .iter()
-                .filter_map(|l| l.moe.as_ref().and_then(|m| m.tier.as_ref()))
+                .filter(|t| t.stager().is_some_and(|s| Arc::ptr_eq(&s, &stager)))
+                .collect();
+            let stacks = |here: &[&Arc<LayerTier>]| -> [usize; 3] {
+                let missing = here.iter().map(|t| t.missing_now()).max().unwrap_or(0);
+                here.iter()
+                    .map(|t| t.room_stacks_bytes(missing.max(1)))
+                    .fold([0; 3], |a, b| {
+                        [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]
+                    })
+            };
+            let mut lent_here = 0;
+            loop {
+                let room = match wide {
+                    true => CardStager::room_bytes(stacks(&here)),
+                    false => 0,
+                };
+                if stager.free_after_queued_work() >= chunk.saturating_add(room) {
+                    break;
+                }
+                let coldest = here
+                    .iter()
+                    .filter(|t| t.has_extra())
+                    .min_by(|a, b| a.extra_heat().total_cmp(&b.extra_heat()));
+                let Some(tier) = coldest else {
+                    break;
+                };
+                lent_here += usize::from(tier.lend_extra());
+            }
+            let stacks = stacks(&here);
+            if lent_here > 0 {
+                tracing::info!(
+                    "expert tier on card {}: {lent_here} of {} layers lent their extra slots to a prefill of {rows} rows, a room of {:.2} GB",
+                    stager.dev.as_cuda_device().map_or(0, |d| d.0.ordinal()),
+                    here.len(),
+                    CardStager::room_bytes(stacks) as f64 / 1e9
+                );
+            }
+            lent += lent_here;
+            rooms.push((stager, here, stacks));
+        }
+        if lent > 0 {
+            crate::inference::place::ladder::release_pools();
+            crate::inference::place::vram_manager::residency_changed();
+        }
+        if !wide {
+            return lent;
+        }
+        // The room of a wide batch is taken from what the card has free, and a chunk's
+        // activations come out of what is left. A card that cannot give both keeps the room
+        // unmade: its layers then read chunk by chunk, each bringing the experts it routes to,
+        // where a room that left no memory for a chunk would fail whatever the chunk's size.
+        for (stager, here, stacks) in rooms {
+            let made = stager
+                .full
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            if !made
+                && stager.free_after_queued_work()
+                    < CardStager::room_bytes(stacks).saturating_add(smallest_chunk)
             {
+                continue;
+            }
+            if let Err(e) = stager.ensure_full_for(stacks) {
+                tracing::warn!("a wide batch's room did not fit: {e}");
+                continue;
+            }
+            for tier in here {
                 if let Err(e) = tier.attach_full() {
                     tracing::warn!("a wide batch's room did not fit: {e}");
                     break;
@@ -1498,30 +1540,29 @@ impl LayerTier {
         Ok(self)
     }
 
-    /// The layer's stacks over the room of a wide batch, which is made if it is not.
+    /// The layer reads the room of a wide batch from here on.
+    /// A card without a room gets one as wide as a layer's whole stacks.
     pub fn attach_full(&self) -> Result<()> {
         let Some(stage) = self.stage.as_ref() else {
             return Ok(());
         };
-        stage.stager.ensure_full()?;
-        let cd = self.dev.as_cuda_device()?;
-        let full = stage.stager.full.lock().unwrap_or_else(|e| e.into_inner());
-        let arenas = &full.as_ref().expect("the room was made")[stage.buffer].arenas;
-        let mk = |i: usize| {
-            let inner = self.host[i].native_qtensor().clone();
-            let len = inner.data().len();
-            let storage = QCudaStorage::sharing(arenas[i].clone(), len, self.host[i].dtype(), &cd);
-            QTensor::over_card(inner, &self.dev, storage)
-        };
-        *stage.full.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Arc::new([mk(0), mk(1), mk(2)]));
+        let made = stage
+            .stager
+            .full
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !made {
+            stage.stager.ensure_full()?;
+        }
+        stage.attached.store(true, Ordering::Release);
         Ok(())
     }
 
-    /// Let go of the layer's view of the room of a wide batch.
+    /// Let go of the room of a wide batch.
     pub fn detach_full(&self) {
         if let Some(stage) = self.stage.as_ref() {
-            *stage.full.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            stage.attached.store(false, Ordering::Release);
             stage
                 .placed
                 .lock()
@@ -1968,12 +2009,6 @@ impl LayerTier {
         let n = self
             .extra_slots()
             .min((bytes / slot).min(usize::MAX as u64) as usize);
-        // A layer that already finds nearly every expert on the card gains nothing from more
-        // slots, and a prefill takes their memory again.
-        let (routed, hits, _) = self.counters();
-        if routed > 0 && hits as f64 >= REFILL_BELOW_HIT_RATE * routed as f64 {
-            return Ok(0);
-        }
         {
             let mut extra = self.extra.lock().unwrap_or_else(|e| e.into_inner());
             if extra.is_some() || n == 0 {
@@ -3989,35 +4024,66 @@ impl CardStager {
             .sum()
     }
 
-    /// Bytes the rooms of a wide batch take on the card.
+    /// Bytes the rooms of a wide batch take on the card at their widest: a layer's whole stacks.
     pub fn full_bytes(&self) -> u64 {
         2 * self.widest.iter().sum::<usize>() as u64
     }
 
+    /// Bytes the rooms of a wide batch take on the card with `stacks` bytes in each arena.
+    pub fn room_bytes(stacks: [usize; 3]) -> u64 {
+        2 * stacks
+            .iter()
+            .map(|b| b + crate::tensor::quantized::BLOB_TAIL_PAD_BYTES)
+            .sum::<usize>() as u64
+    }
+
     /// Bytes the rooms of a wide batch hold on the card now: none while they are not made.
     pub fn full_bytes_held(&self) -> u64 {
-        match self
-            .full
+        self.full
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        {
-            true => self.full_bytes(),
-            false => 0,
-        }
+            .as_ref()
+            .map_or(0, |rooms| {
+                rooms
+                    .iter()
+                    .flat_map(|r| r.arenas.iter())
+                    .map(|a| a.len() as u64)
+                    .sum()
+            })
     }
 
     /// Make the rooms of a wide batch, each wide enough for a layer's whole stacks, from the
-    /// memory the caches lend. Nothing is done while they exist.
+    /// memory the caches lend. Rooms already made are widened to that.
     pub fn ensure_full(&self) -> Result<()> {
+        self.ensure_full_for(self.widest)
+    }
+
+    /// Make the rooms of a wide batch with at least `stacks` bytes in each arena, at most a
+    /// layer's whole stacks, from the memory the caches lend.
+    /// Rooms that already hold that are kept.
+    /// Narrower rooms are given back first, once every copy into them and every kernel queued
+    /// on the card has run: no layer may hold experts in them.
+    pub fn ensure_full_for(&self, stacks: [usize; 3]) -> Result<()> {
+        let stacks = [0, 1, 2].map(|i| stacks[i].min(self.widest[i]).max(1));
         let mut full = self.full.lock().unwrap_or_else(|e| e.into_inner());
-        if full.is_some() {
-            return Ok(());
+        let pad = crate::tensor::quantized::BLOB_TAIL_PAD_BYTES;
+        if let Some(rooms) = full.as_ref() {
+            if (0..3).all(|i| rooms[0].arenas[i].len() >= stacks[i] + pad) {
+                return Ok(());
+            }
+            let _ = self.copy.synchronize();
+            if let Ok(cd) = self.dev.as_cuda_device() {
+                let _ = cd.0.stream().synchronize();
+            }
+            *full = None;
+            if let Ok(cd) = self.dev.as_cuda_device() {
+                crate::tensor::quantized::trim_lent_pool(cd.0.ordinal());
+            }
         }
         let cd = self.dev.as_cuda_device()?;
         let one = || -> Result<FullBuffer> {
             let arena = |i: usize| {
-                QCudaStorage::arena_in_lent_pool(&cd, self.widest[i])
+                QCudaStorage::arena_in_lent_pool(&cd, stacks[i])
                     .map_err(|e| crate::tensor::Error::msg(e.to_string()))
             };
             Ok(FullBuffer {
@@ -4151,7 +4217,7 @@ impl Stage {
             stager: stager.clone(),
             buffer,
             compact: [mk(0)?, mk(1)?, mk(2)?],
-            full: Mutex::new(None),
+            attached: std::sync::atomic::AtomicBool::new(false),
             placed: Mutex::new(Vec::new()),
             pinned,
             #[cfg(target_os = "linux")]
@@ -4183,13 +4249,7 @@ impl LayerTier {
         let Some(stage) = self.stage.as_ref() else {
             return false;
         };
-        if self.resident
-            || stage
-                .full
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none()
-        {
+        if self.resident || !stage.attached.load(Ordering::Acquire) {
             return false;
         }
         // The tile kernels have no bounded SwiGLU.
@@ -4234,14 +4294,14 @@ impl LayerTier {
             .flatten_all()?
             .to_vec1()?;
         let rows = ids_h.len() / k.max(1);
-        let Some(full) = stage.full.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        if !stage.attached.load(Ordering::Acquire) {
             crate::tensor::bail!("a wide batch's room is not there");
-        };
+        }
         let extra = self.extra.lock().unwrap_or_else(|e| e.into_inner());
         let extra_n = extra.as_ref().map_or(0, |m| m[0].shape().dims()[0]);
         let first_room = self.base_slots + extra_n;
         let mut placed = stage.placed.lock().unwrap_or_else(|e| e.into_inner());
-        let had = placed.len();
+        let mut had = placed.len();
         // Each pair's place: the slot of its expert, or the expert's place in the room.
         // An expert on its way into a slot has none yet, and the slot it takes is read by none.
         let places: Vec<u32> = {
@@ -4269,13 +4329,31 @@ impl LayerTier {
                 })
                 .collect()
         };
-        // The experts new to the room come from the host, behind the last reader of the room.
-        if placed.len() > had {
+        // A room narrower than the experts the card misses is made as wide as the layer's whole
+        // stacks, and every expert placed in it is copied again.
+        let fits = {
             let bufs = stage.stager.full.lock().unwrap_or_else(|e| e.into_inner());
             let Some(bufs) = bufs.as_ref() else {
                 crate::tensor::bail!("a wide batch's room is not there");
             };
-            let buffer = &bufs[stage.buffer];
+            self.room_experts(&bufs[stage.buffer].arenas) >= placed.len()
+        };
+        if !fits {
+            tracing::info!(
+                "expert tier: {} experts missed by the card outgrow the room of a wide batch, which takes a layer's whole stacks",
+                placed.len()
+            );
+            stage.stager.ensure_full()?;
+            had = 0;
+        }
+        let rooms = stage.stager.full.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(bufs) = rooms.as_ref() else {
+            crate::tensor::bail!("a wide batch's room is not there");
+        };
+        let buffer = &bufs[stage.buffer];
+        let full = self.room_stacks(&buffer.arenas)?;
+        // The experts new to the room come from the host, behind the last reader of the room.
+        if placed.len() > had {
             let copy = &stage.stager.copy;
             cd.0.context()
                 .bind_to_thread()
@@ -4329,6 +4407,7 @@ impl LayerTier {
                 .wait(&landed)
                 .map_err(|e| crate::tensor::Error::msg(format!("wait: {e:?}")))?;
         }
+        drop(rooms);
         let choices = Tensor::from_vec(places, (rows, k), &host)?.to_device(&dev)?;
         let plan = MmqRouting::from_choices(&choices, first_room + placed.len())?;
         let regions = |i: usize, up: bool| -> Vec<Region<'_>> {
@@ -4372,6 +4451,47 @@ impl LayerTier {
             self.release_room(&mut placed)?;
         }
         Ok(out)
+    }
+
+    /// How many of this layer's experts the room of a wide batch over `arenas` holds.
+    fn room_experts(
+        &self,
+        arenas: &[Arc<crate::tensor::gpu_runtime::driver::CudaSlice<u8>>; 3],
+    ) -> usize {
+        let pad = crate::tensor::quantized::BLOB_TAIL_PAD_BYTES;
+        (0..3)
+            .map(|i| arenas[i].len().saturating_sub(pad) / self.expert_bytes[i].max(1))
+            .min()
+            .unwrap_or(0)
+            .min(self.n_experts)
+    }
+
+    /// The room of a wide batch over `arenas` as stacks of this layer's shape, as many experts
+    /// as it holds.
+    fn room_stacks(
+        &self,
+        arenas: &[Arc<crate::tensor::gpu_runtime::driver::CudaSlice<u8>>; 3],
+    ) -> Result<[QTensor; 3]> {
+        let n = self.room_experts(arenas).max(1);
+        let cd = self.dev.as_cuda_device()?;
+        let mk = |i: usize| -> Result<QTensor> {
+            let (inner, len) = first_view(&self.host[i], n)?;
+            let storage = QCudaStorage::sharing(arenas[i].clone(), len, self.host[i].dtype(), &cd);
+            Ok(QTensor::over_card(inner, &self.dev, storage))
+        };
+        Ok([mk(0)?, mk(1)?, mk(2)?])
+    }
+
+    /// Bytes of each stack's arena in a room of a wide batch that holds `experts` of this
+    /// layer's experts.
+    pub fn room_stacks_bytes(&self, experts: usize) -> [usize; 3] {
+        self.expert_bytes.map(|b| b * experts.min(self.n_experts))
+    }
+
+    /// The most experts this layer can miss now: those no slot holds.
+    pub fn missing_now(&self) -> usize {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.slot_of.iter().filter(|&&s| s < 0).count()
     }
 
     /// `len` bytes of stack `i` from `start` to the card at `dst`: from the page-locked part
@@ -8516,6 +8636,59 @@ mod tests {
                         assert_eq!(copied, 0, "a cache holding every expert copied some");
                     }
                 }
+            }
+        }
+    }
+
+    /// A room of a wide batch as wide as the experts the card misses holds every expert a prompt
+    /// copies, and keeps its width.
+    /// A narrower one grows to the layer's whole stacks.
+    /// Each row gives the bits of a resident layer either way.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+    fn a_room_as_wide_as_the_misses_gives_the_bits_and_a_narrower_one_grows() {
+        let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("skipping: no usable CUDA device");
+            return;
+        };
+        let experts = 32usize;
+        let (used, hidden, ffn) = (4usize, 64usize, 64usize);
+        let formats = [GgmlDType::Q8_0; 2];
+        let mut resident = layer_of(&card, experts, used, hidden, ffn, formats);
+        resident.tier = Some(Arc::new(LayerTier::all_on_card(&resident, &card).unwrap()));
+        for (lent, narrower) in [(false, false), (true, false), (false, true), (true, true)] {
+            let holding = Holding {
+                base: 6,
+                extra: 8,
+                lent,
+                primed: true,
+            };
+            let mut tiered = layer_of(&card, experts, used, hidden, ffn, formats);
+            let tier = holding_tier(&tiered, &card, experts, holding);
+            tiered.tier = Some(tier.clone());
+            let stager = tier.stager().unwrap();
+            let missing = tier.missing_now();
+            assert_eq!(missing, experts - 6 - if lent { 0 } else { 8 });
+            let width = if narrower { missing - 3 } else { missing };
+            stager.drop_full();
+            stager.ensure_full_for(tier.room_stacks_bytes(width)).unwrap();
+            poison_rooms(&stager);
+            let narrow = stager.full_bytes_held();
+            for n in [700usize, 1520] {
+                assert!(tier.reads_in_place(n, used), "rows {n}");
+                let x = values(n * hidden, 37 + n as u64, 1.0);
+                let want = prompt_rows(&resident, &card, &x, hidden);
+                let got = prompt_rows(&tiered, &card, &x, hidden);
+                assert!(
+                    got == want,
+                    "{holding:?} a room of {width} experts, rows {n}: not the bits of a resident layer"
+                );
+            }
+            if narrower {
+                assert!(stager.full_bytes_held() > narrow, "{holding:?}: the room did not grow");
+            } else {
+                assert_eq!(stager.full_bytes_held(), narrow, "{holding:?}: the room grew");
             }
         }
     }
