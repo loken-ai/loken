@@ -7,7 +7,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 ### Added
 
 - Audio: time each word and cut long recordings at their silences.
-- API: preview a model's placement with loken fit and /api/models/plan.
+- API: preview a model's placement in any weight format with loken fit and /api/models/plan.
 - Speech: spell acronyms, take inline pronunciations and read PLS lexicons.
 - API: score texts and page images by late interaction with multi-vector models.
 - API: return one vector per token on /v1/embeddings, /pooling and /v1/multi-vector.

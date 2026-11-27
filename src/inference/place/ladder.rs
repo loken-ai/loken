@@ -827,6 +827,12 @@ pub fn planned_rung(
         .find(|plan| !host_refused(plan))
 }
 
+/// The plan [`load_placed`] builds on `cards` when no build runs out of memory.
+/// `None` when the allowed backends refuse every rung.
+pub fn planned_on(demand: &Demand, cards: &[(usize, u64)]) -> Option<HeteroPlan> {
+    planned_rung(demand.plan(cards), demand, cards, &[])
+}
+
 /// `plan` with the blocks it leaves on the host offered to `accelerators` first, in their
 /// order, each block costing its weights and its cache there.
 fn beside_host(
@@ -1308,12 +1314,7 @@ impl Whole {
     /// The plan the ladder builds when no build runs out of memory.
     /// `None` when the allowed backends refuse every rung.
     pub fn planned(&self) -> Option<HeteroPlan> {
-        planned_rung(
-            self.demand.plan(&self.cards),
-            &self.demand,
-            &self.cards,
-            &[],
-        )
+        planned_on(&self.demand, &self.cards)
     }
 
     /// Builds the component on the plan of its demand, through the ladder.

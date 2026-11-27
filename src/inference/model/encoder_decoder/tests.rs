@@ -19,6 +19,7 @@ pub(super) type Weights = HashMap<String, (Vec<usize>, Vec<f32>)>;
 fn tiny_json(gated: bool, tied: bool) -> serde_json::Value {
     serde_json::json!({
         "architectures": ["T5ForConditionalGeneration"],
+        "model_type": "t5",
         "is_encoder_decoder": true,
         "d_model": 16, "d_kv": 4, "num_heads": 3, "d_ff": 24, "vocab_size": 40,
         "num_layers": 2, "num_decoder_layers": 2,
@@ -118,6 +119,44 @@ fn built(cfg: &Config, w: &Weights) -> EncoderDecoder {
             .transpose()
     })
     .unwrap()
+}
+
+/// Writes the tiny gated model with its own head as a checkpoint in `dir`: its configuration,
+/// its weights in one safetensors file and a word-level tokenizer of its vocabulary.
+pub(crate) fn write_tiny_checkpoint(dir: &std::path::Path) {
+    use tokenizers::models::wordlevel::WordLevel;
+    let json = tiny_json(true, false);
+    let cfg = t5_config(&json);
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("config.json"), json.to_string()).unwrap();
+    let tensors: Vec<(String, Vec<usize>, Vec<u8>)> = tiny_weights(&cfg, 7)
+        .into_iter()
+        .map(|(name, (shape, data))| {
+            let bytes = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            (name, shape, bytes)
+        })
+        .collect();
+    let views: Vec<(String, safetensors::tensor::TensorView)> = tensors
+        .iter()
+        .map(|(name, shape, bytes)| {
+            let view =
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.clone(), bytes)
+                    .unwrap();
+            (name.clone(), view)
+        })
+        .collect();
+    safetensors::serialize_to_file(views, None, &dir.join("model.safetensors")).unwrap();
+    let vocab: ahash::AHashMap<String, u32> = (0..cfg.vocab as u32)
+        .map(|i| (format!("t{i}"), i))
+        .collect();
+    let model = WordLevel::builder()
+        .vocab(vocab)
+        .unk_token("t0".into())
+        .build()
+        .unwrap();
+    tokenizers::Tokenizer::new(model)
+        .save(dir.join("tokenizer.json"), false)
+        .unwrap();
 }
 
 // The reference, ported from the published T5 forward.

@@ -376,12 +376,111 @@ impl OpenClLayers {
     }
 }
 
+/// Why the OpenCL layers cannot build a model of `config`, read from its header, or `None`
+/// when they can.
+///
+/// `stored` gives the format and the columns the header lists a tensor with, `None` for a
+/// tensor it does not list.
+/// A layer tensor the mat-vec does not read, in its format or its columns, refuses the model.
+/// Heads the attention does not run refuse it too.
+pub(crate) fn header_refusal(
+    config: &GenericTransformerConfig,
+    stored: &dyn Fn(&str) -> Option<(crate::tensor::quantized::GgmlDType, usize)>,
+) -> Option<String> {
+    #[cfg(feature = "opencl")]
+    {
+        use crate::inference::kernel::opencl_stack::{heads_refusal, matrix_refusal, runs_format};
+        use crate::tensor::quantized::GgmlDType;
+        if let Some(why) = config_refusal(config) {
+            return Some(format!("the OpenCL layers do not run {why}"));
+        }
+        if let Some(why) = heads_refusal(config.n_head, config.n_kv_head, config.head_dim) {
+            return Some(why);
+        }
+        (0..config.n_layers)
+            .flat_map(|il| LAYER_TENSORS.map(|t| format!("blk.{il}.{t}.weight")))
+            .find_map(|name| {
+                let (dtype, cols) = stored(&name)?;
+                if !float_format(dtype) && !runs_format(dtype) {
+                    return Some(format!(
+                        "{name} is {}, which the OpenCL mat-vec does not read",
+                        dtype.gguf_name()
+                    ));
+                }
+                // A float format the mat-vec does not read reaches it as F32.
+                let read = match runs_format(dtype) {
+                    true => dtype,
+                    false => GgmlDType::F32,
+                };
+                matrix_refusal(read, cols).map(|why| format!("{name}: {why}"))
+            })
+    }
+    #[cfg(not(feature = "opencl"))]
+    {
+        let _ = (config, stored);
+        Some("this build has no OpenCL layers".to_string())
+    }
+}
+
+/// The tensors of a layer the stack reads in their own format.
+#[cfg(feature = "opencl")]
+const LAYER_TENSORS: [&str; 7] = [
+    "attn_q",
+    "attn_k",
+    "attn_v",
+    "attn_output",
+    "ffn_gate",
+    "ffn_up",
+    "ffn_down",
+];
+
+/// Whether `dtype` is a float format.
+#[cfg(feature = "opencl")]
+fn float_format(dtype: crate::tensor::quantized::GgmlDType) -> bool {
+    use crate::tensor::quantized::GgmlDType;
+    matches!(dtype, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
+}
+
 /// Why the stack cannot run this model's layers, or `None` when it can.
 #[cfg(feature = "opencl")]
 fn refusal(
     config: &GenericTransformerConfig,
     layers: &[GenericTransformerLayer],
 ) -> Option<String> {
+    if let Some(why) = config_refusal(config) {
+        return Some(why.to_string());
+    }
+    for l in layers {
+        let shape = [
+            (!l.attends(), "a recurrent layer"),
+            (l.moe.is_some(), "routed experts"),
+            (l.ffn_norm.is_none(), "a layer without an FFN norm"),
+            (
+                l.rope_freq_factors.is_some() != layers[0].rope_freq_factors.is_some(),
+                "RoPE frequency factors on some layers only",
+            ),
+            (l.attn_v_norm_ones.is_some(), "normalised values"),
+            (
+                l.attn_layer_scale.is_some() || l.ffn_layer_scale.is_some(),
+                "a scale per channel on a residual branch",
+            ),
+            (l.flags.erf_gelu, "the error-function GELU"),
+            (
+                !matches!(l.attn_norm, super::config::WeightedNorm::Rms(_)),
+                "a norm other than RMS",
+            ),
+        ];
+        if let Some((_, why)) = shape.iter().find(|(on, _)| *on) {
+            return Some(why.to_string());
+        }
+    }
+    None
+}
+
+/// Why the stack cannot run a model of `config`, whatever its layers hold, or `None` when it
+/// can.
+#[cfg(feature = "opencl")]
+fn config_refusal(config: &GenericTransformerConfig) -> Option<&'static str> {
     let c = config;
     let f = &c.flags;
     let checks: [(bool, &str); 19] = [
@@ -414,34 +513,7 @@ fn refusal(
         (c.indexer.is_some(), "sparse attention"),
         (c.max_alibi_bias.is_some(), "an ALiBi position bias"),
     ];
-    if let Some((_, why)) = checks.iter().find(|(on, _)| *on) {
-        return Some(why.to_string());
-    }
-    for l in layers {
-        let shape = [
-            (!l.attends(), "a recurrent layer"),
-            (l.moe.is_some(), "routed experts"),
-            (l.ffn_norm.is_none(), "a layer without an FFN norm"),
-            (
-                l.rope_freq_factors.is_some() != layers[0].rope_freq_factors.is_some(),
-                "RoPE frequency factors on some layers only",
-            ),
-            (l.attn_v_norm_ones.is_some(), "normalised values"),
-            (
-                l.attn_layer_scale.is_some() || l.ffn_layer_scale.is_some(),
-                "a scale per channel on a residual branch",
-            ),
-            (l.flags.erf_gelu, "the error-function GELU"),
-            (
-                !matches!(l.attn_norm, super::config::WeightedNorm::Rms(_)),
-                "a norm other than RMS",
-            ),
-        ];
-        if let Some((_, why)) = shape.iter().find(|(on, _)| *on) {
-            return Some(why.to_string());
-        }
-    }
-    None
+    checks.iter().find(|(on, _)| *on).map(|(_, why)| *why)
 }
 
 #[cfg(feature = "opencl")]
@@ -455,7 +527,9 @@ fn build_stack(
     sin: &Tensor,
     head_norm: Option<&Tensor>,
 ) -> anyhow::Result<crate::inference::kernel::opencl_stack::OpenClStack> {
-    use crate::inference::kernel::opencl_stack::{runs_format, DenseSpec, LayerTensors, RawTensor};
+    use crate::inference::kernel::opencl_stack::{
+        matrix_refusal, runs_format, DenseSpec, LayerTensors, RawTensor,
+    };
     if let Some(why) = refusal(config, layers) {
         anyhow::bail!("the OpenCL layers do not run {why}");
     }
@@ -563,7 +637,7 @@ fn build_stack(
             .find_map(|n| read(n).transpose())
             .transpose()?;
         match proj {
-            Some((dtype, rows, cols, bytes)) if runs_format(dtype) => {
+            Some((dtype, rows, cols, bytes)) if matrix_refusal(dtype, cols).is_none() => {
                 let proj = RawTensor {
                     dtype,
                     rows,

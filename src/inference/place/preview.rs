@@ -248,9 +248,10 @@ pub fn build(facts: Facts<'_>, offered: impl Fn(DeviceKind) -> Option<u64>) -> P
     }
 }
 
-/// The report of a component placed whole on one device by `plan`, `demand` its one block.
+/// The report of a component the ladder places by `plan` from `demand` alone: a block placed
+/// whole on one device, or layers whose weights are spread evenly over them.
 /// `None` for `plan` when the allowed backends refuse every rung.
-pub fn whole(
+pub fn component(
     model: &str,
     architecture: &str,
     plan: Option<&HeteroPlan>,

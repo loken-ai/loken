@@ -76,21 +76,28 @@ pub(super) async fn previewed_and_loaded(config: InferenceConfig) -> (Runs, usiz
     previewed_and_placed(config, |state| state.model.device_layer_distribution()).await
 }
 
-/// [`previewed_and_loaded`] with the runs of the loaded model read by `placed`.
-pub(super) async fn previewed_and_placed(
-    config: InferenceConfig,
-    placed: impl FnOnce(&mut super::load::LoadedModelState) -> Runs,
-) -> (Runs, usize, Runs, usize) {
-    let engine = LlmEngine::with_config(config);
-    let preview = engine
-        .placement_preview()
-        .await
-        .expect("the tiny checkpoint has a plan");
-    engine
-        .load_model()
-        .await
-        .expect("the tiny checkpoint loads");
-    let mut previewed: Runs = preview
+/// The preview of the engine of `config`, and the engine once it has loaded the model.
+///
+/// The preview and the load each read the cards less the demands on the ledger.
+/// The tests that declare a demand there wait until the load has placed the model.
+async fn preview_then_load(config: InferenceConfig) -> (PlacementPreview, LlmEngine) {
+    tokio::task::block_in_place(|| {
+        let _turn = crate::inference::place::vram_manager::ledger_turn();
+        tokio::runtime::Handle::current().block_on(async {
+            let engine = LlmEngine::with_config(config);
+            let preview = engine
+                .placement_preview()
+                .await
+                .expect("the model has a plan");
+            engine.load_model().await.expect("the model loads");
+            (preview, engine)
+        })
+    })
+}
+
+/// The runs of layers of `preview`, as a load reports them, in the order of the layers.
+fn preview_runs(preview: &PlacementPreview) -> Runs {
+    let mut runs: Runs = preview
         .devices
         .iter()
         .flat_map(|d| {
@@ -99,17 +106,92 @@ pub(super) async fn previewed_and_placed(
                 .map(|[a, b]| (d.device.clone(), d.index, *a as u32, *b as u32 - 1))
         })
         .collect();
-    previewed.sort_by_key(|r| r.2);
+    runs.sort_by_key(|r| r.2);
+    runs
+}
+
+/// [`previewed_and_loaded`] with the runs of the loaded model read by `placed`.
+pub(super) async fn previewed_and_placed(
+    config: InferenceConfig,
+    placed: impl FnOnce(&mut super::load::LoadedModelState) -> Runs,
+) -> (Runs, usize, Runs, usize) {
+    let (preview, engine) = preview_then_load(config).await;
     let mut guard = engine.model_state.lock().await;
     let state = guard.as_mut().expect("a loaded model");
     let mut loaded = placed(state);
     loaded.sort_by_key(|r| r.2);
     (
-        previewed,
+        preview_runs(&preview),
         preview.context_length,
         loaded,
         state.context_length,
     )
+}
+
+/// What a preview and a load both say of a placement.
+#[derive(Debug, PartialEq)]
+struct Placed {
+    /// The runs of layers on each device.
+    runs: Runs,
+    /// Layers the host runs.
+    host_layers: usize,
+    /// Repeating blocks the plan divides.
+    layers: usize,
+    /// Bytes of weights the devices and the host place together.
+    weight_bytes: u64,
+    /// The window a request may open.
+    context_length: usize,
+    /// The format of the cache.
+    kv_quant: super::KvQuant,
+}
+
+impl Placed {
+    /// What `preview` says.
+    fn previewed(preview: &PlacementPreview) -> Self {
+        Self {
+            runs: preview_runs(preview),
+            host_layers: preview.host.layers,
+            layers: preview.layers,
+            weight_bytes: preview.weight_bytes,
+            context_length: preview.context_length,
+            kv_quant: match preview.kv_format.as_str() {
+                "q8_0" => super::KvQuant::Q8,
+                "q4_0" => super::KvQuant::Q4,
+                _ => super::KvQuant::Off,
+            },
+        }
+    }
+
+    /// What the load of `state` built.
+    fn loaded(state: &mut super::load::LoadedModelState) -> Self {
+        let mut runs = state.model.device_layer_distribution();
+        runs.sort_by_key(|r| r.2);
+        let host_layers = runs
+            .iter()
+            .filter(|r| r.0 == "CPU")
+            .map(|r| (r.3 - r.2 + 1) as usize)
+            .sum();
+        Self {
+            runs,
+            host_layers,
+            layers: state.num_layers,
+            weight_bytes: state.file_size,
+            context_length: state.context_length,
+            kv_quant: state
+                .model
+                .generic_mut()
+                .expect("the generic route built the model")
+                .kv_quant(),
+        }
+    }
+}
+
+/// The preview of the engine of `config`, then what its load built, field by field.
+async fn previewed_and_built(config: InferenceConfig) -> (Placed, Placed) {
+    let (preview, engine) = preview_then_load(config).await;
+    let mut guard = engine.model_state.lock().await;
+    let state = guard.as_mut().expect("a loaded model");
+    (Placed::previewed(&preview), Placed::loaded(state))
 }
 
 /// No card is offered to the engines, whatever cards the machine has.
@@ -132,6 +214,205 @@ async fn the_preview_reports_the_layers_and_the_window_the_load_builds() {
             "window at configured {context_length}"
         );
     }
+}
+
+/// Writes a word-level tokenizer of `tokens` tokens at `path`.
+fn save_tokenizer(path: &std::path::Path, tokens: usize) {
+    use tokenizers::models::wordlevel::WordLevel;
+    let vocab: ahash::AHashMap<String, u32> =
+        (0..tokens as u32).map(|i| (format!("t{i}"), i)).collect();
+    let model = WordLevel::builder()
+        .vocab(vocab)
+        .unk_token("t0".into())
+        .build()
+        .unwrap();
+    tokenizers::Tokenizer::new(model).save(path, false).unwrap();
+}
+
+/// A model stored in one of the forms the loader reads.
+struct Stored {
+    /// The form, for the messages.
+    form: &'static str,
+    /// The name the configuration asks for.
+    model_id: String,
+    /// The models directory the configuration names.
+    models_dir: std::path::PathBuf,
+    /// The directory to remove.
+    root: std::path::PathBuf,
+    /// The hub checkpoint, removed when dropped.
+    _held: Option<TinyModel>,
+}
+
+/// The tiny models of the test `tag` in every form the loader reads: a GGUF file, a mixture, a
+/// split set, a safetensors checkpoint directory, an Ollama package, a GGUF and a checkpoint
+/// in the hub cache.
+fn stored_models(tag: &str) -> Vec<Stored> {
+    use crate::inference::generic_transformer::tiny_model;
+    let file = |form: &'static str, path: std::path::PathBuf| {
+        save_tokenizer(
+            &path.with_file_name("tokenizer.json"),
+            tiny_model::QUANT_VOCAB,
+        );
+        Stored {
+            form,
+            model_id: form.to_string(),
+            models_dir: path.clone(),
+            root: path.parent().unwrap().to_path_buf(),
+            _held: None,
+        }
+    };
+    let dense = tiny_model::write(&format!("{tag}-gguf"), 2);
+    let checkpoint = tiny_model::write_quant_checkpoint(&format!("{tag}-checkpoint"), 2, 2);
+    save_tokenizer(&checkpoint.join("tokenizer.json"), tiny_model::QUANT_VOCAB);
+    // An Ollama store holds the dense file as a blob its manifest names.
+    // The tokenizer sits beside the blob, where the load looks for it.
+    let store = scratch(&format!("{tag}-ollama"));
+    let manifest = store.join("manifests/registry.ollama.ai/library/tiny");
+    std::fs::create_dir_all(&manifest).unwrap();
+    std::fs::create_dir_all(store.join("blobs")).unwrap();
+    std::fs::copy(&dense, store.join("blobs/sha256-0123")).unwrap();
+    save_tokenizer(&store.join("blobs/tokenizer.json"), tiny_model::QUANT_VOCAB);
+    let layers = serde_json::json!({"schemaVersion": 2, "layers": [{
+        "mediaType": "application/vnd.ollama.image.model", "digest": "sha256:0123", "size": 1
+    }]});
+    std::fs::write(manifest.join("latest"), layers.to_string()).unwrap();
+    // The hub cache holds the dense file as the snapshot of a repository.
+    let hub = scratch(&format!("{tag}-hub"));
+    let snapshot = hub.join("models--test--tiny-gguf/snapshots/main");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::copy(&dense, snapshot.join("m.gguf")).unwrap();
+    save_tokenizer(&snapshot.join("tokenizer.json"), tiny_model::QUANT_VOCAB);
+    let tiny = tiny_model(&format!("{tag}-checkpoint"));
+    let checkpoint_hub = Stored {
+        form: "hub checkpoint",
+        model_id: tiny.repo.clone(),
+        models_dir: tiny.root.clone(),
+        root: tiny.root.clone(),
+        _held: Some(tiny),
+    };
+    vec![
+        file("gguf", dense),
+        file(
+            "mixture",
+            tiny_model::write_moe(&format!("{tag}-mixture"), 2),
+        ),
+        file(
+            "split",
+            tiny_model::write_quant_split(&format!("{tag}-split"), 2, 3),
+        ),
+        Stored {
+            form: "checkpoint",
+            model_id: "checkpoint".to_string(),
+            models_dir: checkpoint.clone(),
+            root: checkpoint,
+            _held: None,
+        },
+        Stored {
+            form: "ollama",
+            model_id: "tiny:latest".to_string(),
+            models_dir: store.clone(),
+            root: store,
+            _held: None,
+        },
+        Stored {
+            form: "hub gguf",
+            model_id: "test/tiny-gguf".to_string(),
+            models_dir: hub.clone(),
+            root: hub,
+            _held: None,
+        },
+        checkpoint_hub,
+    ]
+}
+
+/// Every form the loader reads is previewed with what its load builds, field by field: the
+/// layers on each device, the host's layers, the weights, the window and the cache format.
+/// It holds with no card offered, and with the cards the machine has.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_stored_form_is_previewed_as_its_load_builds_it() {
+    let mut differ = Vec::new();
+    for stored in stored_models("forms") {
+        for disable_cuda in [true, false] {
+            let (previewed, loaded) = previewed_and_built(InferenceConfig {
+                model_id: stored.model_id.clone(),
+                models_dir: Some(stored.models_dir.clone()),
+                disable_cuda,
+                ..InferenceConfig::default()
+            })
+            .await;
+            assert!(
+                !loaded.runs.is_empty(),
+                "{}: the load reports its layers",
+                stored.form
+            );
+            if previewed != loaded {
+                differ.push(format!(
+                    "{} with the cards {}:\n  previewed {previewed:?}\n  loaded {loaded:?}",
+                    stored.form,
+                    if disable_cuda { "off" } else { "on" }
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&stored.root);
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// A layer accelerator whose stack does not run the tiny model is refused from the header
+/// alone: OpenCL for the 8 columns of its matrices, Vulkan for its heads of 4 lanes.
+/// A card and the host are refused nothing.
+#[test]
+fn a_layer_accelerator_is_refused_from_the_header() {
+    use crate::inference::generic_transformer::{accelerator_refusal, tiny_model};
+    use crate::inference::place::layer_executor::DeviceKind;
+    let path = tiny_model::write("header-refusal", 2);
+    let len = std::fs::metadata(&path).unwrap().len();
+    let opened = super::placement::open(&path, len).unwrap();
+    let refused = |kind| accelerator_refusal(kind, &opened.content, "llama");
+    assert_eq!(refused(DeviceKind::Cuda(0)), None);
+    assert_eq!(refused(DeviceKind::Cpu), None);
+    // A build with the backend names what its stack does not run.
+    // A build without it names the missing backend.
+    let opencl = refused(DeviceKind::OpenCL(0)).expect("an OpenCL device is refused");
+    assert_eq!(
+        opencl.contains("a f32 matrix of 8 columns"),
+        cfg!(feature = "opencl"),
+        "{opencl}"
+    );
+    let vulkan = refused(DeviceKind::Vulkan(0)).expect("a Vulkan device is refused");
+    assert_eq!(
+        vulkan.contains("heads of 4 lanes"),
+        cfg!(feature = "vulkan"),
+        "{vulkan}"
+    );
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// An encoder-decoder is previewed with the plan its load builds its layers on, the context its
+/// decoder's cache holds and the bytes it asks of the devices.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encoder_decoder_is_previewed_as_its_load_builds_it() {
+    let root = scratch("encoder-decoder");
+    let snapshot = root.join("models--test--t5/snapshots/main");
+    crate::inference::model::encoder_decoder::tests::write_tiny_checkpoint(&snapshot);
+    let config = InferenceConfig {
+        model_id: "test/t5".to_string(),
+        models_dir: Some(root.clone()),
+        ..InferenceConfig::default()
+    };
+    let narrows = config.fidelity.narrows();
+    let (preview, engine) = preview_then_load(config).await;
+    let served = engine.text_to_text().expect("the load serves it");
+    let (demand, context) =
+        crate::inference::model::encoder_decoder::placement_demand(&snapshot, narrows).unwrap();
+    assert_eq!(preview.refused, None);
+    assert_eq!(preview.architecture, "t5");
+    assert_eq!(runs(&preview), plan_runs(served.model.placed()));
+    assert_eq!(preview.layers, demand.layers);
+    assert_eq!(preview.weight_bytes, served.model.bytes());
+    assert_eq!(preview.context_length, context);
+    assert_eq!(preview.kv_format, "f32");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A scratch directory for the test `tag`.

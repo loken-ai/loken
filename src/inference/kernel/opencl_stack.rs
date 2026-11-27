@@ -150,6 +150,29 @@ pub fn runs_format(dtype: GgmlDType) -> bool {
     format_of(dtype).is_some()
 }
 
+/// Why the mat-vec cannot read a matrix of `cols` columns in `dtype`, or `None` when it can.
+pub fn matrix_refusal(dtype: GgmlDType, cols: usize) -> Option<String> {
+    let Some(fmt) = format_of(dtype) else {
+        return Some(format!(
+            "OpenCL mat-vec does not read {}",
+            dtype.gguf_name()
+        ));
+    };
+    let whole = cols.is_multiple_of(dtype.block_size())
+        && cols.is_multiple_of(fmt.unit_elems())
+        && (!matches!(fmt, Fmt::Q4K | Fmt::Q6K) || cols.is_multiple_of(256));
+    (!whole).then(|| format!("a {} matrix of {} columns", dtype.gguf_name(), cols))
+}
+
+/// Why the stack cannot run attention of `n_head` query heads over `n_kv` key/value heads of
+/// `head_dim` lanes, or `None` when it can.
+pub fn heads_refusal(n_head: usize, n_kv: usize, head_dim: usize) -> Option<String> {
+    if !heads_grouped(n_head, n_kv) {
+        return Some(format!("{n_head} heads in {n_kv} groups"));
+    }
+    (head_dim > 256 || !head_dim.is_multiple_of(4)).then(|| format!("a head of {head_dim} lanes"))
+}
+
 /// The mat-vec family of a stored format.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Fmt {
@@ -318,15 +341,12 @@ struct Matrix {
 
 impl Matrix {
     fn upload(ctx: &Context, t: &RawTensor, max_alloc: usize) -> Result<Self> {
+        if let Some(why) = matrix_refusal(t.dtype, t.cols) {
+            bail!("{why}");
+        }
         let fmt = format_of(t.dtype)
             .ok_or_else(|| anyhow!("OpenCL mat-vec does not read {}", t.dtype.gguf_name()))?;
         let block = t.dtype.block_size();
-        if !t.cols.is_multiple_of(block) || !t.cols.is_multiple_of(fmt.unit_elems()) {
-            bail!("a {} matrix of {} columns", t.dtype.gguf_name(), t.cols);
-        }
-        if matches!(fmt, Fmt::Q4K | Fmt::Q6K) && !t.cols.is_multiple_of(256) {
-            bail!("a {} matrix of {} columns", t.dtype.gguf_name(), t.cols);
-        }
         let total = t.rows * t.cols / block;
         if t.bytes.len() != total * t.dtype.type_size() {
             bail!(
@@ -845,8 +865,8 @@ impl OpenClStack {
         sin: &[f32],
         half: usize,
     ) -> Result<Self> {
-        if !heads_grouped(spec.n_head, spec.n_kv) {
-            bail!("{} heads in {} groups", spec.n_head, spec.n_kv);
+        if let Some(why) = heads_refusal(spec.n_head, spec.n_kv, spec.head_dim) {
+            bail!("{why}");
         }
         let ids = super::opencl::layer_devices();
         let id = *ids
@@ -856,9 +876,6 @@ impl OpenClStack {
         let max_alloc = dev.max_mem_alloc_size().unwrap_or(0) as usize;
         let ctx = Context::from_device(&dev)?;
         let queue = CommandQueue::create_default(&ctx, 0)?;
-        if spec.head_dim > 256 || !spec.head_dim.is_multiple_of(4) {
-            bail!("a head of {} lanes", spec.head_dim);
-        }
         if half == 0 || cos.len() != sin.len() || !cos.len().is_multiple_of(half) {
             bail!("RoPE tables of {} values, {half} per position", cos.len());
         }

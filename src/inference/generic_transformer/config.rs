@@ -563,6 +563,33 @@ pub fn host_only_reason(content: &gguf_file::Content, arch: &str) -> Option<&'st
         .map(|_| "its attention adds an ALiBi position bias, which only the host applies")
 }
 
+/// Why the layer accelerator `kind` cannot build the layers of the model `content` describes,
+/// read from its header, or `None` when it can.
+/// A card and the host refuse nothing here.
+/// A header the generic route cannot read refuses nothing: the load answers for it.
+pub fn accelerator_refusal(
+    kind: crate::inference::place::layer_executor::DeviceKind,
+    content: &gguf_file::Content,
+    arch: &str,
+) -> Option<String> {
+    use crate::inference::place::layer_executor::DeviceKind;
+    let refusal = match kind {
+        DeviceKind::OpenCL(_) => super::opencl_layers::header_refusal,
+        DeviceKind::Vulkan(_) => super::vulkan_layers::header_refusal,
+        _ => return None,
+    };
+    // The config builder needs the RoPE pairing of the architecture.
+    crate::inference::model_facts::rope_pairing(arch).ok()?;
+    let config = GenericTransformerConfig::from_gguf(content, arch).ok()?;
+    refusal(&config, &|name| {
+        let info = content.tensor_infos.get(name)?;
+        Some((
+            info.ggml_dtype,
+            info.shape.dims().last().copied().unwrap_or(0),
+        ))
+    })
+}
+
 /// Read a GGUF array-of-int metadata key as `Vec<u64>`; `None` if absent, not an array, or
 /// holding a value that is not a non-negative whole number.
 pub(super) fn meta_u64_array(ct: &gguf_file::Content, arch: &str, key: &str) -> Option<Vec<u64>> {

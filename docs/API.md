@@ -714,7 +714,9 @@ In a cluster with a secret, the calls between nodes carry a signature and are re
 
 `POST /api/models/plan` takes `{"model": "<name>"}` and answers the plan a load of that model would build now.
 `name` is read when `model` is absent.
-The plan comes from the code the load runs: the same offer of the cards, the same context choice and the same first rung of the ladder.
+The name resolves as a load resolves it: a GGUF file or split set, an Ollama package, a safetensors checkpoint directory, or a repository already in the Hugging Face cache.
+The plan comes from the function the load runs.
+It holds the same offer of the cards, the same context choice, the same host plan for routed experts, the same cut by card speed and the same host tier of the cache.
 The cards are read as they are, under the load admission.
 A load that runs out of memory takes a later rung, which the preview does not show.
 
@@ -737,6 +739,8 @@ It does not count its pools, its recorded graphs or its extra expert slots, so a
 A busy model gives nothing back in the count.
 
 | Field | What it holds |
+A Vulkan or OpenCL device is offered only when its layers run the model, as the header says: its configuration, its heads, and the format and columns of each layer tensor.
+A machine without cards, or a daemon whose cards are off, previews a plan on the host.
 |---|---|
 | `model`, `architecture` | The name asked for and the architecture the header declares. |
 | `layers` | The repeating blocks the plan divides. |
@@ -746,6 +750,7 @@ A busy model gives nothing back in the count.
 | `devices` | Each device the layers cross, in order: `device` (`CUDA`, `Vulkan`, `OpenCL` or `CPU`), `index`, `layers` as `[first, end)` ranges with the end excluded, `weight_bytes`, `kv_bytes` at the planned context, and `offered_bytes` for a device other than the host. |
 | `devices[].expert_bytes` | Present for a wide residual: the bytes of routed experts the card keeps in the room the plan leaves, counted in its `weight_bytes`. A card the plan gives no layer is listed with these experts alone. |
 | `host` | What stays in host memory: `layers` it runs, `weight_bytes` no device holds and `share` of all the weights, from 0 to 1. The routed experts the plan keeps in host memory count here, not on the card of their layer. |
+| An encoder-decoder checkpoint directory | The plan its load builds for both stacks from its own demand. Its cache is F32, for the positions its configuration declares. |
 | `refused` | Present when the allowed backends refuse every plan. |
 | `warnings` | Present when a device's `weight_bytes` exceed its `offered_bytes`, 1 line per device. |
 | `reclaimed` | Present when the load would take room back first: `models`, the idle models it unloads in order, and `cards`, each card's `index` and the `bytes` it gets back. |
@@ -760,5 +765,9 @@ The preview cannot measure the cards, so it counts every card as one that keeps 
 
 A model that is not found answers 404.
 A model the load would refuse answers 400 with the reason.
-`loken fit <name>` prints the same plan as a table.
+`loken fit <name>` asks the daemon this route and prints the answer as a table.
+Its first line names the model, its architecture, its layers and its weights.
+The second gives the context and the cache format.
+Each row then gives a device, its layer ranges, its weights, its cache and what it offered.
+The last lines give the host's share, the routed experts kept in card room, what the load takes back, and the warnings.
 

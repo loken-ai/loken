@@ -340,12 +340,59 @@ fn unsupported_experts(m: &super::moe_weights::MoeWeights) -> bool {
         || m.n_experts > 256
 }
 
-/// Why the stack cannot run this model's layers, or `None` when it can.
-#[cfg(feature = "vulkan")]
-fn refusal(
+/// Why the Vulkan layers cannot build a model of `config`, read from its header, or `None`
+/// when they can.
+///
+/// `stored` gives the format and the columns the header lists a tensor with, `None` for a
+/// tensor it does not list.
+/// A layer tensor the mat-vec does not read, in its format or its columns, refuses the model.
+/// Heads the attention does not run refuse it too.
+pub(crate) fn header_refusal(
     config: &GenericTransformerConfig,
-    layers: &[GenericTransformerLayer],
+    stored: &dyn Fn(&str) -> Option<(crate::tensor::quantized::GgmlDType, usize)>,
 ) -> Option<String> {
+    #[cfg(feature = "vulkan")]
+    {
+        use crate::inference::kernel::vulkan::stack::{heads_refusal, matrix_refusal};
+        if let Some(why) = config_refusal(config) {
+            return Some(format!("the Vulkan layers do not run {why}"));
+        }
+        if let Some(why) = heads_refusal(config.n_head, config.n_kv_head, config.head_dim) {
+            return Some(why);
+        }
+        (0..config.n_layers)
+            .flat_map(|il| LAYER_TENSORS.map(|t| format!("blk.{il}.{t}.weight")))
+            .find_map(|name| {
+                let (dtype, cols) = stored(&name)?;
+                matrix_refusal(dtype, cols).map(|why| format!("{name}: {why}"))
+            })
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (config, stored);
+        Some("this build has no Vulkan layers".to_string())
+    }
+}
+
+/// The tensors of a layer the stack reads in their own format, a dense or a routed FFN.
+#[cfg(feature = "vulkan")]
+const LAYER_TENSORS: [&str; 10] = [
+    "attn_q",
+    "attn_k",
+    "attn_v",
+    "attn_output",
+    "ffn_gate",
+    "ffn_up",
+    "ffn_down",
+    "ffn_gate_exps",
+    "ffn_up_exps",
+    "ffn_down_exps",
+];
+
+/// Why the stack cannot run a model of `config`, whatever its layers hold, or `None` when it
+/// can.
+#[cfg(feature = "vulkan")]
+fn config_refusal(config: &GenericTransformerConfig) -> Option<&'static str> {
     let c = config;
     let f = &c.flags;
     let checks: [(bool, &str); 11] = [
@@ -367,7 +414,16 @@ fn refusal(
         (c.indexer.is_some(), "sparse attention"),
         (c.max_alibi_bias.is_some(), "an ALiBi position bias"),
     ];
-    if let Some((_, why)) = checks.iter().find(|(on, _)| *on) {
+    checks.iter().find(|(on, _)| *on).map(|(_, why)| *why)
+}
+
+/// Why the stack cannot run this model's layers, or `None` when it can.
+#[cfg(feature = "vulkan")]
+fn refusal(
+    config: &GenericTransformerConfig,
+    layers: &[GenericTransformerLayer],
+) -> Option<String> {
+    if let Some(why) = config_refusal(config) {
         return Some(why.to_string());
     }
     for l in layers {
@@ -415,7 +471,7 @@ fn build_stack(
     head_norm: Option<&Tensor>,
 ) -> anyhow::Result<crate::inference::kernel::vulkan::VulkanStack> {
     use crate::inference::kernel::vulkan::stack::{
-        runs_format, DenseSpec, FfnTensors, LayerTensors, RawTensor,
+        matrix_refusal, runs_format, DenseSpec, FfnTensors, LayerTensors, RawTensor,
     };
     if let Some(why) = refusal(config, layers) {
         anyhow::bail!("the Vulkan layers do not run {why}");
@@ -628,7 +684,7 @@ fn build_stack(
             .find_map(|n| read(n).transpose())
             .transpose()?;
         match proj {
-            Some((dtype, rows, cols, bytes)) if runs_format(dtype) => {
+            Some((dtype, rows, cols, bytes)) if matrix_refusal(dtype, cols).is_none() => {
                 let proj = RawTensor {
                     dtype,
                     rows,

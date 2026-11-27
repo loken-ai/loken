@@ -604,7 +604,7 @@ struct Reference {
 
 /// The model of `dir` against `want`.
 fn matches_the_reference(dir: &std::path::Path, want: &Reference) {
-    let (model, _) = EncoderDecoder::load(dir, false).unwrap();
+    let (model, ..) = EncoderDecoder::load(dir, false).unwrap();
     let encoded = model.encode(want.input).unwrap();
     let mut decoding = model.start(&encoded).unwrap();
     for (token, (want_id, want_logit)) in want.steps {

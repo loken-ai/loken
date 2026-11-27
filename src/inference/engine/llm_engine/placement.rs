@@ -150,6 +150,7 @@ impl LlmEngine {
         let model_id = self.config.model_id.clone();
         let model_file = self.placed_file()?;
         if crate::inference::model::clip::pair::claims_checkpoint_dir(&model_file)
+            || crate::inference::model::encoder_decoder::claims_checkpoint_dir(&model_file)
             || crate::inference::generic_transformer::wide_sparse_config::WideSparseMeta::claims_checkpoint(&model_file)
         {
             return Err(format!(
@@ -194,12 +195,15 @@ fn plan_file<T>(
 
 /// The preview of the placement a load of `model_file` builds, as `ask` configures it.
 ///
-/// A text-image pair and a wide-residual checkpoint directory are previewed from their own
-/// loads' placements.
+/// A text-image pair, an encoder-decoder and a wide-residual checkpoint directory are previewed
+/// from their own loads' placements.
 /// Every other model is previewed from the plan of the language model route.
 pub(super) fn preview_file(model_file: &std::path::Path, ask: &Ask) -> AnyResult<PlacementPreview> {
     if crate::inference::model::clip::pair::claims_checkpoint_dir(model_file) {
         return Ok(pair_preview(model_file, ask));
+    }
+    if crate::inference::model::encoder_decoder::claims_checkpoint_dir(model_file) {
+        return encoder_decoder_preview(model_file, ask);
     }
     if crate::inference::generic_transformer::wide_sparse_config::WideSparseMeta::claims_checkpoint(
         model_file,
@@ -256,7 +260,7 @@ fn whole_file_preview(
         crate::inference::place::ladder::Whole::now(source.file_size, placement.runtime_reserve),
         ask,
     );
-    crate::inference::place::preview::whole(
+    crate::inference::place::preview::component(
         &ask.model_id,
         source.arch,
         whole.planned().as_ref(),
@@ -267,24 +271,52 @@ fn whole_file_preview(
     )
 }
 
+/// The `model_type` the `config.json` of the checkpoint in `dir` declares, empty when it
+/// declares none.
+fn declared_type(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|c| c.get("model_type")?.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
 /// The preview of the text-image pair in `dir`: the block its load builds through the ladder.
 /// The pair keeps no cache: the context is 0 and the format empty.
 fn pair_preview(dir: &std::path::Path, ask: &Ask) -> PlacementPreview {
     let whole = crate::inference::model::clip::pair::placement(dir);
-    let architecture = std::fs::read_to_string(dir.join("config.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|c| c.get("model_type")?.as_str().map(str::to_string))
-        .unwrap_or_default();
-    crate::inference::place::preview::whole(
+    crate::inference::place::preview::component(
         &ask.model_id,
-        &architecture,
+        &declared_type(dir),
         whole.planned().as_ref(),
         &whole.demand,
         0,
         "",
         offered_by(&whole.cards),
     )
+}
+
+/// The preview of the encoder-decoder in `dir`: the plan its load builds from the same demand,
+/// on the cards the ladder reads, with what `ask` says other models give back.
+/// Its decoder's cache holds F32 rows for the positions its configuration declares.
+fn encoder_decoder_preview(dir: &std::path::Path, ask: &Ask) -> AnyResult<PlacementPreview> {
+    let (demand, context_length) =
+        crate::inference::model::encoder_decoder::placement_demand(dir, ask.fidelity.narrows())
+            .map_err(|e| anyhow!("{}: {e}", dir.display()))?;
+    let cards = crate::inference::place::ladder::cards(0);
+    let cards = match ask.given_back.is_empty() {
+        true => cards,
+        false => with_given_back(&cards, &ask.given_back, None),
+    };
+    Ok(crate::inference::place::preview::component(
+        &ask.model_id,
+        &declared_type(dir),
+        crate::inference::place::ladder::planned_on(&demand, &cards).as_ref(),
+        &demand,
+        context_length,
+        "f32",
+        offered_by(&cards),
+    ))
 }
 
 /// The preview of the wide-residual checkpoint in `dir`: the demand and the offer its load
@@ -311,9 +343,7 @@ fn wide_checkpoint_preview(dir: &std::path::Path, ask: &Ask) -> AnyResult<Placem
         true => with_given_back(&offer.cards, &ask.given_back, None),
         false => offer.cards,
     };
-    let Some(plan) =
-        crate::inference::place::ladder::planned_rung(demand.plan(&cards), &demand, &cards, &[])
-    else {
+    let Some(plan) = crate::inference::place::ladder::planned_on(&demand, &cards) else {
         return Ok(crate::inference::place::preview::refused(
             &ask.model_id,
             crate::inference::generic_transformer::wide_sparse_names::ARCH,
@@ -1491,10 +1521,22 @@ pub(crate) fn plan(
     };
     // The Vulkan devices take the layers a rung leaves on the host before the host does.
     // The OpenCL GPUs no CUDA card stands for take their share after them.
+    // A device whose stack would refuse the model's layers is not offered.
     let accelerators = if host_only.is_some() {
         Vec::new()
     } else {
         crate::inference::place::ladder::layer_accelerators(runtime_reserve_bytes)
+            .into_iter()
+            .filter(|(kind, _)| {
+                let refusal = crate::inference::generic_transformer::accelerator_refusal(
+                    *kind, content, arch,
+                );
+                if let Some(why) = &refusal {
+                    info!("{kind} takes no layer: {why}");
+                }
+                refusal.is_none()
+            })
+            .collect()
     };
     Ok(Placement {
         runtime_reserve: runtime_reserve_bytes,

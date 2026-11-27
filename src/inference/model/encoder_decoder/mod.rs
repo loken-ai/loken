@@ -15,12 +15,13 @@
 pub mod config;
 pub mod model;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use config::{relative_bucket, Config, Layout};
 pub use model::{Decoding, EncoderDecoder};
 
 use crate::inference::place::ladder;
+use crate::inference::place::layer_executor::HeteroPlan;
 use crate::inference::sample::token_sampling::LogitsProcessor;
 use crate::tensor::safetensors_io::SafeTensorsLoader;
 use crate::tensor::{DType, Device, Error, Result, Tensor};
@@ -187,27 +188,48 @@ impl EncoderDecoder {
     }
 }
 
+/// The checkpoint at `dir` read for its load: its configuration, its tensors and what it asks
+/// of the devices.
+///
+/// `narrows` says whether the fidelity level lets a card hold an F32 projection in half
+/// precision.
+fn read_checkpoint(
+    dir: &Path,
+    narrows: bool,
+) -> Result<(Config, SafeTensorsLoader, ladder::Demand)> {
+    let generation = dir.join("generation_config.json");
+    let generation = generation
+        .is_file()
+        .then(|| read_json(&generation))
+        .transpose()?;
+    let shards = shards(dir)?;
+    let st = unsafe { SafeTensorsLoader::multi(&shards) }?;
+    let cfg = Config::read(&read_config(dir)?, generation.as_ref(), &|n| st.shape_of(n))?;
+    let demand = demand(&cfg, &st, narrows)?;
+    Ok((cfg, st, demand))
+}
+
+/// What the checkpoint at `dir` asks of the devices, and the positions its decoder's cache
+/// holds.
+/// Its load places it from this demand, on the cards [`ladder::cards`] reads.
+pub fn placement_demand(dir: &Path, narrows: bool) -> Result<(ladder::Demand, usize)> {
+    let (cfg, _, demand) = read_checkpoint(dir, narrows)?;
+    Ok((demand, cfg.context))
+}
+
 impl EncoderDecoder {
     /// The model of the checkpoint at `dir`, its layers placed through `HeteroPlan` and the
-    /// ladder, and what it asked of the cards.
+    /// ladder, what it asked of the cards and the plan it was built on.
     ///
     /// `narrows` says whether the fidelity level lets a card hold an F32 projection in half
     /// precision.
-    pub fn load(dir: &Path, narrows: bool) -> Result<(Self, ladder::Demand)> {
-        let generation = dir.join("generation_config.json");
-        let generation = generation
-            .is_file()
-            .then(|| read_json(&generation))
-            .transpose()?;
-        let shards = shards(dir)?;
-        let st = unsafe { SafeTensorsLoader::multi(&shards) }?;
-        let cfg = Config::read(&read_config(dir)?, generation.as_ref(), &|n| st.shape_of(n))?;
-        let demand = demand(&cfg, &st, narrows)?;
+    pub fn load(dir: &Path, narrows: bool) -> Result<(Self, ladder::Demand, HeteroPlan)> {
+        let (cfg, st, demand) = read_checkpoint(dir, narrows)?;
         let tensor = |name: &str| match st.contains(name) {
             true => st.load(name).map(Some),
             false => Ok(None),
         };
-        let model = ladder::load("encoder-decoder", &demand, |plan| {
+        let (model, placed) = ladder::load("encoder-decoder", &demand, |plan| {
             tracing::info!(
                 "encoder-decoder placement: {}",
                 plan.segments
@@ -217,9 +239,9 @@ impl EncoderDecoder {
                     .join(" ")
             );
             let devices = ladder::layer_devices(plan, cfg.layers());
-            EncoderDecoder::build(&cfg, &devices, narrows, &tensor)
+            EncoderDecoder::build(&cfg, &devices, narrows, &tensor).map(|m| (m, plan.clone()))
         })?;
-        Ok((model, demand))
+        Ok((model, demand, placed))
     }
 }
 
@@ -229,6 +251,8 @@ pub struct TextToText {
     tokenizer: tokenizers::Tokenizer,
     /// Bytes of the weights as held.
     bytes: u64,
+    /// The plan the layers were built on.
+    placed: HeteroPlan,
 }
 
 /// What a text-to-text generation wrote.
@@ -247,7 +271,7 @@ impl TextToText {
     /// `narrows` says whether the fidelity level lets a card hold an F32 projection in half
     /// precision.
     pub fn load(dir: &Path, narrows: bool) -> Result<Self> {
-        let (model, demand) = EncoderDecoder::load(dir, narrows)?;
+        let (model, demand, placed) = EncoderDecoder::load(dir, narrows)?;
         let path = dir.join("tokenizer.json");
         let tokenizer = tokenizers::Tokenizer::from_file(&path)
             .map_err(|e| Error(format!("{}: {e}", path.display())))?;
@@ -255,6 +279,7 @@ impl TextToText {
             model,
             tokenizer,
             bytes: demand.block_bytes + demand.head_bytes,
+            placed,
         })
     }
 
@@ -265,6 +290,11 @@ impl TextToText {
     /// Bytes of the weights as held.
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// The plan the layers were built on.
+    pub fn placed(&self) -> &HeteroPlan {
+        &self.placed
     }
 
     /// The encoder's input for `prompt`, with the special tokens the tokenizer adds.

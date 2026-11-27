@@ -197,6 +197,26 @@ pub fn runs_format(dtype: GgmlDType) -> bool {
     )
 }
 
+/// Why the mat-vec cannot read a matrix of `cols` columns in `dtype`, or `None` when it can.
+pub fn matrix_refusal(dtype: GgmlDType, cols: usize) -> Option<String> {
+    if !runs_format(dtype) {
+        return Some(format!("vulkan: no mat-vec for {}", dtype.gguf_name()));
+    }
+    (!cols.is_multiple_of(dtype.block_size()) || !cols.is_multiple_of(32))
+        .then(|| format!("vulkan: a {} matrix of {cols} columns", dtype.gguf_name()))
+}
+
+/// Why the stack cannot run attention of `n_head` query heads over `n_kv` key/value heads of
+/// `head_dim` lanes, or `None` when it can.
+pub fn heads_refusal(n_head: usize, n_kv: usize, head_dim: usize) -> Option<String> {
+    let runs = head_dim <= 256
+        && head_dim.is_multiple_of(8)
+        && n_kv != 0
+        && n_head.is_multiple_of(n_kv)
+        && n_head / n_kv <= super::shaders::ATTN_ROWS as usize;
+    (!runs).then(|| format!("vulkan: heads of {head_dim} lanes in {n_head}/{n_kv} groups"))
+}
+
 struct Matrix {
     buf: Buffer,
     kernel: &'static str,
@@ -221,8 +241,8 @@ impl Matrix {
                 t.bytes.len()
             );
         }
-        if !t.cols.is_multiple_of(32) {
-            anyhow::bail!("vulkan: {} columns is not a multiple of 32", t.cols);
+        if let Some(why) = matrix_refusal(t.dtype, t.cols) {
+            anyhow::bail!("{why}");
         }
         let (kernel, mat_mat, bytes): (&'static str, Option<&'static str>, Cow<[u8]>) =
             match t.dtype {
@@ -467,18 +487,8 @@ impl VulkanStack {
     ) -> anyhow::Result<Self> {
         let ctx = super::context(device)?;
         let s = &spec;
-        if s.head_dim > 256
-            || !s.head_dim.is_multiple_of(8)
-            || s.n_kv == 0
-            || !s.n_head.is_multiple_of(s.n_kv)
-            || s.n_head / s.n_kv > super::shaders::ATTN_ROWS as usize
-        {
-            anyhow::bail!(
-                "vulkan: heads of {} lanes in {}/{} groups",
-                s.head_dim,
-                s.n_head,
-                s.n_kv
-            );
+        if let Some(why) = heads_refusal(s.n_head, s.n_kv, s.head_dim) {
+            anyhow::bail!("{why}");
         }
         if s.rope_dim > s.head_dim || s.rope_dim / 2 > table_half {
             anyhow::bail!(
