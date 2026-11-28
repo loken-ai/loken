@@ -387,6 +387,46 @@ impl HyperMixer {
         Ok((mixed, inject))
     }
 
+    /// [`Self::mix_on_card`] from the residual `r` before the write-back `pending`, which the
+    /// mixer adds first: the sublayer input (F16 when `f16_out`), the raw write-back weights,
+    /// and the residual after the write-back. The write-back and the grouped norm run inside
+    /// the mixer's two launches where they serve the shapes, else as launches of their own.
+    #[cfg(feature = "gpu")]
+    pub fn mix_pending_on_card(
+        &self,
+        r: &Tensor,
+        pending: Option<crate::inference::moe_cuda::PendingWrite<'_>>,
+        f16_out: bool,
+    ) -> Result<(Tensor, Option<Tensor>, Tensor)> {
+        use crate::inference::moe_cuda::hc_mix_pending;
+        if let (Some(down), Some(up)) = (self.down.mix(), self.up.mix()) {
+            let inject = self.inject.as_ref().map(|w| w.mix());
+            if inject.as_ref().is_none_or(|w| w.is_some()) {
+                if let Some(done) = hc_mix_pending(
+                    r,
+                    pending,
+                    &self.gamma,
+                    self.eps as f32,
+                    down,
+                    up,
+                    inject.flatten(),
+                    self.streams,
+                    self.dim,
+                    f16_out,
+                )? {
+                    return Ok(done);
+                }
+            }
+        }
+        let r = match pending {
+            Some(p) => combine_on_card(r, p.out, p.inject, None, self.streams, self.dim)?.0,
+            None => r.clone(),
+        };
+        let xn = self.normed_on_card(&r)?;
+        let (mixed, inj) = self.mix_on_card(&xn, f16_out)?;
+        Ok((mixed, inj, r))
+    }
+
     /// The `down` weight as a dense tensor, for a test of the fused launches.
     #[cfg(all(feature = "gpu", test))]
     pub(super) fn down_dense(&self) -> Option<Tensor> {

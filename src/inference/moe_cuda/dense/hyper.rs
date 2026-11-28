@@ -323,6 +323,205 @@ pub fn hc_mix_fused_over(
     Ok(Some((mixed, injected)))
 }
 
+/// The write-back a mixer's launches fold in: the previous sublayer's output `[rows, dim]`, F32
+/// or F16, and its mixer's raw write weights `[rows, streams]` F32.
+#[derive(Clone, Copy)]
+pub struct PendingWrite<'a> {
+    pub out: &'a Tensor,
+    pub inject: &'a Tensor,
+}
+
+/// The mixer of a decode step or a draft verify in two launches, from the residual `r`
+/// `[rows, streams * dim]` F32 before the write-back `pending`, which the launches add first:
+/// the sublayer input `[1, rows, dim]` (F16 when `f16_out`), the raw write-back weights
+/// `[1, rows, streams]`, and the residual after the write-back (`r` itself when nothing is
+/// pending). The grouped norm of `gamma` and `eps` runs inside the launches. `None` when the
+/// weights, the step or the residual are not of the shapes the launches take, and the caller
+/// adds the write-back and runs [`hc_mix_fused_over`].
+#[allow(clippy::too_many_arguments)]
+pub fn hc_mix_pending(
+    r: &Tensor,
+    pending: Option<PendingWrite<'_>>,
+    gamma: &Tensor,
+    eps: f32,
+    down: MixWeight<'_>,
+    up: MixWeight<'_>,
+    inject: Option<MixWeight<'_>>,
+    streams: usize,
+    dim: usize,
+    f16_out: bool,
+) -> Result<Option<(Tensor, Option<Tensor>, Tensor)>> {
+    let k = streams * dim;
+    let rows = r.elem_count() / k.max(1);
+    if rows == 0
+        || rows > FUSED_MIX_MAX_ROWS
+        || r.dtype() != DType::F32
+        || !r.is_contiguous()
+        || gamma.dtype() != DType::F32
+        || !gamma.is_contiguous()
+        || gamma.elem_count() != k
+    {
+        return Ok(None);
+    }
+    let Some((rank, half_w)) = dense_rows(down, None, k) else {
+        return Ok(None);
+    };
+    match dense_rows(up, Some(k), rank) {
+        Some((_, h)) if h == half_w => {}
+        _ => return Ok(None),
+    }
+    let heads = match inject {
+        Some(w) => match dense_rows(w, None, k) {
+            Some((n, h)) if h == half_w => n,
+            _ => return Ok(None),
+        },
+        None => 0,
+    };
+    let pending = match pending {
+        Some(p) => {
+            let out = p.out.contiguous()?;
+            let inject = f32_t(p.inject, "hc_mix_pending inject")?;
+            if out.elem_count() != rows * dim || inject.elem_count() != rows * streams {
+                return Ok(None);
+            }
+            let out_f16 = match out.dtype() {
+                DType::F16 => true,
+                DType::F32 => false,
+                _ => return Ok(None),
+            };
+            Some((out, inject, out_f16))
+        }
+        None => None,
+    };
+    let dev = r.device().as_cuda_device()?;
+    let stream = dev.cuda_stream().cu_stream() as i64;
+    let low = unsafe { dev.alloc::<f32>(rows * rank) }?;
+    let inj = unsafe { dev.alloc::<f32>((rows * heads).max(1)) }?;
+    let rs = unsafe { dev.alloc::<f32>(rows * streams) }?;
+    let weight = |w: MixWeight<'_>, name: &str| -> Result<(*const c_void, *const f32)> {
+        Ok(match w {
+            MixWeight::Dense(w) if half_w == WEIGHT_F16 => (
+                addr::<half::f16>(w, name)? as *const c_void,
+                std::ptr::null(),
+            ),
+            MixWeight::Dense(w) => (addr::<f32>(w, name)? as *const c_void, std::ptr::null()),
+            MixWeight::Int8 { q, scale } => (
+                addr::<u8>(q, name)? as *const c_void,
+                addr::<f32>(scale, name)? as *const f32,
+            ),
+        })
+    };
+    let (down_p, down_scale) = weight(down, "down")?;
+    let (up_p, up_scale) = weight(up, "up")?;
+    let (inj_w, inj_scale) = match inject {
+        Some(w) => weight(w, "inject")?,
+        None => (std::ptr::null(), std::ptr::null()),
+    };
+    let r_p = addr::<f32>(r, "r")? as *const f32;
+    let gamma_p = addr::<f32>(gamma, "gamma")? as *const f32;
+    let (out_p, inj_prev_p, out_f16) = match &pending {
+        Some((out, inject, f16)) => (
+            if *f16 {
+                addr::<half::f16>(out, "out")? as *const c_void
+            } else {
+                addr::<f32>(out, "out")? as *const c_void
+            },
+            addr::<f32>(inject, "inject")? as *const f32,
+            *f16,
+        ),
+        None => (std::ptr::null(), std::ptr::null(), false),
+    };
+    let low_p = low.device_ptr(low.stream()).0;
+    let rs_p = rs.device_ptr(rs.stream()).0;
+    let declined = unsafe {
+        loken_hc_mix_down(
+            r_p,
+            out_p,
+            inj_prev_p,
+            out_f16 as i32,
+            gamma_p,
+            eps,
+            down_p,
+            inj_w,
+            down_scale,
+            inj_scale,
+            half_w,
+            low_p as *mut f32,
+            inj.device_ptr(inj.stream()).0 as *mut f32,
+            rs_p as *mut f32,
+            rows as i32,
+            streams as i32,
+            dim as i32,
+            rank as i32,
+            heads as i32,
+            stream,
+        )
+    };
+    if declined != 0 {
+        return Ok(None);
+    }
+    let r_new = match pending {
+        Some(_) => Some(unsafe { dev.alloc::<f32>(rows * k) }?),
+        None => None,
+    };
+    let r_new_p = r_new.as_ref().map_or(std::ptr::null_mut(), |t| {
+        t.device_ptr(t.stream()).0 as *mut f32
+    });
+    let shape = crate::tensor::Shape::from((1, rows, dim));
+    macro_rules! up_into {
+        ($ty:ty) => {{
+            let out = unsafe { dev.alloc::<$ty>(rows * dim) }?;
+            let declined = unsafe {
+                loken_hc_mix_up(
+                    r_p,
+                    out_p,
+                    inj_prev_p,
+                    out_f16 as i32,
+                    gamma_p,
+                    rs_p as *const f32,
+                    low_p as *const f32,
+                    up_p,
+                    up_scale,
+                    half_w,
+                    out.device_ptr(out.stream()).0 as *mut c_void,
+                    f16_out as i32,
+                    r_new_p,
+                    rows as i32,
+                    streams as i32,
+                    dim as i32,
+                    rank as i32,
+                    stream,
+                )
+            };
+            if declined != 0 {
+                crate::tensor::bail!("hc_mix_up declined a mixer hc_mix_down took");
+            }
+            tensor_from_cuda_storage(CudaStorage::wrap_cuda_slice(out, dev.clone()), shape)?
+        }};
+    }
+    let mixed = if f16_out {
+        up_into!(half::f16)
+    } else {
+        up_into!(f32)
+    };
+    let injected = if heads == 0 {
+        None
+    } else {
+        Some(tensor_from_cuda_storage(
+            CudaStorage::wrap_cuda_slice(inj, dev.clone()),
+            crate::tensor::Shape::from((1, rows, heads)),
+        )?)
+    };
+    let r_out = match r_new {
+        Some(t) => tensor_from_cuda_storage(
+            CudaStorage::wrap_cuda_slice(t, dev.clone()),
+            r.shape().clone(),
+        )?,
+        None => r.clone(),
+    };
+    Ok(Some((mixed, injected, r_out)))
+}
+
 /// `r + out (x) 2 sigmoid(inject / streams)` over `r` `[rows, streams * dim]`, with `inject`
 /// `[rows, streams]` F32 and `out` `[rows, dim]` F32 or F16. When `next_gamma` is given the next
 /// mixer's grouped norm of the result comes back too.

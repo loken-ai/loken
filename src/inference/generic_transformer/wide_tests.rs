@@ -2575,6 +2575,119 @@ fn the_norm_handed_to_the_next_layer_is_the_norm_taken_apart() {
     }
 }
 
+/// The mixer that adds a pending write-back in its own launches writes the residual a separate
+/// write-back writes, bit for bit, and gives a mix as close to the F64 one as the separate
+/// launches give. Its rows over several residuals at once are each its rows over one.
+#[cfg(feature = "gpu")]
+#[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
+fn the_mixer_that_adds_the_write_back_gives_the_rows_of_the_separate_launches() {
+    use super::card_packed::no_farther;
+    use super::hyper::combine_on_card;
+    use crate::inference::moe_cuda::PendingWrite;
+    let (mut card, seen) = residuals_of_a_decoded_token(KvQuant::Off);
+    let mut joined = Vec::new();
+    for li in 0..card.layers.len() - 1 {
+        let r = &seen[li];
+        let dev = r.device();
+        let ffn = &card.layers[li].hyper.as_ref().expect("a wide layer").ffn;
+        let (s, d) = (ffn.streams(), ffn.dim());
+        let xn = ffn.normed_on_card(r).unwrap();
+        let (mixed, inj) = ffn.mix_on_card(&xn, false).unwrap();
+        let inj = inj.unwrap();
+        let out = card.layers[li].feed_forward(&mixed, &dev).unwrap();
+        let next = &card.layers[li + 1]
+            .hyper
+            .as_ref()
+            .expect("a wide layer")
+            .attn;
+        let (written, _) = combine_on_card(r, &out, &inj, None, s, d).unwrap();
+        let (apart, apart_inj) = next
+            .mix_on_card(&next.normed_on_card(&written).unwrap(), false)
+            .unwrap();
+        let pending = PendingWrite {
+            out: &out,
+            inject: &inj,
+        };
+        let (fused, fused_inj, fused_r) =
+            next.mix_pending_on_card(r, Some(pending), false).unwrap();
+        assert_eq!(
+            floats64(&fused_r),
+            floats64(&written),
+            "layer {li}: the residual the mixer writes"
+        );
+        // The mix in F64 from the written residual.
+        let (gamma, eps) = next.norm_params();
+        let (gamma, res) = (floats64(gamma), floats64(&written));
+        let mut xn64 = vec![0f64; res.len()];
+        for st in 0..s {
+            let row = &res[st * d..(st + 1) * d];
+            let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f64>() / d as f64 + eps as f64).sqrt();
+            for j in 0..d {
+                xn64[st * d + j] = row[j] * inv * gamma[st * d + j];
+            }
+        }
+        let xn64_t = Tensor::from_vec(
+            xn64.iter().map(|&v| v as f32).collect::<Vec<_>>(),
+            (1, 1, s * d),
+            &dev,
+        )
+        .unwrap();
+        let (want, _) = next.mix_on_card(&xn64_t, false).unwrap();
+        let want = floats64(&want);
+        let (e_fused, e_apart) = (
+            errors(&want, &floats64(&fused)),
+            errors(&want, &floats64(&apart)),
+        );
+        eprintln!("layer {li} mix: fused {e_fused:?}, apart {e_apart:?}");
+        assert!(
+            no_farther(e_fused.1, e_apart.1, s * d),
+            "layer {li}: the fused mix is farther from the F64 norm's mix"
+        );
+        let (fi, ai) = (floats64(&fused_inj.unwrap()), floats64(&apart_inj.unwrap()));
+        assert!(errors(&ai, &fi).1 <= 1e-4, "layer {li}: the write weights");
+        joined.push((r.clone(), out, inj, fused, fused_r));
+    }
+    // Every residual at once, as the rows of a verify: each row is its one-row launch.
+    let next = &card.layers[1].hyper.as_ref().expect("a wide layer").attn;
+    let cat = |f: &dyn Fn(&(Tensor, Tensor, Tensor, Tensor, Tensor)) -> Tensor| {
+        Tensor::cat(
+            &joined
+                .iter()
+                .map(f)
+                .collect::<Vec<_>>()
+                .iter()
+                .collect::<Vec<_>>(),
+            1,
+        )
+        .unwrap()
+    };
+    let (r, out, inj) = (
+        cat(&|j| j.0.clone()),
+        cat(&|j| j.1.clone()),
+        cat(&|j| j.2.clone()),
+    );
+    let pending = PendingWrite {
+        out: &out,
+        inject: &inj,
+    };
+    let (rows, _, rows_r) = next.mix_pending_on_card(&r, Some(pending), false).unwrap();
+    let mut alone = Vec::new();
+    let mut alone_r = Vec::new();
+    for (r1, o1, i1, _, _) in &joined {
+        let p = PendingWrite {
+            out: o1,
+            inject: i1,
+        };
+        let (m, _, w) = next.mix_pending_on_card(r1, Some(p), false).unwrap();
+        alone.extend(floats64(&m));
+        alone_r.extend(floats64(&w));
+    }
+    assert_eq!(floats64(&rows), alone, "the rows' mix");
+    assert_eq!(floats64(&rows_r), alone_r, "the rows' residual");
+    let _ = &mut card;
+}
+
 /// The output mixer by tensor ops, which the recorded step and the eager decode both run, is no
 /// farther from the host's mixer than the fused launches, over the residuals of 8 decoded tokens.
 #[cfg(feature = "gpu")]

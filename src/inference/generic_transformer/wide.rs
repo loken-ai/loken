@@ -54,6 +54,64 @@ pub(super) enum WideHalf {
     Ffn(FfnInput),
 }
 
+/// A wide residual whose last write-back may not be added yet: the residual before it, and the
+/// sublayer's output with its mixer's raw write weights. The next mixer adds the write-back in
+/// its own launches.
+#[cfg(feature = "gpu")]
+pub(super) struct WideRows {
+    /// The residual, `[1, rows, streams * dim]` F32.
+    pub(super) r: Tensor,
+    /// The sublayer's output `[1, rows, dim]` and the raw write weights `[1, rows, streams]`.
+    pending: Option<(Tensor, Tensor)>,
+}
+
+#[cfg(feature = "gpu")]
+impl WideRows {
+    /// A residual with nothing pending.
+    pub(super) fn settled(r: Tensor) -> Self {
+        Self { r, pending: None }
+    }
+
+    /// The residual `r` with the write-back of `out` by the raw weights `inject` pending.
+    pub(super) fn pending(r: Tensor, out: Tensor, inject: Tensor) -> Self {
+        Self {
+            r,
+            pending: Some((out, inject)),
+        }
+    }
+
+    /// The pending write-back, as the mixer's launches take it.
+    pub(super) fn pending_write(&self) -> Option<crate::inference::moe_cuda::PendingWrite<'_>> {
+        self.pending
+            .as_ref()
+            .map(|(out, inject)| crate::inference::moe_cuda::PendingWrite { out, inject })
+    }
+
+    /// The residual with its pending write-back added.
+    pub(super) fn settle(self) -> Result<Tensor> {
+        match self.pending {
+            None => Ok(self.r),
+            Some((out, inject)) => {
+                let streams = inject.dim(D::Minus1)?;
+                let dim = out.dim(D::Minus1)?;
+                Ok(combine_on_card(&self.r, &out, &inject, None, streams, dim)?.0)
+            }
+        }
+    }
+
+    /// The rows `[from, from + len)`.
+    pub(super) fn narrow(self, from: usize, len: usize) -> Result<Self> {
+        let cut = |t: &Tensor| t.narrow(1, from, len).and_then(|t| t.contiguous());
+        Ok(Self {
+            r: cut(&self.r)?,
+            pending: match &self.pending {
+                Some((out, inject)) => Some((cut(out)?, cut(inject)?)),
+                None => None,
+            },
+        })
+    }
+}
+
 /// The activation type the sublayers read: what the card kernels take, F32 on the host.
 fn sublayer_dtype(x: &Tensor) -> DType {
     sublayer_dtype_of(&x.device())
@@ -226,57 +284,30 @@ impl GenericTransformerLayer {
     /// The residual is the F32 `[1, 1, streams * dim]` the graph's hidden buffer holds.
     #[cfg(feature = "gpu")]
     pub(super) fn forward_wide_graph(&mut self, x: &Tensor) -> Result<Tensor> {
-        self.forward_wide_graph_chained(x, None, None)
-            .map(|(r, _)| r)
+        self.forward_wide_graph_pending(WideRows::settled(x.to_dtype(DType::F32)?))?
+            .settle()
     }
 
-    /// The token mixer's norm of this layer, for the layer before it to hand over with its
-    /// residual: the norm's gamma and epsilon, when the layer reads its residual as it comes
-    /// (no n-gram rows added first) and its mixers run on the card.
+    /// [`Self::forward_wide_graph`] from a residual whose last write-back may be pending, which
+    /// this layer's first mixer adds; the residual comes back with this layer's last write-back
+    /// pending, for the next layer's mixer or [`WideRows::settle`].
     #[cfg(feature = "gpu")]
-    pub(super) fn chained_attn_norm(&self) -> Option<(Tensor, f32)> {
-        let h = self.hyper.as_ref()?;
-        (self.ngram.is_none() && h.attn.on_card() && h.ffn.on_card()).then(|| {
-            let (gamma, eps) = h.attn.norm_params();
-            (gamma.clone(), eps)
-        })
-    }
-
-    /// [`Self::forward_wide_graph`] with the token mixer's norm of `x` given (`xn`, from the
-    /// layer before), and the residual's norm for the next layer taken in the last write-back
-    /// when `next` holds that layer's gamma and epsilon: the residual and that norm.
-    #[cfg(feature = "gpu")]
-    pub(super) fn forward_wide_graph_chained(
-        &mut self,
-        x: &Tensor,
-        xn: Option<Tensor>,
-        next: Option<(Tensor, f32)>,
-    ) -> Result<(Tensor, Option<Tensor>)> {
-        let dev = x.device();
+    pub(super) fn forward_wide_graph_pending(&mut self, x: WideRows) -> Result<WideRows> {
+        let dev = x.r.device().clone();
         // The n-gram features of the step's token, gathered into their buffer before the replay.
-        let joined;
         let x = match (self.ngram.as_mut(), self.graph_ngram_rows.as_ref()) {
             (Some(ple), Some(rows)) => {
+                let r = x.settle()?;
                 // A decoded token follows others: the convolution reads the rows they left.
-                let add = ple.forward(x, rows, 1)?;
-                joined = (x + add)?;
-                &joined
+                let add = ple.forward(&r, rows, 1)?;
+                WideRows::settled((r + add)?)
             }
             (Some(_), None) => crate::tensor::bail!("the n-gram rows of the step are not in place"),
             _ => x,
         };
-        let (s, d) = {
-            let h = self.hyper.as_ref().expect("a wide layer has its mixers");
-            (h.attn.streams(), h.attn.dim())
-        };
-        let given = xn.filter(|_| self.ngram.is_none());
-        let (mixed, inj) = staged("mix_token", &dev, false, || {
+        let (mixed, inj, r) = staged("mix_token", &dev, false, || {
             let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
-            let xn = match given {
-                Some(xn) => xn,
-                None => hc.attn.normed_on_card(x)?,
-            };
-            hc.attn.mix_on_card(&xn, true)
+            hc.attn.mix_pending_on_card(&x.r, x.pending_write(), true)
         })?;
         let out = staged("token mixer", &dev, false, || match self.mixer {
             mixer::Mixer::Attention => {
@@ -294,35 +325,19 @@ impl GenericTransformerLayer {
                 self.attn_output.forward(&m)
             }
         })?;
-        let (r, xn) = staged("combine", &dev, false, || {
-            let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
-            combine_on_card(
-                x,
-                &out,
-                &inj.expect("the token mixer's mixer writes back"),
-                Some(&hc.ffn),
-                s,
-                d,
-            )
-        })?;
+        let x = WideRows::pending(r, out, inj.expect("the token mixer's mixer writes back"));
         // The feed-forward's router and experts read F32: the mixer writes it, and the
         // experts' sum goes back without a cast either way.
-        let (mixed, inj) = staged("mix_ffn", &dev, false, || {
+        let (mixed, inj, r) = staged("mix_ffn", &dev, false, || {
             let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
-            hc.ffn
-                .mix_on_card(&xn.expect("the norm was asked for"), false)
+            hc.ffn.mix_pending_on_card(&x.r, x.pending_write(), false)
         })?;
         let out = self.feed_forward(&mixed, &dev)?;
-        staged("combine", &dev, false, || {
-            crate::inference::moe_cuda::hc_combine(
-                &r,
-                &out,
-                &inj.expect("the feed-forward's mixer writes back"),
-                next.as_ref().map(|(gamma, eps)| (gamma, *eps)),
-                s,
-                d,
-            )
-        })
+        Ok(WideRows::pending(
+            r,
+            out,
+            inj.expect("the feed-forward's mixer writes back"),
+        ))
     }
 
     /// Whether this layer's indexer and attention run on its card: its kernels serve the
@@ -720,8 +735,14 @@ impl GenericTransformerLayer {
             let h = self.hyper.as_ref().expect("a wide layer has its mixers");
             (h.attn.streams(), h.attn.dim())
         };
+        // A decoded token takes the launches of the recorded step, each write-back folded into
+        // the next mixer; the rows of a prompt take the matrix products.
         let (mixed, inj) = staged("mix_token", dev, settle, || {
             let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
+            if !settle {
+                let (mixed, inj, _) = hc.attn.mix_pending_on_card(&r, None, f16)?;
+                return Ok((mixed, inj));
+            }
             let xn = hc.attn.normed_on_card(&r)?;
             hc.attn.mix_on_card(&xn, f16)
         })?;
@@ -745,27 +766,36 @@ impl GenericTransformerLayer {
         if let Some((dir, k)) = &probe {
             super::draft_head::dump_rows(dir, &format!("w{k}_b_mixer"), &out);
         }
+        let inj = inj.expect("the token mixer's mixer writes back");
+        if !settle && !self.kv_only {
+            let (mixed, inj, r) = staged("mix_ffn", dev, false, || {
+                let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
+                let pending = crate::inference::moe_cuda::PendingWrite {
+                    out: &out,
+                    inject: &inj,
+                };
+                hc.ffn.mix_pending_on_card(&r, Some(pending), false)
+            })?;
+            super::hetero::note_sublayer_if_non_finite("mix before the feed-forward", &mixed);
+            return Ok(WideHalf::Ffn(FfnInput {
+                r,
+                mixed,
+                inj: inj.expect("the feed-forward's mixer writes back"),
+                probe,
+            }));
+        }
         let (r, xn) = staged("combine", dev, settle, || {
             let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
-            combine_on_card(
-                &r,
-                &out,
-                &inj.expect("the token mixer's mixer writes back"),
-                Some(&hc.ffn),
-                s,
-                d,
-            )
+            combine_on_card(&r, &out, &inj, Some(&hc.ffn), s, d)
         })?;
         if self.kv_only {
             return Ok(WideHalf::Done(r));
         }
-        // A decoded token's router and experts read the mix in F32, as the recorded step does.
-        // The rows of a prompt read it in the sublayer dtype.
-        let ffn_f16 = f16 && settle;
+        // The rows of a prompt read the mix in the sublayer dtype.
         let (mixed, inj) = staged("mix_ffn", dev, settle, || {
             let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
             hc.ffn
-                .mix_on_card(&xn.expect("the norm was asked for"), ffn_f16)
+                .mix_on_card(&xn.expect("the norm was asked for"), f16)
         })?;
         super::hetero::note_sublayer_if_non_finite("mix before the feed-forward", &mixed);
         if let Some((dir, k)) = &probe {
