@@ -283,6 +283,101 @@ reference_logits! {
     glm_moe_dsa_dense_matches_reference: "glm_moe_dsa_dense";
     glm_moe_dsa_sparse_matches_reference: "glm_moe_dsa_sparse";
     glm_moe_dsa_fp8_matches_reference: "glm_moe_dsa_fp8";
+    glm_moe_dsa_mtp_matches_reference: "glm_moe_dsa_mtp";
+}
+
+/// A checkpoint that stores its projections as fp8 tiles is read in place on the host: the
+/// layers hold views of the shards, its experts among them, and no widened copy.
+#[test]
+fn an_fp8_checkpoint_is_read_in_place() {
+    let model = load_files("glm_moe_dsa_fp8", COMPOSITE);
+    for (i, layer) in model.layers.iter().enumerate() {
+        assert_eq!(
+            layer.attn_output.format_name(),
+            "f8_e4m3",
+            "layer {i}: the output"
+        );
+        let super::mixer::Mixer::Mla(mla) = &layer.mixer else {
+            panic!("layer {i}: a latent attention");
+        };
+        assert_eq!(mla.query_format(), "f8_e4m3", "layer {i}: the query");
+        match layer.moe.as_ref() {
+            Some(moe) => {
+                assert!(moe.block_scaled.is_some(), "layer {i}: the experts");
+                let shared = moe.shared_expert.as_ref().expect("a shared expert");
+                assert_eq!(
+                    shared.up.format_name(),
+                    "f8_e4m3",
+                    "layer {i}: the shared expert"
+                );
+            }
+            None => assert_eq!(
+                layer.ffn_down.format_name(),
+                "f8_e4m3",
+                "layer {i}: the FFN"
+            ),
+        }
+    }
+}
+
+/// The next-token layer a checkpoint stores after its last block is the model's draft head: after
+/// the prompt, its guesses carry the reference's logits within the rounding of the model's
+/// logits, and its ids where the reference's top two logits are further apart than that.
+#[test]
+fn glm_moe_dsa_mtp_guesses_match_reference() {
+    let name = "glm_moe_dsa_mtp";
+    let reference = reference_of(name);
+    let (prompt, next) = prompt_and_next(&reference);
+    let mut model = load_files(name, COMPOSITE);
+    assert!(model.has_draft_head(), "{name}: the draft head");
+    model.set_capture_feature(true);
+    let got = logits(&mut model, &prompt, 0);
+    let want = floats(&reference, "logits");
+    let error = got
+        .iter()
+        .zip(&want)
+        .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+    let tie = TIE_FACTOR * error;
+    assert_eq!(argmax(&got) as u32, next[0], "{name}: the model's next id");
+    let mut hidden = model
+        .take_last_feature()
+        .expect("the last row of the prompt");
+    let mut at = prompt.len() - 1;
+    let mut token = next[0];
+    for (step, guess) in reference["guesses"].as_array().unwrap().iter().enumerate() {
+        let dim = hidden.dims().last().copied().unwrap();
+        let rows = hidden.reshape((1usize, 1usize, dim)).unwrap();
+        let out = model
+            .draft_rows_from(&[token], &rows, at, false, step > 0)
+            .unwrap();
+        let guessed = model
+            .draft_logits(&out)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let want = floats(guess, "logits");
+        let cos = cosine(&guessed, &want);
+        assert!(
+            cos >= MIN_COSINE,
+            "{name}: guess {step}: cosine {cos} with the reference's logits"
+        );
+        let id = guess["id"].as_u64().unwrap() as u32;
+        let gap = guess["gap"].as_f64().unwrap() as f32;
+        if gap > tie {
+            assert_eq!(
+                argmax(&guessed) as u32,
+                id,
+                "{name}: guess {step} (gap {gap})"
+            );
+        }
+        token = argmax(&guessed) as u32;
+        hidden = out;
+        at += 1;
+    }
 }
 
 /// The positions a row of the reference's selection keeps that the row may see.

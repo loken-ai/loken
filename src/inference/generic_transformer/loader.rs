@@ -104,6 +104,34 @@ struct RawGenericLayer {
     shexp_scalar_gate_qt: Option<QTensor>,
     /// The wide residual's, indexer's and n-gram layer's tensors, when the block has them.
     wide: RawWide,
+    /// The weights read in place from the checkpoint's mapping.
+    mapped: RawMapped,
+}
+
+/// The weights of a host layer read in place from the checkpoint's mapping: block-scaled fp8
+/// whose tiles and scales the host's cores read where the shards store them.
+/// The raw layer holds a placeholder in the field of each.
+#[derive(Default)]
+struct RawMapped {
+    /// By the stem of the tensor the loader reads: `attn_output`, `ffn_gate`, `attn_q_a`.
+    one: HashMap<&'static str, crate::tensor::blockscaled::projection::Projection>,
+    /// The routed experts, numbered as the router numbers them.
+    experts: Option<Vec<super::block_scaled_experts::BlockScaledExpert>>,
+}
+
+impl RawMapped {
+    /// The projection read in place under `stem`, else `qt` as the layer holds it.
+    fn or(
+        &mut self,
+        stem: &str,
+        qt: QTensor,
+        hold: impl FnOnce(QTensor) -> Result<QMatMul>,
+    ) -> Result<QMatMul> {
+        match self.one.remove(stem) {
+            Some(p) => Ok(QMatMul::from_mapped(p)),
+            None => hold(qt),
+        }
+    }
 }
 
 /// The tensors of a wide-residual block beyond a plain one's.
@@ -467,6 +495,26 @@ impl<'a> TensorSource<'a> {
         }
     }
 
+    /// The fp8 weights `name` is made of, read in place from the checkpoint's mapping: one for
+    /// a matrix, one per expert for a stack. `None` for a tensor not stored as fp8 tiles.
+    fn fp8_in_place(
+        &self,
+        name: &str,
+    ) -> crate::tensor::Result<Option<Vec<crate::tensor::blockscaled::fp8::Fp8Weight>>> {
+        let Some(weights) = self
+            .dense
+            .map(|ck| ck.fp8_in_place(name))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        if let Some(info) = self.info(name) {
+            self.count.read(name, info);
+        }
+        Ok(Some(weights))
+    }
+
     /// `name` on `device`, `None` when no part carries it. A tensor a header lists is counted
     /// once read.
     fn read_opt(&self, name: &str, device: &Device) -> crate::tensor::Result<Option<QTensor>> {
@@ -683,6 +731,10 @@ impl<'a> TensorSource<'a> {
                 if !name.starts_with(&prefix) {
                     continue;
                 }
+                // A tensor made of stored ones is counted below, once.
+                if self.dense.is_some_and(|ck| ck.assembled.contains_key(name)) {
+                    continue;
+                }
                 let bytes = info.size_in_bytes() as u64;
                 if viewed && crate::tensor::quant_view::native_view_supported(info.ggml_dtype) {
                     mapped += bytes;
@@ -691,11 +743,15 @@ impl<'a> TensorSource<'a> {
                 }
             }
         }
-        // The tensors made of stored ones are held in the process, not mapped.
+        // The tensors made of stored ones are held in the process, not mapped, except the fp8
+        // weights the host reads in place.
         if let Some(ck) = self.dense {
             for (name, a) in &ck.computed.0.tensor_infos {
                 if ck.assembled.contains_key(name) && name.starts_with(&prefix) {
-                    owned += a.size_in_bytes() as u64;
+                    match ck.fp8_stored_bytes(name) {
+                        Some(stored) => mapped += stored,
+                        None => owned += a.size_in_bytes() as u64,
+                    }
                 }
             }
         }
@@ -1515,6 +1571,7 @@ fn tp_share(
         shexp_down: first_on_card(&raw.shexp_down)?,
         shexp_scalar_gate_qt: first(&raw.shexp_scalar_gate_qt)?,
         wide: RawWide::default(),
+        mapped: RawMapped::default(),
     })
 }
 
@@ -1804,6 +1861,8 @@ fn build_generic_layer(
     ropes: &LayerRopes,
     rope_freq_factors: Option<&Tensor>,
 ) -> Result<GenericTransformerLayer> {
+    let mut raw = raw;
+    let mut mapped = std::mem::take(&mut raw.mapped);
     let eps = config.rms_norm_eps;
     // Which REPRESENTATION the weights take, not whether a card is touched: on a card
     // a norm scale becomes a dense F32 tensor and its quantised blocks are dropped,
@@ -2077,7 +2136,9 @@ fn build_generic_layer(
     let attn_q_norm = build_norm_opt(raw.attn_q_norm_qt)?;
     let attn_k_norm = build_norm_opt(raw.attn_k_norm_qt)?;
 
-    let attn_output = to_qmatmul(Some(raw.attn_output))?.unwrap();
+    let attn_output = mapped.or("attn_output", raw.attn_output, |qt| {
+        Ok(to_qmatmul(Some(qt))?.unwrap())
+    })?;
 
     // FFN gate+up fusion: if both are present, share the same quantization,
     // and the activation is SiLU (not GELU), concatenate their raw quantized
@@ -2090,7 +2151,18 @@ fn build_generic_layer(
     // The runtime fused path is in `forward_ffn` - it checks
     // `self.ffn_gate.is_none()` to pick the fused branch, so we just null
     // out ffn_gate after fusion.
-    let (ffn_gate_final, ffn_up_final) = {
+    let mapped_ffn = match (mapped.one.remove("ffn_gate"), mapped.one.remove("ffn_up")) {
+        (Some(g), Some(u)) => Some((QMatMul::from_mapped(g), QMatMul::from_mapped(u))),
+        (None, None) => None,
+        _ => {
+            return Err(crate::tensor::Error::msg(
+                "a feed-forward reads one of its gate and up in place and not the other",
+            ))
+        }
+    };
+    let (ffn_gate_final, ffn_up_final) = if let Some((g, u)) = mapped_ffn {
+        (Some(g), u)
+    } else {
         let gate_opt = raw.ffn_gate;
         let up = raw.ffn_up;
         // Load-time gate+up byte-concat: sets ffn_gate to None and drives
@@ -2188,7 +2260,9 @@ fn build_generic_layer(
     };
     let ffn_gate = ffn_gate_final;
     let ffn_up = ffn_up_final;
-    let ffn_down = to_qmatmul_as(Some(raw.ffn_down), requant_dtype.map(ffn_down_format))?.unwrap();
+    let ffn_down = mapped.or("ffn_down", raw.ffn_down, |qt| {
+        Ok(to_qmatmul_as(Some(qt), requant_dtype.map(ffn_down_format))?.unwrap())
+    })?;
 
     // Build attn_norm - LayerNorm-with-bias for phi2/gpt-neox, RmsNorm
     // for everyone else. Detected via `attn_norm_bias_qt` presence.
@@ -2558,12 +2632,15 @@ fn build_generic_layer(
         };
         // The layer's own count of experts, which the stack's shape gives: a draft head has more
         // than the layers it follows.
-        let layer_experts = des
-            .shape()
-            .dims()
-            .first()
-            .copied()
-            .unwrap_or(flags.n_experts);
+        let layer_experts = match &mapped.experts {
+            Some(experts) => experts.len(),
+            None => des
+                .shape()
+                .dims()
+                .first()
+                .copied()
+                .unwrap_or(flags.n_experts),
+        };
         let des = coerce_moe_weight(des, device)?;
         // A stack in host memory is read in place by the host expert loop, which decodes only
         // the experts a call routes to. A stack on a card has no host blocks to slice, and the
@@ -2600,9 +2677,14 @@ fn build_generic_layer(
         let up_only = gus.is_none() && gate_sep.is_none() && up_sep.is_some();
         let shared_expert = match (raw.shexp_up, raw.shexp_down) {
             (Some(up), Some(down)) => Some(SharedExpert {
-                gate: to_qmatmul(raw.shexp_gate)?,
-                up: to_qmatmul(Some(up))?.unwrap(),
-                down: to_qmatmul(Some(down))?.unwrap(),
+                gate: match (mapped.one.remove("ffn_gate_shexp"), raw.shexp_gate) {
+                    (Some(p), _) => Some(QMatMul::from_mapped(p)),
+                    (None, gate) => to_qmatmul(gate)?,
+                },
+                up: mapped.or("ffn_up_shexp", up, |qt| Ok(to_qmatmul(Some(qt))?.unwrap()))?,
+                down: mapped.or("ffn_down_shexp", down, |qt| {
+                    Ok(to_qmatmul(Some(qt))?.unwrap())
+                })?,
                 scalar_gate: load_bias(raw.shexp_scalar_gate_qt)?
                     .map(|w| {
                         let n = w.elem_count();
@@ -2675,7 +2757,12 @@ fn build_generic_layer(
             shared_expert,
             gate_up_exps_f32: gus_f32,
             tier: None,
-            block_scaled: None,
+            block_scaled: mapped.experts.take().map(|experts| {
+                std::sync::Arc::new(super::block_scaled_experts::BlockScaledExperts {
+                    experts,
+                    swiglu_limit: 0.0,
+                })
+            }),
             down_exps_f32: des_f32,
         })
     } else {
@@ -2827,7 +2914,10 @@ fn build_generic_layer(
             };
             // CONVERSION: a latent attention reads its small matrices and norms F32 on the host.
             let floats = |qt: QTensor| -> Result<Vec<f32>> {
-                qt.dequantize(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()
+                qt.dequantize(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()
             };
             let facts = crate::inference::model_facts::facts_or_default(&config.arch);
             let norm_eps = facts.latent_norm_eps.unwrap_or(config.rms_norm_eps) as f32;
@@ -2859,10 +2949,10 @@ fn build_generic_layer(
                 meta,
                 config.n_head,
                 super::mla::MlaWeights {
-                    q_a: host_projection(q_a)?,
+                    q_a: mapped.or("attn_q_a", q_a, host_projection)?,
                     q_a_norm: floats(q_a_norm)?,
-                    q_b: host_projection(q_b)?,
-                    kv_a: host_projection(kv_a)?,
+                    q_b: mapped.or("attn_q_b", q_b, host_projection)?,
+                    kv_a: mapped.or("attn_kv_a_mqa", kv_a, host_projection)?,
                     kv_a_norm: floats(kv_a_norm)?,
                     kv_b: floats(kv_b)?,
                 },
@@ -4023,9 +4113,6 @@ impl GenericHeteroTransformer {
             LayerDevice::Cuda(i) => cuda_devices.get(i).cloned().unwrap_or(Device::Cpu),
             LayerDevice::Cpu => Device::Cpu,
         };
-        let hyper = config.hyper.ok_or_else(|| {
-            crate::tensor::Error::msg("a draft head needs a wide residual".to_string())
-        })?;
         // CONVERSION: norm scales are small vectors held F32 on the head's device.
         let dense = |name: &str| -> Result<Tensor> {
             source
@@ -4038,6 +4125,71 @@ impl GenericHeteroTransformer {
         };
         let dim = config.embedding_length;
         let eps = config.rms_norm_eps;
+        // A next-token layer: one projection of the normed embedding and hidden state side by
+        // side, cut here into its two halves.
+        let nextn = format!("blk.{}.nextn", config.n_layers);
+        if source.info(&format!("{nextn}.eh_proj.weight")).is_some() {
+            // CONVERSION: the joint projection is read F32 on the host and cut by columns.
+            let joint = source
+                .read(&format!("{nextn}.eh_proj.weight"), &Device::Cpu)?
+                .dequantize(&Device::Cpu)?
+                .to_dtype(crate::tensor::DType::F32)?;
+            if joint.dims() != [dim, 2 * dim] {
+                crate::tensor::bail!(
+                    "{nextn}.eh_proj.weight is {:?}, [{dim}, {}] wanted",
+                    joint.dims(),
+                    2 * dim
+                );
+            }
+            // CONVERSION: each half is held F32, as the joint projection was read.
+            let half = |from: usize| -> Result<QMatMul> {
+                let w = joint.narrow(1, from, dim)?.contiguous()?;
+                super::wide::load_matrix(
+                    QTensor::quantize_onto(
+                        &w,
+                        crate::tensor::quantized::GgmlDType::F32,
+                        &Device::Cpu,
+                    )?,
+                    &dev,
+                )
+            };
+            // CONVERSION: the norm scales are held F32.
+            let norm = |name: &str| -> Result<RmsNorm> {
+                Ok(RmsNorm::from_tensor(
+                    dense(name)?.to_dtype(crate::tensor::DType::F32)?,
+                    eps,
+                ))
+            };
+            return Ok(super::draft_head::DraftHead {
+                layer,
+                layer_dev,
+                norm_embedding: norm(&format!("{nextn}.enorm.weight"))?,
+                // CONVERSION: the scale of the hidden state's norm is held F32.
+                hidden_gamma: dense(&format!("{nextn}.hnorm.weight"))?
+                    .to_dtype(crate::tensor::DType::F32)?,
+                fc_embedding: half(0)?,
+                fc_hidden: half(dim)?,
+                mixer: None,
+                next_token: Some(super::draft_head::NextTokenNorms {
+                    model: norm("output_norm.weight")?,
+                    own: norm(&format!("{nextn}.shared_head_norm.weight"))?,
+                }),
+                streams: 1,
+                dim,
+                eps,
+                len: 0,
+                committed: 0,
+                carried: None,
+                fit: (0, 0),
+                indexer_mark: None,
+                vocab: None,
+                #[cfg(feature = "gpu")]
+                step: None,
+            });
+        }
+        let hyper = config.hyper.ok_or_else(|| {
+            crate::tensor::Error::msg("a draft head needs a wide residual".to_string())
+        })?;
         Ok(super::draft_head::DraftHead {
             layer,
             layer_dev,
@@ -4047,7 +4199,7 @@ impl GenericHeteroTransformer {
                 .to_dtype(crate::tensor::DType::F32)?,
             fc_embedding: matrix("mtp.fc_embedding.weight")?,
             fc_hidden: matrix("mtp.fc_hidden.weight")?,
-            mixer: super::hyper::HyperMixer::new(
+            mixer: Some(super::hyper::HyperMixer::new(
                 dense("mtp.out_hc_norm.weight")?,
                 source.read("mtp.out_hc_down.weight", &Device::Cpu)?,
                 source.read("mtp.out_hc_up.weight", &Device::Cpu)?,
@@ -4055,7 +4207,8 @@ impl GenericHeteroTransformer {
                 hyper.streams,
                 dim,
                 eps,
-            )?,
+            )?),
+            next_token: None,
             streams: hyper.streams,
             dim,
             eps,
@@ -4546,7 +4699,10 @@ impl GenericHeteroTransformer {
         // on the device the output head runs on. The loops below build it like any other; it is
         // set apart once built.
         let draft_kind = (plan.holds_head()
-            && content.tensor_infos.contains_key("mtp.fc_embedding.weight"))
+            && (content.tensor_infos.contains_key("mtp.fc_embedding.weight")
+                || content
+                    .tensor_infos
+                    .contains_key(&format!("blk.{n_layers}.nextn.eh_proj.weight"))))
         .then(|| layer_devices.last().map(|&(_, kind)| kind))
         .flatten();
         let mut layer_devices = layer_devices;
@@ -4654,6 +4810,36 @@ impl GenericHeteroTransformer {
                 // CONVERSION: a 32 by 32 placeholder for a projection field the layer never runs.
                 QTensor::quantize_onto(&z, crate::tensor::quantized::GgmlDType::Q8_0, weight_dev)
             };
+            // A weight the host reads is read in place when the checkpoint stores it as fp8
+            // tiles: the raw layer holds a placeholder, and the weight stands in `mapped`.
+            let mut mapped = RawMapped::default();
+            let in_place = |name: &str,
+                            dev: &Device|
+             -> crate::tensor::Result<
+                Option<Vec<crate::tensor::blockscaled::fp8::Fp8Weight>>,
+            > {
+                match dev.runs_as_card() {
+                    true => Ok(None),
+                    false => source.fp8_in_place(name),
+                }
+            };
+            macro_rules! mapped_or {
+                ($stem:expr, $name:expr, $dev:expr, $read:expr) => {{
+                    let name: String = $name;
+                    match in_place(&name, $dev)? {
+                        Some(mut w) if w.len() == 1 => {
+                            mapped.one.insert(
+                                $stem,
+                                crate::tensor::blockscaled::projection::Projection::Fp8(
+                                    std::sync::Arc::new(w.remove(0)),
+                                ),
+                            );
+                            placeholder()
+                        }
+                        _ => $read(&name),
+                    }
+                }};
+            }
 
             let mixer_kind = super::mixer::layer_mixer_kind(content, idx);
             let attends = mixer_kind == super::mixer::MixerKind::Attention;
@@ -4751,7 +4937,12 @@ impl GenericHeteroTransformer {
             let attn_output_stem = attn_output_name(content);
             let (attn_output, mixer) = match mixer_kind {
                 super::mixer::MixerKind::Attention => (
-                    req!(&format!("{prefix}.{attn_output_stem}.weight"))?,
+                    mapped_or!(
+                        "attn_output",
+                        format!("{prefix}.{attn_output_stem}.weight"),
+                        weight_dev,
+                        |n: &str| source.read(n, weight_dev)
+                    )?,
                     RawMixer::Attention,
                 ),
                 super::mixer::MixerKind::ShortConv => (
@@ -4805,7 +4996,13 @@ impl GenericHeteroTransformer {
                     // says which layers do.
                     let runs_indexer =
                         ti.contains_key(&format!("{prefix}.indexer.attn_q_b.weight"));
-                    if let Some(index) = config.mla.as_ref().and_then(|m| m.index.as_ref()) {
+                    // The draft layer after the model's own lies past the header's list.
+                    if let Some(index) = config
+                        .mla
+                        .as_ref()
+                        .and_then(|m| m.index.as_ref())
+                        .filter(|i| idx < i.full.len())
+                    {
                         if index.full.get(idx).copied() != Some(runs_indexer) {
                             return Err(crate::tensor::Error::msg(format!(
                                 "{prefix}: the header says the layer {} an indexer and the file {}",
@@ -4833,12 +5030,32 @@ impl GenericHeteroTransformer {
                         false => None,
                     };
                     (
-                        req!(&format!("{prefix}.{attn_output_stem}.weight"))?,
+                        mapped_or!(
+                            "attn_output",
+                            format!("{prefix}.{attn_output_stem}.weight"),
+                            weight_dev,
+                            |n: &str| source.read(n, weight_dev)
+                        )?,
                         RawMixer::Mla {
-                            q_a: req_cpu!(&format!("{prefix}.attn_q_a.weight"))?,
+                            q_a: mapped_or!(
+                                "attn_q_a",
+                                format!("{prefix}.attn_q_a.weight"),
+                                &Device::Cpu,
+                                |n: &str| source.read(n, &Device::Cpu)
+                            )?,
                             q_a_norm: req_cpu!(&format!("{prefix}.attn_q_a_norm.weight"))?,
-                            q_b: req_cpu!(&format!("{prefix}.attn_q_b.weight"))?,
-                            kv_a: req_cpu!(&format!("{prefix}.attn_kv_a_mqa.weight"))?,
+                            q_b: mapped_or!(
+                                "attn_q_b",
+                                format!("{prefix}.attn_q_b.weight"),
+                                &Device::Cpu,
+                                |n: &str| source.read(n, &Device::Cpu)
+                            )?,
+                            kv_a: mapped_or!(
+                                "attn_kv_a_mqa",
+                                format!("{prefix}.attn_kv_a_mqa.weight"),
+                                &Device::Cpu,
+                                |n: &str| source.read(n, &Device::Cpu)
+                            )?,
                             kv_a_norm: req_cpu!(&format!("{prefix}.attn_kv_a_norm.weight"))?,
                             kv_b: req_cpu!(&format!("{prefix}.attn_kv_b.weight"))?,
                             indexer,
@@ -4955,9 +5172,24 @@ impl GenericHeteroTransformer {
                 let down = req!(&format!("{prefix}.ffn_down.weight"))?;
                 (None, up, down)
             } else {
-                let gate = source.read(&format!("{prefix}.ffn_gate.weight"), ffn_dev)?;
-                let up = source.read(&format!("{prefix}.ffn_up.weight"), ffn_dev)?;
-                let down = req!(&format!("{prefix}.ffn_down.weight"))?;
+                let gate = mapped_or!(
+                    "ffn_gate",
+                    format!("{prefix}.ffn_gate.weight"),
+                    ffn_dev,
+                    |n: &str| source.read(n, ffn_dev)
+                )?;
+                let up = mapped_or!(
+                    "ffn_up",
+                    format!("{prefix}.ffn_up.weight"),
+                    ffn_dev,
+                    |n: &str| source.read(n, ffn_dev)
+                )?;
+                let down = mapped_or!(
+                    "ffn_down",
+                    format!("{prefix}.ffn_down.weight"),
+                    weight_dev,
+                    |n: &str| source.read(n, weight_dev)
+                )?;
                 (Some(gate), up, down)
             };
             // Phi2: ffn biases
@@ -5022,8 +5254,43 @@ impl GenericHeteroTransformer {
             } else {
                 None
             };
+            // Routed experts the host reads in place, when the three stacks are stored as fp8
+            // tiles.
+            if f.is_moe {
+                let stack = |t: &str| in_place(&format!("{prefix}.{t}.weight"), expert_dev);
+                if let (Some(g), Some(u), Some(d)) = (
+                    stack("ffn_gate_exps")?,
+                    stack("ffn_up_exps")?,
+                    stack("ffn_down_exps")?,
+                ) {
+                    use crate::tensor::blockscaled::projection::Projection;
+                    let fp8 = |w| Projection::Fp8(std::sync::Arc::new(w));
+                    mapped.experts = Some(
+                        g.into_iter()
+                            .zip(u)
+                            .zip(d)
+                            .map(
+                                |((g, u), d)| super::block_scaled_experts::BlockScaledExpert {
+                                    gate: fp8(g),
+                                    up: fp8(u),
+                                    down: fp8(d),
+                                },
+                            )
+                            .collect(),
+                    );
+                }
+            }
+            let held_in_place = mapped.experts.is_some();
+            macro_rules! opt_exp_or_mapped {
+                ($name:expr) => {
+                    match held_in_place {
+                        true => placeholder().map(Some),
+                        false => opt_exp!($name),
+                    }
+                };
+            }
             let moe_down_exps = if f.is_moe {
-                opt_exp!(&format!("{prefix}.ffn_down_exps.weight"))?
+                opt_exp_or_mapped!(&format!("{prefix}.ffn_down_exps.weight"))?
             } else {
                 None
             };
@@ -5039,12 +5306,12 @@ impl GenericHeteroTransformer {
             // granitemoe/standard MoE: SEPARATE gate & up experts (gemma4 fuses
             // them into ffn_gate_up_exps, read above -> None here).
             let moe_gate_exps = if f.is_moe {
-                opt_exp!(&format!("{prefix}.ffn_gate_exps.weight"))?
+                opt_exp_or_mapped!(&format!("{prefix}.ffn_gate_exps.weight"))?
             } else {
                 None
             };
             let moe_up_exps = if f.is_moe {
-                opt_exp!(&format!("{prefix}.ffn_up_exps.weight"))?
+                opt_exp_or_mapped!(&format!("{prefix}.ffn_up_exps.weight"))?
             } else {
                 None
             };
@@ -5148,6 +5415,19 @@ impl GenericHeteroTransformer {
                 _ => None,
             };
             let key_scaled = folded.is_some();
+            let shexp_name = |t: &str| format!("{prefix}.{t}_shexp.weight");
+            let mut shexp = |stem: &'static str,
+                             t: &str|
+             -> crate::tensor::Result<Option<QTensor>> {
+                let name = shexp_name(t);
+                if !ti.contains_key(&name) && source.info(&name).is_none() {
+                    return Ok(None);
+                }
+                mapped_or!(stem, name, weight_dev, |n: &str| source.read(n, weight_dev)).map(Some)
+            };
+            let shexp_gate = shexp("ffn_gate_shexp", "ffn_gate")?;
+            let shexp_up = shexp("ffn_up_shexp", "ffn_up")?;
+            let shexp_down = shexp("ffn_down_shexp", "ffn_down")?;
             let (attn_q, attn_k, attn_q_bias, attn_k_bias) = match folded {
                 Some(p) => (Some(p.q), Some(p.k), p.q_bias, p.k_bias),
                 None => (attn_q, attn_k, attn_q_bias, attn_k_bias),
@@ -5205,11 +5485,12 @@ impl GenericHeteroTransformer {
                 mixer,
                 has_ffn,
                 attn_gate,
-                shexp_gate: opt_dev!(&format!("{prefix}.ffn_gate_shexp.weight"))?,
-                shexp_up: opt_dev!(&format!("{prefix}.ffn_up_shexp.weight"))?,
-                shexp_down: opt_dev!(&format!("{prefix}.ffn_down_shexp.weight"))?,
+                shexp_gate,
+                shexp_up,
+                shexp_down,
                 shexp_scalar_gate_qt: opt_cpu!(&format!("{prefix}.ffn_gate_inp_shexp.weight"))?,
                 wide,
+                mapped,
             })
         };
 

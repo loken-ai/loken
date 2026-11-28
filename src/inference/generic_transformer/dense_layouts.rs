@@ -823,8 +823,21 @@ const LATENT_BLOCK: Table = &[
     ),
 ];
 
+/// The next-token layer a checkpoint stores after its last block, beside the tensors of a block:
+/// the projection of the normed embedding and hidden state side by side, their norms, and the
+/// norm of its output.
+const NEXT_TOKEN: Table = &[
+    ("eh_proj.weight", Same("nextn.eh_proj.weight")),
+    ("enorm.weight", Same("nextn.enorm.weight")),
+    ("hnorm.weight", Same("nextn.hnorm.weight")),
+    (
+        "shared_head.norm.weight",
+        Same("nextn.shared_head_norm.weight"),
+    ),
+];
+
 const LATENT_MOE: Layout = Layout {
-    layer: &[LATENT_BLOCK, EXPERTS, GATED_MLP],
+    layer: &[LATENT_BLOCK, EXPERTS, GATED_MLP, NEXT_TOKEN],
     ..LLAMA
 };
 

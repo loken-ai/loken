@@ -165,6 +165,11 @@ impl Mla {
         self.selection.as_ref()
     }
 
+    /// The format the query projection runs in, by its GGUF name.
+    pub fn query_format(&self) -> &'static str {
+        self.w.q_b.format_name()
+    }
+
     /// Tokens held.
     pub fn len(&self) -> usize {
         self.state.as_ref().map_or(0, |s| s.len)
@@ -172,6 +177,17 @@ impl Mla {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Drop the tokens from position `len` on: the cache then holds the first `len` tokens.
+    pub fn truncate(&mut self, len: usize) {
+        let width = self.row_width();
+        let index_width = self.indexer.as_ref().map_or(0, |ix| ix.head_dim);
+        if let Some(state) = self.state.as_mut().filter(|s| s.len > len) {
+            state.len = len;
+            state.rows.truncate(len * width);
+            state.index_keys.truncate(len * index_width);
+        }
     }
 
     /// The heads' values for the rows of `x` `[1, seq, hidden]`, which stand at positions

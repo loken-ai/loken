@@ -100,6 +100,13 @@ impl BlockScaledExperts {
                 ),
             }
         }
+        // Every routed expert's bytes are asked for before the first runs: the reads of the later
+        // ones overlap the products of the earlier ones.
+        for (e, pairs) in pairs_of.iter().enumerate() {
+            if !pairs.is_empty() {
+                self.experts[e].will_need();
+            }
+        }
         let mut pair_rows = vec![0f32; rows * k * dim];
         for (e, pairs) in pairs_of.iter().enumerate() {
             if pairs.is_empty() {

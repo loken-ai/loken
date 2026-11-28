@@ -23,6 +23,22 @@ pub enum Projection {
     Bf16(Arc<Bf16Weight>),
 }
 
+impl std::fmt::Debug for Projection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            Self::Dense(_) => "dense",
+            Self::Quant(_) => "quant",
+            Self::Fp4(_) => "fp4",
+            Self::Fp8(_) => "fp8",
+            Self::Bf16(_) => "bf16",
+        };
+        f.debug_struct("Projection")
+            .field("kind", &kind)
+            .field("dims", &self.dims())
+            .finish()
+    }
+}
+
 impl Projection {
     /// `[out, in]`.
     pub fn dims(&self) -> Vec<usize> {

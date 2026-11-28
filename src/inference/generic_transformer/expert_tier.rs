@@ -1607,6 +1607,10 @@ pub fn serves(moe: &MoeWeights) -> bool {
     let (Some(gate), Some(up)) = (moe.gate_exps_sep.as_ref(), moe.up_exps_sep.as_ref()) else {
         return false;
     };
+    // Experts read in place run on the host's cores alone.
+    if moe.block_scaled.is_some() {
+        return false;
+    }
     let kernels = |t: &QTensor| {
         crate::inference::moe_cuda::gemm::expert_kernels_serve(t.dtype())
             && crate::inference::moe_cpu::cpu_qmatmul_supported(t.dtype())

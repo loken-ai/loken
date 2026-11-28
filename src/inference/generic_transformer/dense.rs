@@ -999,6 +999,48 @@ impl DenseCheckpoint {
         Ok(Some((a.dtype, a.dims.clone(), a.bytes(&self.parts)?)))
     }
 
+    /// The fp8 weights the tensor `name` is made of, read in place from the shards: one for a
+    /// matrix, one per expert for a stack. `None` for a tensor not made of fp8 tiles.
+    pub(super) fn fp8_in_place(
+        &self,
+        name: &str,
+    ) -> Result<Option<Vec<crate::tensor::blockscaled::fp8::Fp8Weight>>> {
+        use crate::tensor::blockscaled::fp8::{Fp8Weight, ScaleFormat};
+        let Some(a) = self.assembled.get(name) else {
+            return Ok(None);
+        };
+        let Op::Fp8Blocks { rows, cols, block } = &a.op else {
+            return Ok(None);
+        };
+        let view = |(p, info): &(usize, TensorInfo)| {
+            let part = &self.parts[*p];
+            let at = (part.content.tensor_data_offset + info.offset) as usize;
+            crate::tensor::mapped::MappedBytes::new(part.mmap.clone(), at, info.size_in_bytes())
+        };
+        a.srcs
+            .chunks_exact(2)
+            .map(|pair| {
+                Fp8Weight::with_scales(
+                    view(&pair[0])?,
+                    view(&pair[1])?,
+                    ScaleFormat::F32,
+                    *rows,
+                    *cols,
+                    *block,
+                )
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+
+    /// Bytes of the shards the fp8 tensor `name` is made of, its tiles and their scales;
+    /// `None` for a tensor not made of fp8 tiles.
+    pub(super) fn fp8_stored_bytes(&self, name: &str) -> Option<u64> {
+        let a = self.assembled.get(name)?;
+        matches!(a.op, Op::Fp8Blocks { .. })
+            .then(|| a.srcs.iter().map(|(_, i)| i.size_in_bytes() as u64).sum())
+    }
+
     /// Map `shards` and list their tensors under the loader's names. `base` carries the
     /// metadata the model is configured from; `cfg` the rope scaling the table is computed for.
     pub fn open(base: &Content, shards: &[String], cfg: &AwqConfigJson) -> Result<Self> {

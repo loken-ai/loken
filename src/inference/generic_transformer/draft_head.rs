@@ -4,6 +4,11 @@
 //! The head sees pairs `(token at p + 1, hidden at p)` and writes its own cache over the
 //! positions, so it keeps no recurrent state: cutting it back is cutting its cache. Its output
 //! goes through its own final mixer and the model's output head.
+//!
+//! A head of a model with one residual stream is a next-token layer.
+//! It reads the model's hidden state after the model's final norm.
+//! Its output goes through its own norm before the output head.
+//! A guess after the first reads that normed output as its hidden state.
 
 use super::hyper::HyperMixer;
 use super::projection::QMatMul;
@@ -19,8 +24,11 @@ pub(super) struct DraftHead {
     pub(super) hidden_gamma: Tensor,
     pub(super) fc_embedding: QMatMul,
     pub(super) fc_hidden: QMatMul,
-    /// Collapses the layer's streams into the row the output head reads.
-    pub(super) mixer: HyperMixer,
+    /// Collapses the layer's streams into the row the output head reads; `None` for a
+    /// next-token layer.
+    pub(super) mixer: Option<HyperMixer>,
+    /// The norms of a next-token layer.
+    pub(super) next_token: Option<NextTokenNorms>,
     pub(super) streams: usize,
     pub(super) dim: usize,
     pub(super) eps: f64,
@@ -42,6 +50,13 @@ pub(super) struct DraftHead {
     /// The head's guesses as the kernels of a recorded step.
     #[cfg(feature = "gpu")]
     pub(super) step: Option<DraftStep>,
+}
+
+/// The norms of a next-token layer: the model's final norm, which the model's hidden state goes
+/// through before the head reads it, and the head's own, which its output goes through.
+pub(super) struct NextTokenNorms {
+    pub(super) model: RmsNorm,
+    pub(super) own: RmsNorm,
 }
 
 /// The head's guesses as the kernels of recorded steps, replayed with the tokens' embeddings,
@@ -258,7 +273,19 @@ impl DraftHead {
     /// The head's input for `emb` `[1, n, dim]` and `hidden` `[1, n, streams * dim]`: the
     /// embedding normed and projected, the hidden state normed as one row of `streams * dim`
     /// values and each stream projected, the first added to every stream of the second.
-    fn fuse(&self, emb: &Tensor, hidden: &Tensor) -> Result<Tensor> {
+    ///
+    /// A next-token layer first passes `hidden` through the model's final norm, or through its
+    /// own norm when `own` says the head wrote it.
+    fn fuse(&self, emb: &Tensor, hidden: &Tensor, own: bool) -> Result<Tensor> {
+        let normed;
+        let hidden = match &self.next_token {
+            Some(norms) => {
+                let norm = if own { &norms.own } else { &norms.model };
+                normed = norm.forward(&hidden.to_dtype(DType::F32)?)?;
+                &normed
+            }
+            None => hidden,
+        };
         let (b, n, _) = hidden.dims3()?;
         let e = self.norm_embedding.forward(emb)?;
         let e = self
@@ -347,6 +374,18 @@ impl GenericHeteroTransformer {
         at: usize,
         kv_only: bool,
     ) -> Result<Tensor> {
+        self.draft_rows_from(tokens, hidden, at, kv_only, false)
+    }
+
+    /// [`Self::draft_rows`] over hidden rows the head wrote itself when `own`.
+    pub(super) fn draft_rows_from(
+        &mut self,
+        tokens: &[u32],
+        hidden: &Tensor,
+        at: usize,
+        kv_only: bool,
+        own: bool,
+    ) -> Result<Tensor> {
         let n = tokens.len();
         let (dev, edev) = {
             let d = self.draft.as_ref().ok_or_else(|| {
@@ -370,7 +409,7 @@ impl GenericHeteroTransformer {
             .reshape((1, n, wide))?
             .to_device(&dev)?;
         let mut draft = self.draft.take().expect("checked above");
-        let x = draft.fuse(&emb, &hidden);
+        let x = draft.fuse(&emb, &hidden, own);
         if !kv_only {
             if let (Some(dir), Ok(x)) = (probe_dir(), x.as_ref()) {
                 dump_rows(dir, "x", x);
@@ -404,8 +443,11 @@ impl GenericHeteroTransformer {
             .as_ref()
             .ok_or_else(|| crate::tensor::Error::msg("this model has no draft head".to_string()))?;
         let (b, n, _) = wide.dims3()?;
-        let rows = wide.to_device(&draft.mixer.device())?;
-        let (normed, _) = draft.mixer.mix(&rows)?;
+        let normed = match (&draft.mixer, &draft.next_token) {
+            (Some(mixer), _) => mixer.mix(&wide.to_device(&mixer.device())?)?.0,
+            (None, Some(norms)) => norms.own.forward(&wide.to_dtype(DType::F32)?)?,
+            (None, None) => crate::tensor::bail!("a draft head without its output norm"),
+        };
         let normed = normed.reshape((b * n, draft.dim))?;
         let proj = draft
             .vocab
@@ -620,7 +662,7 @@ impl GenericHeteroTransformer {
             if step + 1 == k {
                 break;
             }
-            last = self.draft_rows(&[token], &last, at, false)?;
+            last = self.draft_rows_from(&[token], &last, at, false, true)?;
             mark("draft: a guess's layer", &mut since, &dev);
             at += 1;
         }
@@ -835,7 +877,7 @@ impl GenericHeteroTransformer {
         match kind {
             DraftKind::Pairs(n) => {
                 gather(&tok_ids.narrow(0, 0, n)?, &emb.narrow(1, 0, n)?)?;
-                let x = d.fuse(&emb.narrow(1, 0, n)?, &rows_in.narrow(1, 0, n)?)?;
+                let x = d.fuse(&emb.narrow(1, 0, n)?, &rows_in.narrow(1, 0, n)?, false)?;
                 let out = d.layer.forward_wide_graph_rows_last(&x, n)?;
                 hidden.slice_set(&out.to_dtype(DType::F32)?, 1, 0)?;
                 return Ok(());
@@ -847,14 +889,17 @@ impl GenericHeteroTransformer {
                 } else {
                     crate::tensor::bail!("a recorded step needs the embedding table on the card");
                 }
-                let x = d.fuse(&emb.narrow(1, j, 1)?, &hidden)?;
+                let x = d.fuse(&emb.narrow(1, j, 1)?, &hidden, true)?;
                 let out = d.layer.forward_wide_graph_rows_at(&x, j, 1)?;
                 hidden.slice_set(&out.to_dtype(DType::F32)?, 1, 0)?;
             }
             DraftKind::Head => {}
         }
-        let xn = d.mixer.normed_on_card(&hidden)?;
-        let (mixed, _) = d.mixer.mix_on_card(&xn, false)?;
+        let Some(mixer) = d.mixer.as_ref() else {
+            crate::tensor::bail!("a recorded guess needs the head's stream mixer");
+        };
+        let xn = mixer.normed_on_card(&hidden)?;
+        let (mixed, _) = mixer.mix_on_card(&xn, false)?;
         let normed = mixed.reshape((1, d.dim))?;
         let prefix = self
             .draft

@@ -112,6 +112,8 @@ pub(crate) mod codec_class_tests;
 pub mod dsa;
 #[cfg(test)]
 mod embedding_step_tests;
+#[cfg(all(test, feature = "model-tests"))]
+mod glm_real_tests;
 #[cfg(test)]
 mod hf_reference_tests;
 pub mod hyper;

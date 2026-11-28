@@ -4657,6 +4657,10 @@ impl GenericTransformerLayer {
         for shard in &mut self.tp_shards {
             shard.trim_kv_to(new_len);
         }
+        // A latent cache holds one row per token: it is cut as the keys and values are.
+        if let super::mixer::Mixer::Mla(m) = &mut self.mixer {
+            m.truncate(new_len);
+        }
         if let Some(c) = self.context.as_mut() {
             if let Err(e) = c.trim_to(new_len) {
                 tracing::warn!("context ranges not cut to {new_len}: {e}");

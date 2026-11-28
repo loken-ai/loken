@@ -192,6 +192,9 @@ A file that `--complete` lays out is loken's own layout, not llama.cpp's.
 A checkpoint may ship a draft head that the served file leaves out: the multi-token-prediction layer of the wide-residual family.
 The loader reads it from a companion file, `<stem>.mtp.gguf`, beside the model.
 
+A checkpoint directory that stores a next-token layer after its last block carries its draft head itself.
+GLM-5.3 is one: its layer 78 is read as the head, with its `eh_proj`, `enorm`, `hnorm` and `shared_head.norm`.
+
 The stem is that of a split's parts.
 A model without the companion decodes without a head.
 The model and its companion load as 1 split set, so the placement never splits them tensor-parallel.
@@ -226,6 +229,10 @@ At load, the loader:
 
 Mixtures route their experts on the card.
 When the model does not fit, only the experts spill.
+
+A checkpoint that stores its weights as fp8 with a scale per 128 by 128 tile is read in place on the host.
+The tiles stay in the mapping of the shards, and the experts a token routes to are read from the disk when the page cache does not hold them.
+GLM-5.3 is read this way from its published checkpoint.
 
 The recurrent hybrids carry recurrent blocks beside attention:
 

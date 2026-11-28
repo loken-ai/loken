@@ -420,6 +420,18 @@ impl AwqWeight {
     }
 }
 
+/// The name of the storage a weight read in place has.
+fn mapped_format(p: &crate::tensor::blockscaled::projection::Projection) -> &'static str {
+    use crate::tensor::blockscaled::projection::Projection;
+    match p {
+        Projection::Dense(_) => "f32",
+        Projection::Quant(q) => q.dtype().gguf_name(),
+        Projection::Fp4(_) => "mxfp4",
+        Projection::Fp8(_) => "f8_e4m3",
+        Projection::Bf16(_) => "bf16",
+    }
+}
+
 // QMatMul wrapper. Originally a thin newtype over the reference quantized::QMatMul;
 // now enum-backed to also carry an AWQ (uniform 4-bit) weight so the
 // generic transformer path can serve AWQ checkpoints unchanged - the variant is
@@ -428,6 +440,8 @@ impl AwqWeight {
 enum QMatMulKind {
     Gguf(crate::tensor::quantized::QMatMul),
     Awq(std::sync::Arc<AwqWeight>),
+    /// A block-scaled weight read in place from the checkpoint's mapping on the host's cores.
+    Mapped(crate::tensor::blockscaled::projection::Projection),
 }
 
 #[derive(Debug, Clone)]
@@ -460,6 +474,7 @@ impl QMatMul {
                 (t.elem_count() * t.dtype().size_in_bytes()) as u64,
             ),
             QMatMulKind::Awq(_) => ("awq_int4".to_string(), 0),
+            QMatMulKind::Mapped(p) => (mapped_format(p).to_string(), 0),
         }
     }
 
@@ -488,6 +503,24 @@ impl QMatMul {
             lora_fused: None,
             selected: None,
         })
+    }
+
+    /// The block-scaled weight `p` read in place on the host.
+    pub fn from_mapped(p: crate::tensor::blockscaled::projection::Projection) -> Self {
+        Self {
+            inner: QMatMulKind::Mapped(p),
+            lora: Vec::new(),
+            lora_fused: None,
+            selected: None,
+        }
+    }
+
+    /// The block-scaled weight read in place, when this projection holds one.
+    pub fn mapped(&self) -> Option<&crate::tensor::blockscaled::projection::Projection> {
+        match &self.inner {
+            QMatMulKind::Mapped(p) => Some(p),
+            _ => None,
+        }
     }
 
     /// The BF16 weight `qt` held as stored on the card `dev`.
@@ -669,6 +702,7 @@ impl QMatMul {
     pub fn out_dim(&self) -> usize {
         match &self.inner {
             QMatMulKind::Gguf(inner) => inner.out_dim().unwrap_or(0),
+            QMatMulKind::Mapped(p) => p.dims().first().copied().unwrap_or(0),
             _ => 0,
         }
     }
@@ -774,6 +808,15 @@ impl QMatMul {
                 }
                 w.forward_cpu(xs)
             }
+            QMatMulKind::Mapped(p) => {
+                let x = xs
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .contiguous()?;
+                p.apply_here(&x)?
+                    .to_device(&xs.device())?
+                    .to_dtype(xs.dtype())
+            }
         }
     }
 
@@ -790,6 +833,7 @@ impl QMatMul {
                 | crate::tensor::quantized::QMatMul::Bf16(t),
             ) => t.device().clone(),
             QMatMulKind::Awq(w) => w.qweight.device().clone(),
+            QMatMulKind::Mapped(_) => Device::Cpu,
         }
     }
 
@@ -802,6 +846,7 @@ impl QMatMul {
             }
             QMatMulKind::Gguf(inner) => inner.float_format().map_or("f32", |f| f.gguf_name()),
             QMatMulKind::Awq(_) => "awq_int4",
+            QMatMulKind::Mapped(p) => mapped_format(p),
         }
     }
 
