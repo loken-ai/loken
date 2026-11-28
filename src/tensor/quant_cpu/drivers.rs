@@ -71,7 +71,9 @@ pub fn matmul_q4k_plain_pre(
         debug_assert_eq!(aq.len(), nb);
         let pool = gemv_pool::pool();
         let nth = pool.threads.max(1);
-        let chunk = groups.div_ceil(nth).max(1);
+        // Several chunks a worker, taken as workers free up: a worker slowed by another thread
+        // on its core takes fewer of them instead of holding the whole call back.
+        let chunk = groups.div_ceil(nth * CHUNKS_A_WORKER).max(1);
         let nchunks = groups.div_ceil(chunk);
         let dst_ptr = SendMutPtr(dst.as_mut_ptr());
         let aq_ref: &[BlockQ8K] = aq;

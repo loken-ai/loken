@@ -1656,7 +1656,9 @@ impl GatedDeltaNet {
             return self.forward_card(x, seq);
         }
         if b == 1 && !x.device().is_cuda() {
+            let mut since = std::time::Instant::now();
             let (qkv, z, alpha, beta) = self.project(x)?;
+            host_mark("host delta: project", &mut since);
             let rows = |t: Tensor| -> Result<Tensor> { t.to_dtype(DType::F32)?.contiguous() };
             let (qkv, z, alpha, beta) = (rows(qkv)?, rows(z)?, rows(alpha)?, rows(beta)?);
             if !matches!(self.state, Some(SsmState::Host { .. })) {
@@ -1682,6 +1684,7 @@ impl GatedDeltaNet {
                 self.eps as f32,
                 seq,
             );
+            host_mark("host delta: recurrence", &mut since);
             return Tensor::from_vec(y, (1, seq, d.v_heads * d.v_dim), &x.device())?
                 .to_dtype(x.dtype());
         }
@@ -1944,6 +1947,15 @@ impl GatedDeltaNet {
     }
 }
 
+/// Records the time since `since` under `stage` in the stage profile, and restarts `since`.
+/// A no-op when the profile is off.
+fn host_mark(stage: &'static str, since: &mut std::time::Instant) {
+    if crate::inference::stage_prof::stage_prof_enabled() {
+        crate::inference::stage_prof::prof_record(stage, since.elapsed().as_nanos() as u64);
+        *since = std::time::Instant::now();
+    }
+}
+
 /// The projected rows of a sequence, host F32: `qkv` `[seq, conv_dim]`, `z`
 /// `[seq, v_heads * v_dim]`, `alpha` and `beta` `[seq, v_heads]`.
 struct DeltaRows<'a> {
@@ -1964,7 +1976,6 @@ fn delta_host(
     eps: f32,
     seq: usize,
 ) -> Vec<f32> {
-    use rayon::prelude::*;
     let (kg, vg, kd, vd) = (d.k_heads, d.v_heads, d.k_dim, d.v_dim);
     let (ck, cd) = (d.conv_kernel, d.conv_dim());
     let qk = kd * kg;
@@ -1976,20 +1987,27 @@ fn delta_host(
     let mut kn = vec![0f32; qk];
     for t in 0..seq {
         let xt = &rows.qkv[t * cd..(t + 1) * cd];
-        for c in 0..cd {
-            let taps = &w.conv_w[c * ck..(c + 1) * ck];
-            let s = &conv[c * (ck - 1)..(c + 1) * (ck - 1)];
-            let mut acc = taps[ck - 1] * xt[c];
-            for j in 0..ck - 1 {
-                acc += taps[j] * s[j];
+        // One task convolves a key head's width of channels, on the decode pool.
+        let mut spans: Vec<(&mut [f32], &mut [f32])> = conv_out
+            .chunks_mut(kd)
+            .zip(conv.chunks_mut(kd * (ck - 1)))
+            .collect();
+        let convolve = |span: usize, (out, window): &mut (&mut [f32], &mut [f32])| {
+            for (i, o) in out.iter_mut().enumerate() {
+                let c = span * kd + i;
+                let taps = &w.conv_w[c * ck..(c + 1) * ck];
+                let s = &mut window[i * (ck - 1)..(i + 1) * (ck - 1)];
+                let mut acc = taps[ck - 1] * xt[c];
+                for j in 0..ck - 1 {
+                    acc += taps[j] * s[j];
+                }
+                *o = silu(acc);
+                // The window moves one step: the oldest value leaves, this row's enters.
+                s.copy_within(1.., 0);
+                s[ck - 2] = xt[c];
             }
-            conv_out[c] = silu(acc);
-        }
-        for c in 0..cd {
-            let s = &mut conv[c * (ck - 1)..(c + 1) * (ck - 1)];
-            s.rotate_left(1);
-            s[ck - 2] = xt[c];
-        }
+        };
+        crate::tensor::quant_cpu::pool_for_each_mut(&mut spans, 1, &convolve);
         for g in 0..kg {
             let q = &conv_out[g * kd..(g + 1) * kd];
             let k = &conv_out[qk + g * kd..qk + (g + 1) * kd];
@@ -2008,47 +2026,64 @@ fn delta_host(
         );
         let yt = &mut y[t * vg * vd..(t + 1) * vg * vd];
         let (qn, kn) = (&qn, &kn);
-        h.par_chunks_mut(vd * kd)
-            .zip(yt.par_chunks_mut(vd))
-            .enumerate()
-            .for_each(|(head, (s, yh))| {
-                let j = d.key_head(head);
-                let (q, k) = (&qn[j * kd..(j + 1) * kd], &kn[j * kd..(j + 1) * kd]);
-                let v = &v_all[head * vd..(head + 1) * vd];
-                let sp = (1.0 + (ar[head] + w.dt_bias[head]).exp()).ln();
-                let decay = (w.a[head] * sp).exp();
-                let beta = 1.0 / (1.0 + (-br[head]).exp());
-                let mut sumsq = 0f32;
-                let mut o = vec![0f32; vd];
-                for r in 0..vd {
-                    let row = &mut s[r * kd..(r + 1) * kd];
-                    let mut kv = 0f32;
-                    for c in 0..kd {
-                        row[c] *= decay;
-                        kv += row[c] * k[c];
-                    }
-                    let delta = (v[r] - kv) * beta;
-                    let mut or = 0f32;
-                    for c in 0..kd {
-                        row[c] += delta * k[c];
-                        or += row[c] * q[c];
-                    }
-                    o[r] = or;
-                    sumsq += or * or;
-                }
-                let inv = 1.0 / (sumsq / vd as f32 + eps).sqrt();
-                for r in 0..vd {
-                    let z = zr[head * vd + r];
-                    let gate = if d.gate_sigmoid {
-                        1.0 / (1.0 + (-z).exp())
-                    } else {
-                        silu(z)
-                    };
-                    yh[r] = o[r] * inv * w.norm[r] * gate;
-                }
-            });
+        // One value head a task, on the decode pool the projections run on.
+        let mut heads: Vec<(&mut [f32], &mut [f32])> =
+            h.chunks_mut(vd * kd).zip(yt.chunks_mut(vd)).collect();
+        let step = |head: usize, (s, yh): &mut (&mut [f32], &mut [f32])| {
+            let j = d.key_head(head);
+            let (q, k) = (&qn[j * kd..(j + 1) * kd], &kn[j * kd..(j + 1) * kd]);
+            let v = &v_all[head * vd..(head + 1) * vd];
+            let sp = (1.0 + (ar[head] + w.dt_bias[head]).exp()).ln();
+            let decay = (w.a[head] * sp).exp();
+            let beta = 1.0 / (1.0 + (-br[head]).exp());
+            // `yh` holds the head's read-out `o` until the gated norm replaces it.
+            let sumsq = delta_head(s, yh, q, k, v, decay, beta);
+            let inv = 1.0 / (sumsq / vd as f32 + eps).sqrt();
+            for r in 0..vd {
+                let z = zr[head * vd + r];
+                let gate = if d.gate_sigmoid {
+                    1.0 / (1.0 + (-z).exp())
+                } else {
+                    silu(z)
+                };
+                yh[r] = yh[r] * inv * w.norm[r] * gate;
+            }
+        };
+        crate::tensor::quant_cpu::pool_for_each_mut(&mut heads, 1, &step);
     }
     y
+}
+
+/// One value head's step of the delta rule over its state `s` `[v_dim, k_dim]`: each row
+/// decays by `decay`, takes the correction `beta . (v - row . k)` along `k`, and is read by `q`
+/// into `o` `[v_dim]`. Returns the sum of the squares of `o`.
+fn delta_head(
+    s: &mut [f32],
+    o: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    decay: f32,
+    beta: f32,
+) -> f32 {
+    let kd = k.len();
+    let mut sumsq = 0f32;
+    for (r, (row, out)) in s.chunks_mut(kd).zip(o.iter_mut()).enumerate() {
+        let mut kv = 0f32;
+        for c in 0..kd {
+            row[c] *= decay;
+            kv += row[c] * k[c];
+        }
+        let delta = (v[r] - kv) * beta;
+        let mut read = 0f32;
+        for c in 0..kd {
+            row[c] += delta * k[c];
+            read += row[c] * q[c];
+        }
+        *out = read;
+        sumsq += read * read;
+    }
+    sumsq
 }
 
 impl GenericTransformerLayer {
@@ -2134,14 +2169,25 @@ impl GenericTransformerLayer {
                     index_pos > 0 && (self.spec_record || x.dim(1).is_ok_and(|n| n == 1)),
                 );
                 let mixed = self.mixer.forward(&x_norm, index_pos)?;
+                let mut since = std::time::Instant::now();
                 let mixed = self.attn_output.forward(&mixed)?;
-                (x + mixed.to_dtype(x.dtype())?)?
+                let x = (x + mixed.to_dtype(x.dtype())?)?;
+                if x.device().is_cpu() {
+                    host_mark("host mixer: output", &mut since);
+                }
+                x
             }
         };
-        match self.has_ffn {
+        let mut since = std::time::Instant::now();
+        let on_host = x.device().is_cpu();
+        let y = match self.has_ffn {
             true => self.ffn_sublayer(&x),
             false => Ok(x),
+        };
+        if on_host {
+            host_mark("host hybrid: feed-forward", &mut since);
         }
+        y
     }
 
     /// `x + ffn(ffn_norm(x))`, the routed experts standing for the feed-forward on a layer

@@ -3559,6 +3559,14 @@ impl GenericHeteroTransformer {
         self.spec_clear();
         // The caches take the room for the step's rows before any layer writes them.
         self.grow_caches_with_room(index_pos, seq_len)?;
+        // A decoded token with layers on the host keeps the decode pool's workers spinning
+        // between its products for the whole step.
+        let _hot = (seq_len == 1
+            && self
+                .layer_devs
+                .iter()
+                .any(|d| matches!(d, LayerDevice::Cpu)))
+        .then(crate::tensor::quant_cpu::gemv_pool::hold_workers_hot);
         let mut since = std::time::Instant::now();
         let (hidden, ple_inputs) = self.embed_stage(input_ids, index_pos)?;
         forward_mark("forward: embedding", &mut since);
@@ -4095,7 +4103,9 @@ impl GenericHeteroTransformer {
                 }
                 note_if_non_finite(&format!("layer {layer_idx}"), &hidden);
                 // A host layer's freed buffers go back to the kernel past the burst headroom.
-                if hidden.device().is_cpu() {
+                // A forward of one row frees the buffers of one row.
+                // The end of the request gives them back.
+                if hidden.device().is_cpu() && seq_len > 1 {
                     crate::inference::place::heap::release_retained();
                 }
                 if reports {

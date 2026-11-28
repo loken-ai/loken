@@ -897,7 +897,7 @@ fn split_q_gate(
     ))
 }
 
-/// The weights `parts` stacked by rows into one, when they share a format the expert
+/// The weights `parts` stacked by rows into one, when they share a format the device's
 /// kernels read and an input width; `None` otherwise.
 fn concat_rows(parts: &[QTensor], device: &Device) -> crate::tensor::Result<Option<QTensor>> {
     let Some(first) = parts.first() else {
@@ -907,7 +907,10 @@ fn concat_rows(parts: &[QTensor], device: &Device) -> crate::tensor::Result<Opti
     let same = parts
         .iter()
         .all(|p| p.dtype() == dtype && p.shape().dims().len() == 2 && p.shape().dims()[1] == cols);
-    if !same || !crate::inference::moe_cuda::gemm::expert_kernels_serve(dtype) {
+    // The joined weight is served by the card's kernels, or by the host engine on the host.
+    let served = crate::inference::moe_cuda::gemm::expert_kernels_serve(dtype)
+        || device.is_cpu() && crate::tensor::quant_cpu::supports(dtype);
+    if !same || !served {
         return Ok(None);
     }
     let rows = parts.iter().map(|p| p.shape().dims()[0]).sum();
