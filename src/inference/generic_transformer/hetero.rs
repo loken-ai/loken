@@ -4889,6 +4889,16 @@ impl GenericHeteroTransformer {
         self.cuda_devices.keys().copied().collect()
     }
 
+    /// Whether a draft verify run eagerly gives each row the bits of its decode step. A wide
+    /// layer on a card reads eager rows as a prompt's, through other kernels than the step's.
+    pub fn eager_verify_exact(&self) -> bool {
+        !self
+            .layers
+            .iter()
+            .zip(&self.layer_devs)
+            .any(|(l, d)| l.is_wide() && matches!(d, LayerDevice::Cuda(_)))
+    }
+
     /// Set of CUDA device ordinals that ACTUALLY have layers placed on
     /// them. Strictly a subset of `cuda_device_ordinals()`. Use this
     /// when a downstream component (vision tower placement, hetero

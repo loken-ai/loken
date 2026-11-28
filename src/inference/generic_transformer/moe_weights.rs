@@ -813,8 +813,26 @@ impl SharedExpert {
                     return routed + self.finish(xs, down)?;
                 }
                 // The pair in one launch where the card has it, else as two projections
-                // and the launch that joins them.
-                let fused = QMatMul::fused_silu_pair(gate, &self.up, xs)?;
+                // and the launch that joins them. The rows of a verify take the launch a row at
+                // a time, as the decode steps they stand for do.
+                let fused = match rows {
+                    1 => QMatMul::fused_silu_pair(gate, &self.up, xs)?,
+                    _ if crate::tensor::quantized::DecodeOrder::active() => {
+                        let mut parts = Vec::with_capacity(rows);
+                        for r in 0..rows {
+                            let row = xs.narrow(0, r, 1)?.contiguous()?;
+                            match QMatMul::fused_silu_pair(gate, &self.up, &row)? {
+                                Some(h) => parts.push(h),
+                                None => break,
+                            }
+                        }
+                        match parts.len() == rows {
+                            true => Some(Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0)?),
+                            false => None,
+                        }
+                    }
+                    _ => None,
+                };
                 let (up, g) = match fused {
                     Some(_) => (None, None),
                     None => (Some(self.up.forward(xs)?), Some(gate.forward(xs)?)),

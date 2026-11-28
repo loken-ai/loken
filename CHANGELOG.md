@@ -40,6 +40,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Generation: give a wide-residual model the same greedy text on every run.
 - Serving: grow a long conversation's cache during an answer without reloading the model.
 - Serving: resume a conversation's next turn after a reasoning budget closed an answer.
 - API: report the window of a Hugging Face model as max_model_len on /v1/models.

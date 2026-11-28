@@ -119,7 +119,7 @@ The level does not choose these, which are the same at all 3:
 
 | Choice | Behaviour |
 |---|---|
-| Prompt lookup, and a drafter attached to a model that spills | Every draft is verified by the target's own sampler. A short verify runs the decode step's numerics row by row. |
+| Prompt lookup, and a drafter attached to a model that spills | Every draft is verified by the target's own sampler. A short verify runs the decode step's numerics row by row. A wide-residual model on a card verifies a draft only in a recorded window. Where no window serves, it decodes the token plainly. |
 | A prompt longer than the window | Refused with an error on every route. A cut prompt could lose its system prompt or tool instructions and still read as a plausible answer. |
 | Batched serving of overlapping requests | Runs the residual stream in F16 on the cards. No level turns it off. |
 | Approximate kernels (fast exp, fused attention in F16 with F32 sums) | Built into the kernels, within float rounding of their precise forms. |

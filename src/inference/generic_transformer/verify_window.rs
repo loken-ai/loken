@@ -18,6 +18,9 @@ use super::*;
 use crate::inference::engine::decode_step::VERIFY_ROWS;
 use std::collections::HashMap;
 
+/// What a verify says when its rows outgrow the cache the recorded step reads.
+pub const VERIFY_OUTGREW: &str = "the rows outgrow the cache a recorded step reads";
+
 /// What a layer keeps of its state before the rows of a verify, in buffers a replay writes
 /// again.
 pub(super) struct VerifyKeep {
@@ -130,8 +133,13 @@ impl GenericTransformerLayer {
         row0: usize,
         rows: usize,
     ) -> Result<Tensor> {
-        self.forward_wide_graph_rows_chained(x, row0, rows, 0, None, None)
-            .map(|(r, _)| r)
+        self.forward_wide_graph_rows_pending(
+            super::wide::WideRows::settled(x.to_dtype(DType::F32)?),
+            row0,
+            rows,
+            0,
+        )?
+        .settle()
     }
 
     /// [`Self::forward_wide_graph_rows_at`] from the first row where only the last row's output
@@ -143,27 +151,35 @@ impl GenericTransformerLayer {
         x: &Tensor,
         rows: usize,
     ) -> Result<Tensor> {
-        self.forward_wide_graph_rows_chained(x, 0, rows, rows.saturating_sub(1), None, None)
-            .map(|(r, _)| r)
+        self.forward_wide_graph_rows_pending(
+            super::wide::WideRows::settled(x.to_dtype(DType::F32)?),
+            0,
+            rows,
+            rows.saturating_sub(1),
+        )?
+        .settle()
     }
 
-    /// [`Self::forward_wide_graph_rows_at`] with the token mixer's norm of the rows given (`xn`,
-    /// from the layer before), and the rows' norm for the next layer taken in the last
-    /// write-back when `next` holds that layer's gamma and epsilon: the rows and that norm. The
-    /// feed-forward runs on the rows from `ffn_from` on, and those are the rows returned.
-    pub(super) fn forward_wide_graph_rows_chained(
+    /// [`Self::forward_wide_graph_rows_at`] from rows whose last write-back may be pending, which
+    /// this layer's first mixer adds; the rows come back with this layer's last write-back
+    /// pending. The feed-forward runs on the rows from `ffn_from` on, and those are the rows
+    /// returned.
+    pub(super) fn forward_wide_graph_rows_pending(
         &mut self,
-        x: &Tensor,
+        x: super::wide::WideRows,
         row0: usize,
         rows: usize,
         ffn_from: usize,
-        xn: Option<Tensor>,
-        next: Option<(Tensor, f32)>,
-    ) -> Result<(Tensor, Option<Tensor>)> {
-        use super::hyper::combine_on_card;
-        use super::wide::staged;
-        let dev = x.device();
-        let x = x.to_dtype(DType::F32)?;
+    ) -> Result<super::wide::WideRows> {
+        use super::wide::{staged, WideRows};
+        let dev = x.r.device().clone();
+        // The rows the layer took are kept, and the n-gram block reads them, with nothing pending.
+        let keeps_input = self.verify_keep.as_ref().is_some_and(|k| k.input.is_some());
+        let x = if keeps_input || self.ngram.is_some() {
+            WideRows::settled(x.settle()?)
+        } else {
+            x
+        };
         {
             let keep = self
                 .verify_keep
@@ -179,33 +195,22 @@ impl GenericTransformerLayer {
                 keep.saved = true;
             }
             if let Some(input) = keep.input.as_ref() {
-                input.slice_set(&x, 1, row0)?;
+                input.slice_set(&x.r, 1, row0)?;
             }
         }
-        let joined;
         let x = match (self.ngram.as_mut(), self.verify_ngram_rows.as_ref()) {
             (Some(ple), Some(table_rows)) => {
-                let add = ple.forward(&x, &table_rows.narrow(1, row0, rows)?, 1)?;
-                joined = (&x + add)?;
-                &joined
+                let add = ple.forward(&x.r, &table_rows.narrow(1, row0, rows)?, 1)?;
+                WideRows::settled((&x.r + add)?)
             }
             (Some(_), None) => {
                 crate::tensor::bail!("the n-gram rows of the verify are not in place")
             }
-            _ => &x,
+            _ => x,
         };
-        let (s, d) = {
-            let h = self.hyper.as_ref().expect("a wide layer has its mixers");
-            (h.attn.streams(), h.attn.dim())
-        };
-        let given = xn.filter(|_| self.ngram.is_none());
-        let (mixed, inj) = staged("mix_token", &dev, false, || {
+        let (mixed, inj, r) = staged("mix_token", &dev, false, || {
             let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
-            let xn = match given {
-                Some(xn) => xn,
-                None => hc.attn.normed_on_card(x)?,
-            };
-            hc.attn.mix_on_card(&xn, true)
+            hc.attn.mix_pending_on_card(&x.r, x.pending_write(), true)
         })?;
         if let Some(buffer) = self.verify_keep.as_ref().and_then(|k| k.mixed.as_ref()) {
             buffer.slice_set(&mixed.to_dtype(buffer.dtype())?, 1, row0)?;
@@ -243,40 +248,21 @@ impl GenericTransformerLayer {
                 self.attn_output.forward(&m?)
             }
         })?;
-        let (r, xn) = staged("combine", &dev, false, || {
-            let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
-            combine_on_card(
-                x,
-                &out,
-                &inj.expect("the token mixer's mixer writes back"),
-                Some(&hc.ffn),
-                s,
-                d,
-            )
-        })?;
-        let xn = xn.expect("the norm was asked for");
-        let (r, xn) = match ffn_from {
-            0 => (r, xn),
-            from => (
-                r.narrow(1, from, rows - from)?.contiguous()?,
-                xn.narrow(1, from, rows - from)?.contiguous()?,
-            ),
+        let x = WideRows::pending(r, out, inj.expect("the token mixer's mixer writes back"));
+        let x = match ffn_from {
+            0 => x,
+            from => x.narrow(from, rows - from)?,
         };
-        let (mixed, inj) = staged("mix_ffn", &dev, false, || {
+        let (mixed, inj, r) = staged("mix_ffn", &dev, false, || {
             let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
-            hc.ffn.mix_on_card(&xn, false)
+            hc.ffn.mix_pending_on_card(&x.r, x.pending_write(), false)
         })?;
         let out = self.feed_forward(&mixed, &dev)?;
-        staged("combine", &dev, false, || {
-            crate::inference::moe_cuda::hc_combine(
-                &r,
-                &out,
-                &inj.expect("the feed-forward's mixer writes back"),
-                next.as_ref().map(|(gamma, eps)| (gamma, *eps)),
-                s,
-                d,
-            )
-        })
+        Ok(WideRows::pending(
+            r,
+            out,
+            inj.expect("the feed-forward's mixer writes back"),
+        ))
     }
 
     /// Return to the state before the verify's `rows` rows at `base`, and take in the first
@@ -416,6 +402,28 @@ impl GenericHeteroTransformer {
         })
     }
 
+    /// The first layer whose cache the rows `pos..pos + rows` outgrow: past the cache a recorded
+    /// step reads, or a cache that grew since that step was recorded.
+    fn verify_outgrows(&mut self, pos: usize, rows: usize) -> Option<usize> {
+        let wide = self.config.hyper.is_some();
+        (0..self.layers.len()).find(|&i| {
+            let layer = &mut self.layers[i];
+            if wide {
+                if layer.sparse.is_none() {
+                    return false;
+                }
+                let cap = layer.kv_cache.max_seq_len_padded();
+                return layer
+                    .graph_kv_cap
+                    .is_some_and(|recorded| recorded != cap || pos + rows > recorded);
+            }
+            layer
+                .q8_kv_mut()
+                .and_then(|cache| cache.graph_seq_limit())
+                .is_some_and(|limit| pos + rows > limit)
+        })
+    }
+
     /// Rows a recorded verify can carry through this model, `0` when it cannot run one (see
     /// [`Self::verify_window_block`]); every cache of experts has to serve the rows too.
     pub fn verify_window_rows(&self) -> usize {
@@ -451,6 +459,11 @@ impl GenericHeteroTransformer {
         let most = self.verify_window_rows();
         if rows == 0 || rows > most {
             crate::tensor::bail!("a recorded verify of {rows} rows, of at most {most}");
+        }
+        // A cache the rows outgrow ends the recordings before anything moves: the model stays
+        // where the verify found it.
+        if let Some(i) = self.verify_outgrows(pos, rows) {
+            crate::tensor::bail!("{VERIFY_OUTGREW}: rows {pos}..{} (layer {i})", pos + rows);
         }
         self.spec_clear();
         self.graph_pos = pos;
@@ -796,32 +809,30 @@ impl GenericHeteroTransformer {
                 let _order = crate::tensor::quantized::DecodeOrder::enter();
                 let _in_place = crate::inference::moe_cuda::in_place_state(true);
                 let mut h = input;
-                // A layer hands the next in the segment the norm its token mixer starts from,
-                // taken in its last write-back.
-                let mut xn: Option<Tensor> = None;
+                // A wide layer hands the next its rows with their last write-back pending, which
+                // the next layer's first mixer adds.
+                let mut pending: Option<super::wide::WideRows> = None;
                 let run = segs[seg].0.clone();
-                for li in run.clone() {
+                for li in run {
                     // A plain layer runs the recorded step's forward over the rows, its
                     // attention taking the rows' positions and tables from the verify's
                     // buffers.
                     if !self.layers[li].is_wide() {
+                        if let Some(x) = pending.take() {
+                            h = x.settle()?;
+                        }
                         let _step = super::graph::GraphStep::enter();
                         h = self.layers[li].forward_graph(&h)?;
                         continue;
                     }
-                    let next = (li + 1 < run.end)
-                        .then(|| self.layers[li + 1].chained_attn_norm())
-                        .flatten();
-                    let (out, x) = self.layers[li].forward_wide_graph_rows_chained(
-                        &h,
-                        0,
-                        rows,
-                        0,
-                        xn.take(),
-                        next,
-                    )?;
-                    h = out;
-                    xn = x;
+                    let x = match pending.take() {
+                        Some(x) => x,
+                        None => super::wide::WideRows::settled(h.to_dtype(DType::F32)?),
+                    };
+                    pending = Some(self.layers[li].forward_wide_graph_rows_pending(x, 0, rows, 0)?);
+                }
+                if let Some(x) = pending.take() {
+                    h = x.settle()?;
                 }
                 if seg + 1 == segs.len() {
                     return self.verify_head(h, rows).map(Some);

@@ -1009,6 +1009,12 @@ pub(crate) trait ModelBackend: Send {
         0
     }
 
+    /// Whether a draft verify run eagerly gives each row the bits of the decode step it stands
+    /// for. A model whose eager verify does not is verified through its recorded windows only.
+    fn eager_verify_exact(&self) -> bool {
+        true
+    }
+
     /// Whether the recording `what` (0 the decode step, `r` the verify of `r` rows) passed
     /// every check once with this model; `false` for a model that keeps no such record.
     fn graph_proven(&self, _what: usize) -> bool {
@@ -2665,6 +2671,10 @@ impl ModelBackend for GenericBackend {
     #[cfg(feature = "gpu")]
     fn verify_window_rows(&self) -> usize {
         self.0.verify_window_rows()
+    }
+
+    fn eager_verify_exact(&self) -> bool {
+        self.0.eager_verify_exact()
     }
 
     fn graph_proven(&self, what: usize) -> bool {

@@ -2709,8 +2709,14 @@ impl LlmEngine {
                             // as it ran, or verified eagerly where windows serve, counts its
                             // acceptance alone.
                             let charged = !window_recorded && (recorded_window || !windows_served);
+                            // A model whose eager rows are not its decode steps verifies
+                            // through its recorded windows alone: the token is decoded plainly.
+                            let eager_exact = state.model.eager_verify_exact();
                             let logits_res = match recorded {
                                 Some((l, _)) => Ok(l),
+                                None if !eager_exact => Err(crate::tensor::Error::msg(
+                                    "no recorded window for the verify",
+                                )),
                                 None => state.model.forward_all(&x, pos).and_then(|l| {
                                     if super::decode::rows_finite(&l)? {
                                         return Ok(l);
@@ -2722,7 +2728,7 @@ impl LlmEngine {
                                     ))
                                 }),
                             };
-                            if let Err(ref e) = logits_res {
+                            if let (Err(e), true) = (&logits_res, eager_exact) {
                                 // Some architectures hit a mask broadcast bug in multi-token
                                 // attention with cached KV. Permanently disable PLD for this
                                 // stream and fall through to single-token forward.

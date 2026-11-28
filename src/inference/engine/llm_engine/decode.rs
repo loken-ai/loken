@@ -675,6 +675,19 @@ pub(super) fn verify_recorded(
     let preparing = std::time::Instant::now();
     let prepared = model.verify_window_prepare(pos, ids);
     graphs.prepare_secs += preparing.elapsed().as_secs_f64();
+    // Rows that outgrow the recorded step's cache leave the model as it was: the recordings go,
+    // the token is decoded plainly, and the windows are recorded again after the step.
+    if let Err(e) = prepared.as_ref() {
+        if e.to_string()
+            .contains(crate::inference::generic_transformer::VERIFY_OUTGREW)
+        {
+            graphs.clear();
+            graphs.recorded_last = true;
+            model.invalidate_graph_state();
+            graphs.step_stale = true;
+            return None;
+        }
+    }
     if let Err(e) = prepared {
         give_up(model, graphs, format!("prepare: {e}"));
         return None;

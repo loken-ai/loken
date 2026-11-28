@@ -169,6 +169,7 @@ mod verify_decode_parity;
 #[cfg(test)]
 mod verify_rows_cpu_tests;
 mod verify_window;
+pub use verify_window::VERIFY_OUTGREW;
 mod vulkan_layers;
 #[cfg(all(test, feature = "vulkan"))]
 mod vulkan_parity;
@@ -241,6 +242,8 @@ pub(crate) mod wide_sparse_toy;
 #[cfg(test)]
 pub(crate) mod wide_sparse_variant_tests;
 pub mod wide_sparse_variants;
+#[cfg(all(test, feature = "cuda"))]
+mod wide_verify_parity;
 #[cfg(test)]
 mod window_verify_tests;
 pub use config::*;

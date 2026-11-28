@@ -2117,6 +2117,12 @@ impl LlmEngine {
                         let mut draft = draft;
                         let logits = match recorded {
                             Some((l, _)) => l,
+                            // A model whose eager rows are not its decode steps verifies through
+                            // its recorded windows alone: the carried token is decoded plainly.
+                            None if !state.model.eager_verify_exact() => {
+                                draft.clear();
+                                state.model.forward_all(&x.narrow(1, 0, 1)?, verify_pos)?
+                            }
                             None => {
                                 let l = state.model.forward_all(&x, verify_pos)?;
                                 if super::decode::rows_finite(&l)? {
