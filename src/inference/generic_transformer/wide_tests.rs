@@ -868,6 +868,41 @@ fn fill_card(_card: &Device, _positions: usize) -> Vec<Tensor> {
     Vec::new()
 }
 
+/// A prompt read layer by layer on a card, the rows of several chunks going through each
+/// feed-forward together, gives the logits of its chunks read one after the other.
+#[cfg(feature = "gpu")]
+#[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
+fn a_prompt_read_layer_by_layer_on_a_card_groups_its_feed_forwards() {
+    let vocab = toy_vocab();
+    let prompt: Vec<u32> = (0..26u32).map(|i| (i * 7 + 2) % vocab as u32).collect();
+    let ids = |v: &[u32]| Tensor::from_vec(v.to_vec(), (1usize, v.len()), &Device::Cpu).unwrap();
+    let row = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    for chunk in [5usize, 9] {
+        let mut by_chunk = toy_with(Some(0), KvQuant::Off);
+        let mut want = None;
+        let mut off = 0;
+        while off < prompt.len() {
+            let n = chunk.min(prompt.len() - off);
+            want = Some(by_chunk.forward(&ids(&prompt[off..off + n]), off).unwrap());
+            off += n;
+        }
+        let want = row(want.unwrap());
+        let mut by_layer = toy_with(Some(0), KvQuant::Off);
+        super::hetero::FFN_GROUP_ROWS.with(|g| g.set(Some(2 * chunk)));
+        let got = by_layer.forward_prefill_layer_major(&ids(&prompt), 0, chunk);
+        super::hetero::FFN_GROUP_ROWS.with(|g| g.set(None));
+        let got = row(got.unwrap());
+        within_rounding(
+            &got,
+            &want,
+            scale_of(&want),
+            vocab,
+            &format!("chunk {chunk}"),
+        );
+    }
+}
+
 #[cfg(feature = "gpu")]
 #[test]
 #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]

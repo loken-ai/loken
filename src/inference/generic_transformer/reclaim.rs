@@ -751,6 +751,8 @@ impl GenericHeteroTransformer {
         }
         if lent {
             self.hand_back_pools();
+            // A chunk sized before the slots were lent is sized again from the room they left.
+            crate::inference::place::vram_manager::residency_changed();
         }
         lent
     }

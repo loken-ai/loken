@@ -639,6 +639,10 @@ pub struct GenericHeteroTransformer {
     hot_locks: Option<Arc<expert_tier::HotLocks>>,
     /// The graph generation of the graphs the engine keeps for the next request.
     kept_graphs_at: Option<u64>,
+    /// The owner the engine declares this model's card memory under, `None` while it declares
+    /// none.
+    #[cfg(feature = "gpu")]
+    demand_owner: Option<String>,
     /// The recurrent states copied before the last step run within the card's room, in buffers
     /// the next copy writes into: kept while the extra slots stand on the load's estimate.
     #[cfg(feature = "gpu")]

@@ -431,6 +431,13 @@ impl PrefillFit {
     }
 }
 
+#[cfg(all(test, feature = "gpu"))]
+thread_local! {
+    /// The rows that go through a feed-forward together in a layer-major pass, for a test.
+    pub(super) static FFN_GROUP_ROWS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The share of the free card memory a prefill chunk may take is one over this, for a shape that
 /// counts every live buffer itself: a wide residual's, a tiered mixture's or a measured one.
 pub(crate) const COUNTED_SHARE: usize = 2;
@@ -733,14 +740,7 @@ impl GenericHeteroTransformer {
             let dev = cuda_idx
                 .and_then(|idx| self.cuda_devices.get(&idx))
                 .unwrap_or(&Device::Cpu);
-            let data: Vec<u8> = (0..seq_q)
-                .flat_map(|i| {
-                    (0..seq_kv).map(move |j| {
-                        let abs_i = i + index_pos;
-                        u8::from(j > abs_i || sw.is_some_and(|w| j + w < abs_i))
-                    })
-                })
-                .collect();
+            let data = causal_mask_data(seq_q, index_pos, sw);
             let mask = Tensor::from_slice(&data, (seq_q, seq_kv), dev)?;
             self.mask_cache.insert(cache_key, mask);
         }
@@ -837,6 +837,9 @@ impl GenericHeteroTransformer {
             off += n;
         }
         let n_layers = self.layers.len();
+        // The rows that go through a feed-forward together, in the work of one chunk.
+        #[cfg(feature = "gpu")]
+        let group_rows = self.ffn_group_rows(chunk);
         // The layer each chunk goes through next.
         let mut next = vec![0usize; spans.len()];
         // Whether the span being read was sized, once its first chunk's residual was on a card.
@@ -858,7 +861,25 @@ impl GenericHeteroTransformer {
                 if let Some(tier) = &tier {
                     tier.hold_stacks(true)?;
                 }
+                // The experts of this layer, at the pass's first layer, and those of the next
+                // layer are copied to the card while this layer computes.
+                let rows_left = seq_len - rows_before;
+                if layer == from {
+                    if let (Some(tier), Some(moe)) = (&tier, self.layers[layer].moe.as_ref()) {
+                        tier.fetch_room_ahead(rows_left * moe.n_experts_used, None)?;
+                    }
+                }
+                if let Some(moe) = self.layers.get(layer + 1).and_then(|l| l.moe.as_ref()) {
+                    if let Some(ahead) = &moe.tier {
+                        ahead.fetch_room_ahead(rows_left * moe.n_experts_used, tier.as_deref())?;
+                    }
+                }
                 let mut outcome = Ok(());
+                // The chunks whose rows wait at this layer's feed-forward, with their rows.
+                #[cfg(feature = "gpu")]
+                let mut waiting: Vec<(usize, super::wide::FfnInput)> = Vec::new();
+                #[cfg(feature = "gpu")]
+                let mut waiting_rows = 0usize;
                 let mut c = first;
                 while c < end {
                     if next[c] > layer {
@@ -872,6 +893,40 @@ impl GenericHeteroTransformer {
                     let h = hidden[c]
                         .take()
                         .expect("a chunk's residual is held between layers");
+                    // Once the span is sized, the chunks' rows wait at the layer's feed-forward
+                    // and go through it together, as many as the work of one chunk holds.
+                    // A chunk of one row reads its feed-forward as a decoded token does, alone.
+                    #[cfg(feature = "gpu")]
+                    if sized && ple[c].is_none() && n > 1 && n < group_rows {
+                        if waiting_rows + n > group_rows {
+                            if let Err(e) =
+                                self.ffn_of_waiting(layer, &mut waiting, &mut hidden, &mut next)
+                            {
+                                outcome = Err(e);
+                                break;
+                            }
+                            waiting_rows = 0;
+                        }
+                        match self.layer_until_ffn(&h, layer, index_pos + off, n) {
+                            Ok(Some(super::wide::WideHalf::Ffn(input))) => {
+                                waiting.push((c, input));
+                                waiting_rows += n;
+                                c += 1;
+                                continue;
+                            }
+                            Ok(Some(super::wide::WideHalf::Done(r))) => {
+                                hidden[c] = Some(r);
+                                next[c] = layer + 1;
+                                c += 1;
+                                continue;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                outcome = Err(e);
+                                break;
+                            }
+                        }
+                    }
                     match self.run_layers_in(
                         h,
                         ple[c].clone(),
@@ -963,6 +1018,10 @@ impl GenericHeteroTransformer {
                     }
                     c += 1;
                 }
+                #[cfg(feature = "gpu")]
+                if outcome.is_ok() {
+                    outcome = self.ffn_of_waiting(layer, &mut waiting, &mut hidden, &mut next);
+                }
                 if let Some(tier) = &tier {
                     tier.hold_stacks(false)?;
                 }
@@ -1023,6 +1082,113 @@ impl GenericHeteroTransformer {
             .ok_or_else(|| crate::tensor::Error::msg("empty prefill".to_string()))?;
         let rows = spans.last().map_or(1, |s| s.1);
         self.output_stage(last, on_cuda, rows, false)
+    }
+
+    /// Rows of a prompt that go through a layer's feed-forward together in a layer-major pass in
+    /// chunks of `chunk` rows: as many as the work of one chunk holds at the bytes a row takes
+    /// in the routed experts, `chunk` without routed experts.
+    #[cfg(feature = "gpu")]
+    fn ffn_group_rows(&self, chunk: usize) -> usize {
+        #[cfg(test)]
+        if let Some(rows) = FFN_GROUP_ROWS.with(|g| g.get()) {
+            return rows;
+        }
+        let per_row = self
+            .layers
+            .iter()
+            .filter_map(|l| l.moe.as_ref())
+            .map(|m| {
+                super::moe_weights::prefill_bytes_per_token(
+                    m.n_experts_used,
+                    self.config.embedding_length,
+                    m.expert_ffn_dim,
+                )
+            })
+            .max()
+            .unwrap_or(0);
+        match per_row {
+            0 => chunk,
+            per_row => (chunk * self.prefill_shape().bytes_per_token / per_row).max(chunk),
+        }
+    }
+
+    /// The rows `h` of a prompt chunk of `n` rows at `index_pos` through layer `layer` up to its
+    /// feed-forward, when the layer runs on a card as one launch a stage; `None` for a layer that
+    /// runs whole.
+    #[cfg(feature = "gpu")]
+    fn layer_until_ffn(
+        &mut self,
+        h: &Tensor,
+        layer: usize,
+        index_pos: usize,
+        n: usize,
+    ) -> Result<Option<super::wide::WideHalf>> {
+        let LayerDevice::Cuda(card) = self.layer_devs[layer] else {
+            return Ok(None);
+        };
+        let here = matches!(
+            h.device().location(),
+            crate::tensor::DeviceLocation::Cuda { gpu_id } if gpu_id == card
+        );
+        let other_runtime =
+            self.vulkan.end_of(layer).is_some() || self.opencl.end_of(layer).is_some();
+        let own_mask = self.config.swa_period.is_some()
+            || self.layers[layer].kv_cache.window().is_some_and(|w| w > 0);
+        if !here || other_runtime || own_mask || !self.layers[layer].is_wide() {
+            return Ok(None);
+        }
+        // Only an attention layer reads the mask.
+        let mask = match self.layers[layer].mixer {
+            super::mixer::Mixer::Attention => Some(self.make_mask(n, index_pos, Some(card))?),
+            _ => None,
+        };
+        let ngram = match (
+            self.ngram.as_ref().and_then(|g| g.pending.as_ref()),
+            self.layers[layer].ngram.is_some(),
+        ) {
+            (Some(emb), true) => Some(emb.clone()),
+            _ => None,
+        };
+        let _timer = crate::inference::place::layer_perf::LayerTimer::start(layer);
+        let half =
+            self.layers[layer].forward_until_ffn(h, mask.as_ref(), index_pos, ngram.as_ref())?;
+        if let Some(super::wide::WideHalf::Done(r)) = &half {
+            note_if_non_finite(&format!("layer {layer}"), r);
+        }
+        Ok(half)
+    }
+
+    /// The rows of the chunks in `waiting` through the feed-forward of layer `layer` together,
+    /// then each chunk's written back into its residual, which `hidden` then holds for the next
+    /// layer. `waiting` is left empty.
+    #[cfg(feature = "gpu")]
+    fn ffn_of_waiting(
+        &mut self,
+        layer: usize,
+        waiting: &mut Vec<(usize, super::wide::FfnInput)>,
+        hidden: &mut [Option<Tensor>],
+        next: &mut [usize],
+    ) -> Result<()> {
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let mixed = match waiting.as_slice() {
+            [(_, one)] => one.mixed.clone(),
+            many => Tensor::cat(&many.iter().map(|(_, w)| &w.mixed).collect::<Vec<_>>(), 1)?,
+        };
+        let dev = mixed.device();
+        let out = self.layers[layer].feed_forward(&mixed, &dev)?;
+        let mut at = 0;
+        for (c, input) in waiting.drain(..) {
+            let rows = input.mixed.dim(1)?;
+            let part = out.narrow(1, at, rows)?.contiguous()?;
+            at += rows;
+            let r = self.layers[layer].finish_ffn(input, &part)?;
+            note_if_non_finite(&format!("layer {layer}"), &r);
+            hidden[c] = Some(r);
+            next[c] = layer + 1;
+        }
+        Ok(())
     }
 
     /// The chunks of a layer-major span from position `from` the model's cards hold at once,
@@ -1615,6 +1781,17 @@ impl GenericHeteroTransformer {
     /// Whether the residual is wide: parallel streams behind gated or Sinkhorn mixers.
     pub fn is_wide(&self) -> bool {
         self.output_hyper.is_some() || self.wide_sparse.is_some()
+    }
+
+    /// The owner the engine declares this model's card memory under: the extra expert slots
+    /// that come back after a prompt leave free what other owners declared, not this one.
+    pub fn set_demand_owner(&mut self, owner: Option<String>) {
+        #[cfg(feature = "gpu")]
+        {
+            self.demand_owner = owner;
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = owner;
     }
 
     /// Width of the residual a layer reads: the model width, times the streams of a wide one.
@@ -4753,6 +4930,23 @@ pub(super) fn verify_order(
 /// and slide-keep-last-window, a slid chunk has `buf_start = (index_pos+seq_q) -
 /// bounded_len = chunk_start - window`, so every query's full window is in-buffer.
 #[cfg_attr(not(test), allow(dead_code))] // wired into make_mask by the sliding-window path
+/// The bytes of a `[seq_q, index_pos + seq_q]` causal mask: row `i` stands for the query at
+/// position `index_pos + i`, and a key is hidden (1) past that position or, with `sw`, more than
+/// `sw` positions behind it.
+///
+/// The mask starts hidden everywhere.
+/// Each row then shows its one run of visible keys (0).
+fn causal_mask_data(seq_q: usize, index_pos: usize, sw: Option<usize>) -> Vec<u8> {
+    let seq_kv = index_pos + seq_q;
+    let mut data = vec![1u8; seq_q * seq_kv];
+    for (i, row) in data.chunks_exact_mut(seq_kv.max(1)).enumerate() {
+        let at = index_pos + i;
+        let from = sw.map_or(0, |w| at.saturating_sub(w));
+        row[from..=at].fill(0);
+    }
+    data
+}
+
 fn swa_bounded_mask_data(
     seq_q: usize,
     index_pos: usize,
@@ -4769,6 +4963,40 @@ fn swa_bounded_mask_data(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod causal_mask_tests {
+    use super::causal_mask_data;
+
+    /// Each byte is the one the mask's definition gives: hidden past the query's position, or
+    /// more than the window behind it.
+    #[test]
+    fn the_mask_hides_the_keys_its_definition_hides() {
+        for (seq_q, index_pos, sw) in [
+            (1, 0, None),
+            (5, 0, None),
+            (4, 9, None),
+            (7, 3, Some(2)),
+            (3, 20, Some(5)),
+            (6, 0, Some(0)),
+        ] {
+            let seq_kv = index_pos + seq_q;
+            let want: Vec<u8> = (0..seq_q)
+                .flat_map(|i| {
+                    (0..seq_kv).map(move |j| {
+                        let at = i + index_pos;
+                        u8::from(j > at || sw.is_some_and(|w: usize| j + w < at))
+                    })
+                })
+                .collect();
+            assert_eq!(
+                causal_mask_data(seq_q, index_pos, sw),
+                want,
+                "{seq_q} {index_pos} {sw:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

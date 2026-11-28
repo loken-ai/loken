@@ -32,6 +32,28 @@ fn prefilling(x: &Tensor) -> bool {
     x.dims().get(1).is_some_and(|&n| n > 1)
 }
 
+/// A layer's rows between its token mixer and its feed-forward on a card.
+#[cfg(feature = "gpu")]
+pub(super) struct FfnInput {
+    /// The residual after the token mixer's write-back, `[1, rows, streams * dim]` F32.
+    r: Tensor,
+    /// The feed-forward's input, `[1, rows, dim]`.
+    pub(super) mixed: Tensor,
+    /// The feed-forward mixer's raw write-back weights of the rows.
+    inj: Tensor,
+    /// The stage probe's directory and call, for a probed chunk.
+    probe: Option<(&'static str, usize)>,
+}
+
+/// Where a layer's rows stand once they reach its feed-forward.
+#[cfg(feature = "gpu")]
+pub(super) enum WideHalf {
+    /// A layer that only fills its cache ends there: its output.
+    Done(Tensor),
+    /// The rows wait for the feed-forward.
+    Ffn(FfnInput),
+}
+
 /// The activation type the sublayers read: what the card kernels take, F32 on the host.
 fn sublayer_dtype(x: &Tensor) -> DType {
     sublayer_dtype_of(&x.device())
@@ -632,6 +654,66 @@ impl GenericTransformerLayer {
         index_pos: usize,
         dev: &Device,
     ) -> Result<Tensor> {
+        match self.wide_on_card_until_ffn(r, mask, index_pos, dev)? {
+            WideHalf::Done(r) => Ok(r),
+            WideHalf::Ffn(input) => {
+                let out = self.feed_forward(&input.mixed, dev)?;
+                self.wide_on_card_finish(input, &out, dev)
+            }
+        }
+    }
+
+    /// The rows of a prompt chunk through this layer up to its feed-forward, when the layer runs
+    /// its stages on the card: the n-gram features, the token mixer and its write-back, and the
+    /// feed-forward's mixer.
+    /// The feed-forward reads no position, so the rows of several chunks go through it together
+    /// (see [`Self::finish_ffn`]).
+    /// `None` when the layer runs another way: the caller runs the whole layer.
+    #[cfg(feature = "gpu")]
+    pub(super) fn forward_until_ffn(
+        &mut self,
+        x: &Tensor,
+        mask: Option<&Tensor>,
+        index_pos: usize,
+        ngram: Option<&Tensor>,
+    ) -> Result<Option<WideHalf>> {
+        let dev = x.device();
+        let on_card = dev.is_cuda()
+            && self
+                .hyper
+                .as_ref()
+                .is_some_and(|h| h.attn.on_card() && h.ffn.on_card());
+        if !on_card || self.spec_record || self.moe.is_none() {
+            return Ok(None);
+        }
+        let settle = prefilling(x);
+        let mut r = x.to_dtype(DType::F32)?;
+        if let (Some(ple), Some(emb)) = (self.ngram.as_mut(), ngram) {
+            let add = staged("ngram", &dev, settle, || ple.forward(&r, emb, index_pos))?;
+            super::hetero::note_sublayer_if_non_finite("n-gram features", &add);
+            r = (r + add)?;
+        }
+        self.wide_on_card_until_ffn(r, mask, index_pos, &dev)
+            .map(Some)
+    }
+
+    /// The end of the layer for the rows of `input`: the feed-forward's output `out` of its rows
+    /// written back into its residual.
+    #[cfg(feature = "gpu")]
+    pub(super) fn finish_ffn(&self, input: FfnInput, out: &Tensor) -> Result<Tensor> {
+        let dev = input.r.device();
+        self.wide_on_card_finish(input, out, &dev)
+    }
+
+    /// [`Self::forward_wide_on_card`] up to the feed-forward.
+    #[cfg(feature = "gpu")]
+    fn wide_on_card_until_ffn(
+        &mut self,
+        r: Tensor,
+        mask: Option<&Tensor>,
+        index_pos: usize,
+        dev: &Device,
+    ) -> Result<WideHalf> {
         let f16 = sublayer_dtype_of(dev) == DType::F16;
         let settle = prefilling(&r);
         let (s, d) = {
@@ -675,7 +757,7 @@ impl GenericTransformerLayer {
             )
         })?;
         if self.kv_only {
-            return Ok(r);
+            return Ok(WideHalf::Done(r));
         }
         // A decoded token's router and experts read the mix in F32, as the recorded step does.
         // The rows of a prompt read it in the sublayer dtype.
@@ -690,20 +772,28 @@ impl GenericTransformerLayer {
             super::draft_head::dump_rows(dir, &format!("w{k}_c_after_mixer"), &r);
             super::draft_head::dump_rows(dir, &format!("w{k}_d_ffn_in"), &mixed);
         }
-        let out = self.feed_forward(&mixed, dev)?;
-        super::hetero::note_sublayer_if_non_finite("feed-forward", &out);
-        if let Some((dir, k)) = &probe {
-            super::draft_head::dump_rows(dir, &format!("w{k}_e_ffn_out"), &out);
+        Ok(WideHalf::Ffn(FfnInput {
+            r,
+            mixed,
+            inj: inj.expect("the feed-forward's mixer writes back"),
+            probe,
+        }))
+    }
+
+    /// [`Self::forward_wide_on_card`] after the feed-forward: its output `out` written back.
+    #[cfg(feature = "gpu")]
+    fn wide_on_card_finish(&self, input: FfnInput, out: &Tensor, dev: &Device) -> Result<Tensor> {
+        super::hetero::note_sublayer_if_non_finite("feed-forward", out);
+        if let Some((dir, k)) = &input.probe {
+            super::draft_head::dump_rows(dir, &format!("w{k}_e_ffn_out"), out);
         }
+        let (s, d) = {
+            let h = self.hyper.as_ref().expect("a wide layer has its mixers");
+            (h.attn.streams(), h.attn.dim())
+        };
+        let settle = prefilling(&input.r);
         let (r, _) = staged("combine", dev, settle, || {
-            combine_on_card(
-                &r,
-                &out,
-                &inj.expect("the feed-forward's mixer writes back"),
-                None,
-                s,
-                d,
-            )
+            combine_on_card(&input.r, out, &input.inj, None, s, d)
         })?;
         Ok(r)
     }

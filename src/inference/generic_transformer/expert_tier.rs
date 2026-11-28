@@ -406,6 +406,9 @@ pub struct CardStager {
     /// It is as wide as the most experts a layer of the card can miss, at most a layer's whole
     /// stacks.
     full: Mutex<Option<[FullBuffer; 2]>>,
+    /// Times the rooms of a wide batch were made or given back: the experts a stage placed in a
+    /// room made before are not in the rooms that stand now.
+    rooms_made: AtomicU64,
     /// The most a decode has taken of the card between a prefill's end and the next prefill,
     /// measured; `None` until one has run. The extra slots come back only within what it leaves.
     decode_need: Mutex<Option<u64>>,
@@ -461,6 +464,11 @@ struct Stage {
     bounce: Mutex<BounceState>,
     /// The room keeps its experts for several forwards in a row (see `hold_stacks`).
     held: std::sync::atomic::AtomicBool,
+    /// Recorded once the experts fetched ahead of the layer's rows have landed in the room of a
+    /// wide batch (see `fetch_room_ahead`), until a wide batch waits for it.
+    ahead: Mutex<Option<crate::tensor::gpu_runtime::driver::CudaEvent>>,
+    /// The stager's count of rooms made when experts were last copied into this layer's room.
+    rooms_seen: AtomicU64,
 }
 
 /// A stage's direct reader: not opened yet, open, or given up after a failure.
@@ -1417,9 +1425,18 @@ impl super::GenericHeteroTransformer {
             };
             // The room is read from the card before each layer.
             // The card reports what each restore took, its pool's rounding included.
-            // What the owners declared on the card stays free for them.
+            // What the other owners declared on the card stays free for them.
+            // This model's own declarations are not kept free.
+            // Its prompt's reads have run.
+            // The next prompt lends back what its caches grow by.
             let declared = stager.dev.as_cuda_device().map_or(0, |d| {
-                crate::inference::place::vram_manager::card_demand(d.0.ordinal())
+                let card = d.0.ordinal();
+                match self.demand_owner.as_deref() {
+                    Some(owner) => {
+                        crate::inference::place::vram_manager::card_demand_excluding(owner, card)
+                    }
+                    None => crate::inference::place::vram_manager::card_demand(card),
+                }
             });
             let room = stager
                 .free_after_queued_work()
@@ -1568,6 +1585,7 @@ impl LayerTier {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            stage.ahead.lock().unwrap_or_else(|e| e.into_inner()).take();
             stage.held.store(false, Ordering::Release);
         }
     }
@@ -3831,6 +3849,7 @@ impl CardStager {
             buffers,
             held: Default::default(),
             full: Mutex::new(None),
+            rooms_made: AtomicU64::new(0),
             decode_need: Mutex::new(None),
             free_after_return: Mutex::new(None),
             lent_since_return: std::sync::atomic::AtomicBool::new(false),
@@ -4092,6 +4111,7 @@ impl CardStager {
             })
         };
         *full = Some([one()?, one()?]);
+        self.rooms_made.fetch_add(1, Ordering::AcqRel);
         // The arenas were zeroed in the order of the compute stream: the copies into them wait
         // for that.
         cd.0.stream()
@@ -4110,6 +4130,7 @@ impl CardStager {
             .take()
             .is_some();
         if dropped {
+            self.rooms_made.fetch_add(1, Ordering::AcqRel);
             if let Ok(cd) = self.dev.as_cuda_device() {
                 let _ = cd.0.stream().synchronize();
                 crate::tensor::quantized::trim_lent_pool(cd.0.ordinal());
@@ -4223,6 +4244,8 @@ impl Stage {
             #[cfg(target_os = "linux")]
             bounce: Mutex::new(BounceState::Closed),
             held: std::sync::atomic::AtomicBool::new(false),
+            ahead: Mutex::new(None),
+            rooms_seen: AtomicU64::new(0),
         })
     }
 }
@@ -4276,7 +4299,6 @@ impl LayerTier {
         weights: &Tensor,
     ) -> Result<Tensor> {
         use crate::inference::moe_cuda::{Glu, MmqRouting, Region};
-        use crate::tensor::gpu_runtime::driver::DevicePtr;
         self.health_check()?;
         let stage = self
             .stage
@@ -4302,6 +4324,12 @@ impl LayerTier {
         let first_room = self.base_slots + extra_n;
         let mut placed = stage.placed.lock().unwrap_or_else(|e| e.into_inner());
         let mut had = placed.len();
+        // Experts placed in rooms made again since were copied into memory the room no longer
+        // holds: they are copied again.
+        let seen = stage.rooms_seen.load(Ordering::Acquire);
+        if seen != stage.stager.rooms_made.load(Ordering::Acquire) {
+            had = 0;
+        }
         // Each pair's place: the slot of its expert, or the expert's place in the room.
         // An expert on its way into a slot has none yet, and the slot it takes is read by none.
         let places: Vec<u32> = {
@@ -4354,57 +4382,15 @@ impl LayerTier {
         let full = self.room_stacks(&buffer.arenas)?;
         // The experts new to the room come from the host, behind the last reader of the room.
         if placed.len() > had {
-            let copy = &stage.stager.copy;
-            cd.0.context()
-                .bind_to_thread()
-                .map_err(|e| crate::tensor::Error::msg(format!("bind context: {e:?}")))?;
-            if had == 0 {
-                if let Some(free) = buffer.free.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    copy.wait(&free)
-                        .map_err(|e| crate::tensor::Error::msg(format!("wait: {e:?}")))?;
-                }
-            }
-            let new = &placed[had..];
-            for i in 0..3 {
-                let eb = self.expert_bytes[i];
-                let arena = &buffer.arenas[i];
-                let base = arena.device_ptr(arena.stream()).0;
-                let data = self.host[i].native_qtensor().data();
-                // A run of consecutive experts is one copy.
-                let mut j = 0;
-                while j < new.len() {
-                    let mut end = j + 1;
-                    while end < new.len() && new[end] == new[end - 1] + 1 {
-                        end += 1;
-                    }
-                    self.upload(
-                        i,
-                        data,
-                        new[j] as usize * eb,
-                        (end - j) * eb,
-                        base + ((had + j) * eb) as u64,
-                        copy,
-                    )?;
-                    j = end;
-                }
-                // The kernels read whole blocks past the room's last expert, against activations
-                // padded with zeros: that tail is zero, and not what the layer before left there.
-                driver("room tail", unsafe {
-                    crate::tensor::gpu_runtime::driver::sys::cuMemsetD8Async(
-                        base + (placed.len() * eb) as u64,
-                        0,
-                        crate::tensor::quantized::BLOB_TAIL_PAD_BYTES,
-                        copy.cu_stream(),
-                    )
-                })?;
-            }
-            self.to_room
-                .fetch_add((placed.len() - had) as u64, Ordering::Relaxed);
-            let landed = copy
-                .record_event(None)
-                .map_err(|e| crate::tensor::Error::msg(format!("record: {e:?}")))?;
+            let landed = self.copy_into_room(stage, buffer, &placed, had)?;
             stream
                 .wait(&landed)
+                .map_err(|e| crate::tensor::Error::msg(format!("wait: {e:?}")))?;
+        }
+        // The experts fetched ahead of the layer land before its kernels read them.
+        if let Some(ahead) = stage.ahead.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            stream
+                .wait(&ahead)
                 .map_err(|e| crate::tensor::Error::msg(format!("wait: {e:?}")))?;
         }
         drop(rooms);
@@ -4451,6 +4437,129 @@ impl LayerTier {
             self.release_room(&mut placed)?;
         }
         Ok(out)
+    }
+
+    /// Copy the experts `placed[had..]` from the host into `buffer`, a room of a wide batch, at
+    /// their places in `placed`, on the stager's copy stream.
+    /// A room that held nothing of this layer (`had` 0) is written once its last reader has run.
+    /// Returns the event the copy stream records once they have landed.
+    fn copy_into_room(
+        &self,
+        stage: &Stage,
+        buffer: &FullBuffer,
+        placed: &[u32],
+        had: usize,
+    ) -> Result<crate::tensor::gpu_runtime::driver::CudaEvent> {
+        use crate::tensor::gpu_runtime::driver::DevicePtr;
+        let cd = self.dev.as_cuda_device()?;
+        let copy = &stage.stager.copy;
+        cd.0.context()
+            .bind_to_thread()
+            .map_err(|e| crate::tensor::Error::msg(format!("bind context: {e:?}")))?;
+        if had == 0 {
+            if let Some(free) = buffer.free.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                copy.wait(&free)
+                    .map_err(|e| crate::tensor::Error::msg(format!("wait: {e:?}")))?;
+            }
+        }
+        let new = &placed[had..];
+        for i in 0..3 {
+            let eb = self.expert_bytes[i];
+            let arena = &buffer.arenas[i];
+            let base = arena.device_ptr(arena.stream()).0;
+            let data = self.host[i].native_qtensor().data();
+            // A run of consecutive experts is one copy.
+            let mut j = 0;
+            while j < new.len() {
+                let mut end = j + 1;
+                while end < new.len() && new[end] == new[end - 1] + 1 {
+                    end += 1;
+                }
+                self.upload(
+                    i,
+                    data,
+                    new[j] as usize * eb,
+                    (end - j) * eb,
+                    base + ((had + j) * eb) as u64,
+                    copy,
+                )?;
+                j = end;
+            }
+            // The kernels read whole blocks past the room's last expert, against activations
+            // padded with zeros: that tail is zero, and not what the layer before left there.
+            driver("room tail", unsafe {
+                crate::tensor::gpu_runtime::driver::sys::cuMemsetD8Async(
+                    base + (placed.len() * eb) as u64,
+                    0,
+                    crate::tensor::quantized::BLOB_TAIL_PAD_BYTES,
+                    copy.cu_stream(),
+                )
+            })?;
+        }
+        self.to_room
+            .fetch_add((placed.len() - had) as u64, Ordering::Relaxed);
+        stage.rooms_seen.store(
+            stage.stager.rooms_made.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        copy.record_event(None)
+            .map_err(|e| crate::tensor::Error::msg(format!("record: {e:?}")))
+    }
+
+    /// Copy into the room of a wide batch, before the layer's rows reach it, every expert the
+    /// card misses that a pass of `pairs` routed pairs is expected to route to at least once.
+    /// An expert's share of the routes is its share of the layer's routing counts, or an equal
+    /// share while the layer has counted none.
+    ///
+    /// The copies run on the stager's copy stream while the card computes the layers before.
+    /// The layer's first wide batch waits for them to land.
+    /// Nothing is fetched while the room holds experts of this layer, while `other`, the stage
+    /// of the layer running now, holds the same room, or when the room is narrower than the
+    /// experts to fetch.
+    pub fn fetch_room_ahead(&self, pairs: usize, other: Option<&LayerTier>) -> Result<()> {
+        let Some(stage) = self.stage.as_ref() else {
+            return Ok(());
+        };
+        if self.resident || !stage.attached.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let same_room = other
+            .and_then(|o| o.stage.as_ref())
+            .is_some_and(|o| Arc::ptr_eq(&o.stager, &stage.stager) && o.buffer == stage.buffer);
+        if same_room {
+            return Ok(());
+        }
+        let mut placed = stage.placed.lock().unwrap_or_else(|e| e.into_inner());
+        if !placed.is_empty() {
+            return Ok(());
+        }
+        let fetch: Vec<u32> = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let total: u64 = st.counts.iter().map(|&c| u64::from(c)).sum();
+            (0..self.n_experts)
+                .filter(|&e| st.slot_of[e] < 0)
+                .filter(|&e| match total {
+                    0 => pairs >= self.n_experts,
+                    _ => pairs as u64 * u64::from(st.counts[e]) >= total,
+                })
+                .map(|e| e as u32)
+                .collect()
+        };
+        if fetch.is_empty() {
+            return Ok(());
+        }
+        let rooms = stage.stager.full.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(bufs) = rooms.as_ref() else {
+            return Ok(());
+        };
+        let buffer = &bufs[stage.buffer];
+        if self.room_experts(&buffer.arenas) < fetch.len() {
+            return Ok(());
+        }
+        let landed = self.copy_into_room(stage, buffer, &fetch, 0)?;
+        *placed = fetch;
+        *stage.ahead.lock().unwrap_or_else(|e| e.into_inner()) = Some(landed);
+        Ok(())
     }
 
     /// How many of this layer's experts the room of a wide batch over `arenas` holds.
@@ -4696,6 +4805,7 @@ impl LayerTier {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        stage.ahead.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(full) = stage
             .stager
             .full
@@ -4719,6 +4829,7 @@ impl LayerTier {
         }
         placed.clear();
         let stage = self.stage.as_ref().expect("a staged layer");
+        stage.ahead.lock().unwrap_or_else(|e| e.into_inner()).take();
         let full = stage.stager.full.lock().unwrap_or_else(|e| e.into_inner());
         let Some(full) = full.as_ref() else {
             return Ok(());

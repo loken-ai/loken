@@ -302,6 +302,9 @@ impl LlmEngine {
             #[cfg(not(feature = "gpu"))]
             let mut cards: Vec<usize> = Vec::new();
             cards.sort_unstable();
+            if let Some(m) = state.model.generic_mut() {
+                m.set_demand_owner(Some(self.config.model_id.clone()));
+            }
             #[cfg(feature = "gpu")]
             let kept = state.model.generic_mut().map(|m| m.kept_pool());
             #[cfg(not(feature = "gpu"))]

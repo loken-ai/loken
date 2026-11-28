@@ -124,6 +124,10 @@ impl LayerTier {
     pub fn hold_stacks(&self, _on: bool) -> Result<()> {
         Ok(())
     }
+
+    pub fn fetch_room_ahead(&self, _pairs: usize, _other: Option<&LayerTier>) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Whether a file's routed experts can have a cache on a card: never without one.

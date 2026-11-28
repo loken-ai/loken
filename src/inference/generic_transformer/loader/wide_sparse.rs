@@ -1040,6 +1040,8 @@ impl GenericHeteroTransformer {
             hot_locks: None,
             kept_graphs_at: None,
             #[cfg(feature = "gpu")]
+            demand_owner: None,
+            #[cfg(feature = "gpu")]
             step_states: None,
             #[cfg(test)]
             failing_checkpoints: Default::default(),
