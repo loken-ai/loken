@@ -10,9 +10,9 @@
 use super::*;
 use crate::tensor::gpu_runtime::driver::{LaunchConfig, PushKernelArg};
 use crate::tensor::quant_cpu::{
-    BlockFormat, BlockIq2S, BlockIq3S, BlockIq3Xxs, BlockIq4Nl, BlockQ2K, BlockQ2_0, BlockQ3K,
-    BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8K, BlockQ8K32, BlockQ8K32S, BlockQ8_0,
-    ExactDot,
+    BlockFormat, BlockIq2S, BlockIq3S, BlockIq3Xxs, BlockIq4Nl, BlockIq4Xs, BlockQ2K, BlockQ2_0,
+    BlockQ3K, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8K, BlockQ8K32, BlockQ8K32S,
+    BlockQ8_0, ExactDot,
 };
 
 /// A format the exact kernels read.
@@ -25,6 +25,7 @@ pub(super) enum Fmt {
     Iq3Xxs,
     Iq3S,
     Iq4Nl,
+    Iq4Xs,
     Q2_0,
     Q8_0,
     Q5_0,
@@ -42,6 +43,7 @@ impl Fmt {
             GgmlDType::Iq3Xxs => Some(Self::Iq3Xxs),
             GgmlDType::Iq3S => Some(Self::Iq3S),
             GgmlDType::Iq4Nl => Some(Self::Iq4Nl),
+            GgmlDType::Iq4Xs => Some(Self::Iq4Xs),
             GgmlDType::Q2_0 => Some(Self::Q2_0),
             GgmlDType::Q8_0 => Some(Self::Q8_0),
             GgmlDType::Q5_0 => Some(Self::Q5_0),
@@ -61,6 +63,7 @@ impl Fmt {
             Self::Iq3Xxs => "iq3_xxs",
             Self::Iq3S => "iq3_s",
             Self::Iq4Nl => "iq4_nl",
+            Self::Iq4Xs => "iq4_xs",
             Self::Q2_0 => "q2_0",
             Self::Q8_0 => "q8_0",
             Self::Q5_0 => "q5_0",
@@ -78,6 +81,7 @@ impl Fmt {
                 | Self::Iq3Xxs
                 | Self::Iq3S
                 | Self::Iq4Nl
+                | Self::Iq4Xs
                 | Self::Q2_0
                 | Self::Q8_0
                 | Self::Q5_0
@@ -511,6 +515,7 @@ pub(super) fn host_pairs(
             Fmt::Iq3Xxs => run::<G, BlockIq3Xxs>(exact, host, x, pairs),
             Fmt::Iq3S => run::<G, BlockIq3S>(exact, host, x, pairs),
             Fmt::Iq4Nl => run::<G, BlockIq4Nl>(exact, host, x, pairs),
+            Fmt::Iq4Xs => run::<G, BlockIq4Xs>(exact, host, x, pairs),
             Fmt::Q2_0 => run::<G, BlockQ2_0>(exact, host, x, pairs),
             Fmt::Q8_0 => run::<G, BlockQ8_0>(exact, host, x, pairs),
             Fmt::Q5_0 => run::<G, BlockQ5_0>(exact, host, x, pairs),
@@ -526,6 +531,7 @@ pub(super) fn host_pairs(
         Fmt::Iq3Xxs => with_down::<BlockIq3Xxs>(exact, host, x, pairs),
         Fmt::Iq3S => with_down::<BlockIq3S>(exact, host, x, pairs),
         Fmt::Iq4Nl => with_down::<BlockIq4Nl>(exact, host, x, pairs),
+        Fmt::Iq4Xs => with_down::<BlockIq4Xs>(exact, host, x, pairs),
         Fmt::Q2_0 => with_down::<BlockQ2_0>(exact, host, x, pairs),
         Fmt::Q8_0 => with_down::<BlockQ8_0>(exact, host, x, pairs),
         Fmt::Q5_0 => with_down::<BlockQ5_0>(exact, host, x, pairs),
@@ -1292,6 +1298,7 @@ pub mod bench {
                 Some(Fmt::Iq3Xxs) => rows::<BlockIq3Xxs>(t, e, x, own),
                 Some(Fmt::Iq3S) => rows::<BlockIq3S>(t, e, x, own),
                 Some(Fmt::Iq4Nl) => rows::<BlockIq4Nl>(t, e, x, own),
+                Some(Fmt::Iq4Xs) => rows::<BlockIq4Xs>(t, e, x, own),
                 Some(Fmt::Q2_0) => rows::<BlockQ2_0>(t, e, x, own),
                 Some(Fmt::Q8_0) => rows::<BlockQ8_0>(t, e, x, own),
                 Some(Fmt::Q5_0) => rows::<BlockQ5_0>(t, e, x, own),
@@ -1610,6 +1617,8 @@ mod tests {
         compare::<BlockQ6K, BlockIq4Nl>(GgmlDType::Q6K, GgmlDType::Iq4Nl);
         compare::<BlockIq2S, BlockIq4Nl>(GgmlDType::Iq2S, GgmlDType::Iq4Nl);
         compare::<BlockIq3S, BlockIq4Nl>(GgmlDType::Iq3S, GgmlDType::Iq4Nl);
+        compare::<BlockIq4Xs, BlockIq4Nl>(GgmlDType::Iq4Xs, GgmlDType::Iq4Nl);
+        compare::<BlockQ6K, BlockIq4Xs>(GgmlDType::Q6K, GgmlDType::Iq4Xs);
         compare::<BlockQ2_0, BlockQ6K>(GgmlDType::Q2_0, GgmlDType::Q6K);
         compare::<BlockQ6K, BlockQ2_0>(GgmlDType::Q6K, GgmlDType::Q2_0);
         compare::<BlockIq3Xxs, BlockQ2_0>(GgmlDType::Iq3Xxs, GgmlDType::Q2_0);

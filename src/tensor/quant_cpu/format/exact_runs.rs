@@ -191,6 +191,32 @@ pub(super) unsafe fn dot_iq4_nl(xs: &[BlockIq4Nl], ys: &[BlockQ8K32]) -> f32 {
     )
 }
 
+/// The exact dot of IQ4_XS: run `r` of a block is its `r`-th thirty-two codes under the run's
+/// scale.
+///
+/// # Safety
+/// The caller runs with AVX2, FMA, F16C and BMI2 enabled.
+#[target_feature(enable = "avx2,fma,f16c,bmi2")]
+pub(super) unsafe fn dot_iq4_xs(xs: &[BlockIq4Xs], ys: &[BlockQ8K32]) -> f32 {
+    let mut total = -0.0f32;
+    for (x, y) in xs.iter().zip(ys) {
+        let mut lanes = [_mm256_setzero_si256(); Q8K32_RUNS];
+        let mut ws = [0f32; Q8K32_RUNS];
+        for (r, lane) in lanes.iter_mut().enumerate() {
+            let packed: &[u8; 16] = x.qs[16 * r..16 * (r + 1)].try_into().unwrap();
+            *lane = signed_lanes(super::iq_read::iq4_run_weights(packed).0, run_acts(y, r));
+            ws[r] = super::iq_read::Runs::run_scale(x, r);
+        }
+        total += block_share(
+            _mm256_loadu_ps(ws.as_ptr()),
+            run_sums(lanes),
+            &y.d,
+            Q8K32_RUNS,
+        );
+    }
+    total
+}
+
 /// The exact dot of Q8_0.
 ///
 /// # Safety
@@ -372,6 +398,7 @@ mod tests {
         same_bits::<BlockIq3Xxs>(&BLOCK_WIDTHS, super::super::iq3_xxs::dot_exact_scalar);
         same_bits::<BlockIq3S>(&BLOCK_WIDTHS, super::super::iq3_s::dot_exact_scalar);
         same_bits::<BlockIq4Nl>(&RUN_WIDTHS, super::super::iq4_nl::dot_exact_scalar);
+        same_bits::<BlockIq4Xs>(&BLOCK_WIDTHS, super::super::iq4_xs::dot_exact_scalar);
         same_bits::<BlockQ2_0>(&RUN_WIDTHS, super::super::q2_0::dot_exact_scalar);
         same_bits::<BlockQ8_0>(&RUN_WIDTHS, super::super::q8_0::dot_exact_scalar);
         same_bits::<BlockQ5_0>(&RUN_WIDTHS, super::super::q5_0::dot_exact_scalar);

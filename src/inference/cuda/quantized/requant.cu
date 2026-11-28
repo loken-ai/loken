@@ -2761,6 +2761,7 @@ extern "C" __global__ void cx_expert_down_q3_k(
 #define TX_Q5_0 9
 #define TX_Q5_1 10
 #define TX_Q3K 11
+#define TX_IQ4XS 12
 
 // A format's bytes per 256 values, and whether its dot reads q8_K32 blocks and folds a block run
 // by run (RUNS) or reads q8_K blocks and folds a block in 1 step; ACT is the activation block's
@@ -2776,6 +2777,7 @@ template <> struct TxFmt<TX_Q5_1> { static constexpr int BYTES = 192; static con
 template <> struct TxFmt<TX_Q8_0> { static constexpr int BYTES = 272; static constexpr bool RUNS = true; static constexpr int ACT = CX_Q8K32_BYTES; };
 template <> struct TxFmt<TX_Q2_0> { static constexpr int BYTES = 72; static constexpr bool RUNS = true; static constexpr int ACT = CX_Q8K32_BYTES; };
 template <> struct TxFmt<TX_IQ4NL> { static constexpr int BYTES = 144; static constexpr bool RUNS = true; static constexpr int ACT = CX_Q8K32_BYTES; };
+template <> struct TxFmt<TX_IQ4XS> { static constexpr int BYTES = 136; static constexpr bool RUNS = true; static constexpr int ACT = CX_Q8K32_BYTES; };
 template <> struct TxFmt<TX_IQ3S> { static constexpr int BYTES = 110; static constexpr bool RUNS = true; static constexpr int ACT = CX_Q8K32_BYTES; };
 template <> struct TxFmt<TX_IQ3XXS> { static constexpr int BYTES = 98; static constexpr bool RUNS = true; static constexpr int ACT = CX_Q8K32_BYTES; };
 
@@ -2988,6 +2990,23 @@ template <> __device__ void tx_run_codes<TX_IQ4NL>(const unsigned char * w, cons
     *lo = *hi = 1;
 }
 
+// Run `rr` of a block of 256 values, 136 bytes: after the f16 scale, the 16-bit high scale pairs
+// and 4 bytes of low scale nibbles, 16 bytes per run whose low nibbles are values 0..16 and high
+// nibbles 16..32, each a level of KVALUES_IQ4NL.
+template <> __device__ void tx_run_codes<TX_IQ4XS>(const unsigned char * w, const int rr, int * q, int * lo, int * hi) {
+    const unsigned char * levels = reinterpret_cast<const unsigned char *>(KVALUES_IQ4NL);
+    const unsigned int table[4] = {tx_u32(levels), tx_u32(levels + 4), tx_u32(levels + 8), tx_u32(levels + 12)};
+    unsigned int words[4];
+    tx_words<4>(w + 8 + 16 * rr, words);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const unsigned int x = words[k];
+        q[k] = tx_lookup16(x & 0x0F0F0F0Fu, table);
+        q[k + 4] = tx_lookup16((x >> 4) & 0x0F0F0F0Fu, table);
+    }
+    *lo = *hi = 1;
+}
+
 // Half `rr & 1` of block `rr >> 1` of 4 blocks of 64 values, 18 bytes each: 8 bytes of 4 two-bit
 // codes each, lowest first, each the level `code - 1`.
 template <> __device__ void tx_run_codes<TX_Q2_0>(const unsigned char * w, const int rr, int * q, int * lo, int * hi) {
@@ -3087,6 +3106,13 @@ template <> __device__ float tx_run_scale<TX_IQ3S>(const unsigned char * w, int)
 }
 template <> __device__ float tx_run_scale<TX_IQ4NL>(const unsigned char * w, int run) {
     return tx_f16(w + 18 * run);
+}
+// The block's scale times run `run`'s six-bit scale less 32: its low nibble from the scale bytes,
+// its high pair from the 16-bit word.
+template <> __device__ float tx_run_scale<TX_IQ4XS>(const unsigned char * w, int run) {
+    const int low = (w[4 + (run >> 1)] >> (4 * (run & 1))) & 0x0F;
+    const int high = ((w[2] | (w[3] << 8)) >> (2 * run)) & 3;
+    return __fmul_rn(tx_f16(w), (float) ((low | (high << 4)) - 32));
 }
 template <> __device__ float tx_run_scale<TX_Q2_0>(const unsigned char * w, int run) {
     return tx_f16(w + 18 * (run >> 1));
@@ -3591,6 +3617,7 @@ TX_ENTRIES(iq2_s, TX_IQ2S)
 TX_ENTRIES(iq3_xxs, TX_IQ3XXS)
 TX_ENTRIES(iq3_s, TX_IQ3S)
 TX_ENTRIES(iq4_nl, TX_IQ4NL)
+TX_ENTRIES(iq4_xs, TX_IQ4XS)
 TX_ENTRIES(q2_0, TX_Q2_0)
 TX_ENTRIES(q8_0, TX_Q8_0)
 TX_ENTRIES(q5_0, TX_Q5_0)

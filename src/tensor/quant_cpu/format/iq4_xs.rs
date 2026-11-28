@@ -92,6 +92,47 @@ impl BlockFormat for BlockIq4Xs {
     }
 }
 
+impl ExactDot for BlockIq4Xs {
+    type Act = BlockQ8K32;
+    fn dot_exact(xs: &[Self], ys: &[BlockQ8K32]) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if crate::cpu::dispatch_avx2() {
+            // SAFETY: dispatch_avx2 implies the CPU has every feature `dot_iq4_xs` enables.
+            return unsafe { super::exact_runs::dot_iq4_xs(xs, ys) };
+        }
+        dot_exact_scalar(xs, ys)
+    }
+}
+
+/// [`ExactDot::dot_exact`] one value at a time: the steps the vector kernel is held to.
+/// Run `r` of a block is its `r`-th thirty-two values, against run `r` of the activation block.
+pub(super) fn dot_exact_scalar(xs: &[BlockIq4Xs], ys: &[BlockQ8K32]) -> f32 {
+    let mut total = -0.0f32;
+    for (x, y) in xs.iter().zip(ys) {
+        total += exact_block_share(y, Q8K32_RUNS, |r| {
+            (
+                super::iq_read::Runs::run_scale(x, r),
+                exact_run_sum(x, r, &y.qs[32 * r..32 * (r + 1)]),
+            )
+        });
+    }
+    total
+}
+
+/// Run `r`'s integer sum against its 32 activation codes: the table levels against the codes.
+fn exact_run_sum(x: &BlockIq4Xs, r: usize, acts: &[i8]) -> i32 {
+    let (low, high) = acts.split_at(16);
+    x.qs[16 * r..16 * (r + 1)]
+        .iter()
+        .zip(low)
+        .zip(high)
+        .map(|((&packed, &a), &b)| {
+            LEVELS[(packed & 0x0F) as usize] as i32 * a as i32
+                + LEVELS[(packed >> 4) as usize] as i32 * b as i32
+        })
+        .sum()
+}
+
 impl super::iq_read::Runs for BlockIq4Xs {
     fn run_scale(&self, ib: usize) -> f32 {
         let low = (self.scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F;
