@@ -1603,14 +1603,15 @@ pub use super::moe_weights::prefill_bytes_per_token;
 ///
 /// A SwiGLU bounded by `swiglu_limit` is served only in a format the exact kernels read.
 /// The card, the transit room and the host then all run it through those kernels.
+///
+/// Experts read in place as block-scaled projections run on the host and are never tiered.
 pub fn serves(moe: &MoeWeights) -> bool {
-    let (Some(gate), Some(up)) = (moe.gate_exps_sep.as_ref(), moe.up_exps_sep.as_ref()) else {
-        return false;
-    };
-    // Experts read in place run on the host's cores alone.
     if moe.block_scaled.is_some() {
         return false;
     }
+    let (Some(gate), Some(up)) = (moe.gate_exps_sep.as_ref(), moe.up_exps_sep.as_ref()) else {
+        return false;
+    };
     let kernels = |t: &QTensor| {
         crate::inference::moe_cuda::gemm::expert_kernels_serve(t.dtype())
             && crate::inference::moe_cpu::cpu_qmatmul_supported(t.dtype())

@@ -21,6 +21,8 @@ pub(super) enum Rule {
     Column(&'static str),
     /// A vector `x` stored as the loader's `-exp(x)`.
     NegExp(&'static str),
+    /// A vector `x` stored as the loader's `exp(-x)`.
+    InvExp(&'static str),
     /// `-exp(x)` as a column.
     NegExpColumn(&'static str),
     /// A vector in rows of one group (`[n]` to `[groups, n / groups]`).
@@ -155,6 +157,77 @@ const NATIVE: Layout = Layout {
             "feed_forward.experts.{e}.w2.weight",
             Stack("ffn_down_exps.weight"),
         ),
+    ]],
+    rooted: true,
+};
+
+/// The vendor's own layout of a latent attention mixture: a query projected in 1 step, latent
+/// rows a layer may read from another, a scale per head by position, a sparse indexer with a
+/// norm on its input, and routed experts beside a shared one.
+///
+/// The learned rotation frequencies are stored as the log of a multiplier; the loader reads
+/// their divisors.
+const NATIVE_LATENT: Layout = Layout {
+    embed: &["tok_embeddings.weight"],
+    layers: "layers",
+    top: &[
+        ("norm.weight", Same("output_norm.weight")),
+        ("lerope.alpha", InvExp("rope_freqs.weight")),
+    ],
+    head: &[("output.weight", Same("output.weight"))],
+    layer: &[&[
+        ("attention_norm.weight", Same("attn_norm.weight")),
+        ("ffn_norm.weight", Same("ffn_norm.weight")),
+        ("attention.wq.weight", Same("attn_q.weight")),
+        (
+            "attention.wkv_a_with_mqa.weight",
+            Same("attn_kv_a_mqa.weight"),
+        ),
+        ("attention.kv_a_norm.weight", Same("attn_kv_a_norm.weight")),
+        ("attention.wkv_b.weight", Same("attn_kv_b.weight")),
+        ("attention.wo.weight", Same("attn_output.weight")),
+        ("attention.ssmax_scaling.s", Same("attn_ssmax.weight")),
+        ("attention.ssmax_scaling.b", Same("attn_ssmax.bias")),
+        (
+            "attention.indexer.wq_b.weight",
+            Same("indexer.attn_q_b.weight"),
+        ),
+        ("attention.indexer.wk.weight", Same("indexer.attn_k.weight")),
+        (
+            "attention.indexer.k_norm.weight",
+            Same("indexer.k_norm.weight"),
+        ),
+        ("attention.indexer.k_norm.bias", Same("indexer.k_norm.bias")),
+        (
+            "attention.indexer.q_input_norm.weight",
+            Same("indexer.q_norm.weight"),
+        ),
+        (
+            "attention.indexer.q_input_norm.bias",
+            Same("indexer.q_norm.bias"),
+        ),
+        (
+            "attention.indexer.weights_proj.weight",
+            Same("indexer.proj.weight"),
+        ),
+        (
+            "attention.indexer.ssmax_scaling.s",
+            Same("indexer.ssmax.weight"),
+        ),
+        (
+            "attention.indexer.ssmax_scaling.b",
+            Same("indexer.ssmax.bias"),
+        ),
+        ("feed_forward.w1.weight", Same("ffn_gate.weight")),
+        ("feed_forward.w3.weight", Same("ffn_up.weight")),
+        ("feed_forward.w2.weight", Same("ffn_down.weight")),
+        ("gate.weight", Same("ffn_gate_inp.weight")),
+        ("experts.{e}.w1.weight", Stack("ffn_gate_exps.weight")),
+        ("experts.{e}.w3.weight", Stack("ffn_up_exps.weight")),
+        ("experts.{e}.w2.weight", Stack("ffn_down_exps.weight")),
+        ("shared_experts.w1.weight", Same("ffn_gate_shexp.weight")),
+        ("shared_experts.w3.weight", Same("ffn_up_shexp.weight")),
+        ("shared_experts.w2.weight", Same("ffn_down_shexp.weight")),
     ]],
     rooted: true,
 };
@@ -1005,6 +1078,7 @@ pub(super) fn layout(kind: LayoutKind) -> &'static Layout {
         LayoutKind::Qwen35Moe => &QWEN35MOE,
         LayoutKind::NemotronH => &NEMOTRON_H,
         LayoutKind::GlmMoeDsa => &LATENT_MOE,
+        LayoutKind::NativeLatent => &NATIVE_LATENT,
         LayoutKind::Qwen3Tts => &QWEN3_TTS,
         LayoutKind::Qwen3TtsCodePredictor => &QWEN3_TTS_CODE_PREDICTOR,
         LayoutKind::Qwen3TtsCodec => &QWEN3_TTS_CODEC,

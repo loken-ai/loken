@@ -232,7 +232,7 @@ When the model does not fit, only the experts spill.
 
 A checkpoint that stores its weights as fp8 with a scale per 128 by 128 tile is read in place on the host.
 The tiles stay in the mapping of the shards, and the experts a token routes to are read from the disk when the page cache does not hold them.
-GLM-5.3 is read this way from its published checkpoint.
+GLM-5.3 and Mistral Large 4 are read this way from their published checkpoints.
 
 The recurrent hybrids carry recurrent blocks beside attention:
 
@@ -331,6 +331,8 @@ A directory of `config.json`, a tokenizer and safetensors shards is served throu
 A class that another route serves, such as a speech talker, is refused with the route that serves it.
 The shards hold `F32`, `F16` or `BF16` tensors.
 They may also hold the experts of `gptoss` in MXFP4 blocks, or fp8 weights with a scale per square tile.
+Routed experts stored in fp8 with a scale per square tile stay in the mapping and run on the host, whatever device holds their layer.
+A vendor's release that keeps `config.json` and `params.json` beside `consolidated*.safetensors` is read with the tensor names of its class, Mistral Large 4 among them.
 
 Shapes come from the configuration.  
 Tensors are read in their stored width.  

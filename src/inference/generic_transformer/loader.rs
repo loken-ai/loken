@@ -108,8 +108,9 @@ struct RawGenericLayer {
     mapped: RawMapped,
 }
 
-/// The weights of a host layer read in place from the checkpoint's mapping: block-scaled fp8
-/// whose tiles and scales the host's cores read where the shards store them.
+/// The weights of a layer read in place from the checkpoint's mapping: block-scaled fp8 whose
+/// tiles and scales the host's cores read where the shards store them.
+/// A projection is read so when the host runs it, routed experts on any layer.
 /// The raw layer holds a placeholder in the field of each.
 #[derive(Default)]
 struct RawMapped {
@@ -173,6 +174,20 @@ struct RawSparseIndexer {
     k_norm_w: QTensor,
     k_norm_b: QTensor,
     proj: QTensor,
+    /// Scale and bias of the norm on the query's input, on an indexer that has one.
+    q_norm: Option<(QTensor, QTensor)>,
+    /// Slope and bias of the position scale of the query's heads, on an indexer that has one.
+    q_scale: Option<(QTensor, QTensor)>,
+}
+
+/// How a latent attention layer's query is stored.
+enum RawMlaQuery {
+    Factored {
+        q_a: QTensor,
+        q_a_norm: QTensor,
+        q_b: QTensor,
+    },
+    Direct(QTensor),
 }
 
 /// A block's mixer tensors, as read.
@@ -200,12 +215,13 @@ enum RawMixer {
         norm: QTensor,
     },
     Mla {
-        q_a: QTensor,
-        q_a_norm: QTensor,
-        q_b: QTensor,
-        kv_a: QTensor,
-        kv_a_norm: QTensor,
+        query: RawMlaQuery,
+        /// The projection to the latent row and its norm; `None` on a layer that reads
+        /// another's latent rows.
+        kv_a: Option<(QTensor, QTensor)>,
         kv_b: QTensor,
+        /// Slope and bias of the position scale of the query's heads, on a layer that has one.
+        q_scale: Option<(QTensor, QTensor)>,
         /// The indexer, on a layer that runs one.
         indexer: Option<RawSparseIndexer>,
     },
@@ -722,6 +738,19 @@ impl<'a> TensorSource<'a> {
     /// reads from the mapping: a tensor the engine views in place is the page cache's, one it
     /// has no view for is copied into the process. `(owned, mapped)` in bytes.
     fn host_layer_bytes(&self, layer: usize) -> (u64, u64) {
+        self.host_layer_bytes_held(layer, None)
+    }
+
+    /// [`Self::host_layer_bytes`] with each float matrix the process owns weighed in `held`, the
+    /// format the layer holds its float projections in, when it is given.
+    ///
+    /// The tensors made of stored ones are listed in a part that maps nothing: they are owned.
+    /// A tensor stored as fp8 tiles is weighed as the shards store it, in the mapping.
+    fn host_layer_bytes_held(
+        &self,
+        layer: usize,
+        held: Option<crate::tensor::quantized::GgmlDType>,
+    ) -> (u64, u64) {
         let prefix = format!("blk.{layer}.");
         let mut owned = 0u64;
         let mut mapped = 0u64;
@@ -731,29 +760,30 @@ impl<'a> TensorSource<'a> {
                 if !name.starts_with(&prefix) {
                     continue;
                 }
-                // A tensor made of stored ones is counted below, once.
-                if self.dense.is_some_and(|ck| ck.assembled.contains_key(name)) {
+                // An fp8 tensor is counted below, once, from the bytes the shards store.
+                if self
+                    .dense
+                    .is_some_and(|ck| ck.fp8_stored_bytes(name).is_some())
+                {
                     continue;
                 }
                 let bytes = info.size_in_bytes() as u64;
                 if viewed && crate::tensor::quant_view::native_view_supported(info.ggml_dtype) {
                     mapped += bytes;
-                } else {
-                    owned += bytes;
+                    continue;
                 }
+                owned += match held {
+                    Some(f) if is_float_format(info.ggml_dtype) && info.shape.dims().len() == 2 => {
+                        info.shape.elem_count() as u64 * f.type_size() as u64
+                            / f.block_size() as u64
+                    }
+                    _ => bytes,
+                };
             }
         }
-        // The tensors made of stored ones are held in the process, not mapped, except the fp8
-        // weights the host reads in place.
+        // The fp8 tiles the host reads in place stay in the mapping.
         if let Some(ck) = self.dense {
-            for (name, a) in &ck.computed.0.tensor_infos {
-                if ck.assembled.contains_key(name) && name.starts_with(&prefix) {
-                    match ck.fp8_stored_bytes(name) {
-                        Some(stored) => mapped += stored,
-                        None => owned += a.size_in_bytes() as u64,
-                    }
-                }
-            }
+            mapped += ck.fp8_stored_bytes_under(&prefix);
         }
         (owned, mapped)
     }
@@ -993,12 +1023,25 @@ pub(crate) struct LayerRopes(
     std::sync::Mutex<HashMap<(String, usize, u32, String, usize), (Tensor, Tensor)>>,
     /// The selection the model's latent attention layers hand to one another.
     Arc<super::dsa::SelectionCell>,
+    /// The latent rows a layer leaves for the later layers that attend over them, by the
+    /// layer that projects them.
+    std::sync::Mutex<HashMap<usize, Arc<super::mla::RowsCell>>>,
 );
 
 impl LayerRopes {
     /// The cell the latent attention layers of this build share.
     fn selection(&self) -> Arc<super::dsa::SelectionCell> {
         self.1.clone()
+    }
+
+    /// The cell layer `source` leaves its latent rows in.
+    fn latent_rows(&self, source: usize) -> Arc<super::mla::RowsCell> {
+        self.2
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(source)
+            .or_default()
+            .clone()
     }
 
     fn table(
@@ -1378,6 +1421,10 @@ fn tp_refusal(
             "a scale per channel on a residual branch",
         ),
         (raw.ffn_up_bias_qt.is_some(), "a feed-forward up bias"),
+        (
+            raw.mapped.experts.is_some() || !raw.mapped.one.is_empty(),
+            "weights read in place from the checkpoint's mapping",
+        ),
     ];
     if let Some((_, why)) = reasons.iter().find(|(refused, _)| *refused) {
         return Some((*why).to_string());
@@ -1612,6 +1659,11 @@ impl CheckpointWeights {
         let mut w = Self::default();
         let mut block = false;
         for (name, info) in &content.tensor_infos {
+            // An expert stack of raw bytes runs in place from the mapping: nothing rebuilds it.
+            if info.ggml_dtype == crate::tensor::quantized::GgmlDType::I8 && name.contains("_exps.")
+            {
+                continue;
+            }
             let bytes = info.size_in_bytes() as u64;
             let dims = info.shape.dims();
             if !name.starts_with("blk.") || dims.len() != 2 {
@@ -2632,15 +2684,12 @@ fn build_generic_layer(
         };
         // The layer's own count of experts, which the stack's shape gives: a draft head has more
         // than the layers it follows.
-        let layer_experts = match &mapped.experts {
-            Some(experts) => experts.len(),
-            None => des
-                .shape()
-                .dims()
-                .first()
-                .copied()
-                .unwrap_or(flags.n_experts),
-        };
+        let layer_experts = des
+            .shape()
+            .dims()
+            .first()
+            .copied()
+            .unwrap_or(flags.n_experts);
         let des = coerce_moe_weight(des, device)?;
         // A stack in host memory is read in place by the host expert loop, which decodes only
         // the experts a call routes to. A stack on a card has no host blocks to slice, and the
@@ -2886,22 +2935,17 @@ fn build_generic_layer(
             )?)
         }
         RawMixer::Mla {
-            q_a,
-            q_a_norm,
-            q_b,
+            query,
             kv_a,
-            kv_a_norm,
             kv_b,
+            q_scale,
             indexer,
         } => {
-            let meta = config.mla.clone().ok_or_else(|| {
+            let il = raw.layer_idx;
+            let model_meta = config.mla.as_ref().ok_or_else(|| {
                 crate::tensor::Error::msg("latent attention layer in a file without kv_lora_rank")
             })?;
-            if config.yarn.is_some() {
-                return Err(crate::tensor::Error::msg(
-                    "latent attention with a stretched rotation is not read",
-                ));
-            }
+            let meta = model_meta.of_layer(il);
             // The mixer runs on the host: its projections stay there whatever the layer's card.
             let host_projection = |qt: QTensor| -> Result<QMatMul> {
                 let qt = match requant_dtype {
@@ -2924,42 +2968,99 @@ fn build_generic_layer(
             let scale = config
                 .attention_scale
                 .unwrap_or(1.0 / (meta.qk_dim() as f64).sqrt()) as f32;
+            let position_scale = |pair: Option<(QTensor, QTensor)>, heads: usize| {
+                pair.map(|(slope, bias)| {
+                    super::mla::PositionScale::new(floats(slope)?, floats(bias)?, heads)
+                })
+                .transpose()
+            };
+            let pair = |p: Option<(QTensor, QTensor)>| -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+                p.map(|(a, b)| Ok((floats(a)?, floats(b)?))).transpose()
+            };
             let indexer = indexer
                 .zip(meta.index.as_ref())
                 .map(|(ix, index)| -> Result<super::dsa::Indexer> {
                     super::dsa::Indexer::new(
                         super::dsa::IndexerWeights {
-                            wq_b: floats(ix.wq_b)?,
+                            wq_b: mapped.or("indexer.attn_q_b", ix.wq_b, host_projection)?,
                             wk: floats(ix.wk)?,
                             k_norm_w: floats(ix.k_norm_w)?,
                             k_norm_b: floats(ix.k_norm_b)?,
                             proj: floats(ix.proj)?,
+                            q_norm: pair(ix.q_norm)?,
+                            q_scale: position_scale(ix.q_scale, index.heads)?,
                         },
                         index.heads,
                         index.head_dim,
                         index.top_k,
                         config.embedding_length,
                         meta.q_lora_rank.unwrap_or(0),
-                        facts.indexer_norm_eps.unwrap_or(1e-6) as f32,
+                        index.norm_eps.or(facts.indexer_norm_eps).unwrap_or(1e-6) as f32,
                     )
                 })
                 .transpose()?;
             let sparse = meta.index.is_some();
+            // The rotation frequencies of the rope slice: stretched as the header says, then
+            // divided by the file's learned factors when it has them.
+            let mut inv_freq =
+                super::rope::yarn_frequencies(meta.rope_dim, config.rope_freq_base, config.yarn);
+            if let (Some(factors), false) = (rope_freq_factors, inv_freq.is_empty()) {
+                // CONVERSION: the frequency divisors are a small vector read as F32 values.
+                let factors = factors
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                if factors.len() != inv_freq.len() {
+                    return Err(crate::tensor::Error::msg(format!(
+                        "{} rotation frequency factors for {} lane pairs",
+                        factors.len(),
+                        inv_freq.len()
+                    )));
+                }
+                inv_freq.iter_mut().zip(&factors).for_each(|(f, d)| *f /= d);
+            }
+            let query = match query {
+                RawMlaQuery::Factored { q_a, q_a_norm, q_b } => super::mla::MlaQuery::Factored {
+                    q_a: mapped.or("attn_q_a", q_a, host_projection)?,
+                    q_a_norm: floats(q_a_norm)?,
+                    q_b: mapped.or("attn_q_b", q_b, host_projection)?,
+                },
+                RawMlaQuery::Direct(q) => {
+                    super::mla::MlaQuery::Direct(mapped.or("attn_q", q, host_projection)?)
+                }
+            };
+            let source = model_meta.kv_source_of(il);
+            let latent = match kv_a {
+                Some((kv_a, kv_a_norm)) if source == il => super::mla::LatentRows::Own {
+                    kv_a: mapped.or("attn_kv_a_mqa", kv_a, host_projection)?,
+                    kv_a_norm: floats(kv_a_norm)?,
+                },
+                None if source != il => super::mla::LatentRows::Shared(ropes.latent_rows(source)),
+                _ => {
+                    return Err(crate::tensor::Error::msg(format!(
+                        "layer {il}: the header says it reads the latent rows of layer {source} \
+                         and the file {} a projection of its own",
+                        if source == il { "lacks" } else { "has" }
+                    )))
+                }
+            };
             let mla = super::mla::Mla::new(
                 meta,
                 config.n_head,
                 super::mla::MlaWeights {
-                    q_a: mapped.or("attn_q_a", q_a, host_projection)?,
-                    q_a_norm: floats(q_a_norm)?,
-                    q_b: mapped.or("attn_q_b", q_b, host_projection)?,
-                    kv_a: mapped.or("attn_kv_a_mqa", kv_a, host_projection)?,
-                    kv_a_norm: floats(kv_a_norm)?,
+                    query,
+                    latent,
                     kv_b: floats(kv_b)?,
+                    q_scale: position_scale(q_scale, config.n_head)?,
                 },
-                config.rope_freq_base,
+                inv_freq,
                 scale,
                 norm_eps,
             )?;
+            let mla = match model_meta.rows_read_by_others(il) {
+                true => mla.with_published_rows(ropes.latent_rows(il)),
+                false => mla,
+            };
             super::mixer::Mixer::Mla(match sparse {
                 true => mla.with_selection(indexer, ropes.selection()),
                 false => mla,
@@ -4662,7 +4763,7 @@ impl GenericHeteroTransformer {
                     .iter()
                     .enumerate()
                     .filter(|(_, (_, k))| matches!(k, DeviceKind::Cpu))
-                    .map(|(l, _)| source.host_layer_bytes(l))
+                    .map(|(l, _)| source.host_layer_bytes_held(l, config.flags.float_format))
                     .fold((0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1));
                 let budget = plan
                     .segments
@@ -5019,14 +5120,53 @@ impl GenericHeteroTransformer {
                             )));
                         }
                     }
+                    // A weight and its bias, both present or both absent.
+                    let opt_pair = |stem: &str| -> crate::tensor::Result<Option<(QTensor, QTensor)>> {
+                        match opt_cpu!(&format!("{prefix}.{stem}.weight"))? {
+                            Some(w) => Ok(Some((w, req_cpu!(&format!("{prefix}.{stem}.bias"))?))),
+                            None => Ok(None),
+                        }
+                    };
+                    // The mixer runs on the host: its projections are read there, in place when
+                    // the checkpoint stores them as fp8 tiles.
+                    macro_rules! host_mapped_or {
+                        ($stem:literal) => {
+                            mapped_or!(
+                                $stem,
+                                format!("{prefix}.{}.weight", $stem),
+                                &Device::Cpu,
+                                |n: &str| source.read(n, &Device::Cpu)
+                            )
+                        };
+                    }
                     let indexer = match runs_indexer {
                         true => Some(RawSparseIndexer {
-                            wq_b: req_cpu!(&format!("{prefix}.indexer.attn_q_b.weight"))?,
+                            wq_b: host_mapped_or!("indexer.attn_q_b")?,
                             wk: req_cpu!(&format!("{prefix}.indexer.attn_k.weight"))?,
                             k_norm_w: req_cpu!(&format!("{prefix}.indexer.k_norm.weight"))?,
                             k_norm_b: req_cpu!(&format!("{prefix}.indexer.k_norm.bias"))?,
                             proj: req_cpu!(&format!("{prefix}.indexer.proj.weight"))?,
+                            q_norm: opt_pair("indexer.q_norm")?,
+                            q_scale: opt_pair("indexer.ssmax")?,
                         }),
+                        false => None,
+                    };
+                    let lists = |tail: &str| ti.contains_key(&format!("{prefix}.{tail}.weight"));
+                    // The query in 1 step, or through a normalised low-rank factor.
+                    let query = match lists("attn_q") {
+                        true => RawMlaQuery::Direct(host_mapped_or!("attn_q")?),
+                        false => RawMlaQuery::Factored {
+                            q_a: host_mapped_or!("attn_q_a")?,
+                            q_a_norm: req_cpu!(&format!("{prefix}.attn_q_a_norm.weight"))?,
+                            q_b: host_mapped_or!("attn_q_b")?,
+                        },
+                    };
+                    // A layer that reads another's latent rows projects none of its own.
+                    let kv_a = match lists("attn_kv_a_mqa") {
+                        true => Some((
+                            host_mapped_or!("attn_kv_a_mqa")?,
+                            req_cpu!(&format!("{prefix}.attn_kv_a_norm.weight"))?,
+                        )),
                         false => None,
                     };
                     (
@@ -5037,27 +5177,10 @@ impl GenericHeteroTransformer {
                             |n: &str| source.read(n, weight_dev)
                         )?,
                         RawMixer::Mla {
-                            q_a: mapped_or!(
-                                "attn_q_a",
-                                format!("{prefix}.attn_q_a.weight"),
-                                &Device::Cpu,
-                                |n: &str| source.read(n, &Device::Cpu)
-                            )?,
-                            q_a_norm: req_cpu!(&format!("{prefix}.attn_q_a_norm.weight"))?,
-                            q_b: mapped_or!(
-                                "attn_q_b",
-                                format!("{prefix}.attn_q_b.weight"),
-                                &Device::Cpu,
-                                |n: &str| source.read(n, &Device::Cpu)
-                            )?,
-                            kv_a: mapped_or!(
-                                "attn_kv_a_mqa",
-                                format!("{prefix}.attn_kv_a_mqa.weight"),
-                                &Device::Cpu,
-                                |n: &str| source.read(n, &Device::Cpu)
-                            )?,
-                            kv_a_norm: req_cpu!(&format!("{prefix}.attn_kv_a_norm.weight"))?,
+                            query,
+                            kv_a,
                             kv_b: req_cpu!(&format!("{prefix}.attn_kv_b.weight"))?,
+                            q_scale: opt_pair("attn_ssmax")?,
                             indexer,
                         },
                     )
@@ -5249,48 +5372,65 @@ impl GenericHeteroTransformer {
             } else {
                 None
             };
+            // Routed experts stored as fp8 tiles are read in place and run on the host's cores,
+            // whatever device the layer is on.
+            if f.is_moe {
+                let stack = |t: &str| source.fp8_in_place(&format!("{prefix}.{t}.weight"));
+                match (
+                    stack("ffn_gate_exps")?,
+                    stack("ffn_up_exps")?,
+                    stack("ffn_down_exps")?,
+                ) {
+                    (Some(g), Some(u), Some(d)) if g.len() == u.len() && g.len() == d.len() => {
+                        use crate::tensor::blockscaled::projection::Projection;
+                        let fp8 = |w| Projection::Fp8(std::sync::Arc::new(w));
+                        mapped.experts = Some(
+                            g.into_iter()
+                                .zip(u)
+                                .zip(d)
+                                .map(
+                                    |((g, u), d)| super::block_scaled_experts::BlockScaledExpert {
+                                        gate: fp8(g),
+                                        up: fp8(u),
+                                        down: fp8(d),
+                                    },
+                                )
+                                .collect(),
+                        );
+                    }
+                    (None, None, None) => {}
+                    _ => {
+                        return Err(crate::tensor::Error::msg(format!(
+                            "{prefix}: the gate, up and down expert stacks are not all fp8 tiles \
+                             of the same expert count"
+                        )))
+                    }
+                }
+            }
             let moe_gate_up_exps = if f.is_moe {
                 opt_exp!(&format!("{prefix}.ffn_gate_up_exps.weight"))?
             } else {
                 None
             };
-            // Routed experts the host reads in place, when the three stacks are stored as fp8
-            // tiles.
-            if f.is_moe {
-                let stack = |t: &str| in_place(&format!("{prefix}.{t}.weight"), expert_dev);
-                if let (Some(g), Some(u), Some(d)) = (
-                    stack("ffn_gate_exps")?,
-                    stack("ffn_up_exps")?,
-                    stack("ffn_down_exps")?,
-                ) {
-                    use crate::tensor::blockscaled::projection::Projection;
-                    let fp8 = |w| Projection::Fp8(std::sync::Arc::new(w));
-                    mapped.experts = Some(
-                        g.into_iter()
-                            .zip(u)
-                            .zip(d)
-                            .map(
-                                |((g, u), d)| super::block_scaled_experts::BlockScaledExpert {
-                                    gate: fp8(g),
-                                    up: fp8(u),
-                                    down: fp8(d),
-                                },
-                            )
-                            .collect(),
-                    );
-                }
-            }
-            let held_in_place = mapped.experts.is_some();
-            macro_rules! opt_exp_or_mapped {
-                ($name:expr) => {
-                    match held_in_place {
-                        true => placeholder().map(Some),
-                        false => opt_exp!($name),
+            // The stacks of experts read in place are placeholders no kernel reads: 1 row of 1
+            // block per expert, in the format every expert kernel reads.
+            let expert_stack = |name: &str| -> crate::tensor::Result<Option<QTensor>> {
+                use crate::tensor::quantized::GgmlDType;
+                match &mapped.experts {
+                    Some(experts) => {
+                        let z = Tensor::zeros_on(
+                            (experts.len(), 1usize, GgmlDType::Q8_0.block_size()),
+                            crate::tensor::DType::F32,
+                            &Device::Cpu,
+                        )?;
+                        // CONVERSION: a placeholder stack for experts that run in place.
+                        QTensor::quantize_onto(&z, GgmlDType::Q8_0, expert_dev).map(Some)
                     }
-                };
-            }
+                    None => opt_exp!(name),
+                }
+            };
             let moe_down_exps = if f.is_moe {
-                opt_exp_or_mapped!(&format!("{prefix}.ffn_down_exps.weight"))?
+                expert_stack(&format!("{prefix}.ffn_down_exps.weight"))?
             } else {
                 None
             };
@@ -5306,12 +5446,12 @@ impl GenericHeteroTransformer {
             // granitemoe/standard MoE: SEPARATE gate & up experts (gemma4 fuses
             // them into ffn_gate_up_exps, read above -> None here).
             let moe_gate_exps = if f.is_moe {
-                opt_exp_or_mapped!(&format!("{prefix}.ffn_gate_exps.weight"))?
+                expert_stack(&format!("{prefix}.ffn_gate_exps.weight"))?
             } else {
                 None
             };
             let moe_up_exps = if f.is_moe {
-                opt_exp_or_mapped!(&format!("{prefix}.ffn_up_exps.weight"))?
+                expert_stack(&format!("{prefix}.ffn_up_exps.weight"))?
             } else {
                 None
             };
@@ -5507,7 +5647,13 @@ impl GenericHeteroTransformer {
                 }
             })
             .collect();
-        let raw_layers: Vec<RawGenericLayer> = if distinct_gpus.len() > 1 {
+        // A source that builds tensors from stored ones holds each in the process once read, so
+        // its layers are read and built one at a time; a mapped source reads every layer first.
+        let streamed = source.dense.is_some_and(|ck| !ck.assembled.is_empty());
+        let streamed_layers = streamed.then(|| layer_devices.clone());
+        let raw_layers: Vec<RawGenericLayer> = if streamed {
+            Vec::new()
+        } else if distinct_gpus.len() > 1 {
             layer_devices
                 .into_iter()
                 .map(|(idx, dk)| load_layer(idx, dk, split_plan))
@@ -5688,49 +5834,55 @@ impl GenericHeteroTransformer {
             crate::inference::place::heap::release_retained();
             Ok((layer, dev_enum))
         };
-        let built: Vec<(GenericTransformerLayer, LayerDevice)> = if distinct_gpus.len() <= 1 {
-            // Each worker dequantizes a weight to F32 before requantizing it, so
-            // its transient peak is set by the widest 2-D weight in a layer. The
-            // raw weights are still resident here, so on a card sized to hold the
-            // whole model the remaining headroom fits only a few of those F32
-            // buffers - running one worker per core overflows it and the load
-            // falls back to a split across cards it did not need. Derive the
-            // worker count from the headroom actually measured above.
-            // A worker holds the F32 dequant AND the requantized result it
-            // writes, while the raw source stays resident until the layer is
-            // done - so budget for both, and keep one worker's slack free so
-            // the last allocation of a round still has somewhere to land.
-            let per_worker = (config.embedding_length as u64)
-                .saturating_mul(config.ffn_dim as u64)
-                .saturating_mul(std::mem::size_of::<f32>() as u64 + 1);
-            // The dequantised copy a worker rebuilds from lives in host memory.
-            // The host's room, read now, bounds the workers as the card's does.
-            let host_room = crate::inference::place::layer_executor::host_spill_budget_bytes();
-            let room = post_phase1_free.min(host_room);
-            let workers = phase2_workers(room, per_worker, rayon::current_num_threads());
-            info!(
+        let built: Vec<(GenericTransformerLayer, LayerDevice)> =
+            if let Some(order) = streamed_layers {
+                order
+                    .into_iter()
+                    .map(|(idx, dk)| load_layer(idx, dk, split_plan).and_then(&build_one))
+                    .collect::<Result<Vec<_>>>()?
+            } else if distinct_gpus.len() <= 1 {
+                // Each worker dequantizes a weight to F32 before requantizing it, so
+                // its transient peak is set by the widest 2-D weight in a layer. The
+                // raw weights are still resident here, so on a card sized to hold the
+                // whole model the remaining headroom fits only a few of those F32
+                // buffers - running one worker per core overflows it and the load
+                // falls back to a split across cards it did not need. Derive the
+                // worker count from the headroom actually measured above.
+                // A worker holds the F32 dequant AND the requantized result it
+                // writes, while the raw source stays resident until the layer is
+                // done - so budget for both, and keep one worker's slack free so
+                // the last allocation of a round still has somewhere to land.
+                let per_worker = (config.embedding_length as u64)
+                    .saturating_mul(config.ffn_dim as u64)
+                    .saturating_mul(std::mem::size_of::<f32>() as u64 + 1);
+                // The dequantised copy a worker rebuilds from lives in host memory.
+                // The host's room, read now, bounds the workers as the card's does.
+                let host_room = crate::inference::place::layer_executor::host_spill_budget_bytes();
+                let room = post_phase1_free.min(host_room);
+                let workers = phase2_workers(room, per_worker, rayon::current_num_threads());
+                info!(
                 "  Phase 2: {} worker(s) (headroom {:.0} MB, host {:.0} MB / {:.0} MB per worker)",
                 workers,
                 post_phase1_free as f64 / 1e6,
                 host_room as f64 / 1e6,
                 per_worker as f64 / 1e6
             );
-            let pool = crate::cpu::worker_pool_builder()
-                .num_threads(workers)
-                .build()
-                .map_err(|e| crate::tensor::Error::msg(format!("Phase 2 pool: {e}")))?;
-            pool.install(|| {
+                let pool = crate::cpu::worker_pool_builder()
+                    .num_threads(workers)
+                    .build()
+                    .map_err(|e| crate::tensor::Error::msg(format!("Phase 2 pool: {e}")))?;
+                pool.install(|| {
+                    raw_layers
+                        .into_par_iter()
+                        .map(build_one)
+                        .collect::<Result<Vec<_>>>()
+                })?
+            } else {
                 raw_layers
-                    .into_par_iter()
+                    .into_iter()
                     .map(build_one)
-                    .collect::<Result<Vec<_>>>()
-            })?
-        } else {
-            raw_layers
-                .into_iter()
-                .map(build_one)
-                .collect::<Result<Vec<_>>>()?
-        };
+                    .collect::<Result<Vec<_>>>()?
+            };
         let (mut layers, mut layer_devs): (Vec<GenericTransformerLayer>, Vec<LayerDevice>) =
             built.into_iter().unzip();
         let draft_built = draft_kind.map(|_| {

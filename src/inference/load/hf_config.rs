@@ -40,6 +40,7 @@ pub enum LayoutKind {
     Qwen35Moe,
     NemotronH,
     GlmMoeDsa,
+    NativeLatent,
     Qwen3Tts,
     Qwen3TtsCodePredictor,
     Qwen3TtsCodec,
@@ -289,6 +290,11 @@ pub const CLASSES: &[HfClass] = &[
         "GlmMoeDsaForCausalLM",
         "glm_moe_dsa",
         LayoutKind::GlmMoeDsa,
+    )),
+    adjacent(class(
+        "MistralLarge4ForConditionalGeneration",
+        "mistral_large4",
+        LayoutKind::NativeLatent,
     )),
     speech(fields_under(
         class(
@@ -706,6 +712,27 @@ fn latent_attention_metadata(
     put("attention.key_length", Value::U32((nope + rope) as u32));
     put("attention.value_length", Value::U32(v_dim as u32));
     put("rope.dimension_count", Value::U32(rope as u32));
+    // The layers that rotate their rope slice, 1 for a layer that does, and the layer whose
+    // latent rows each layer attends over.
+    let list = |key: &str| -> Option<Vec<u64>> {
+        lookup(root, &[key])?
+            .as_array()?
+            .iter()
+            .map(Json::as_u64)
+            .collect()
+    };
+    if let Some(rotates) = list("no_rope_layers") {
+        put(
+            "attention.rope_pattern",
+            Value::Array(rotates.into_iter().map(|r| Value::Bool(r != 0)).collect()),
+        );
+    }
+    if let Some(sources) = list("kv_source_layers") {
+        put(
+            "attention.kv_source_map",
+            Value::Array(sources.into_iter().map(|s| Value::U32(s as u32)).collect()),
+        );
+    }
     if let Some(width) = lookup_u(root, &["moe_intermediate_size"]) {
         put("expert_feed_forward_length", Value::U32(width as u32));
     }
@@ -719,6 +746,10 @@ fn latent_attention_metadata(
     put("attention.indexer.head_count", Value::U32(heads as u32));
     put("attention.indexer.key_length", Value::U32(head_dim as u32));
     put("attention.indexer.top_k", Value::U32(top_k as u32));
+    // The epsilon of the indexer's layer norms, which a vendor's own parameters state.
+    if let Some(eps) = lookup_f(root, &["params.dsa.norm_eps"]) {
+        put("attention.layer_norm_epsilon", Value::F32(eps));
+    }
     let listed: Option<Vec<String>> = lookup(root, &["indexer_types"])
         .and_then(Json::as_array)
         .map(|a| {

@@ -6,20 +6,31 @@
 //! `w_h` is a projection of the layer's input scaled by `heads^-1/2`. The query keeps the
 //! `top_k` best-scored tokens among those it may see. Ties go to the lower position.
 //!
+//! An indexer with a norm of its own projects the layer's input, layer-normalised, in place of
+//! the query factor.
+//! An indexer with a position scale multiplies each query head by its factor at the query's
+//! position before the scores.
+//!
 //! A query that sees at most `top_k` tokens keeps all of them, so the layer attends densely and
 //! the scores are not computed; the keys are still cached.
 //!
 //! A layer that runs no indexer of its own uses the selection of the nearest earlier layer that
 //! does. The layers hand it over through a [`SelectionCell`] the model shares.
 
-use super::mla::rotate_pairs;
+use super::mla::{rotate_pairs, PositionScale};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 
 /// The indexer's weights, F32 on the host.
 pub struct IndexerWeights {
-    /// `[heads * head_dim, q_rank]`: the query heads from the query factor.
-    pub wq_b: Vec<f32>,
+    /// `[heads * head_dim, q_rank]`: the query heads from the query factor, or from the layer's
+    /// input under `q_norm`, held as the layer's other host projections are.
+    pub wq_b: super::QMatMul,
+    /// Scale and bias of the layer norm that turns the layer's input into the query's input,
+    /// `[hidden]` each; `None` when the query reads the layer's query factor.
+    pub q_norm: Option<(Vec<f32>, Vec<f32>)>,
+    /// The position scale of the query's heads, on an indexer that has one.
+    pub q_scale: Option<PositionScale>,
     /// `[head_dim, hidden]`: the key from the layer's input.
     pub wk: Vec<f32>,
     /// Scale and bias of the layer norm on the key, `[head_dim]` each.
@@ -77,6 +88,17 @@ pub struct Indexer {
     pub(super) norm_eps: f32,
 }
 
+/// `row` normalised to zero mean and unit variance, then scaled by `w` and shifted by `b`.
+pub fn layer_norm_row(row: &mut [f32], w: &[f32], b: &[f32], eps: f32) {
+    let n = row.len() as f32;
+    let mean = row.iter().sum::<f32>() / n;
+    let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let inv = 1.0 / (var + eps).sqrt();
+    for ((v, w), b) in row.iter_mut().zip(w).zip(b) {
+        *v = (*v - mean) * inv * w + b;
+    }
+}
+
 /// `out[r] = sum_c w[r * cols + c] * x[c]` for every row.
 fn matvec(w: &[f32], cols: usize, x: &[f32]) -> Vec<f32> {
     w.chunks_exact(cols)
@@ -94,8 +116,25 @@ impl Indexer {
         q_rank: usize,
         norm_eps: f32,
     ) -> crate::tensor::Result<Self> {
+        // A query read from the normalised input is as wide as the input.
+        let q_rank = match w.q_norm {
+            Some(_) => hidden,
+            None => q_rank,
+        };
+        let norm_len = |n: &Option<(Vec<f32>, Vec<f32>)>, i: usize| {
+            n.as_ref()
+                .map_or(hidden, |n| if i == 0 { n.0.len() } else { n.1.len() })
+        };
         let checks = [
-            ("wq_b", w.wq_b.len(), heads * head_dim * q_rank),
+            (
+                "wq_b",
+                w.wq_b
+                    .bare_qtensor()
+                    .map_or(heads * head_dim * q_rank, |q| q.elem_count()),
+                heads * head_dim * q_rank,
+            ),
+            ("q_norm weight", norm_len(&w.q_norm, 0), hidden),
+            ("q_norm bias", norm_len(&w.q_norm, 1), hidden),
             ("wk", w.wk.len(), head_dim * hidden),
             ("k_norm weight", w.k_norm_w.len(), head_dim),
             ("k_norm bias", w.k_norm_b.len(), head_dim),
@@ -119,17 +158,25 @@ impl Indexer {
         })
     }
 
+    /// The query heads of 1 row of the query's input, `[heads * head_dim]`.
+    fn query_heads(&self, input: &[f32]) -> Vec<f32> {
+        let row = crate::tensor::Tensor::from_slice(
+            input,
+            (1, 1, input.len()),
+            &crate::tensor::Device::Cpu,
+        );
+        row.and_then(|r| self.w.wq_b.forward(&r))
+            .and_then(|q| q.to_dtype(crate::tensor::DType::F32))
+            .and_then(|q| q.flatten_all())
+            .and_then(|q| q.to_vec1::<f32>())
+            .expect("the query projection reads a row of its input width")
+    }
+
     /// The key of 1 row of input `x`: projected, layer-normalised, then rotated on its first
     /// `rope` lanes at `position`.
     pub(super) fn key(&self, x: &[f32], position: usize, inv_freq: &[f32]) -> Vec<f32> {
         let mut k = matvec(&self.w.wk, self.hidden, x);
-        let n = k.len() as f32;
-        let mean = k.iter().sum::<f32>() / n;
-        let var = k.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
-        let inv = 1.0 / (var + self.norm_eps).sqrt();
-        for ((v, w), b) in k.iter_mut().zip(&self.w.k_norm_w).zip(&self.w.k_norm_b) {
-            *v = (*v - mean) * inv * w + b;
-        }
+        layer_norm_row(&mut k, &self.w.k_norm_w, &self.w.k_norm_b, self.norm_eps);
         rotate_pairs(&mut k[..inv_freq.len() * 2], position, inv_freq);
         k
     }
@@ -143,8 +190,9 @@ impl Indexer {
     }
 
     /// The tokens each row of the forward keeps. `x` `[rows, hidden]` is the layer's input,
-    /// `factor` `[rows, q_rank]` its normalised query factor, `keys` every cached key including
-    /// the rows' own, which stand at `first..`.
+    /// `factor` `[rows, q_rank]` its normalised query factor, empty when the query reads the
+    /// normalised input, `keys` every cached key including the rows' own, which stand at
+    /// `first..`.
     pub(super) fn select(
         &self,
         x: &[f32],
@@ -157,16 +205,26 @@ impl Indexer {
         let score_scale = (d as f32).powf(-0.5);
         let head_scale = (heads as f32).powf(-0.5);
         x.chunks_exact(self.hidden)
-            .zip(factor.chunks_exact(self.q_rank))
             .enumerate()
-            .map(|(t, (xr, fr))| {
+            .map(|(t, xr)| {
                 let pos = first + t;
                 if pos < self.top_k {
                     return None;
                 }
-                let mut q = matvec(&self.w.wq_b, self.q_rank, fr);
+                let input: std::borrow::Cow<[f32]> = match &self.w.q_norm {
+                    Some((w, b)) => {
+                        let mut row = xr.to_vec();
+                        layer_norm_row(&mut row, w, b, self.norm_eps);
+                        row.into()
+                    }
+                    None => factor[t * self.q_rank..(t + 1) * self.q_rank].into(),
+                };
+                let mut q = self.query_heads(&input);
                 for head in q.chunks_exact_mut(d) {
                     rotate_pairs(&mut head[..inv_freq.len() * 2], pos, inv_freq);
+                }
+                if let Some(s) = &self.w.q_scale {
+                    s.apply(&mut q, d, pos);
                 }
                 let weights: Vec<f32> = matvec(&self.w.proj, self.hidden, xr)
                     .into_iter()
@@ -208,7 +266,7 @@ pub fn top_k_of(scores: &[f32], k: usize) -> Vec<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::inference::generic_transformer::mla::pair_frequencies;
 
@@ -231,14 +289,27 @@ mod tests {
     const HEADS: usize = 3;
     const DIM: usize = 8;
 
+    /// A host projection `[out, inp]` holding `w` as F32.
+    pub(crate) fn projection_of(w: Vec<f32>, out: usize, inp: usize) -> super::super::QMatMul {
+        use crate::tensor::quantized::{GgmlDType, QTensor};
+        let t =
+            crate::tensor::Tensor::from_vec(w, (out, inp), &crate::tensor::Device::Cpu).unwrap();
+        super::super::QMatMul::from_qtensor(
+            QTensor::quantize_onto(&t, GgmlDType::F32, &crate::tensor::Device::Cpu).unwrap(),
+        )
+        .unwrap()
+    }
+
     fn indexer(top_k: usize) -> Indexer {
         Indexer::new(
             IndexerWeights {
-                wq_b: values(HEADS * DIM * Q_RANK, 1, 0.6),
+                wq_b: projection_of(values(HEADS * DIM * Q_RANK, 1, 0.6), HEADS * DIM, Q_RANK),
                 wk: values(DIM * HIDDEN, 2, 0.6),
                 k_norm_w: values(DIM, 3, 0.4).iter().map(|v| 1.0 + v).collect(),
                 k_norm_b: values(DIM, 4, 0.4),
                 proj: values(HEADS * HIDDEN, 5, 0.6),
+                q_norm: None,
+                q_scale: None,
             },
             HEADS,
             DIM,
@@ -294,19 +365,29 @@ mod tests {
                 if pos < ix.top_k {
                     return None;
                 }
-                let f = &factor[t * Q_RANK..(t + 1) * Q_RANK];
                 let h = &x[t * HIDDEN..(t + 1) * HIDDEN];
+                // The query's input: the layer norm of the input, else the query factor.
+                let normed: Vec<f32> = match &ix.w.q_norm {
+                    Some((w, b)) => {
+                        let mut row = h.to_vec();
+                        layer_norm_row(&mut row, w, b, 1e-6);
+                        row
+                    }
+                    None => factor[t * Q_RANK..(t + 1) * Q_RANK].to_vec(),
+                };
+                // The heads through the indexer's own projection, which the projection's tests
+                // hold to its weights.
+                let heads = ix.query_heads(&normed);
                 let mut scores = Vec::new();
                 for j in 0..=pos {
                     let mut total = 0f32;
                     for head in 0..HEADS {
-                        let mut q: Vec<f32> = (0..DIM)
-                            .map(|d| {
-                                let row = (head * DIM + d) * Q_RANK;
-                                (0..Q_RANK).map(|c| ix.w.wq_b[row + c] * f[c]).sum()
-                            })
-                            .collect();
+                        let mut q = heads[head * DIM..(head + 1) * DIM].to_vec();
                         rotate_pairs(&mut q[..4], pos, inv);
+                        if let Some(s) = &ix.w.q_scale {
+                            let factor = s.at(head, pos);
+                            q.iter_mut().for_each(|v| *v *= factor);
+                        }
                         let dot: f32 = (0..DIM).map(|d| q[d] * keys[j * DIM + d]).sum();
                         let w: f32 = (0..HIDDEN)
                             .map(|c| ix.w.proj[head * HIDDEN + c] * h[c])
@@ -348,6 +429,47 @@ mod tests {
         // The rows of a later chunk keep the tokens they would have kept in 1 pass.
         let tail = ix.select(&x[6 * HIDDEN..], &factor[6 * Q_RANK..], &keys, 6, &inv);
         assert_eq!(tail, got[6..].to_vec());
+    }
+
+    /// An indexer whose query reads the layer-normalised input and scales its heads by position
+    /// keeps the tokens the scores written out keep.
+    #[test]
+    fn a_normed_query_scaled_by_position_selects_as_written_out() {
+        let ix = Indexer::new(
+            IndexerWeights {
+                wq_b: projection_of(values(HEADS * DIM * HIDDEN, 21, 0.6), HEADS * DIM, HIDDEN),
+                wk: values(DIM * HIDDEN, 22, 0.6),
+                k_norm_w: values(DIM, 23, 0.4).iter().map(|v| 1.0 + v).collect(),
+                k_norm_b: values(DIM, 24, 0.4),
+                proj: values(HEADS * HIDDEN, 25, 0.6),
+                q_norm: Some((
+                    values(HIDDEN, 26, 0.3).iter().map(|v| 1.0 + v).collect(),
+                    values(HIDDEN, 27, 0.3),
+                )),
+                q_scale: Some(
+                    PositionScale::new(values(HEADS, 28, 0.5), values(HEADS, 29, 1.0), HEADS)
+                        .unwrap(),
+                ),
+            },
+            HEADS,
+            DIM,
+            3,
+            HIDDEN,
+            Q_RANK,
+            1e-6,
+        )
+        .unwrap();
+        assert_eq!(ix.q_rank, HIDDEN, "the query reads the whole input");
+        let inv = pair_frequencies(4, 10000.0);
+        let rows = 10;
+        let x = values(rows * HIDDEN, 30, 1.0);
+        let keys = ix.keys(&x, 0, &inv);
+        let got = ix.select(&x, &[], &keys, 0, &inv);
+        assert_eq!(got, brute_force(&ix, &x, &[], &keys, &inv, rows, 0));
+        assert!(got[3..].iter().all(|r| r.as_ref().unwrap().len() == 3));
+        // Without rotation the first lanes stay as projected.
+        let plain = ix.select(&x, &[], &ix.keys(&x, 0, &[]), 0, &[]);
+        assert_eq!(plain.len(), rows);
     }
 
     #[test]

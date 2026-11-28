@@ -72,6 +72,53 @@ enum Op {
     },
 }
 
+/// A tensor stored as fp8 matrices with tile scales, read in place from the mapping: 1 pair for a
+/// matrix, 1 pair per expert for a stack of routed experts.
+pub(super) struct Fp8Tiles {
+    rows: usize,
+    cols: usize,
+    block: usize,
+    /// Per matrix: the part and listing of its bytes, then of its scales.
+    pairs: Vec<[(usize, TensorInfo); 2]>,
+}
+
+impl Fp8Tiles {
+    /// Each matrix as an fp8 weight over the bytes of `parts`.
+    fn weights(
+        &self,
+        parts: &[DensePart],
+    ) -> Result<Vec<crate::tensor::blockscaled::fp8::Fp8Weight>> {
+        use crate::tensor::blockscaled::fp8::{Fp8Weight, ScaleFormat};
+        let mapped = |(p, info): &(usize, TensorInfo)| {
+            let part = &parts[*p];
+            let at = (part.content.tensor_data_offset + info.offset) as usize;
+            crate::tensor::mapped::MappedBytes::new(part.mmap.clone(), at, info.size_in_bytes())
+        };
+        self.pairs
+            .iter()
+            .map(|[values, scales]| {
+                Fp8Weight::with_scales(
+                    mapped(values)?,
+                    mapped(scales)?,
+                    ScaleFormat::F32,
+                    self.rows,
+                    self.cols,
+                    self.block,
+                )
+            })
+            .collect()
+    }
+
+    /// Bytes of the tiles and their scales as stored.
+    fn stored_bytes(&self) -> u64 {
+        self.pairs
+            .iter()
+            .flatten()
+            .map(|(_, info)| info.size_in_bytes() as u64)
+            .sum()
+    }
+}
+
 /// The shards of a checkpoint, and the header the loader reads the model from.
 pub struct DenseCheckpoint {
     pub(super) parts: Vec<DensePart>,
@@ -80,6 +127,8 @@ pub struct DenseCheckpoint {
     pub(super) computed: (Content, Vec<u8>),
     /// The tensors made from stored ones, by the loader's name.
     pub(super) assembled: HashMap<String, Assembly>,
+    /// The tensors stored as fp8 tiles, by the loader's name: the host reads them in place.
+    pub(super) fp8: HashMap<String, Fp8Tiles>,
     /// The metadata of `base` and every tensor of every part.
     pub content: Content,
     /// Rotary lanes are paired as a GGUF file pairs them (adjacent), which a vendor's native
@@ -113,6 +162,7 @@ struct Listed {
 struct Translation {
     direct: HashMap<String, (usize, TensorInfo)>,
     assembled: HashMap<String, Assembly>,
+    fp8: HashMap<String, Fp8Tiles>,
 }
 
 fn dtype_of(s: &str) -> Option<GgmlDType> {
@@ -225,9 +275,19 @@ fn fp8_block_of(root: &serde_json::Value) -> Option<usize> {
     }
 }
 
+/// The names the tensor that holds the tile scales of the fp8 weight `name` takes: the
+/// framework's `<stem>.weight_scale_inv`, then a vendor's `<stem>.qscale_weight`.
+fn fp8_scale_names(name: &str) -> [String; 2] {
+    let vendor = match name.strip_suffix(".weight") {
+        Some(stem) => format!("{stem}.qscale_weight"),
+        None => format!("{name}.qscale_weight"),
+    };
+    [format!("{name}_scale_inv"), vendor]
+}
+
 /// The name of the tensor that holds the tile scales of the fp8 weight `name`.
 fn fp8_scales_of(name: &str) -> String {
-    format!("{name}_scale_inv")
+    fp8_scale_names(name)[0].clone()
 }
 
 /// The rows of a fused projection grouped by key-value head, as query rows, key rows and
@@ -308,7 +368,7 @@ impl Translation {
         l: &Listed,
         by_name: &HashMap<&str, &Listed>,
         shapes: &Shapes,
-    ) -> Result<(Vec<(usize, TensorInfo)>, usize)> {
+    ) -> Result<([(usize, TensorInfo); 2], usize)> {
         let block = shapes.fp8_block.ok_or_else(|| {
             Error(format!(
                 "{} is fp8 and the configuration gives no square weight_block_size",
@@ -318,8 +378,9 @@ impl Translation {
         let [rows, cols] = l.shape[..] else {
             return Err(Error(format!("{}: an fp8 weight is a matrix", l.name)));
         };
-        let scales = by_name
-            .get(fp8_scales_of(&l.name).as_str())
+        let scales = fp8_scale_names(&l.name)
+            .iter()
+            .find_map(|n| by_name.get(n.as_str()))
             .ok_or_else(|| Error(format!("{} has no {}", l.name, fp8_scales_of(&l.name))))?;
         let tiles = vec![rows.div_ceil(block), cols.div_ceil(block)];
         if scales.dtype != "F32" || scales.shape != tiles {
@@ -328,7 +389,7 @@ impl Translation {
                 l.name, scales.shape, scales.dtype
             )));
         }
-        Ok((vec![Self::source(l)?, Self::source(scales)?], block))
+        Ok(([Self::source(l)?, Self::source(scales)?], block))
     }
 
     /// An fp8 weight read as stored: dequantised to F32 when the loader asks for it.
@@ -346,18 +407,25 @@ impl Translation {
                 l.name
             )));
         };
-        let (srcs, block) = Self::fp8_pair(l, by_name, shapes)?;
+        let (pair, block) = Self::fp8_pair(l, by_name, shapes)?;
+        let (rows, cols) = (l.shape[0], l.shape[1]);
+        // A card widens the matrix; the host reads its tiles in place.
         self.put_assembly(
             name(t),
             Assembly {
                 dtype: GgmlDType::F32,
                 dims: l.shape.clone(),
-                srcs,
-                op: Op::Fp8Blocks {
-                    rows: l.shape[0],
-                    cols: l.shape[1],
-                    block,
-                },
+                srcs: pair.iter().map(|(p, i)| (*p, info_clone(i))).collect(),
+                op: Op::Fp8Blocks { rows, cols, block },
+            },
+        );
+        self.fp8.insert(
+            name(t),
+            Fp8Tiles {
+                rows,
+                cols,
+                block,
+                pairs: vec![pair],
             },
         );
         Ok(())
@@ -400,6 +468,13 @@ impl Translation {
                 self.put_assembly(
                     name(t),
                     gather(GgmlDType::F32, dims.clone(), Op::Map(|x| x + 1.0)),
+                );
+            }
+            Rule::InvExp(t) => {
+                float_dtype(l)?;
+                self.put_assembly(
+                    name(t),
+                    gather(GgmlDType::F32, dims.clone(), Op::Map(|x| (-x).exp())),
                 );
             }
             Rule::NegExp(t) | Rule::NegExpColumn(t) => {
@@ -713,22 +788,23 @@ fn translate_under(
         }
         let first = experts.values().next().expect("a stack has an expert");
         if first.dtype == "F8_E4M3" {
-            let mut srcs = Vec::new();
+            // The experts stay fp8 in the mapping: each is read in place, never widened.
+            let mut pairs = Vec::new();
             for l in experts.values() {
                 if l.shape != first.shape || l.dtype != first.dtype {
                     return Err(Error(format!("{name}: experts differ in shape or type")));
                 }
-                srcs.extend(Translation::fp8_pair(l, &by_name, &shapes)?.0);
+                pairs.push(Translation::fp8_pair(l, &by_name, &shapes)?.0);
             }
             let block = Translation::fp8_pair(first, &by_name, &shapes)?.1;
             let (rows, cols) = (first.shape[0], first.shape[1]);
-            out.put_assembly(
+            out.fp8.insert(
                 name,
-                Assembly {
-                    dtype: GgmlDType::F32,
-                    dims: vec![count, rows, cols],
-                    srcs,
-                    op: Op::Fp8Blocks { rows, cols, block },
+                Fp8Tiles {
+                    rows,
+                    cols,
+                    block,
+                    pairs,
                 },
             );
             continue;
@@ -808,7 +884,7 @@ pub fn text_bytes_under(
             let dtype = match sizes.get(*n)? / elems {
                 4 => "F32",
                 2 => "BF16",
-                1 if sizes.contains_key(&fp8_scales_of(n)) => "F8_E4M3",
+                1 if fp8_scale_names(n).iter().any(|s| sizes.contains_key(s)) => "F8_E4M3",
                 _ => "U8",
             };
             Some(Listed {
@@ -1005,40 +1081,25 @@ impl DenseCheckpoint {
         &self,
         name: &str,
     ) -> Result<Option<Vec<crate::tensor::blockscaled::fp8::Fp8Weight>>> {
-        use crate::tensor::blockscaled::fp8::{Fp8Weight, ScaleFormat};
-        let Some(a) = self.assembled.get(name) else {
-            return Ok(None);
-        };
-        let Op::Fp8Blocks { rows, cols, block } = &a.op else {
-            return Ok(None);
-        };
-        let view = |(p, info): &(usize, TensorInfo)| {
-            let part = &self.parts[*p];
-            let at = (part.content.tensor_data_offset + info.offset) as usize;
-            crate::tensor::mapped::MappedBytes::new(part.mmap.clone(), at, info.size_in_bytes())
-        };
-        a.srcs
-            .chunks_exact(2)
-            .map(|pair| {
-                Fp8Weight::with_scales(
-                    view(&pair[0])?,
-                    view(&pair[1])?,
-                    ScaleFormat::F32,
-                    *rows,
-                    *cols,
-                    *block,
-                )
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(Some)
+        self.fp8
+            .get(name)
+            .map(|t| t.weights(&self.parts))
+            .transpose()
     }
 
     /// Bytes of the shards the fp8 tensor `name` is made of, its tiles and their scales;
     /// `None` for a tensor not made of fp8 tiles.
     pub(super) fn fp8_stored_bytes(&self, name: &str) -> Option<u64> {
-        let a = self.assembled.get(name)?;
-        matches!(a.op, Op::Fp8Blocks { .. })
-            .then(|| a.srcs.iter().map(|(_, i)| i.size_in_bytes() as u64).sum())
+        self.fp8.get(name).map(Fp8Tiles::stored_bytes)
+    }
+
+    /// Bytes of the shards the fp8 tensors of the names that start with `prefix` are made of.
+    pub(super) fn fp8_stored_bytes_under(&self, prefix: &str) -> u64 {
+        self.fp8
+            .iter()
+            .filter(|(name, _)| name.starts_with(prefix))
+            .map(|(_, t)| t.stored_bytes())
+            .sum()
     }
 
     /// Map `shards` and list their tensors under the loader's names. `base` carries the
@@ -1119,6 +1180,20 @@ impl DenseCheckpoint {
             union.insert(name.clone(), info_clone(&info));
             computed_infos.insert(name.clone(), info);
         }
+        // A tensor read in place only, a stack of fp8 experts, is listed as the raw bytes of its
+        // experts: what placement weighs and what the header's expert count and widths are read
+        // from.
+        for (name, t) in &translation.fp8 {
+            if translation.assembled.contains_key(name) {
+                continue;
+            }
+            let info = TensorInfo {
+                ggml_dtype: GgmlDType::I8,
+                shape: Shape::from(vec![t.pairs.len(), t.rows, t.cols]),
+                offset: 0,
+            };
+            union.insert(name.clone(), info);
+        }
         let computed = Content {
             magic: VersionedMagic::GgufV3,
             metadata: HashMap::new(),
@@ -1140,6 +1215,7 @@ impl DenseCheckpoint {
             parts,
             computed: (computed, bytes),
             assembled: translation.assembled,
+            fp8: translation.fp8,
             content,
             adjacent_rope,
             has_head: !layout.head.is_empty(),
@@ -1994,7 +2070,7 @@ mod tests {
     }
 
     /// A weight stored as fp8 beside `weight_scale_inv` is read as the F32 torch computes from
-    /// them, and a stack of such experts as those weights one after another.
+    /// them, and each expert of a stack of such weights as a projection over the same values.
     #[test]
     fn fp8_weights_and_stacks_are_dequantised_with_their_tile_scales() {
         let cfg = fp8_config();
@@ -2014,13 +2090,18 @@ mod tests {
             all.push(named(&scales, &format!("{stem}_scale_inv")));
         }
         let t = translate(&all, l, &cfg).unwrap();
-        let dims = |n: &str| t.assembled[n].dims.clone();
-        assert_eq!(dims("blk.0.attn_q.weight"), vec![129, 130]);
-        assert_eq!(dims("blk.1.ffn_gate_exps.weight"), vec![2, 129, 130]);
+        assert_eq!(t.assembled["blk.0.attn_q.weight"].dims, vec![129, 130]);
         let read = |n: &str| floats(&t.assembled[n].bytes(&parts).unwrap());
         assert_eq!(read("blk.0.attn_q.weight"), expected);
-        let both: Vec<f32> = expected.iter().chain(&expected).copied().collect();
-        assert_eq!(read("blk.1.ffn_gate_exps.weight"), both);
+        let matrix = t.fp8["blk.0.attn_q.weight"].weights(&parts).unwrap();
+        assert_eq!(matrix.len(), 1);
+        assert_eq!(matrix[0].dense_f32(), expected);
+        let stack = &t.fp8["blk.1.ffn_gate_exps.weight"];
+        assert_eq!((stack.pairs.len(), stack.rows, stack.cols), (2, 129, 130));
+        assert!(!t.assembled.contains_key("blk.1.ffn_gate_exps.weight"));
+        for (e, w) in stack.weights(&parts).unwrap().iter().enumerate() {
+            assert_eq!(w.dense_f32(), expected, "expert {e}");
+        }
     }
 
     /// An fp8 weight without scales, with scales of another shape, or in a checkpoint that

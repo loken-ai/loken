@@ -92,7 +92,15 @@ pub fn parse_config_json(dir: &str) -> Result<AwqConfigJson> {
             }
         }
     };
-    let v: serde_json::Value = serde_json::from_str(&txt)?;
+    let mut v: serde_json::Value = serde_json::from_str(&txt)?;
+    // A vendor's release keeps its own parameters beside the library's configuration; the keys
+    // only they state are read under `params`.
+    let params = std::fs::read_to_string(format!("{dir}/params.json"))
+        .ok()
+        .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok());
+    if let (Some(params), Some(root)) = (params, v.as_object_mut()) {
+        root.entry("params").or_insert(params);
+    }
     let hf_arch = v
         .get("architectures")
         .and_then(|a| a.get(0))

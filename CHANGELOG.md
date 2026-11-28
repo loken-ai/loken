@@ -8,6 +8,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 - Experts: run IQ4_XS experts through the exact kernels.
 - Models: serve GLM-5.3 from its FP8 checkpoint on the host.
+- Models: serve the text of Mistral Large 4 from its FP8 checkpoint.
 - Vulkan: run gated attention, shared experts, sigmoid routing and Q5_K weights.
 - Models: run IQ1_S, IQ1_M and TQ2_0 experts on a card in their own type.
 - Audio: time each word and cut long recordings at their silences.

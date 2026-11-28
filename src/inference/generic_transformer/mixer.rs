@@ -26,7 +26,8 @@ pub enum MixerKind {
     /// Gated delta-rule linear attention: `attn_qkv`, `attn_gate`, `ssm_{alpha,beta}` or
     /// `ssm_ba`, `ssm_{conv1d,a,dt,norm,out}`.
     DeltaNet,
-    /// Latent attention: `attn_q_a`, `attn_q_b`, `attn_kv_a_mqa`, `attn_kv_a_norm`, `attn_kv_b`.
+    /// Latent attention: `attn_kv_b` with `attn_q_a` and `attn_q_b` or `attn_q`, and
+    /// `attn_kv_a_mqa` with `attn_kv_a_norm` unless the layer reads another's latent rows.
     Mla,
     /// Latent attention over 1 shared key head: `attn_q_a` and `attn_kv` without
     /// `attn_kv_a_mqa`, under either spelling.
@@ -46,7 +47,7 @@ pub fn layer_mixer_kind(content: &gguf_file::Content, il: usize) -> MixerKind {
     };
     // A converter writes the latent tensors bare or with the `.weight` suffix.
     let has_either = |stem: &str| has(stem) || has(&format!("{stem}.weight"));
-    if has("attn_kv_a_mqa.weight") {
+    if has("attn_kv_a_mqa.weight") || has("attn_kv_b.weight") {
         MixerKind::Mla
     } else if has_either("attn_q_a") && has_either("attn_kv") {
         MixerKind::LatentMqa

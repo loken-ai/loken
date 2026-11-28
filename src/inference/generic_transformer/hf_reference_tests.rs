@@ -75,6 +75,22 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 const COMPOSITE: &[&str] = &["config.json", "model.safetensors"];
 /// The files of the same weights in the vendor's native layout.
 const NATIVE: &[&str] = &["params.json", "consolidated.safetensors"];
+/// The files of a checkpoint whose weights a vendor stores in its native layout beside the
+/// library's configuration.
+const RELEASE: &[&str] = &["config.json", "params.json", "consolidated.safetensors"];
+
+/// The files of the folder's checkpoint: the library's layout, or the vendor's release when
+/// the folder holds no library weights.
+fn files_of(name: &str) -> &'static [&'static str] {
+    match vectors_root()
+        .join(name)
+        .join("model.safetensors")
+        .is_file()
+    {
+        true => COMPOSITE,
+        false => RELEASE,
+    }
+}
 
 /// The folder's checkpoint in `files`, copied to a scratch directory with an empty tokenizer,
 /// built as the server builds a dense safetensors checkpoint on a host-only plan.
@@ -105,7 +121,7 @@ fn load_files_on(
             .map_err(|e| crate::tensor::Error::msg(e.to_string()))?
             .n_layers;
         let plan = match cards.is_empty() {
-            true => HeteroPlan::calculate_with_kv(layers, 1 << 20, &[], &[], 1.0, 0),
+            true => host_plan(layers),
             false => HeteroPlan::forced_gpu(layers, layers, 0),
         };
         GenericWeights::Awq {
@@ -123,6 +139,11 @@ fn load_files_on(
     })();
     let _ = std::fs::remove_dir_all(&dir);
     built.unwrap_or_else(|e| panic!("{name}: load failed: {e}"))
+}
+
+/// A plan that keeps all `layers` on the host.
+fn host_plan(layers: usize) -> HeteroPlan {
+    HeteroPlan::calculate_with_kv(layers, 1 << 20, &[], &[], 1.0, 0)
 }
 
 fn logits(model: &mut GenericHeteroTransformer, ids: &[u32], pos: usize) -> Vec<f32> {
@@ -162,7 +183,7 @@ fn prompt_and_next(reference: &Json) -> (Vec<u32>, Vec<u32>) {
 /// The folder's checkpoint gives the reference's logits over the prompt and at each next
 /// token, the reference's greedy ids fed back in turn.
 fn check(name: &str) {
-    check_files(name, COMPOSITE);
+    check_files(name, files_of(name));
 }
 
 /// [`check`] of the folder's `files`.
@@ -284,38 +305,46 @@ reference_logits! {
     glm_moe_dsa_sparse_matches_reference: "glm_moe_dsa_sparse";
     glm_moe_dsa_fp8_matches_reference: "glm_moe_dsa_fp8";
     glm_moe_dsa_mtp_matches_reference: "glm_moe_dsa_mtp";
+    mistral_large4_matches_reference: "mistral_large4";
 }
 
 /// A checkpoint that stores its projections as fp8 tiles is read in place on the host: the
-/// layers hold views of the shards, its experts among them, and no widened copy.
+/// layers hold views of the shards, its experts among them, and no widened copy. The query is
+/// read so through a low-rank factor or in 1 step.
 #[test]
 fn an_fp8_checkpoint_is_read_in_place() {
-    let model = load_files("glm_moe_dsa_fp8", COMPOSITE);
-    for (i, layer) in model.layers.iter().enumerate() {
-        assert_eq!(
-            layer.attn_output.format_name(),
-            "f8_e4m3",
-            "layer {i}: the output"
-        );
-        let super::mixer::Mixer::Mla(mla) = &layer.mixer else {
-            panic!("layer {i}: a latent attention");
-        };
-        assert_eq!(mla.query_format(), "f8_e4m3", "layer {i}: the query");
-        match layer.moe.as_ref() {
-            Some(moe) => {
-                assert!(moe.block_scaled.is_some(), "layer {i}: the experts");
-                let shared = moe.shared_expert.as_ref().expect("a shared expert");
-                assert_eq!(
-                    shared.up.format_name(),
-                    "f8_e4m3",
-                    "layer {i}: the shared expert"
-                );
-            }
-            None => assert_eq!(
-                layer.ffn_down.format_name(),
+    for name in ["glm_moe_dsa_fp8", "mistral_large4"] {
+        let model = load_files(name, files_of(name));
+        for (i, layer) in model.layers.iter().enumerate() {
+            assert_eq!(
+                layer.attn_output.format_name(),
                 "f8_e4m3",
-                "layer {i}: the FFN"
-            ),
+                "{name}: layer {i}: the output"
+            );
+            let super::mixer::Mixer::Mla(mla) = &layer.mixer else {
+                panic!("{name}: layer {i}: a latent attention");
+            };
+            assert_eq!(
+                mla.query_format(),
+                "f8_e4m3",
+                "{name}: layer {i}: the query"
+            );
+            match layer.moe.as_ref() {
+                Some(moe) => {
+                    assert!(moe.block_scaled.is_some(), "{name}: layer {i}: the experts");
+                    let shared = moe.shared_expert.as_ref().expect("a shared expert");
+                    assert_eq!(
+                        shared.up.format_name(),
+                        "f8_e4m3",
+                        "{name}: layer {i}: the shared expert"
+                    );
+                }
+                None => assert_eq!(
+                    layer.ffn_down.format_name(),
+                    "f8_e4m3",
+                    "{name}: layer {i}: the FFN"
+                ),
+            }
         }
     }
 }
@@ -403,7 +432,7 @@ fn check_layers(name: &str) {
     let layers = reference["layers"]
         .as_array()
         .unwrap_or_else(|| panic!("{name}: reference.json has layers"));
-    let mut model = load_files(name, COMPOSITE);
+    let mut model = load_files(name, files_of(name));
     assert_eq!(model.layers.len(), layers.len(), "{name}: the layers");
     let ids = Tensor::from_vec(prompt.clone(), (1usize, prompt.len()), &Device::Cpu).unwrap();
     let (mut hidden, _) = model.embed_stage(&ids, 0).unwrap();
@@ -464,6 +493,7 @@ reference_layers! {
     glm_moe_dsa_dense_layers_match_reference: "glm_moe_dsa_dense";
     glm_moe_dsa_sparse_layers_match_reference: "glm_moe_dsa_sparse";
     glm_moe_dsa_fp8_layers_match_reference: "glm_moe_dsa_fp8";
+    mistral_large4_layers_match_reference: "mistral_large4";
 }
 
 /// The checkpoint whose attention adds an ALiBi bias is read as one only the host runs; one
@@ -909,4 +939,105 @@ fn gemma4_verify_gives_its_decode_steps(cards: &HashMap<usize, Device>) {
             "{name}: step {i} after a cut verify differs"
         );
     }
+}
+
+/// The released Mistral Large 4 checkpoint's first layers, up to the first that rotates nothing,
+/// run on the output of the layer before them, give the outputs
+/// `scripts/mistral_large4_vectors.py` writes from the same weights, with the cosine the logits
+/// keep.
+///
+/// The layers cover a dense feed-forward, routed experts and both rotations.
+/// The checkpoint is read through a scratch directory that links its shards and holds its
+/// configuration cut to those layers.
+#[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the released checkpoint in the model store"
+)]
+fn the_released_layers_match_the_reference() {
+    const REPO: &str = "models--mistralai--Mistral-Large-4-1T-A52B";
+    let Some(snapshot) = crate::inference::load::hf_config::tests::speech_snapshot_of(REPO) else {
+        eprintln!("the released checkpoint is not in the test store");
+        return;
+    };
+    let reference: Json = serde_json::from_str(
+        &std::fs::read_to_string(crate::test_reference("mistral_large4", "layers.json")).unwrap(),
+    )
+    .unwrap();
+    let prompt: Vec<u32> = reference["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_u64().unwrap() as u32)
+        .collect();
+    let layers = reference["layers"].as_array().unwrap();
+
+    let dir = scratch("mistral_large4-released");
+    let mut config: Json =
+        serde_json::from_str(&std::fs::read_to_string(snapshot.join("config.json")).unwrap())
+            .unwrap();
+    let first_unrotated = config["text_config"]["no_rope_layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|r| r.as_u64() == Some(0))
+        .expect("a layer rotates nothing");
+    let released_layers = first_unrotated + 1;
+    assert_eq!(layers.len(), released_layers, "the reference's layers");
+    let text = config["text_config"].as_object_mut().unwrap();
+    text.insert("num_hidden_layers".into(), released_layers.into());
+    for list in text.values_mut() {
+        if let Some(items) = list.as_array_mut().filter(|a| a.len() > released_layers) {
+            items.truncate(released_layers);
+        }
+    }
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    std::fs::copy(snapshot.join("params.json"), dir.join("params.json")).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), "{}").unwrap();
+    for entry in std::fs::read_dir(&snapshot).unwrap().flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".safetensors") {
+            std::os::unix::fs::symlink(entry.path(), dir.join(&name)).unwrap();
+        }
+    }
+    let dir_str = dir.to_string_lossy().to_string();
+    let (_, shards) =
+        crate::inference::load::awq_loader::checkpoint_shards(std::path::Path::new(&dir_str))
+            .unwrap();
+    let plan = host_plan(released_layers);
+    let mut model = GenericWeights::Awq {
+        dir: &dir_str,
+        shards: &shards,
+    }
+    .build(
+        &HashMap::new(),
+        &plan,
+        crate::inference::engine::llm_engine::KvQuant::Off,
+        None,
+        false,
+        false,
+    )
+    .unwrap_or_else(|e| panic!("the released checkpoint did not load: {e}"));
+    let ids = Tensor::from_vec(prompt.clone(), (1usize, prompt.len()), &Device::Cpu).unwrap();
+    let (mut hidden, _) = model.embed_stage(&ids, 0).unwrap();
+    for (i, want) in layers.iter().enumerate() {
+        hidden = model
+            .run_layers_in(hidden, None, 0, prompt.len(), i, i + 1)
+            .unwrap()
+            .0;
+        let got = hidden
+            .flatten_all()
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let cos = cosine(&got, &floats(want, "hidden"));
+        eprintln!("released layer {i}: cosine {cos}");
+        assert!(
+            cos >= MIN_COSINE,
+            "released layer {i}: cosine {cos} with the reference's output"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

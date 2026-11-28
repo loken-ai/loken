@@ -269,6 +269,8 @@ const FACTS: &[(&str, ArchFacts)] = &[
             ..ADJACENT
         },
     ),
+    // The latent attention rotates adjacent lane pairs of its own rope slice.
+    ("mistral_large4", ADJACENT),
     ("stablelm", HALF_SPLIT),
     ("starcoder2", HALF_SPLIT),
     ("olmo2", HALF_SPLIT),

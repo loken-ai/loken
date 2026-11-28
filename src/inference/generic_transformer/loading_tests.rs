@@ -1022,6 +1022,11 @@ gguf_loads! {
         sigmoid_router: true,
         ..hybrid("glm_moe_dsa", vec![Mix::Mla; 4]).moe()
     };
+    mistral_large4_loads_from_gguf: Recipe {
+        dense_blocks: vec![0],
+        shared_expert: true,
+        ..hybrid("mistral_large4", vec![Mix::Mla; 4]).moe()
+    };
     nemotron_h_moe_loads_from_gguf: Recipe {
         ffn_blocks: vec![1],
         ffn: Ffn::MoeUngated,
@@ -3453,7 +3458,11 @@ const READ_AS: [(&str, &str, &str); 4] = [
 
 /// Architectures whose safetensors are tested only against the reference's logits, in
 /// `hf_reference_tests.rs`: the architecture and its folder under `tests/vectors/hf`.
-const REFERENCE_TESTED: [(&str, &str); 2] = [("gemma4", "gemma4"), ("glm_moe_dsa", "glm_moe_dsa")];
+const REFERENCE_TESTED: [(&str, &str); 3] = [
+    ("gemma4", "gemma4"),
+    ("glm_moe_dsa", "glm_moe_dsa"),
+    ("mistral_large4", "mistral_large4"),
+];
 
 /// Architectures whose publisher ships no safetensors the loader can read, and why.
 const NO_SAFETENSORS: [(&str, &str); 2] = [

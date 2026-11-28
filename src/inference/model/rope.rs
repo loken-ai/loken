@@ -102,6 +102,44 @@ pub fn precomput_freqs_cis_host(
     ))
 }
 
+/// The angular frequency of each lane pair of a `head_dim` wide rotation, stretched by YaRN when
+/// `yarn` is given.
+///
+/// A pair whose wavelength completes more than `beta_fast` turns over the original context keeps
+/// its frequency.
+/// A pair that completes fewer than `beta_slow` turns is divided by the factor.
+/// The pairs between are mixed on a linear ramp.
+/// Without `yarn` these are [`inverse_frequencies`].
+pub fn yarn_frequencies(head_dim: usize, freq_base: f32, yarn: Option<YarnParams>) -> Vec<f32> {
+    let Some(y) = yarn else {
+        return inverse_frequencies(head_dim, freq_base);
+    };
+    let half = head_dim / 2;
+    if half == 0 {
+        return Vec::new();
+    }
+    // dim index where a given number of rotations completes over orig_ctx
+    let find_dim = |num_rot: f32| -> f32 {
+        (head_dim as f32 * (y.orig_ctx / (num_rot * 2.0 * std::f32::consts::PI)).ln())
+            / (2.0 * freq_base.ln())
+    };
+    let low = find_dim(y.beta_fast).floor().max(0.0);
+    let high = find_dim(y.beta_slow).ceil().min((half - 1) as f32);
+    let denom = (high - low).max(1e-3);
+    // Counted in pairs like the plain table above, because the ramp is indexed by pair
+    // while the exponent is indexed by dimension.
+    (0..head_dim.div_ceil(2))
+        .map(|pair| {
+            let pos_freq = freq_base.powf((2 * pair) as f32 / head_dim as f32);
+            let extrap = 1.0 / pos_freq; // original (high-freq dims)
+            let interp = 1.0 / (y.factor * pos_freq); // ÷factor (low-freq dims)
+            let ramp = ((pair as f32 - low) / denom).clamp(0.0, 1.0);
+            // ramp=0 (high freq) -> extrap; ramp=1 (low freq) -> interp
+            interp * ramp + extrap * (1.0 - ramp)
+        })
+        .collect()
+}
+
 /// `precomput_freqs_cis` with optional YaRN context-extension scaling. With
 /// `yarn == None` this is bit-identical to the plain rope table.
 pub fn precomput_freqs_cis_yarn(
@@ -128,32 +166,7 @@ pub fn precomput_freqs_cis_scaled(
     // Number of precomputed positions. MUST cover the KV window the model was
     // loaded with, else prefilling past it fails with `narrow: pos+n > table_len`.
     let table_seq_len = table_seq_len.max(1);
-    let theta: Vec<f32> = match yarn {
-        None => inverse_frequencies(head_dim, freq_base),
-        Some(y) => {
-            let half = head_dim / 2;
-            // dim index where a given number of rotations completes over orig_ctx
-            let find_dim = |num_rot: f32| -> f32 {
-                (head_dim as f32 * (y.orig_ctx / (num_rot * 2.0 * std::f32::consts::PI)).ln())
-                    / (2.0 * freq_base.ln())
-            };
-            let low = find_dim(y.beta_fast).floor().max(0.0);
-            let high = find_dim(y.beta_slow).ceil().min((half - 1) as f32);
-            let denom = (high - low).max(1e-3);
-            // Counted in pairs like the plain table above, because the ramp is indexed by pair
-            // while the exponent is indexed by dimension.
-            (0..head_dim.div_ceil(2))
-                .map(|pair| {
-                    let pos_freq = freq_base.powf((2 * pair) as f32 / head_dim as f32);
-                    let extrap = 1.0 / pos_freq; // original (high-freq dims)
-                    let interp = 1.0 / (y.factor * pos_freq); // ÷factor (low-freq dims)
-                    let ramp = ((pair as f32 - low) / denom).clamp(0.0, 1.0);
-                    // ramp=0 (high freq) -> extrap; ramp=1 (low freq) -> interp
-                    interp * ramp + extrap * (1.0 - ramp)
-                })
-                .collect()
-        }
-    };
+    let theta = yarn_frequencies(head_dim, freq_base, yarn);
     let theta: Vec<f32> = match linear {
         Some(f) => theta.iter().map(|t| t / f).collect(),
         None => theta,

@@ -1,10 +1,10 @@
 //! Latent attention on the host.
 //!
-//! A layer projects its input to a low-rank query factor and to 1 latent row per token. The
-//! latent row is a `kv_lora_rank` vector, normalised, beside a `rope_dim` position key that is
-//! rotated. The layer caches that row and nothing else: the keys and values of every head are
-//! linear in the latent, `k_nope = W_UK c` and `v = W_UV c`, with both matrices cut from one
-//! `kv_b` projection.
+//! A layer projects its input to a query, through a low-rank factor or in 1 step, and to 1
+//! latent row per token. The latent row is a `kv_lora_rank` vector, normalised, beside a
+//! `rope_dim` position key that is rotated. The layer caches that row and nothing else: the keys
+//! and values of every head are linear in the latent, `k_nope = W_UK c` and `v = W_UV c`, with
+//! both matrices cut from one `kv_b` projection.
 //!
 //! A query attends in the latent space. Its non-rotated part is carried through `W_UK` once, so a
 //! score is `q_abs . c + q_pe . k_pe` against every cached row, and the weighted latents go
@@ -14,6 +14,15 @@
 //! A layer may carry a sparse indexer (`dsa.rs`) that picks, per query, the tokens it attends to,
 //! or reuse the pick of an earlier layer; without either it attends to every token it may see.
 //!
+//! A layer may attend over the latent rows an earlier layer projected instead of its own.
+//! It caches a copy of them and keeps its own `kv_b`.
+//!
+//! A layer with a position scale multiplies each head of its query by
+//! `slope * ln(position + 1) + bias`, the head's own slope and bias.
+//!
+//! A layer without a rope slice rotates nothing: its query and its latent row carry no position
+//! key.
+//!
 //! The mixer returns the heads' values side by side, before the layer's output projection.
 //! Rotation pairs adjacent lanes of the rotated slice, for the query and the position key alike.
 
@@ -21,7 +30,7 @@ use super::dsa::{Indexer, Selected, SelectionCell};
 use super::mla_config::MlaMeta;
 use super::{DType, Device, QMatMul, Result, Tensor};
 use rayon::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// What a layer keeps of the tokens it has seen: 1 latent row and 1 rotated position key
 /// per token, `kv_lora_rank + rope_dim` values each, and 1 indexer key per token on a layer
@@ -36,19 +45,104 @@ pub struct MlaState {
     pub index_keys: Vec<f32>,
 }
 
+/// How a layer projects its input to the heads of its query.
+pub enum MlaQuery {
+    /// A low-rank factor, normalised, then lifted to the heads.
+    Factored {
+        q_a: QMatMul,
+        /// Scale of the norm on the query factor, `[q_lora_rank]`.
+        q_a_norm: Vec<f32>,
+        q_b: QMatMul,
+    },
+    /// The heads projected from the input in 1 step, `n_head * qk_dim` outputs.
+    Direct(QMatMul),
+}
+
+/// Where a layer's latent rows come from.
+pub enum LatentRows {
+    /// Projected from the layer's input.
+    Own {
+        /// Projects to the latent row and the position key, `kv_lora_rank + rope_dim` outputs.
+        kv_a: QMatMul,
+        /// Scale of the norm on the latent row, `[kv_lora_rank]`.
+        kv_a_norm: Vec<f32>,
+    },
+    /// The rows an earlier layer of the forward projected, read from the cell it fills.
+    Shared(Arc<RowsCell>),
+}
+
+/// A factor per head that grows with the log of the query's position:
+/// `slope * ln(position + 1) + bias`.
+#[derive(Clone, Debug)]
+pub struct PositionScale {
+    slope: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+impl PositionScale {
+    /// The scale of `heads` heads, refused when a vector holds another count.
+    pub fn new(slope: Vec<f32>, bias: Vec<f32>, heads: usize) -> Result<Self> {
+        if slope.len() != heads || bias.len() != heads {
+            return Err(crate::tensor::Error::msg(format!(
+                "a position scale of {} slopes and {} biases for {heads} heads",
+                slope.len(),
+                bias.len()
+            )));
+        }
+        Ok(Self { slope, bias })
+    }
+
+    /// The factor of head `head` at `position`.
+    pub fn at(&self, head: usize, position: usize) -> f32 {
+        self.slope[head] * (position as f32 + 1.0).ln() + self.bias[head]
+    }
+
+    /// Each `width` wide head of `row` multiplied by its factor at `position`.
+    pub fn apply(&self, row: &mut [f32], width: usize, position: usize) {
+        for (h, head) in row.chunks_exact_mut(width).enumerate() {
+            let f = self.at(h, position);
+            head.iter_mut().for_each(|v| *v *= f);
+        }
+    }
+}
+
+/// The latent rows a layer projected in the forward in progress, for the later layers that
+/// attend over them.
+#[derive(Default)]
+pub struct RowsCell(Mutex<Option<(usize, Arc<Vec<f32>>)>>);
+
+impl RowsCell {
+    /// Leaves the rows of the positions from `first` on.
+    pub fn put(&self, first: usize, rows: Vec<f32>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((first, Arc::new(rows)));
+    }
+
+    /// The `count` rows of `width` values from position `first`, or why a layer cannot use
+    /// what is held.
+    pub fn get(&self, first: usize, count: usize, width: usize) -> Result<Arc<Vec<f32>>> {
+        match self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some((at, rows)) if *at == first && rows.len() == count * width => Ok(rows.clone()),
+            Some((at, rows)) => Err(crate::tensor::Error::msg(format!(
+                "the held latent rows are {} values from position {at}, this forward reads \
+                 {count} rows of {width} from {first}",
+                rows.len()
+            ))),
+            None => Err(crate::tensor::Error::msg(
+                "a layer that reads another's latent rows ran before that layer",
+            )),
+        }
+    }
+}
+
 /// The weights of a latent attention layer, F32 where the mixer reads them on the host.
 pub struct MlaWeights {
-    pub q_a: QMatMul,
-    /// Scale of the norm on the query factor, `[q_lora_rank]`.
-    pub q_a_norm: Vec<f32>,
-    pub q_b: QMatMul,
-    /// Projects to the latent row and the position key, `kv_lora_rank + rope_dim` outputs.
-    pub kv_a: QMatMul,
-    /// Scale of the norm on the latent row, `[kv_lora_rank]`.
-    pub kv_a_norm: Vec<f32>,
+    pub query: MlaQuery,
+    pub latent: LatentRows,
     /// `[n_head * (nope_dim + v_dim), kv_lora_rank]`: per head, `nope_dim` rows of `W_UK`, then
     /// `v_dim` rows of `W_UV`.
     pub kv_b: Vec<f32>,
+    /// The position scale of the query's heads, on a layer that has one.
+    pub q_scale: Option<PositionScale>,
 }
 
 /// A latent attention layer.
@@ -67,6 +161,8 @@ pub struct Mla {
     /// Where the model's layers leave and find their selection; present when the model has an
     /// indexer, on the layers that run it and on the ones that reuse its selection.
     selection: Option<Arc<SelectionCell>>,
+    /// Where the layer leaves the latent rows it projects, when later layers attend over them.
+    published: Option<Arc<RowsCell>>,
     pub state: Option<MlaState>,
     /// Times the state was dropped or replaced.
     pub(super) moves: u64,
@@ -83,9 +179,7 @@ pub fn rms_norm_row(row: &mut [f32], scale: &[f32], eps: f32) {
 
 /// The rotation frequencies of `dim` lanes at base `base`.
 pub fn pair_frequencies(dim: usize, base: f32) -> Vec<f32> {
-    (0..dim / 2)
-        .map(|j| 1.0 / base.powf(2.0 * j as f32 / dim as f32))
-        .collect()
+    super::rope::yarn_frequencies(dim, base, None)
 }
 
 /// Lane pair `(2j, 2j + 1)` of `row` rotated by `position * inv_freq[j]`.
@@ -99,13 +193,13 @@ pub fn rotate_pairs(row: &mut [f32], position: usize, inv_freq: &[f32]) {
 }
 
 impl Mla {
-    /// The layer over `weights`. `scale` multiplies a score; `rope_base` is the frequency base
-    /// of the rotated slice.
+    /// The layer over `weights`. `scale` multiplies a score; `inv_freq` is the rotation
+    /// frequency of each lane pair of the rotated slice.
     pub fn new(
         meta: MlaMeta,
         n_head: usize,
         w: MlaWeights,
-        rope_base: f32,
+        inv_freq: Vec<f32>,
         scale: f32,
         norm_eps: f32,
     ) -> Result<Self> {
@@ -114,21 +208,37 @@ impl Mla {
                 "latent attention: {what} holds {got} values, the header says {want}"
             ))
         };
-        let q_rank = meta.q_lora_rank.ok_or_else(|| {
-            crate::tensor::Error::msg("latent attention without a query factor is not read")
-        })?;
-        if w.q_a_norm.len() != q_rank {
-            return Err(bad("the query norm", w.q_a_norm.len(), q_rank));
+        match (&w.query, meta.q_lora_rank) {
+            (MlaQuery::Factored { q_a_norm, .. }, Some(q_rank)) => {
+                if q_a_norm.len() != q_rank {
+                    return Err(bad("the query norm", q_a_norm.len(), q_rank));
+                }
+            }
+            (MlaQuery::Direct(_), None) => {}
+            _ => {
+                return Err(crate::tensor::Error::msg(
+                    "latent attention: the query's tensors and the header's query rank disagree",
+                ))
+            }
         }
-        if w.kv_a_norm.len() != meta.kv_lora_rank {
-            return Err(bad("the latent norm", w.kv_a_norm.len(), meta.kv_lora_rank));
+        if let LatentRows::Own { kv_a_norm, .. } = &w.latent {
+            if kv_a_norm.len() != meta.kv_lora_rank {
+                return Err(bad("the latent norm", kv_a_norm.len(), meta.kv_lora_rank));
+            }
         }
         let want = n_head * (meta.nope_dim + meta.v_dim) * meta.kv_lora_rank;
         if w.kv_b.len() != want {
             return Err(bad("kv_b", w.kv_b.len(), want));
         }
+        if inv_freq.len() * 2 != meta.rope_dim {
+            return Err(bad(
+                "the rotation frequencies",
+                inv_freq.len() * 2,
+                meta.rope_dim,
+            ));
+        }
         Ok(Self {
-            inv_freq: pair_frequencies(meta.rope_dim, rope_base),
+            inv_freq,
             meta,
             n_head,
             w,
@@ -136,9 +246,17 @@ impl Mla {
             norm_eps,
             indexer: None,
             selection: None,
+            published: None,
             state: None,
             moves: 0,
         })
+    }
+
+    /// The layer leaving the latent rows it projects in `cell`, for the later layers that
+    /// attend over them.
+    pub fn with_published_rows(mut self, cell: Arc<RowsCell>) -> Self {
+        self.published = Some(cell);
+        self
     }
 
     /// The layer in a model with a sparse indexer: it runs `indexer` when it has one, else it
@@ -165,9 +283,12 @@ impl Mla {
         self.selection.as_ref()
     }
 
-    /// The format the query projection runs in, by its GGUF name.
+    /// The format the projection to the query's heads runs in, by its GGUF name.
     pub fn query_format(&self) -> &'static str {
-        self.w.q_b.format_name()
+        match &self.w.query {
+            MlaQuery::Factored { q_b, .. } => q_b.format_name(),
+            MlaQuery::Direct(q) => q.format_name(),
+        }
     }
 
     /// Tokens held.
@@ -216,29 +337,36 @@ impl Mla {
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
             .contiguous()?;
-        let q_rank = self.meta.q_lora_rank.unwrap_or(0);
         let width = self.row_width();
         let qk = self.meta.qk_dim();
+        let floats = |t: Tensor| -> Result<Vec<f32>> {
+            t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
+        };
 
-        // The query: factor, norm, per-head projection, rotation of each head's rotated slice.
-        let mut factor = self
-            .w
-            .q_a
-            .forward(&host)?
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        for row in factor.chunks_exact_mut(q_rank) {
-            rms_norm_row(row, &self.w.q_a_norm, self.norm_eps);
+        // The query: per-head projection, through a normalised factor when the layer has one,
+        // rotation of each head's rotated slice, then the position scale.
+        let (factor, mut q) = match &self.w.query {
+            MlaQuery::Factored { q_a, q_a_norm, q_b } => {
+                let q_rank = q_a_norm.len();
+                let mut factor = floats(q_a.forward(&host)?)?;
+                for row in factor.chunks_exact_mut(q_rank) {
+                    rms_norm_row(row, q_a_norm, self.norm_eps);
+                }
+                let factor_tensor =
+                    Tensor::from_vec(factor.clone(), (1, seq, q_rank), &Device::Cpu)?;
+                let q = floats(q_b.forward(&factor_tensor)?)?;
+                (factor, q)
+            }
+            MlaQuery::Direct(q) => (Vec::new(), floats(q.forward(&host)?)?),
+        };
+        if q.len() != seq * self.n_head * qk {
+            return Err(crate::tensor::Error::msg(format!(
+                "latent attention: the query projection gives {} values for {seq} rows of {} \
+                 heads of {qk}",
+                q.len(),
+                self.n_head
+            )));
         }
-        let factor_tensor = Tensor::from_vec(factor.clone(), (1, seq, q_rank), &Device::Cpu)?;
-        let mut q = self
-            .w
-            .q_b
-            .forward(&factor_tensor)?
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
         for (t, token) in q.chunks_exact_mut(self.n_head * qk).enumerate() {
             for head in token.chunks_exact_mut(qk) {
                 rotate_pairs(
@@ -247,26 +375,33 @@ impl Mla {
                     &self.inv_freq,
                 );
             }
+            if let Some(s) = &self.w.q_scale {
+                s.apply(token, qk, index_pos + t);
+            }
         }
 
-        // The cache rows: normalised latent, rotated position key.
-        let mut rows = self
-            .w
-            .kv_a
-            .forward(&host)?
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        for (t, row) in rows.chunks_exact_mut(width).enumerate() {
-            let (latent, key) = row.split_at_mut(self.meta.kv_lora_rank);
-            rms_norm_row(latent, &self.w.kv_a_norm, self.norm_eps);
-            rotate_pairs(key, index_pos + t, &self.inv_freq);
-        }
+        // The cache rows: normalised latent, rotated position key, or the rows an earlier
+        // layer projected. A layer that reads them reads before it changes its cache.
+        let rows = match &self.w.latent {
+            LatentRows::Own { kv_a, kv_a_norm } => {
+                let mut rows = floats(kv_a.forward(&host)?)?;
+                for (t, row) in rows.chunks_exact_mut(width).enumerate() {
+                    let (latent, key) = row.split_at_mut(self.meta.kv_lora_rank);
+                    rms_norm_row(latent, kv_a_norm, self.norm_eps);
+                    rotate_pairs(key, index_pos + t, &self.inv_freq);
+                }
+                rows
+            }
+            LatentRows::Shared(cell) => cell.get(index_pos, seq, width)?.to_vec(),
+        };
         // A layer that reuses a selection reads it before it changes its cache.
         let reused = match (&self.indexer, &self.selection) {
             (None, Some(cell)) => Some(cell.get(index_pos, seq)?),
             _ => None,
         };
+        if let Some(cell) = &self.published {
+            cell.put(index_pos, rows.clone());
+        }
         let mut state = self.state.take().unwrap_or_default();
         state.rows.extend_from_slice(&rows);
         state.len += seq;
@@ -399,28 +534,35 @@ mod tests {
             rope_dim: 4,
             v_dim: 5,
             index: None,
+            rope_layers: None,
+            kv_source: None,
         }
     }
 
     fn layer(seed: u64) -> Mla {
         let m = meta();
         let w = MlaWeights {
-            q_a: projection(10, HIDDEN, seed),
-            q_a_norm: values(10, seed + 1, 0.5).iter().map(|v| 1.0 + v).collect(),
-            q_b: projection(HEADS * m.qk_dim(), 10, seed + 2),
-            kv_a: projection(m.kv_lora_rank + m.rope_dim, HIDDEN, seed + 3),
-            kv_a_norm: values(12, seed + 4, 0.5).iter().map(|v| 1.0 + v).collect(),
+            query: MlaQuery::Factored {
+                q_a: projection(10, HIDDEN, seed),
+                q_a_norm: values(10, seed + 1, 0.5).iter().map(|v| 1.0 + v).collect(),
+                q_b: projection(HEADS * m.qk_dim(), 10, seed + 2),
+            },
+            latent: LatentRows::Own {
+                kv_a: projection(m.kv_lora_rank + m.rope_dim, HIDDEN, seed + 3),
+                kv_a_norm: values(12, seed + 4, 0.5).iter().map(|v| 1.0 + v).collect(),
+            },
             kv_b: values(
                 HEADS * (m.nope_dim + m.v_dim) * m.kv_lora_rank,
                 seed + 5,
                 0.4,
             ),
+            q_scale: None,
         };
         Mla::new(
             m.clone(),
             HEADS,
             w,
-            8_000_000.0,
+            pair_frequencies(m.rope_dim, 8_000_000.0),
             1.0 / (m.qk_dim() as f32).sqrt(),
             1e-6,
         )
@@ -448,6 +590,16 @@ mod tests {
         x: &Tensor,
         pick: &dyn Fn(usize) -> Option<Vec<u32>>,
     ) -> Vec<f32> {
+        expanded_reference_over(mla, mla, x, pick)
+    }
+
+    /// [`expanded_reference`] of `mla` over the latent rows `rows_of` projects.
+    fn expanded_reference_over(
+        mla: &Mla,
+        rows_of: &Mla,
+        x: &Tensor,
+        pick: &dyn Fn(usize) -> Option<Vec<u32>>,
+    ) -> Vec<f32> {
         let m = &mla.meta;
         let (kv, rope, nope, v) = (m.kv_lora_rank, m.rope_dim, m.nope_dim, m.v_dim);
         let seq = x.dims()[1];
@@ -457,23 +609,35 @@ mod tests {
                 .unwrap();
             flat(&p.forward(&t).unwrap())
         };
-        let mut factor = proj(&mla.w.q_a, &host, HIDDEN);
-        for r in factor.chunks_exact_mut(10) {
-            rms_norm_row(r, &mla.w.q_a_norm, mla.norm_eps);
-        }
-        let mut q = proj(&mla.w.q_b, &factor, 10);
-        let mut kvr = proj(&mla.w.kv_a, &host, HIDDEN);
+        let mut q = match &mla.w.query {
+            MlaQuery::Factored { q_a, q_a_norm, q_b } => {
+                let mut factor = proj(q_a, &host, HIDDEN);
+                for r in factor.chunks_exact_mut(q_a_norm.len()) {
+                    rms_norm_row(r, q_a_norm, mla.norm_eps);
+                }
+                proj(q_b, &factor, q_a_norm.len())
+            }
+            MlaQuery::Direct(p) => proj(p, &host, HIDDEN),
+        };
+        let LatentRows::Own { kv_a, kv_a_norm } = &rows_of.w.latent else {
+            panic!("the rows come from a layer that projects its own");
+        };
+        let mut kvr = proj(kv_a, &host, HIDDEN);
         let qk = m.qk_dim();
         for (t, token) in q.chunks_exact_mut(HEADS * qk).enumerate() {
-            for head in token.chunks_exact_mut(qk) {
+            for (h, head) in token.chunks_exact_mut(qk).enumerate() {
                 rotate_pairs(&mut head[nope..], t, &mla.inv_freq);
+                if let Some(s) = &mla.w.q_scale {
+                    let f = s.slope[h] * ((t + 1) as f32).ln() + s.bias[h];
+                    head.iter_mut().for_each(|v| *v *= f);
+                }
             }
         }
         let width = kv + rope;
         for (t, row) in kvr.chunks_exact_mut(width).enumerate() {
             let (latent, key) = row.split_at_mut(kv);
-            rms_norm_row(latent, &mla.w.kv_a_norm, mla.norm_eps);
-            rotate_pairs(key, t, &mla.inv_freq);
+            rms_norm_row(latent, kv_a_norm, rows_of.norm_eps);
+            rotate_pairs(key, t, &rows_of.inv_freq);
         }
         let per_head = nope + v;
         // key[j][h] = [W_UK c_j | k_pe_j], value[j][h] = W_UV c_j
@@ -578,7 +742,7 @@ mod tests {
         let m = meta();
         let mut w = layer(4).w;
         w.kv_b.pop();
-        assert!(Mla::new(m, HEADS, w, 1e4, 1.0, 1e-6).is_err());
+        assert!(Mla::new(m, HEADS, w, pair_frequencies(4, 1e4), 1.0, 1e-6).is_err());
     }
 
     const INDEX_HEADS: usize = 2;
@@ -586,7 +750,11 @@ mod tests {
 
     fn indexer(top_k: usize, seed: u64) -> Indexer {
         let w = IndexerWeights {
-            wq_b: values(INDEX_HEADS * INDEX_DIM * 10, seed, 0.6),
+            wq_b: crate::inference::generic_transformer::dsa::tests::projection_of(
+                values(INDEX_HEADS * INDEX_DIM * 10, seed, 0.6),
+                INDEX_HEADS * INDEX_DIM,
+                10,
+            ),
             wk: values(INDEX_DIM * HIDDEN, seed + 1, 0.6),
             k_norm_w: values(INDEX_DIM, seed + 2, 0.4)
                 .iter()
@@ -594,6 +762,8 @@ mod tests {
                 .collect(),
             k_norm_b: values(INDEX_DIM, seed + 3, 0.4),
             proj: values(INDEX_HEADS * HIDDEN, seed + 4, 0.6),
+            q_norm: None,
+            q_scale: None,
         };
         Indexer::new(w, INDEX_HEADS, INDEX_DIM, top_k, HIDDEN, 10, 1e-6).unwrap()
     }
@@ -695,5 +865,121 @@ mod tests {
         assert!(shared.state.as_ref().unwrap().index_keys.is_empty());
         // Rows the first layer did not run are refused.
         assert!(shared.forward(&input(1, 16), 9).is_err());
+    }
+
+    /// A layer whose heads are projected in 1 step, with no rope slice and a position scale.
+    fn direct_layer(seed: u64, nope: bool) -> Mla {
+        let mut m = meta();
+        m.q_lora_rank = None;
+        if nope {
+            m.rope_layers = Some(vec![false]);
+            m = m.of_layer(0);
+        }
+        let w = MlaWeights {
+            query: MlaQuery::Direct(projection(HEADS * m.qk_dim(), HIDDEN, seed)),
+            latent: LatentRows::Own {
+                kv_a: projection(m.kv_lora_rank + m.rope_dim, HIDDEN, seed + 3),
+                kv_a_norm: values(12, seed + 4, 0.5).iter().map(|v| 1.0 + v).collect(),
+            },
+            kv_b: values(
+                HEADS * (m.nope_dim + m.v_dim) * m.kv_lora_rank,
+                seed + 5,
+                0.4,
+            ),
+            q_scale: Some(
+                PositionScale::new(
+                    values(HEADS, seed + 6, 0.5),
+                    values(HEADS, seed + 7, 0.3)
+                        .iter()
+                        .map(|v| 1.0 + v)
+                        .collect(),
+                    HEADS,
+                )
+                .unwrap(),
+            ),
+        };
+        let inv_freq = pair_frequencies(m.rope_dim, 1e4);
+        Mla::new(
+            m.clone(),
+            HEADS,
+            w,
+            inv_freq,
+            1.0 / (m.qk_dim() as f32).sqrt(),
+            1e-6,
+        )
+        .unwrap()
+    }
+
+    fn worst_of(got: &[f32], want: &[f32]) -> f32 {
+        assert_eq!(got.len(), want.len());
+        got.iter()
+            .zip(want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max)
+    }
+
+    /// A query projected in 1 step and scaled by position, with or without a rope slice, attends
+    /// as over the expanded keys and values.
+    #[test]
+    fn a_direct_query_with_a_position_scale_equals_the_expanded_attention() {
+        for nope in [false, true] {
+            let mut mla = direct_layer(21, nope);
+            assert_eq!(mla.meta.rope_dim, if nope { 0 } else { 4 });
+            assert_eq!(mla.meta.qk_dim(), 10);
+            let x = input(7, 22);
+            let got = flat(&mla.forward(&x, 0).unwrap());
+            let want = expanded_reference(&mla, &x, &|_| None);
+            let worst = worst_of(&got, &want);
+            assert!(worst <= 1e-5, "nope {nope}: worst {worst}");
+            assert_eq!(mla.state.as_ref().unwrap().rows.len(), 7 * mla.row_width());
+            // Token by token gives the same rows.
+            let mut steps = direct_layer(21, nope);
+            let mut parts = Vec::new();
+            for t in 0..7 {
+                let row = x.narrow(1, t, 1).unwrap().contiguous().unwrap();
+                parts.extend(flat(&steps.forward(&row, t).unwrap()));
+            }
+            assert_eq!(got, parts, "nope {nope}");
+        }
+    }
+
+    /// A layer that reads the latent rows of an earlier layer attends over them with its own
+    /// `kv_b`, keeps a copy of them, and refuses to run before that layer.
+    #[test]
+    fn a_layer_attends_over_the_latent_rows_an_earlier_layer_projected() {
+        let cell = Arc::new(RowsCell::default());
+        let mut source = direct_layer(31, true).with_published_rows(cell.clone());
+        let mut reader = direct_layer(41, true);
+        reader.w.latent = LatentRows::Shared(cell.clone());
+        let x = input(6, 32);
+        assert!(reader.forward(&x, 0).is_err(), "no rows held yet");
+        assert_eq!(reader.len(), 0, "a refused forward changes nothing");
+        let first = flat(&source.forward(&x, 0).unwrap());
+        let got = flat(&reader.forward(&x, 0).unwrap());
+        let want = expanded_reference_over(&reader, &source, &x, &|_| None);
+        let worst = worst_of(&got, &want);
+        assert!(worst <= 1e-5, "worst {worst}");
+        assert_ne!(first, got, "the reader's own kv_b and query");
+        assert_eq!(
+            reader.state.as_ref().unwrap().rows,
+            source.state.as_ref().unwrap().rows
+        );
+        // The next token continues both caches; a reader that skips a forward is refused.
+        let row = input(1, 33);
+        source.forward(&row, 6).unwrap();
+        reader.forward(&row, 6).unwrap();
+        assert_eq!(reader.len(), 7);
+        assert!(reader.forward(&row, 7).is_err());
+    }
+
+    #[test]
+    fn a_position_scale_grows_with_the_log_of_the_position() {
+        let s = PositionScale::new(vec![0.5, -1.0], vec![1.0, 2.0], 2).unwrap();
+        assert_eq!(s.at(0, 0), 1.0);
+        assert!((s.at(1, 4) - (2.0 - 5f32.ln())).abs() < 1e-6);
+        let mut row = vec![1.0, 1.0, 2.0, 2.0];
+        s.apply(&mut row, 2, 0);
+        assert_eq!(row, vec![1.0, 1.0, 4.0, 4.0]);
+        assert!(PositionScale::new(vec![1.0], vec![1.0, 2.0], 2).is_err());
     }
 }
