@@ -18,8 +18,7 @@ use crate::inference::model::moondream::quantized as moondream;
 use crate::tensor::{Device, Tensor};
 
 use crate::inference::engine::llm_engine::{
-    VisionTower, ADAPTIVE_PREFILL_CHUNK, ADAPTIVE_PREFILL_FREE, PREFILL_CHUNK_TOKENS,
-    PREFILL_CHUNK_TOKENS_MIN,
+    VisionTower, ADAPTIVE_PREFILL_CHUNK, ADAPTIVE_PREFILL_FREE,
 };
 
 /// Boxed backend as stored in `LoadedModelState`.
@@ -31,19 +30,11 @@ pub(crate) type BoxedModelBackend = Box<dyn ModelBackend>;
 /// ModelVariant`: the engine's `Mutex` provides exclusive access, preventing
 /// concurrent `RefCell` mutation inside the model types - each backend struct
 /// declares `unsafe impl Send` on that basis.
-/// Starting prefill chunk sized so the per-forward activation working set
-/// (~`chunk x widest_ffn x f32 x 2 live buffers`) stays within an L3-fit budget.
-/// Calibrated so the widest-FFN dense model (mistral-nemo, ffn=14336) lands at
-/// 1024 (measured safe); narrower / MoE models get up to 2048. The only measured
-/// win is a prompt whose length lands just past a chunk boundary (a tiny final
-/// chunk re-streams the whole weight set for a few tokens) - a bigger chunk folds
-/// that remainder into one pass; larger remainders amortise so it is neutral.
-/// Bit-identical (chunk size never changes the logits). `widest_ffn == 0`
-/// (unknown) keeps the 512 default. The OOM ladder still halves from here.
-/// Memoised against the residency epoch. The answer is a four-rung ladder over the free
-/// VRAM, so it cannot change between two requests that load nothing - but it was recomputed
-/// per request, and each recomputation probed both cards with a stability loop AND trimmed
-/// the memory pools. Measured at four device probes per `/api/generate`, on every model.
+/// The starting prefill chunk: the rows the free memory affords at the bytes a row keeps live.
+/// The chunk size never changes the logits.
+/// The OOM ladder halves from it.
+/// Memoised against the residency epoch: two requests that load nothing find the same free
+/// memory, and a sizing probes the cards and trims the pools.
 static CHUNK_MEMO: std::sync::Mutex<Option<(u64, PrefillShape, PrefillSizing)>> =
     std::sync::Mutex::new(None);
 
@@ -55,42 +46,115 @@ pub(crate) struct PrefillSizing {
     pub tightest_free: Option<u64>,
 }
 
-/// What a model's prefill asks of a card per token, and the chunk it wants.
+/// What a model's prefill asks of a card per token, and the rows its plan keeps room for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillShape {
-    /// Card bytes one token of a chunk keeps live at the model's widest point.
+    /// Card bytes one token of a chunk keeps live: what the model's forwards were measured to
+    /// keep, or [`row_bytes_before_a_forward`] before one ran.
     pub bytes_per_token: usize,
-    /// Card bytes a chunk keeps live whatever its length (a mixer's block temporaries).
+    /// Card bytes a chunk keeps live whatever its length.
     pub fixed_bytes: usize,
-    /// The chunk the model runs best at, when free memory allows it: 0 keeps the ladder's own top
-    /// rung (2048).
-    pub target_chunk: usize,
-    /// The share of free card memory a chunk may take is one over this: the rest is left for what
-    /// else a forward allocates. A shape that counts every live buffer itself takes a larger share.
-    pub share: usize,
+    /// Rows of the chunk the plan keeps room for at load, see [`reserved_chunk_rows`].
+    /// A prefill takes the rows the free memory affords then, more or fewer.
+    pub reserve_rows: usize,
     /// The cards the model runs on, one bit per ordinal: the chunk is sized from the least free of
     /// them, since each holds its own layers' activations. Zero for every card, as one total.
     pub cards: u64,
 }
 
+/// What one row of a prompt makes in a layer, in values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayerRow {
+    /// The width of the hidden state.
+    pub hidden: usize,
+    /// The streams of the residual: 1 for a plain residual.
+    pub streams: usize,
+    /// The widths of the attention's queries, keys and values together.
+    pub attention: usize,
+    /// The width of the dense or shared feed-forward, 0 without one.
+    pub ffn: usize,
+    /// The routed experts: their count, the experts a row takes and an expert's width.
+    pub experts: Option<(usize, usize, usize)>,
+}
+
+/// Card bytes a row of a prompt keeps live in a layer before a forward has measured it: in F32,
+/// the residual it enters and leaves with, its norm, the attention's queries, keys, values and
+/// output, the feed-forward's gate, up and output rows, and the rows of its routed experts.
+pub fn row_bytes_before_a_forward(row: &LayerRow) -> usize {
+    let f = std::mem::size_of::<f32>();
+    let residual = 2 * row.streams.max(1) * row.hidden;
+    let dense = match row.ffn {
+        0 => 0,
+        ffn => 2 * ffn + row.hidden,
+    };
+    let routed = row.experts.map_or(0, |(_, used, width)| {
+        crate::inference::generic_transformer::expert_tier::prefill_bytes_per_token(
+            used, row.hidden, width,
+        )
+    });
+    f * (residual + row.hidden + row.attention + row.hidden + dense) + routed
+}
+
+/// Rows one tile of the prefill's products takes.
+pub fn prefill_tile_rows() -> usize {
+    #[cfg(feature = "gpu")]
+    return crate::inference::moe_cuda::MMQ_X_MAX;
+    #[cfg(not(feature = "gpu"))]
+    return 1;
+}
+
+/// Rows of the chunk a plan keeps room for at load: one tile of the products, and for routed
+/// experts (`experts` is their count and the experts a row takes) the rows that give each
+/// expert a full tile on average.
+pub fn reserved_chunk_rows(experts: Option<(usize, usize)>) -> usize {
+    let tile = prefill_tile_rows();
+    match experts {
+        Some((count, used)) if used > 0 => tile * count.div_ceil(used),
+        _ => tile,
+    }
+}
+
+/// The rows of the chunk each placed model's plan kept room for, by the hidden width, the
+/// residual streams and the routed experts of its rows.
+type RowKey = (usize, usize, Option<(usize, usize, usize)>);
+static RESERVE_ROWS: std::sync::Mutex<Vec<(RowKey, usize)>> = std::sync::Mutex::new(Vec::new());
+
+fn row_key(row: &LayerRow) -> RowKey {
+    (row.hidden, row.streams.max(1), row.experts)
+}
+
+/// Takes in that the plan of a model whose rows make `row` kept room for chunks of `rows` rows.
+pub(crate) fn note_reserve_rows(row: &LayerRow, rows: usize) {
+    let key = row_key(row);
+    let mut kept = RESERVE_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(k, _)| *k != key);
+    kept.push((key, rows));
+}
+
 impl PrefillShape {
-    /// The shape of a model that knows only its widest FFN: two f32 buffers of it per token (the
-    /// gate and the up projection), an eighth of the free memory.
-    pub(crate) fn from_widest_ffn(widest_ffn: usize) -> Self {
+    /// The shape of a model before a forward measured it, from what a row makes in its widest
+    /// layer: the rows its plan kept room for, else [`reserved_chunk_rows`].
+    pub(crate) fn before_a_forward(row: &LayerRow) -> Self {
+        let planned = RESERVE_ROWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(k, _)| *k == row_key(row))
+            .map(|&(_, rows)| rows);
         Self {
-            bytes_per_token: widest_ffn * 4 * 2,
+            bytes_per_token: row_bytes_before_a_forward(row),
             fixed_bytes: 0,
-            target_chunk: 0,
-            share: 8,
+            reserve_rows: planned.unwrap_or_else(|| {
+                reserved_chunk_rows(row.experts.map(|(count, used, _)| (count, used)))
+            }),
             cards: 0,
         }
     }
 }
 
-/// The chunk an earlier prefill shrank to, held between the smallest chunk and `chunk`.
-/// A `chunk` under the smallest chunk is a prompt shorter than it: the chunk is then the prompt.
+/// The chunk an earlier prefill shrank to, held between one row and `chunk`.
 fn remembered_chunk(remembered: usize, chunk: usize) -> usize {
-    remembered.clamp(PREFILL_CHUNK_TOKENS_MIN.min(chunk), chunk)
+    remembered.clamp(1, chunk.max(1))
 }
 
 /// What a card has for a prefill's chunks once the prompt is read, in bytes.
@@ -125,11 +189,20 @@ pub(crate) fn rows_beside_the_prompt(
         .min()
 }
 
-/// The chunk a prefill starts at: `first`, or the largest rung of the ladder under it that the
-/// `rows` afforded beside the prompt hold.
-/// A chunk the rows hold is kept.
+/// The chunk a prefill starts at: `first`, halved while the `rows` afforded beside the prompt
+/// hold fewer, as a refused chunk would be.
 pub(crate) fn chunk_beside_the_prompt(first: usize, rows: Option<usize>) -> usize {
-    rows.map_or(first, |rows| first.min(chunk_for_rows(rows, first)))
+    let Some(rows) = rows else {
+        return first;
+    };
+    let mut chunk = first;
+    while chunk > rows {
+        match halved_chunk(chunk) {
+            Some(half) => chunk = half,
+            None => break,
+        }
+    }
+    chunk
 }
 
 /// `e`, the failure of a prefill pass of a model on `cards` (one bit per ordinal), marked for a
@@ -141,23 +214,16 @@ fn placed_elsewhere(cards: u64, e: crate::tensor::Error) -> crate::tensor::Error
     }
 }
 
-/// The chunk a prefill takes after `chunk` ran out of card memory: half of it, down to the
-/// smallest chunk, and none once it is there.
+/// The chunk a prefill takes after `chunk` ran out of card memory: half of it, down to one row,
+/// and none once it is there.
 fn halved_chunk(chunk: usize) -> Option<usize> {
-    (chunk > PREFILL_CHUNK_TOKENS_MIN).then(|| (chunk / 2).max(PREFILL_CHUNK_TOKENS_MIN))
+    (chunk > 1).then_some(chunk / 2)
 }
 
 /// Card bytes a prefill chunk of `rows` rows of a model of `shape` takes, beside the `history`
 /// its layers read back.
 pub(crate) fn chunk_bytes(shape: &PrefillShape, rows: usize, history: u64) -> u64 {
-    ((rows * shape.bytes_per_token + shape.fixed_bytes) as u64)
-        .saturating_mul(shape.share.max(1) as u64)
-        .saturating_add(history)
-}
-
-/// Rows of the chunk a prefill of a long prompt by a model of `shape` wants.
-pub(crate) fn wanted_chunk_rows(shape: &PrefillShape) -> usize {
-    shape.target_chunk.max(2048)
+    ((rows * shape.bytes_per_token + shape.fixed_bytes) as u64).saturating_add(history)
 }
 
 /// What a prefill takes card memory from, in the order it is asked.
@@ -189,13 +255,20 @@ pub(crate) trait PrefillRoomSource {
     fn free(&self) -> u64;
     /// Gives back memory of `kind` for `bytes` more free bytes; true when anything was given.
     fn give(&mut self, kind: PrefillRoom, bytes: u64) -> bool;
+    /// Whether this model's conversation states go to host memory when they give their card
+    /// room, rather than being dropped.
+    fn states_move_to_host(&self) -> bool {
+        false
+    }
 }
 
 /// Asks `room` for card memory for a prefill, one kind of [`PREFILL_ROOM_ORDER`] at a time,
 /// until it reads what that kind is asked for; the kinds that gave anything, in order.
 ///
 /// A kind that costs no conversation is asked for `need`, what the chunk the model wants needs.
-/// A conversation state is asked only for `least`, what the smallest chunk needs.
+/// So are this model's conversation states when they go to host memory: they come back with a
+/// copy.
+/// Another conversation state is asked only for `least`, what the smallest chunk needs.
 /// A smaller chunk costs this prompt more passes.
 /// A dropped state costs its conversation a read of all its tokens.
 pub(crate) fn take_prefill_room(
@@ -207,6 +280,7 @@ pub(crate) fn take_prefill_room(
     for kind in PREFILL_ROOM_ORDER {
         let want = match kind {
             PrefillRoom::OthersSpare | PrefillRoom::ExpertSlots => need,
+            PrefillRoom::KeptStates if room.states_move_to_host() => need,
             PrefillRoom::OthersStates | PrefillRoom::KeptStates => least.min(need),
         };
         let have = room.free();
@@ -337,6 +411,10 @@ impl PrefillRoomSource for BackendRoom<'_> {
         self.0 .0.free_device_memory().unwrap_or(0)
     }
 
+    fn states_move_to_host(&self) -> bool {
+        self.0 .0.snapshots_move_to_host()
+    }
+
     fn give(&mut self, kind: PrefillRoom, bytes: u64) -> bool {
         let want = self.free().saturating_add(bytes);
         match kind {
@@ -411,7 +489,7 @@ fn prefill_sizing_uncached(shape: PrefillShape) -> PrefillSizing {
     let per_token = shape.bytes_per_token;
     if per_token == 0 {
         return PrefillSizing {
-            chunk: PREFILL_CHUNK_TOKENS,
+            chunk: prefill_tile_rows(),
             tightest_free: None,
         };
     }
@@ -419,36 +497,36 @@ fn prefill_sizing_uncached(shape: PrefillShape) -> PrefillSizing {
     // before the cards are measured, so a request is sized from what the cards have and not
     // from what the one before left cached.
     crate::inference::place::ladder::release_pools();
-    // Derived from what the card actually has free, not from a constant: a near-full card is
-    // not handed the chunk of an empty one and left to discover the difference by running out
-    // of memory. A share of the free VRAM, because the activation peak is not the only thing a
-    // forward allocates: the attention transients and the KV growth come out of the same pool.
+    let host = || {
+        usize::try_from(crate::inference::place::layer_executor::host_spill_budget_bytes())
+            .unwrap_or(usize::MAX)
+    };
     let mut free =
         crate::inference::place::vram_manager::tightest_free_on_cards(shape.cards) as usize;
     // A model with layers on the host keeps their activations in host memory too.
     if shape.cards == 0 && free > 0 {
-        let host = crate::inference::place::layer_executor::host_spill_budget_bytes();
-        free = free.min(usize::try_from(host).unwrap_or(usize::MAX));
+        free = free.min(host());
     }
-    if free == 0 {
-        // No CUDA, or nothing to probe: the host path is bounded by RAM, which this is not
-        // measuring, so keep the conservative default rather than inventing a number.
-        return PrefillSizing {
-            chunk: PREFILL_CHUNK_TOKENS,
-            tightest_free: None,
-        };
+    // Without a card the host's memory holds the chunk.
+    let card = free > 0;
+    if !card {
+        free = host();
     }
     let raw = affordable_rows(free, &shape);
-    let top = shape.target_chunk.max(2048);
+    // The chunk the plan kept room for, halved while the memory holds fewer rows: a prompt is
+    // then read in the same chunks whatever the free memory beyond it, and gives the same bits
+    // run after run.
+    let chunk = chunk_beside_the_prompt(shape.reserve_rows.max(1), Some(raw.max(1)));
     tracing::info!(
-        "prefill chunk: {:.2} GB free, {} B per token + {:.0} MB fixed, ladder top {top}: rows {raw}",
+        "prefill chunk of {chunk} rows: {:.2} GB free, {} B per token + {:.0} MB fixed, {raw} rows afforded, {} planned",
         free as f64 / 1e9,
         per_token,
-        shape.fixed_bytes as f64 / 1e6
+        shape.fixed_bytes as f64 / 1e6,
+        shape.reserve_rows
     );
     PrefillSizing {
-        chunk: chunk_for_rows(raw, top),
-        tightest_free: Some(free as u64),
+        chunk,
+        tightest_free: card.then_some(free as u64),
     }
 }
 
@@ -485,28 +563,10 @@ thread_local! {
     pub(crate) static PREFILL_TAKES_KEPT_STATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Rows of a chunk that `free` card bytes afford a model of `shape`: a share of the free memory,
-/// less what a chunk keeps live whatever its length, over what each row keeps live.
+/// Rows of a chunk that `free` card bytes afford a model of `shape`: the free memory less what a
+/// chunk keeps live whatever its length, over what each row keeps live.
 pub(crate) fn affordable_rows(free: usize, shape: &PrefillShape) -> usize {
-    (free / shape.share.max(1)).saturating_sub(shape.fixed_bytes) / shape.bytes_per_token.max(1)
-}
-
-/// The chunk a prefill starts at when `raw` rows are affordable and the model wants `top`: the
-/// largest rung of the ladder that fits.
-pub(crate) fn chunk_for_rows(raw: usize, top: usize) -> usize {
-    if raw >= top {
-        top
-    } else if raw >= 2048 {
-        2048
-    } else if raw >= 1024 {
-        1024
-    } else if raw >= PREFILL_CHUNK_TOKENS {
-        PREFILL_CHUNK_TOKENS
-    } else {
-        // Below the default the ladder in `forward_prefill_chunked` takes over, but starting
-        // it lower saves the passes that would only have failed.
-        raw.max(PREFILL_CHUNK_TOKENS_MIN)
-    }
+    free.saturating_sub(shape.fixed_bytes) / shape.bytes_per_token.max(1)
 }
 
 /// One layer of exported KV rows per entry: `(k, v)` as f32, or `None` where the
@@ -602,19 +662,23 @@ pub(crate) trait ModelBackend: Send {
     }
 
     /// Widest FFN intermediate dim across the model's layers (the activation-peak
-    /// driver used to size the prefill chunk). `0` (default) keeps the 512 chunk.
+    /// driver used to size the prefill chunk). `0` (default) when the model does not say.
     fn widest_ffn(&self) -> usize {
         0
     }
 
-    /// What this model's prefill asks of a card per token and the chunk it wants; by default
-    /// the activation of its widest FFN.
+    /// What this model's prefill asks of a card per token; by default what a row makes in its
+    /// widest feed-forward.
     fn prefill_shape(&self) -> PrefillShape {
-        PrefillShape::from_widest_ffn(self.widest_ffn())
+        PrefillShape::before_a_forward(&LayerRow {
+            streams: 1,
+            ffn: self.widest_ffn(),
+            ..LayerRow::default()
+        })
     }
 
     /// Chunked prefill: forward `x` (shape `[1, seq]`) in
-    /// `PREFILL_CHUNK_TOKENS`-token slices at increasing `index_pos`,
+    /// chunks at increasing `index_pos`,
     /// returning only the LAST chunk's logits - the next-token prediction,
     /// which is the only thing prefill needs. Each chunk appends its full
     /// K/V to the cache and is masked causally against all prior positions;
@@ -651,6 +715,12 @@ pub(crate) trait ModelBackend: Send {
     /// the K and V rows of every position before it, in F16.
     /// The demand of a prefill chunk grows with it.
     fn prefill_history_bytes(&self, _upto: usize) -> u64 {
+        0
+    }
+
+    /// Card bytes each row of a prefill forward reaching position `upto` makes against the
+    /// positions before it, beside what a row keeps live whatever the position.
+    fn prefill_row_bytes_at(&self, _upto: usize) -> u64 {
         0
     }
 
@@ -735,6 +805,26 @@ pub(crate) trait ModelBackend: Send {
     /// lends card memory to something else while it is idle takes it back here.
     fn prepare_prefill(&mut self, _from: usize, _tokens: usize) {}
 
+    /// Holds `graphs`, the decode graphs an earlier request kept, while the prompt is read: the
+    /// prefill may give their room to its reads when that pays.
+    /// Recording them took `record_secs`.
+    /// A model that does not hold them hands them back.
+    #[cfg(feature = "gpu")]
+    fn hold_kept_graphs(
+        &mut self,
+        graphs: Box<dyn std::any::Any + Send>,
+        record_secs: f64,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        let _ = record_secs;
+        Some(graphs)
+    }
+
+    /// The kept decode graphs the model holds, `None` when it holds none.
+    #[cfg(feature = "gpu")]
+    fn take_kept_graphs(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+
     /// Called after a prefill, whether it succeeded: what [`Self::prepare_prefill`] took is given
     /// back.
     fn finish_prefill(&mut self) {}
@@ -767,9 +857,11 @@ pub(crate) trait ModelBackend: Send {
         // something else, so room is asked for once before the failure surfaces.
         // A failure that a new placement answers takes no smaller chunk: a KV cache that could
         // not grow, or a card short while another card of the model has room.
+        // A row far into the prompt makes more against the positions before it.
         let (per_token, fixed) = {
             let sh = self.prefill_shape();
-            (sh.bytes_per_token, sh.fixed_bytes)
+            let at_end = self.prefill_row_bytes_at(index_pos + seq_len) as usize;
+            (sh.bytes_per_token + at_end, sh.fixed_bytes)
         };
         // The cards are measured only for a prompt longer than one chunk: one that fits starts
         // at its own length whatever they hold.
@@ -2124,13 +2216,26 @@ impl GenericBackend {
             None
         };
         let shape = self.prefill_shape();
-        let (per_token, fixed) = (shape.bytes_per_token, shape.fixed_bytes);
+        // A row far into the prompt makes more against the positions before it.
+        let (per_token, fixed) = (
+            shape.bytes_per_token + self.0.prefill_row_bytes_at(to) as usize,
+            shape.fixed_bytes,
+        );
         let free_now = crate::inference::place::vram_manager::free_on_cards(shape.cards) as usize;
         let first = start_chunk(chunk, per_token, free_now).min(rows.max(1));
         let first = match rows > first {
             true => self.chunk_for_prompt(first, to),
             false => first,
         };
+        // A chunk a layer-major pass would refuse is halved before it runs, as the refusal
+        // would halve it, so the prompt is read in the same chunks without the refused tries.
+        let mut first = first;
+        while !self.0.layer_major_holds_chunk(first, from, to) {
+            match halved_chunk(first) {
+                Some(half) => first = half,
+                None => break,
+            }
+        }
         let resumes = !self.0.is_recurrent();
         let history = self.prefill_history_bytes(to);
         let mut done = 0usize;
@@ -2179,20 +2284,32 @@ impl GenericBackend {
         Ok(logits)
     }
 
-    /// Before a prefill is sized: when the cards have less free than one chunk of the size the
-    /// model wants needs, the caches give back what they hold past the request, the pools are
+    /// Before a prefill is sized: when the cards have less free than the chunk the plan kept
+    /// room for needs, the caches give back what they hold past the request, the pools are
     /// handed back, then card memory that only serves later requests is given back, the
     /// cheapest to lose first (see [`take_prefill_room`]).
-    /// A conversation state is given back only when the cards lack room even for the smallest
-    /// chunk.
+    /// A conversation state is given back only when the cards lack room even for one tile of
+    /// the products.
     fn make_room_for_prefill(&mut self, from: usize, tokens: usize) {
-        let shape = self.prefill_shape();
-        let rows = tokens.min(wanted_chunk_rows(&shape));
+        let rows = tokens.min(self.prefill_shape().reserve_rows.max(1));
         let history = self.prefill_history_bytes(from + tokens);
-        let need = self.chunk_need(rows, history);
-        let least = self.chunk_need(rows.min(PREFILL_CHUNK_TOKENS), history);
-        // The prompt's rows join the cache beside the chunk's work.
-        self.give_back_kept_pool(need.saturating_add(self.kv_rows_bytes(tokens)));
+        // A prompt read layer by layer keeps every row's residual between layers beside the
+        // chunk's work: the whole prompt then crosses each layer's experts once.
+        // The pool reserves more than the work holds live: the need is counted as it reserves.
+        let span = (tokens as u64).saturating_mul(self.0.layer_major_row_bytes());
+        let at_end = self.0.prefill_row_bytes_at(from + tokens);
+        let need = self.0.as_reserved(
+            self.chunk_need(rows, history)
+                .saturating_add(rows as u64 * at_end)
+                .saturating_add(span),
+        );
+        let least = self
+            .chunk_need(rows.min(prefill_tile_rows()), history)
+            .saturating_add(rows.min(prefill_tile_rows()) as u64 * at_end);
+        // The prompt's rows join the cache beside the chunk's work, as the caches grow to hold
+        // them.
+        let with_rows = need.saturating_add(self.prompt_cache_growth(from, tokens));
+        self.give_back_kept_pool(with_rows);
         // Without a card the kept states sit in host memory, which a prefill does not take.
         if self.0.free_device_memory().is_none() {
             return;
@@ -2203,20 +2320,35 @@ impl GenericBackend {
         let every = FIT_CACHES_EVERY_PREFILL.with(|c| c.get());
         #[cfg(not(test))]
         let every = false;
-        if every || self.0.free_device_memory().unwrap_or(0) < need {
-            self.0.fit_caches_to(self.0.context_need(), need);
+        if every || self.0.free_device_memory().unwrap_or(0) < with_rows {
+            self.0.fit_caches_to(self.0.context_need(), with_rows);
         }
         // The tightest free memory of the model's own cards, read from the driver, again after
         // the pools are handed back, without enumerating every card of the machine.
-        if self.0.free_device_memory().unwrap_or(0) < need {
+        if self.0.free_device_memory().unwrap_or(0) < with_rows {
             self.0.hand_back_pools();
         }
-        self.free_room_for_chunk(need, least);
+        let growth = self.prompt_cache_growth(from, tokens);
+        self.free_room_for_chunk(need.saturating_add(growth), least.saturating_add(growth));
+    }
+
+    /// Card bytes the caches of the tightest card take as they grow to hold the `tokens` rows of
+    /// a prompt from position `from`.
+    fn prompt_cache_growth(&self, from: usize, tokens: usize) -> u64 {
+        self.0
+            .history_growth_by_card(from + tokens)
+            .iter()
+            .map(|&(_, g)| g)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Card bytes a chunk of `rows` rows takes beside the `history` its layers read back.
+    /// The cuBLAS workspace a forward's products take joins the chunk, as the plan's work
+    /// reserve counts it.
     fn chunk_need(&self, rows: usize, history: u64) -> u64 {
         chunk_bytes(&self.prefill_shape(), rows, history)
+            .saturating_add(crate::inference::place::runtime_demand::CUBLAS_WORKSPACE_BYTES)
     }
 
     /// Gives back card memory that only serves later requests, in the order of
@@ -2356,6 +2488,24 @@ impl ModelBackend for GenericBackend {
         self.0.prefill_history_bytes(upto)
     }
 
+    fn prefill_row_bytes_at(&self, upto: usize) -> u64 {
+        self.0.prefill_row_bytes_at(upto)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn hold_kept_graphs(
+        &mut self,
+        graphs: Box<dyn std::any::Any + Send>,
+        record_secs: f64,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        self.0.hold_kept_graphs(graphs, record_secs)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn take_kept_graphs(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.0.take_kept_graphs()
+    }
+
     fn measured_prefill_row_bytes(&self) -> u64 {
         self.0.measured_prefill_row_bytes()
     }
@@ -2396,15 +2546,23 @@ impl ModelBackend for GenericBackend {
         self.make_room_for_prefill(from, tokens);
         self.0.reserve_context(from + tokens);
         let t = std::time::Instant::now();
-        let lent = self
-            .0
-            .lend_expert_cache(tokens, self.prefill_history_bytes(from + tokens));
+        // The chunk's rows make their share against the positions before the prompt's end.
+        // The caches grow to hold the prompt's rows before the pass reads them.
+        let rows = tokens.min(self.prefill_shape().reserve_rows.max(1)) as u64;
+        let history = self.prefill_history_bytes(from + tokens)
+            + rows * self.prefill_row_bytes_at(from + tokens)
+            + self.prompt_cache_growth(from, tokens);
+        let lent = self.0.lend_expert_cache(tokens, history);
         if lent > 0 {
             tracing::debug!(
                 "prefill of {tokens} rows: {lent} layers lent their extra expert slots in {:?}",
                 t.elapsed()
             );
         }
+        #[cfg(feature = "gpu")]
+        self.0.price_kept_graphs(from, tokens);
+        // The chunk is sized from the memory the cards have now, the lent slots included.
+        crate::inference::place::vram_manager::residency_changed();
     }
 
     fn finish_prefill(&mut self) {
@@ -3541,81 +3699,111 @@ mod prefill_chunk_memo_tests {
         );
     }
 
-    /// The chunk follows the free memory and the model's footprint: more free memory or a lighter
-    /// row gives a larger chunk, never past the model's own top, never below the floor.
+    /// The chunk is the planned one while the free memory holds it, halved while it holds
+    /// fewer rows at the model's footprint, never below one row.
     #[test]
-    fn the_chunk_is_derived_from_the_free_memory_and_the_footprint() {
+    fn the_chunk_is_the_planned_one_halved_to_the_free_memory() {
+        const PLANNED: usize = 4096;
         let shape = super::PrefillShape {
             bytes_per_token: 1000,
             fixed_bytes: 10_000,
-            target_chunk: 0,
-            share: 2,
+            reserve_rows: PLANNED,
             cards: 0,
         };
-        // Half the free memory, less the fixed part, over a row.
-        assert_eq!(super::affordable_rows(2_020_000, &shape), 1000);
+        // The free memory, less the fixed part, over a row.
+        assert_eq!(super::affordable_rows(1_010_000, &shape), 1000);
         assert_eq!(super::affordable_rows(9_999, &shape), 0);
-        let rows = |free: usize| super::affordable_rows(free, &shape);
-        let chunk = |free: usize| super::chunk_for_rows(rows(free), 2048);
-        assert_eq!(chunk(100_000_000), 2048, "plenty of room takes the top");
+        let chunk = |free: usize, s: &super::PrefillShape| {
+            super::chunk_beside_the_prompt(
+                s.reserve_rows,
+                Some(super::affordable_rows(free, s).max(1)),
+            )
+        };
         assert_eq!(
-            chunk(2_020_000),
-            super::PREFILL_CHUNK_TOKENS,
-            "1000 rows is the default"
+            chunk(100_000_000, &shape),
+            PLANNED,
+            "plenty of room takes the plan"
         );
         assert_eq!(
-            chunk(30_000),
-            super::PREFILL_CHUNK_TOKENS_MIN,
-            "almost none is the floor"
+            chunk(3_010_000, &shape),
+            PLANNED / 2,
+            "3000 rows take half the plan"
         );
+        assert_eq!(chunk(10_000, &shape), 1, "none is one row");
         let heavier = super::PrefillShape {
             bytes_per_token: 4000,
             ..shape
         };
-        let at = |free: usize, s: &super::PrefillShape| {
-            super::chunk_for_rows(super::affordable_rows(free, s), 2048)
+        assert!(chunk(6_000_000, &shape) > chunk(6_000_000, &heavier));
+        assert!(chunk(3_000_000, &shape) <= chunk(6_000_000, &shape));
+    }
+
+    /// A row before a forward counts what each part of a layer makes, and routed experts add
+    /// their rows and the rows the plan keeps for them.
+    #[test]
+    fn the_row_before_a_forward_follows_the_layer() {
+        let dense = super::LayerRow {
+            hidden: 4096,
+            streams: 1,
+            attention: 6144,
+            ffn: 14336,
+            experts: None,
         };
-        assert!(at(6_000_000, &shape) > at(6_000_000, &heavier));
-        assert!(at(3_000_000, &shape) <= at(6_000_000, &shape));
+        let wide = super::LayerRow {
+            streams: 4,
+            ..dense
+        };
+        let routed = super::LayerRow {
+            experts: Some((256, 8, 2048)),
+            ..dense
+        };
+        let bytes = super::row_bytes_before_a_forward;
+        assert!(bytes(&wide) > bytes(&dense));
+        assert!(bytes(&routed) > bytes(&dense));
+        let tile = super::prefill_tile_rows();
+        assert_eq!(super::reserved_chunk_rows(None), tile);
+        assert_eq!(super::reserved_chunk_rows(Some((256, 8))), 32 * tile);
     }
 
     /// Two calls with no residency change in between agree. Without the memo they would too,
     /// but each would have re-probed both cards and trimmed the pools to say so.
     #[test]
     fn the_answer_is_stable_while_residency_is() {
-        let a = super::adaptive_prefill_chunk(super::PrefillShape::from_widest_ffn(14336));
-        let b = super::adaptive_prefill_chunk(super::PrefillShape::from_widest_ffn(14336));
+        let row = super::LayerRow {
+            streams: 1,
+            ffn: 14336,
+            ..super::LayerRow::default()
+        };
+        let a = super::adaptive_prefill_chunk(super::PrefillShape::before_a_forward(&row));
+        let b = super::adaptive_prefill_chunk(super::PrefillShape::before_a_forward(&row));
         assert_eq!(a, b);
     }
 }
 
 #[cfg(test)]
 mod remembered_chunk_tests {
-    use super::{remembered_chunk, PREFILL_CHUNK_TOKENS_MIN};
+    use super::remembered_chunk;
 
-    /// A remembered chunk stays between the smallest chunk and the chunk asked for.
+    /// A remembered chunk stays between one row and the chunk asked for.
     #[test]
     fn a_remembered_chunk_stays_within_the_chunk_asked_for() {
-        let chunk = PREFILL_CHUNK_TOKENS_MIN * 8;
-        assert_eq!(remembered_chunk(1, chunk), PREFILL_CHUNK_TOKENS_MIN);
+        let chunk = 256;
+        assert_eq!(remembered_chunk(1, chunk), 1);
         assert_eq!(remembered_chunk(chunk * 2, chunk), chunk);
         assert_eq!(remembered_chunk(chunk / 2, chunk), chunk / 2);
     }
 
-    /// A prompt shorter than the smallest chunk is read whole after an earlier prefill shrank.
+    /// A prompt shorter than the remembered chunk is read whole.
     #[test]
-    fn a_prompt_under_the_smallest_chunk_is_read_whole() {
-        let chunk = PREFILL_CHUNK_TOKENS_MIN - 8;
-        assert_eq!(remembered_chunk(PREFILL_CHUNK_TOKENS_MIN, chunk), chunk);
-        assert_eq!(remembered_chunk(1, chunk), chunk);
+    fn a_prompt_under_the_remembered_chunk_is_read_whole() {
+        assert_eq!(remembered_chunk(32, 24), 24);
+        assert_eq!(remembered_chunk(1, 24), 1);
     }
 }
 
 #[cfg(test)]
 mod prompt_room_tests {
-    use super::{
-        chunk_beside_the_prompt, rows_beside_the_prompt, CardRoom, PREFILL_CHUNK_TOKENS_MIN,
-    };
+    use super::{chunk_beside_the_prompt, rows_beside_the_prompt, CardRoom};
 
     /// The 2-card load of the incident: 23 layers on card 0, 5 of them attending, a Q8 cache,
     /// a prompt of 188436 tokens, the 2048-row cap.
@@ -3650,8 +3838,8 @@ mod prompt_room_tests {
         OFFERED + RESERVE - LAYERS * LAYER_WEIGHTS
     }
 
-    /// The incident's card 0 holds the prompt's cache and history with chunks of 1024 rows, not
-    /// 2048: the chunk shrinks, the layers stay.
+    /// The incident's card 0 holds the prompt's cache and history with chunks under 2048 rows:
+    /// the chunk shrinks, the layers stay.
     #[test]
     fn the_incident_takes_a_chunk_its_card_holds_at_the_prompts_end() {
         let card1 = CardRoom {
@@ -3661,7 +3849,8 @@ mod prompt_room_tests {
         let room = card0(loaded_free());
         let rows = rows_beside_the_prompt(&[room, card1], PER_TOKEN, 0);
         let chunk = chunk_beside_the_prompt(CAP, rows);
-        assert_eq!(chunk, 1024);
+        assert!(chunk < CAP);
+        assert!(chunk <= rows.unwrap() && chunk * 2 > rows.unwrap().min(CAP));
         let at_end = |rows: usize| room.growth + room.read_back + (rows * PER_TOKEN) as u64;
         assert!(at_end(chunk) <= room.free);
         assert!(at_end(CAP) > room.free, "2048 rows do not fit at the end");
@@ -3724,7 +3913,8 @@ mod prompt_room_tests {
             super::PrefillShape {
                 bytes_per_token: self.measured.max(1) as usize,
                 cards: 1,
-                ..super::PrefillShape::from_widest_ffn(0)
+                fixed_bytes: 0,
+                reserve_rows: 0,
             }
         }
         fn take_generic(
@@ -3740,7 +3930,7 @@ mod prompt_room_tests {
     }
 
     /// A model that has not measured a forward reads one chunk before the rest is sized, and
-    /// keeps its chunk until then; once measured, the incident's card takes 1024 rows.
+    /// keeps its chunk until then; once measured, the incident's card takes the rows it holds.
     #[test]
     fn the_rest_is_sized_once_a_forward_measured_a_row() {
         use super::ModelBackend;
@@ -3757,7 +3947,12 @@ mod prompt_room_tests {
             rooms,
         };
         assert!(!measured.measures_rows_first(PROMPT as usize, CAP));
-        assert_eq!(measured.chunk_for_prompt(CAP, PROMPT as usize), 1024);
+        let held = chunk_beside_the_prompt(
+            CAP,
+            rows_beside_the_prompt(&[card0(loaded_free())], PER_TOKEN, 0),
+        );
+        assert!(held < CAP);
+        assert_eq!(measured.chunk_for_prompt(CAP, PROMPT as usize), held);
         let unlisted = Sized {
             measured: PER_TOKEN as u64,
             rooms: Vec::new(),
@@ -3771,17 +3966,17 @@ mod prompt_room_tests {
     fn a_card_the_cache_fills_takes_the_smallest_chunk() {
         let rows = rows_beside_the_prompt(&[card0(1_000_000_000)], PER_TOKEN, 0);
         assert_eq!(rows, Some(0));
-        assert_eq!(chunk_beside_the_prompt(CAP, rows), PREFILL_CHUNK_TOKENS_MIN);
+        assert_eq!(chunk_beside_the_prompt(CAP, rows), 1);
     }
 }
 
 #[cfg(test)]
 mod prefill_ladder_tests {
-    use super::{halved_chunk, PREFILL_CHUNK_TOKENS_MIN};
+    use super::halved_chunk;
     use crate::inference::place::recover::{shrink_on_oom, CACHE_GROWTH};
     use std::cell::Cell;
 
-    const FIRST: usize = PREFILL_CHUNK_TOKENS_MIN * 64;
+    const FIRST: usize = 2048;
 
     /// Walks the prefill's chunk ladder from `FIRST` with every pass failing with `error`;
     /// returns the chunks tried and the times room was asked for.
@@ -3816,8 +4011,8 @@ mod prefill_ladder_tests {
             want.push(next);
         }
         assert_eq!(tried, want);
-        assert_eq!(*tried.last().unwrap(), PREFILL_CHUNK_TOKENS_MIN);
-        assert_eq!(halved_chunk(PREFILL_CHUNK_TOKENS_MIN), None);
+        assert_eq!(*tried.last().unwrap(), 1);
+        assert_eq!(halved_chunk(1), None);
         assert_eq!(asked, 1);
     }
 
@@ -3932,6 +4127,31 @@ mod prefill_room_tests {
         };
         assert!(take_prefill_room(1064 * MB, 990 * MB, &mut card).is_empty());
         assert!(!card.asked.contains(&PrefillRoom::KeptStates));
+    }
+
+    /// This model's states that go to host memory give the chunk the model wants its room, in
+    /// their place in the order.
+    #[test]
+    fn states_that_go_to_host_memory_give_the_wanted_chunk_its_room() {
+        struct HostCard(Card);
+        impl PrefillRoomSource for HostCard {
+            fn free(&self) -> u64 {
+                self.0.free()
+            }
+            fn give(&mut self, kind: PrefillRoom, bytes: u64) -> bool {
+                self.0.give(kind, bytes)
+            }
+            fn states_move_to_host(&self) -> bool {
+                true
+            }
+        }
+        let mut card = HostCard(Card {
+            free: 1060 * MB,
+            kept: vec![(PrefillRoom::KeptStates, 112 * MB)],
+            asked: Vec::new(),
+        });
+        let gave = take_prefill_room(1064 * MB, 990 * MB, &mut card);
+        assert_eq!(gave, vec![PrefillRoom::KeptStates]);
     }
 
     /// A card short of the smallest chunk once everything else is given asks the other models'

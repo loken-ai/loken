@@ -534,20 +534,6 @@ pub fn grouped_rms(
     normed.broadcast_mul(&gamma.to_device(&r.device())?)
 }
 
-/// Rows of a prefill chunk a card's memory is planned for: the first rung of the chunk ladder.
-pub(super) const PLANNED_CHUNK_ROWS: usize = 2048;
-/// Buffers of `streams x dim` f32 a wide layer keeps live per token of a chunk: the residual, at a
-/// combine the product it adds and the new residual, the casts and copies the sublayers make of
-/// it, and their own activations counted at the same width (the mixers' temporaries are bounded
-/// apart, by [`mixer_block_rows`]). Counted so that the model's bytes per token match the growth
-/// of the card's pool over a prefill pass, which a pass of 354 and one of 668 rows put at 0.85 MB
-/// a row.
-const WIDE_LIVE_BUFFERS: usize = 15;
-/// Buffers of `streams x dim` f32 a mixer holds for the rows of one block: the cast residual, the
-/// squared copy, the normed copy, the scaled copy, the gate, the gated product and the low-rank
-/// activations.
-const MIXER_LIVE_BUFFERS: usize = 8;
-
 /// Rows a mixer works on at once: two tiles of the grouped expert matmul, so the low-rank products
 /// still fill their tiles while the mixer's temporaries stay a fixed size however long the chunk.
 pub fn mixer_block_rows() -> usize {
@@ -556,45 +542,6 @@ pub fn mixer_block_rows() -> usize {
     #[cfg(not(feature = "gpu"))]
     let tile = 128;
     2 * tile
-}
-
-/// What a wide layer's prefill keeps on a card: per token of a chunk, the `streams x dim` f32
-/// buffers live at once; apart from the chunk, the mixers' block temporaries; and the chunk the
-/// card is planned for, [`PLANNED_CHUNK_ROWS`]. A longer prompt runs as several chunks, and a
-/// layer whose experts stream in crosses them once for all of its chunks, so the memory a wider
-/// chunk would take stays with the experts' cache. `experts` is `(count, used)`, `None` for a
-/// model without a routed mixture; its experts run on a card for a batch of rows, and keep their
-/// own activations live per routed pair, `expert_ffn` wide.
-///
-/// The fixed bytes also hold a router's group of rows and their logits, which a card that keeps
-/// the router takes while it routes a prompt.
-pub fn prefill_footprint(
-    streams: usize,
-    dim: usize,
-    experts: Option<(usize, usize)>,
-    expert_ffn: usize,
-) -> PrefillFootprint {
-    let target_chunk = experts.map_or(0, |_| PLANNED_CHUNK_ROWS);
-    let f = std::mem::size_of::<f32>();
-    let router = experts.map_or(0, |(count, _)| {
-        super::wide_expert_card::router_rows_bytes(dim, count, mixer_block_rows())
-    });
-    PrefillFootprint {
-        bytes_per_token: streams * dim * f * WIDE_LIVE_BUFFERS
-            + experts.map_or(0, |(_, used)| {
-                super::expert_tier::prefill_bytes_per_token(used, dim, expert_ffn)
-            }),
-        fixed_bytes: mixer_block_rows() * streams * dim * f * MIXER_LIVE_BUFFERS + router,
-        target_chunk,
-    }
-}
-
-/// See [`prefill_footprint`].
-#[derive(Debug, Clone, Copy)]
-pub struct PrefillFootprint {
-    pub bytes_per_token: usize,
-    pub fixed_bytes: usize,
-    pub target_chunk: usize,
 }
 
 /// The two mixers of one block: the one ahead of the token mixer and the one ahead of the

@@ -229,6 +229,7 @@ impl GenericHeteroTransformer {
     /// Grows the caches of the layers on the cards to hold the tokens the running request's
     /// answer is expected to write after position `pos`, from the room the card has and the
     /// memory the pools and the expert tier's copies give back.
+    /// They grow to those positions exactly: room past the answer serves no request.
     /// A cache that cannot take them stays as it is: the steps grow it as they write.
     #[cfg(feature = "gpu")]
     pub fn grow_caches_ahead(&mut self, pos: usize) {
@@ -240,7 +241,7 @@ impl GenericHeteroTransformer {
         for i in 0..self.layers.len() {
             if self.layer_cache_grows(i, pos, ahead) {
                 short |= self
-                    .grow_layer_within(i, pos, ahead, GrowthRoom::Kept, GrowthSize::Doubling)
+                    .grow_layer_within(i, pos, ahead, GrowthRoom::Kept, GrowthSize::Exact)
                     .is_err_and(|e| crate::inference::place::ladder::is_out_of_memory(&e));
             }
         }
@@ -289,15 +290,37 @@ impl GenericHeteroTransformer {
             return Ok(());
         }
         let ahead = rows.saturating_add(self.answer_tokens);
-        // A growth ahead that the card refused in this request is not asked again at a later
-        // position: the steps grow the caches as they write.
-        let short_ahead = match ahead > rows && pos.saturating_add(ahead) < self.ahead_refused {
-            true => match self.grow_layer_within(i, pos, ahead, GrowthRoom::Kept, size) {
+        // A growth ahead is not asked again past what the card refused in this request.
+        // Below that, it asks for the most of the answer's room the card holds now, halving it,
+        // so the steps that write past it grow the caches once for many steps.
+        let mut want = ahead.min(self.ahead_refused.saturating_sub(pos.saturating_add(1)));
+        if self.ahead_refused != usize::MAX {
+            if let LayerDevice::Cuda(card) = self.layer_devs[i] {
+                let (reserved, used) = crate::tensor::cuda::pool_use(card);
+                let room = crate::inference::place::vram_manager::free_on(card)
+                    .unwrap_or(0)
+                    .saturating_add(reserved.saturating_sub(used));
+                // Every cache of the card grows past the step in turn: the room holds them all.
+                let grows = |want: usize| {
+                    self.history_growth_by_card(pos.saturating_add(want))
+                        .iter()
+                        .find(|g| g.0 == card)
+                        .map_or(0, |g| g.1)
+                };
+                while want > rows && grows(want) > room {
+                    want /= 2;
+                }
+            }
+        }
+        // The growth ahead takes the answer's positions exactly.
+        let short_ahead = match want > rows {
+            true => match self.grow_layer_within(i, pos, want, GrowthRoom::Kept, GrowthSize::Exact)
+            {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     let short = crate::inference::place::ladder::is_out_of_memory(&e);
                     if short {
-                        self.ahead_refused = pos.saturating_add(ahead);
+                        self.ahead_refused = pos.saturating_add(want);
                     }
                     short
                 }
@@ -341,6 +364,17 @@ impl GenericHeteroTransformer {
         size: GrowthSize,
     ) -> crate::tensor::Result<()> {
         let total = pos.saturating_add(rows);
+        // A growth the driver's free memory does not hold, and the pools' free blocks would,
+        // fails its allocation: the blocks go back to the card before the growth, not after a
+        // failure.
+        if let LayerDevice::Cuda(card) = self.layer_devs[i] {
+            let need = self.layer_growth_peak(i, total);
+            let free = crate::inference::place::vram_manager::free_on(card).unwrap_or(0);
+            let (reserved, used) = crate::tensor::cuda::pool_use(card);
+            if need > free && need <= free.saturating_add(reserved.saturating_sub(used)) {
+                self.hand_back_pools();
+            }
+        }
         let mut gave = false;
         let mut pools_given = false;
         let grown = crate::inference::place::recover::grow_with_room(
@@ -375,10 +409,31 @@ impl GenericHeteroTransformer {
         grown
     }
 
+    /// Card bytes the caches of layer `i` take at most while they grow to hold `total`
+    /// positions: the new buffers beside the old ones.
+    #[cfg(feature = "gpu")]
+    fn layer_growth_peak(&self, i: usize, total: usize) -> u64 {
+        let layer = &self.layers[i];
+        let quant = layer.quant_kv.as_ref().map_or(0, |c| c.growth_bytes(total));
+        let history = match keeps_history(layer) {
+            true => {
+                let dtype = match layer.kv_f16 {
+                    true => crate::tensor::DType::F16,
+                    false => crate::tensor::DType::F32,
+                };
+                let per_position =
+                    (2 * layer.n_kv_head * layer.head_dim * dtype.size_in_bytes()) as u64;
+                layer.kv_cache.growth_bytes(total, per_position).1
+            }
+            false => 0,
+        };
+        quant + history
+    }
+
     /// Whether a cache of layer `i`, on a card, grows as a step writes `rows` rows from
     /// position `pos`.
     #[cfg(feature = "gpu")]
-    fn layer_cache_grows(&self, i: usize, pos: usize, rows: usize) -> bool {
+    pub(super) fn layer_cache_grows(&self, i: usize, pos: usize, rows: usize) -> bool {
         if !matches!(self.layer_devs[i], LayerDevice::Cuda(_)) {
             return false;
         }

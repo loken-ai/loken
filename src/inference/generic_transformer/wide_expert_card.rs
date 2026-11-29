@@ -66,12 +66,6 @@ pub fn tile_rows() -> usize {
     1
 }
 
-/// Bytes a card holds while it routes a prompt's rows `group` at a time: the rows of a group,
-/// `inp` wide, and their `out` logits, in F32.
-pub fn router_rows_bytes(inp: usize, out: usize, group: usize) -> usize {
-    group * (inp + out) * std::mem::size_of::<f32>()
-}
-
 /// The seconds a card takes for its kept experts, `kept`, and for experts in transit whose reads
 /// take `reads` and whose runs take `runs`.
 ///

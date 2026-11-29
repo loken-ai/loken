@@ -866,9 +866,9 @@ impl super::GenericHeteroTransformer {
             // What the wide batches the experts now run on the card for keep live: the chunk the
             // prefill is to run at. The plan already leaves a reserve free for the work of a
             // forward, so the cache gives up only what the chunk needs beyond it.
-            let shape = self.prefill_shape_with(true);
+            let shape = self.prefill_shape();
             let chunk_bytes = (shape.bytes_per_token as u64)
-                .saturating_mul(shape.target_chunk as u64)
+                .saturating_mul(shape.reserve_rows as u64)
                 .saturating_add(shape.fixed_bytes as u64);
             // The rooms of the wide batches are lent by the cache while a prefill runs, so the
             // base slots leave room for the transit room that stays and for the room those
@@ -893,9 +893,21 @@ impl super::GenericHeteroTransformer {
                 .max()
                 .unwrap_or(0);
             let stager = CardStager::holding(dev, widest, widest_mixture, least)?;
+            // The caches of the card's layers grow into the context the plan sized the card
+            // for: the slots leave that room, so a growth inside the plan finds it free.
+            // A prompt that fills the window reads its history back beside the chunk's work.
+            let window = self.config.effective_max_context();
+            let cache_room: u64 = (0..self.layers.len())
+                .filter(|&l| self.layer_devs[l] == LayerDevice::Cuda(ordinal))
+                .map(|l| self.layers[l].kv_cache.growth_bytes(window, 0).0)
+                .sum();
+            let work = chunk_bytes
+                .saturating_add(self.prefill_history_bytes(window))
+                .saturating_add(shape.reserve_rows as u64 * self.prefill_row_bytes_at(window));
             let held: u64 = stager.full_bytes()
                 + stager.transit_bytes()
-                + chunk_bytes.saturating_sub(before.saturating_sub(budget));
+                + cache_room
+                + work.saturating_sub(before.saturating_sub(budget));
             let slots = expert_cache::slots_per_layer(
                 slots_budget.saturating_sub(held),
                 before,
@@ -1051,6 +1063,110 @@ impl super::GenericHeteroTransformer {
 }
 
 impl super::GenericHeteroTransformer {
+    /// Holds `graphs`, the decode graphs an earlier request kept, while a prompt is read:
+    /// recording them took `record_secs`.
+    pub fn hold_kept_graphs(
+        &mut self,
+        graphs: Box<dyn std::any::Any + Send>,
+        record_secs: f64,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        *self
+            .held_graphs
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = Some((graphs, record_secs));
+        None
+    }
+
+    /// The kept decode graphs the model holds, `None` when it holds none.
+    pub fn take_kept_graphs(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.held_graphs
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|(graphs, _)| graphs)
+    }
+
+    /// Seconds a layer-major span of `rows` rows spends copying the routed experts the cards do
+    /// not hold, over the cards' measured links: what one more crossing of the experts costs.
+    /// The base slots stay on the cards while the extra ones are lent to the prompt.
+    /// `None` when a card's link is not measured.
+    pub fn expert_crossing_secs(&self, rows: usize) -> Option<f64> {
+        let rows = rows.min(i32::MAX as usize) as i32;
+        let mut secs = 0.0;
+        for moe in self.layers.iter().filter_map(|l| l.moe.as_ref()) {
+            let Some(tier) = moe.tier.as_ref() else {
+                continue;
+            };
+            let n = moe.n_experts.max(1) as f64;
+            let used = (moe.n_experts_used as f64 / n).min(1.0);
+            let touched = n * (1.0 - (1.0 - used).powi(rows));
+            let missing = touched * (1.0 - (tier.base_slots as f64 / n).min(1.0));
+            let bytes: usize = tier.expert_bytes.iter().sum();
+            let card = tier.dev.as_cuda_device().ok()?.0.ordinal();
+            let link = crate::inference::place::ladder::card_link(card)?;
+            secs += missing * bytes as f64 / (link * 1e9);
+        }
+        Some(secs)
+    }
+
+    /// Gives the kept decode graphs' room to the prompt of `tokens` rows from position `from`
+    /// when that pays: without their room the prompt crosses the experts more than once, with
+    /// it fewer times, and recording them again took less than the crossings it saves.
+    /// The graphs stay held otherwise.
+    pub fn price_kept_graphs(&mut self, from: usize, tokens: usize) {
+        let held = self
+            .held_graphs
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|h| h.1);
+        let Some(record_secs) = held else {
+            return;
+        };
+        if tokens == 0 || self.layer_major_row_bytes() == 0 {
+            return;
+        }
+        let upto = from + tokens;
+        let chunk = self.prefill_shape().reserve_rows.clamp(1, tokens);
+        let beside = self.layer_major_spans(chunk, from, upto, &[]);
+        if beside <= 1 {
+            return;
+        }
+        let room: Vec<(usize, u64)> = self
+            .card_ordinals()
+            .into_iter()
+            .map(|card| (card, crate::tensor::cuda::graph_mem(card)[1]))
+            .collect();
+        let within = self.layer_major_spans(chunk, from, upto, &room);
+        let saved = self
+            .expert_crossing_secs(tokens.div_ceil(beside))
+            .map(|secs| secs * beside.saturating_sub(within) as f64);
+        let pays = saved.is_some_and(|saved| record_secs < saved);
+        tracing::info!(
+            "kept decode graphs {}: recording them took {:.0} ms, they hold {} MB, the prompt crosses the experts {beside} times beside them and {within} in their room, {} saved",
+            if pays { "give their room to the prompt" } else { "stay" },
+            record_secs * 1e3,
+            room.iter().map(|r| r.1).max().unwrap_or(0) >> 20,
+            saved.map_or("no measured link".to_string(), |s| format!("{:.0} ms", s * 1e3))
+        );
+        if !pays {
+            return;
+        }
+        *self
+            .held_graphs
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.note_graphs_kept(None);
+        self.invalidate_graph_state();
+        for dev in self.cuda_devices.values() {
+            if let Ok(cd) = dev.as_cuda_device() {
+                let _ = dev.synchronize();
+                let _ = crate::tensor::cuda_ext::graph_mem_trim(cd.0.stream());
+            }
+        }
+        self.hand_back_pools();
+    }
+
     /// The generation of the graphs the engine keeps for the next request, `None` for none.
     pub fn note_graphs_kept(&mut self, at: Option<u64>) {
         self.kept_graphs_at = at;
@@ -1095,10 +1211,7 @@ impl super::GenericHeteroTransformer {
             stager.note_lend();
         }
         let shape = self.prefill_shape();
-        if shape.target_chunk == 0 {
-            return 0;
-        }
-        let rows = tokens.min(shape.target_chunk);
+        let rows = tokens.min(shape.reserve_rows.max(1));
         // A prompt that routes more pairs than a layer has experts runs through the expert-batched
         // kernels: the experts it misses come to the room of a wide batch, which the card has to
         // find.
@@ -1107,13 +1220,19 @@ impl super::GenericHeteroTransformer {
             .iter()
             .filter_map(|l| l.moe.as_ref())
             .any(|m| m.tier.is_some() && tokens * m.n_experts_used >= m.n_experts);
-        let chunk = ((rows * shape.bytes_per_token + shape.fixed_bytes) as u64)
-            .saturating_mul(shape.share.max(1) as u64)
-            .saturating_add(history);
-        let smallest_chunk = ((crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS
-            * shape.bytes_per_token
-            + shape.fixed_bytes) as u64)
-            .saturating_mul(shape.share.max(1) as u64);
+        // The rows of the whole prompt kept between layers join the chunk's work.
+        // The pool reserves more than the work holds live: the room is counted as it reserves.
+        let span = (tokens as u64).saturating_mul(self.layer_major_row_bytes());
+        let chunk = self.as_reserved(
+            crate::inference::engine::model_backend::chunk_bytes(&shape, rows, history)
+                .saturating_add(span)
+                .saturating_add(crate::inference::place::runtime_demand::CUBLAS_WORKSPACE_BYTES),
+        );
+        let smallest_chunk = crate::inference::engine::model_backend::chunk_bytes(
+            &shape,
+            crate::inference::engine::model_backend::prefill_tile_rows(),
+            0,
+        );
         let tiers: Vec<Arc<LayerTier>> = self
             .layers
             .iter()
@@ -1433,12 +1552,24 @@ impl super::GenericHeteroTransformer {
         // What the prefill left in the pools goes back to the card before the slots take theirs.
         crate::inference::place::ladder::release_pools();
         let mut moved = false;
-        // What each card keeps free for the decode that follows.
+        // What each card keeps free for the decode that follows: what a decode was measured to
+        // need, and what the caches there grow by to hold the answer the request allows.
         // A card without a measured decode takes no slot back.
         let kept = self.kept_graphs_at.is_some();
+        let upto = self
+            .kv_len()
+            .unwrap_or(0)
+            .saturating_add(self.answer_tokens);
+        let growth = self.history_growth_by_card(upto);
         let reserves: Vec<(Arc<CardStager>, Option<u64>)> = stagers
             .iter()
-            .map(|s| (s.clone(), s.decode_reserve(kept)))
+            .map(|s| {
+                let grows = s.dev.as_cuda_device().map_or(0, |d| {
+                    let card = d.0.ordinal();
+                    growth.iter().find(|g| g.0 == card).map_or(0, |g| g.1)
+                });
+                (s.clone(), s.decode_reserve(kept).map(|r| r + grows))
+            })
             .collect();
         for tier in self
             .layers
@@ -6997,7 +7128,7 @@ mod tests {
     /// A short prompt read after a long conversation grew the caches far past what the prompt
     /// needs, on a card with no room left beside them.
     /// The caches give back what they hold past the prompt before it is read: the prompt reads
-    /// up to its kept state in one chunk, as on a card with room, where it would read in chunks
+    /// up to its kept state in the chunks of a card with room, where it would read in chunks
     /// of the few rows the card holds.
     /// Its logits and the tokens decoded after it are those of the same prompt on a fresh model,
     /// bit for bit.
@@ -7115,9 +7246,11 @@ mod tests {
             caps.iter().all(|&c| c < held),
             "a cache kept the long conversation's room: {caps:?}"
         );
+        // The chunk the plan keeps room for, as on a card with room.
+        let planned = ModelBackend::prefill_shape(&b).reserve_rows;
         assert_eq!(
             widest,
-            short.len() - 1,
+            (short.len() - 1).min(planned),
             "the short prompt read in smaller chunks"
         );
         for (step, (x, y)) in reference.iter().zip(&read).enumerate() {
@@ -7253,7 +7386,12 @@ mod tests {
         drop(ballast);
         crate::inference::engine::llm_engine::reset_adaptive_prefill_chunk();
         let (_, c1) = read.unwrap_or_else(|e| panic!("C was not read: {e}"));
-        assert_eq!(widest, c.len() - 1, "C read in smaller chunks");
+        let planned = ModelBackend::prefill_shape(&m).reserve_rows;
+        assert_eq!(
+            widest,
+            (c.len() - 1).min(planned),
+            "C read in smaller chunks"
+        );
         same("C", &c_ref, &c1);
         let (covered, a3) = turn(&mut m, &a).unwrap();
         assert!(
@@ -7394,7 +7532,12 @@ mod tests {
         crate::inference::engine::llm_engine::reset_adaptive_prefill_chunk();
         let (covered, b1) = read.unwrap_or_else(|e| panic!("B was not read: {e}"));
         assert_eq!(covered, 0, "B took back a state it does not share");
-        assert_eq!(widest, b.len() - 1, "B read in smaller chunks");
+        let planned = ModelBackend::prefill_shape(&m).reserve_rows;
+        assert_eq!(
+            widest,
+            (b.len() - 1).min(planned),
+            "B read in smaller chunks"
+        );
         same("B", &b_ref, &b1);
         let on_host =
             m.0.kv_snapshots

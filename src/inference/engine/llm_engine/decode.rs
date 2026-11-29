@@ -193,6 +193,7 @@ pub(super) fn capture_decode_graph(
     pos: usize,
     needs_split: bool,
 ) -> Option<(DecodeGraph, Tensor)> {
+    let started = std::time::Instant::now();
     // Drop the transients a previous request's capture left in the model.
     model.clear_graph_transients();
     // The split path records on the model's stream alone.
@@ -285,7 +286,8 @@ pub(super) fn capture_decode_graph(
             }
         }
     }
-    Some((DecodeGraph { steps }, logits?))
+    let record_secs = started.elapsed().as_secs_f64();
+    Some((DecodeGraph { steps, record_secs }, logits?))
 }
 
 /// Replays of a recorded decode step held against an eager run of the same step before the
@@ -394,6 +396,21 @@ impl<T> KeptGraphs<T> {
     /// Drops the kept graphs. Done before the buffers they read are dropped.
     pub(crate) fn clear(&mut self) {
         self.held = None;
+    }
+
+    /// The kept graphs with what they were recorded at, taken out of the keeper.
+    pub(crate) fn take(&mut self) -> Option<(T, (u64, u64))> {
+        self.held.take()
+    }
+
+    /// Keeps graphs taken out with [`Self::take`] again.
+    pub(crate) fn put_back(&mut self, held: Option<(T, (u64, u64))>) {
+        self.held = held;
+    }
+
+    /// The kept graphs, when there are some.
+    pub(crate) fn graphs(&self) -> Option<&T> {
+        self.held.as_ref().map(|(g, _)| g)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1140,10 +1157,17 @@ enum DecodeStep {
 #[cfg(feature = "gpu")]
 pub(super) struct DecodeGraph {
     steps: Vec<DecodeStep>,
+    /// Seconds the recording took, from its eager pass to its graphs.
+    record_secs: f64,
 }
 
 #[cfg(feature = "gpu")]
 impl DecodeGraph {
+    /// Seconds the recording took.
+    pub(super) fn record_secs(&self) -> f64 {
+        self.record_secs
+    }
+
     /// Runs every part in order. The host waits for the last card's stream, which holds the
     /// logits.
     pub(super) fn launch(&self, model: &mut BoxedModelBackend) -> crate::tensor::Result<()> {

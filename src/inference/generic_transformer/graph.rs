@@ -1042,6 +1042,12 @@ impl GenericHeteroTransformer {
         // kernels' scratch pointers -> ILLEGAL_ADDRESS on replay.
         #[cfg(feature = "gpu")]
         self.ensure_graph_hops()?;
+        // The caches and the indexers that outgrow the recorded step allocate together: the
+        // pools' free blocks go back to the cards once before, so no allocation fails on them.
+        #[cfg(feature = "gpu")]
+        if (0..self.layers.len()).any(|i| self.layer_cache_grows(i, pos, 1)) {
+            self.hand_back_pools();
+        }
         #[cfg(feature = "gpu")]
         self.prepare_indexed_layers(pos)?;
         // A recorded n-gram layer reads and writes its convolution's rows where they lie.
@@ -2030,7 +2036,7 @@ impl GenericHeteroTransformer {
     /// The card's extra expert slots may lend the smallest chunk, not the one a prefill wants.
     /// With `with_pool`, a card's free memory counts what its pool holds free.
     fn card_rooms(&self, with_pool: bool, leave: Leave) -> Vec<CardRoom> {
-        use crate::inference::engine::model_backend::{chunk_bytes, wanted_chunk_rows};
+        use crate::inference::engine::model_backend::{chunk_bytes, prefill_tile_rows};
         let mut window = CopyBytes::default();
         for (l, d) in self.layers.iter().zip(&self.layer_devs) {
             if let super::LayerDevice::Cuda(card) = d {
@@ -2040,8 +2046,8 @@ impl GenericHeteroTransformer {
         let shape = self.prefill_shape();
         let rows = match leave {
             Leave::Decode => 0,
-            Leave::SmallestChunk => crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS,
-            Leave::WantedChunk => wanted_chunk_rows(&shape),
+            Leave::SmallestChunk => prefill_tile_rows(),
+            Leave::WantedChunk => shape.reserve_rows,
         };
         let chunk = match rows {
             0 => 0,
@@ -2052,7 +2058,12 @@ impl GenericHeteroTransformer {
                     .map(super::state_cache::resident_len)
                     .max()
                     .unwrap_or(0);
-                chunk_bytes(&shape, rows, self.prefill_history_bytes(held))
+                chunk_bytes(
+                    &shape,
+                    rows,
+                    self.prefill_history_bytes(held)
+                        + rows as u64 * self.prefill_row_bytes_at(held),
+                )
             }
         };
         self.cuda_devices
@@ -2784,9 +2795,25 @@ impl GenericHeteroTransformer {
             return Ok(false);
         }
         self.expire_snapshots();
-        // A copy of every row is taken while it fits beside the snapshots kept.
+        // A copy of every row is taken while it fits beside the snapshots kept and beside the
+        // copy a next prompt makes of the rows it writes over, as many as this prompt and its
+        // answer.
         // Otherwise the rows that a later turn cuts back to are left in the resident cache.
-        let need = self.snapshot_need(false);
+        let mut need = self.snapshot_need(false);
+        if self.leaves_rows() {
+            let rows = prompt.len().saturating_add(self.answer_tokens);
+            for (l, d) in self.layers.iter().zip(&self.layer_devs) {
+                if !rows_cut_back(l) {
+                    continue;
+                }
+                let (card_bytes, host_bytes) = rows_copy_bytes(l, rows);
+                match d {
+                    super::LayerDevice::Cuda(card) => need.add_card(*card, card_bytes),
+                    super::LayerDevice::Cpu => need.host += card_bytes,
+                }
+                need.host += host_bytes;
+            }
+        }
         let resident = match self.leaves_rows() && !self.snapshot_fits_now(&need, false) {
             true => self.resident_mark(prompt.len()),
             false => None,
@@ -3001,6 +3028,12 @@ impl GenericHeteroTransformer {
                 );
             }
         }
+    }
+
+    /// Whether the snapshots go to host memory when they give their card room: a recurrent
+    /// model's, with no layer split over cards.
+    pub(crate) fn snapshots_move_to_host(&self) -> bool {
+        self.is_recurrent() && self.layers.iter().all(|l| l.tp_shards.is_empty())
     }
 
     /// Moves the copies of snapshot `index` to host memory, its rows set aside included.

@@ -219,6 +219,7 @@ impl Holder for ModelHolder {
             Kind::KeptGraphs => {
                 let dropped = self
                     .when_free(|s| {
+                        super::step_graph::take_back_kept_graphs(s);
                         if s.kept_graphs.is_empty() && s.draft_graph.is_empty() {
                             return None;
                         }

@@ -902,6 +902,7 @@ impl LlmEngine {
             // buffers they read; stale ones are dropped with the graph state.
             #[cfg(feature = "gpu")]
             let kept = {
+                super::step_graph::take_back_kept_graphs(state);
                 let kept = state
                     .kept_graphs
                     .take_current(state.model.graph_generation())

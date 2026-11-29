@@ -1311,29 +1311,38 @@ fn a_mixer_blocked_over_its_rows_matches_the_whole() {
     assert_eq!(flat(&inj_b.unwrap()), flat(&inj_w.unwrap()));
 }
 
-/// A wide model's prefill footprint grows with the streams and plans the card for the same chunk
-/// whatever the experts; a model without a routed mixture asks for no chunk.
-#[cfg(feature = "gpu")]
+/// A wide model's prefill row before a forward grows with the streams and the routed experts,
+/// and the plan keeps room for the rows that give each expert a full tile.
 #[test]
-fn the_wide_prefill_footprint_follows_the_model() {
-    let a = hyper::prefill_footprint(4, 2560, Some((160, 10)), 640);
-    let b = hyper::prefill_footprint(4, 2560, Some((512, 10)), 640);
-    assert!(a.bytes_per_token > 0 && a.fixed_bytes > 0);
-    assert_eq!(a.target_chunk, hyper::PLANNED_CHUNK_ROWS);
-    assert_eq!(b.target_chunk, a.target_chunk);
-    let plain = hyper::prefill_footprint(4, 2560, None, 0);
-    assert_eq!(plain.target_chunk, 0);
+fn the_wide_prefill_row_follows_the_model() {
+    use crate::inference::engine::model_backend::{
+        reserved_chunk_rows, row_bytes_before_a_forward, LayerRow, PrefillShape,
+    };
+    let plain = LayerRow {
+        hidden: 2560,
+        streams: 4,
+        attention: 7168,
+        ffn: 0,
+        experts: None,
+    };
+    let routed = LayerRow {
+        experts: Some((160, 10, 640)),
+        ..plain
+    };
+    let wider = LayerRow {
+        streams: 8,
+        ..plain
+    };
+    assert!(row_bytes_before_a_forward(&wider) > row_bytes_before_a_forward(&plain));
+    assert!(row_bytes_before_a_forward(&routed) > row_bytes_before_a_forward(&plain));
     assert_eq!(
-        hyper::prefill_footprint(8, 2560, None, 0).bytes_per_token,
-        2 * plain.bytes_per_token
+        PrefillShape::before_a_forward(&routed).reserve_rows,
+        reserved_chunk_rows(Some((160, 10)))
     );
-    // The routed experts that run on the card add their own activations per routed pair.
-    assert!(a.bytes_per_token > plain.bytes_per_token);
-    // The fixed bytes hold a router's group of rows and their logits, 1 logit per expert.
-    let router =
-        |count| super::wide_expert_card::router_rows_bytes(2560, count, hyper::mixer_block_rows());
-    assert_eq!(a.fixed_bytes, plain.fixed_bytes + router(160));
-    assert_eq!(b.fixed_bytes, plain.fixed_bytes + router(512));
+    assert!(
+        PrefillShape::before_a_forward(&routed).reserve_rows
+            > PrefillShape::before_a_forward(&plain).reserve_rows
+    );
 }
 
 /// A prefill pinned at the whole prompt, at a divisor of its length and at a size that leaves a

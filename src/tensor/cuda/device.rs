@@ -124,6 +124,51 @@ pub fn pool_mark(ordinal: usize) -> u64 {
     used
 }
 
+/// Starts a measure of what the default pool on `ordinal` reserves from the card at most: the
+/// peak is set to what it reserves now, which is returned.
+pub fn pool_reserved_mark(ordinal: usize) -> u64 {
+    use crate::tensor::gpu_runtime::driver::sys::{
+        cuMemPoolGetAttribute, cuMemPoolSetAttribute, CUmemPool_attribute,
+    };
+    let Some(pool) = default_pool(ordinal) else {
+        return 0;
+    };
+    let mut reserved: u64 = 0;
+    unsafe {
+        let _ = cuMemPoolGetAttribute(
+            pool,
+            CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
+            &mut reserved as *mut u64 as *mut std::ffi::c_void,
+        );
+        // The driver accepts only zero for the peak, which it then raises to what it reserves.
+        let zero: u64 = 0;
+        let _ = cuMemPoolSetAttribute(
+            pool,
+            CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH,
+            &zero as *const u64 as *mut std::ffi::c_void,
+        );
+    }
+    reserved
+}
+
+/// The most the default pool on `ordinal` has reserved from the card since
+/// [`pool_reserved_mark`].
+pub fn pool_reserved_peak(ordinal: usize) -> u64 {
+    use crate::tensor::gpu_runtime::driver::sys::{cuMemPoolGetAttribute, CUmemPool_attribute};
+    let Some(pool) = default_pool(ordinal) else {
+        return 0;
+    };
+    let mut high: u64 = 0;
+    unsafe {
+        let _ = cuMemPoolGetAttribute(
+            pool,
+            CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH,
+            &mut high as *mut u64 as *mut std::ffi::c_void,
+        );
+    }
+    high
+}
+
 /// What the default pool on `ordinal` reserves from the card and what of it is in use.
 ///
 /// The reserved bytes not in use serve the pool's next allocations.

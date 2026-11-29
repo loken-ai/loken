@@ -382,53 +382,123 @@ type Kept = std::sync::Mutex<Option<crate::inference::serve::continuous_serve::P
 #[cfg(feature = "gpu")]
 pub type KeptPool = std::sync::Arc<Kept>;
 
-/// What prefill forwards kept live on a card, fitted by least squares to a part per row and a
-/// part per position reached: `kept = per_row x rows + per_position x position`.
+/// What prefill forwards kept live on a card, fitted by least squares to a part per row, a part
+/// per position reached and a part per row and position reached:
+/// `kept = per_row x rows + per_position x position + per_row_position x rows x position`.
 ///
-/// Forwards of the same rows at the same position cannot tell the 2 parts apart.
-/// Their part per row is then the most a forward kept per row.
+/// The part per position is the history a layer reads back.
+/// The part per row and position is what each row makes against every position before it, as
+/// an indexer's scores.
+/// A part the forwards cannot tell apart from another is left out: the part per position
+/// first, as halving the rows then still reaches what fits.
+/// Forwards that tell no part apart count the most a forward kept per row.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PrefillFit {
-    rr: f64,
-    pp: f64,
-    rp: f64,
-    kr: f64,
-    kp: f64,
+    /// Sums of the products of the features (rows, position, rows x position) two by two.
+    ff: [[f64; 3]; 3],
+    /// Sums of the kept bytes times each feature.
+    kf: [f64; 3],
     /// The most bytes a forward kept per row.
     top: f64,
+}
+
+/// The parts of a forward's live bytes, see [`PrefillFit`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PrefillTerms {
+    pub(crate) per_row: u64,
+    pub(crate) per_position: u64,
+    pub(crate) per_row_position: f64,
 }
 
 impl PrefillFit {
     pub(crate) fn add(&mut self, rows: usize, upto: usize, kept: u64) {
         let (r, p, k) = (rows as f64, upto as f64, kept as f64);
-        self.rr += r * r;
-        self.pp += p * p;
-        self.rp += r * p;
-        self.kr += k * r;
-        self.kp += k * p;
+        let f = [r, p, r * p];
+        for (a, fa) in f.iter().enumerate() {
+            for (b, fb) in f.iter().enumerate() {
+                self.ff[a][b] += fa * fb;
+            }
+            self.kf[a] += k * fa;
+        }
         if r > 0.0 {
             self.top = self.top.max(k / r);
         }
     }
 
-    /// The bytes per row and per position, `None` before any forward.
-    pub(crate) fn terms(&self) -> Option<(u64, u64)> {
-        if self.rr <= 0.0 {
+    /// The parts, `None` before any forward.
+    pub(crate) fn terms(&self) -> Option<PrefillTerms> {
+        if self.ff[0][0] <= 0.0 {
             return None;
         }
-        let det = self.rr * self.pp - self.rp * self.rp;
-        if det <= 0.0 {
-            return Some((self.top as u64, 0));
+        // The features kept, in the order a singular system leaves them out from the last.
+        let mut kept = vec![0usize, 2, 1];
+        loop {
+            match solve(&self.ff, &self.kf, &kept) {
+                None => {
+                    // The features left do not tell their parts apart.
+                    kept.pop();
+                }
+                Some(x) => match x.iter().position(|&v| v <= 0.0) {
+                    // A part the forwards do not show: the others carry them alone.
+                    Some(i) => {
+                        kept.remove(i);
+                    }
+                    None => {
+                        let mut t = PrefillTerms::default();
+                        for (&feature, &v) in kept.iter().zip(&x) {
+                            match feature {
+                                0 => t.per_row = v.round() as u64,
+                                1 => t.per_position = v.round() as u64,
+                                _ => t.per_row_position = v,
+                            }
+                        }
+                        return Some(t);
+                    }
+                },
+            }
+            if kept.is_empty() {
+                return Some(PrefillTerms {
+                    per_row: self.top as u64,
+                    ..PrefillTerms::default()
+                });
+            }
         }
-        let per_row = (self.kr * self.pp - self.kp * self.rp) / det;
-        let per_position = (self.kp * self.rr - self.kr * self.rp) / det;
-        Some(match (per_row > 0.0, per_position > 0.0) {
-            (true, true) => (per_row as u64, per_position as u64),
-            // A part the forwards do not show: the other one carries them alone.
-            (true, false) => ((self.kr / self.rr) as u64, 0),
-            (false, _) => (0, (self.kp / self.pp.max(1.0)) as u64),
-        })
     }
+}
+
+/// The least-squares solution over the features `kept` of the normal equations `ff x = kf`, by
+/// elimination; `None` when they are singular to the precision of their sums.
+fn solve(ff: &[[f64; 3]; 3], kf: &[f64; 3], kept: &[usize]) -> Option<Vec<f64>> {
+    let n = kept.len();
+    if n == 0 {
+        return None;
+    }
+    let mut m: Vec<Vec<f64>> = kept
+        .iter()
+        .map(|&a| {
+            let mut row: Vec<f64> = kept.iter().map(|&b| ff[a][b]).collect();
+            row.push(kf[a]);
+            row
+        })
+        .collect();
+    // A pivot below half the digits of the sums it came from leaves the system singular.
+    let scale: Vec<f64> = (0..n).map(|i| m[i][i]).collect();
+    for c in 0..n {
+        let pivot = (c..n).max_by(|&a, &b| m[a][c].abs().total_cmp(&m[b][c].abs()))?;
+        m.swap(c, pivot);
+        if m[c][c].abs() <= f64::EPSILON.sqrt() * scale[c].max(f64::MIN_POSITIVE) {
+            return None;
+        }
+        for r in 0..n {
+            if r != c {
+                let f = m[r][c] / m[c][c];
+                for k in c..=n {
+                    m[r][k] -= f * m[c][k];
+                }
+            }
+        }
+    }
+    Some((0..n).map(|i| m[i][n] / m[i][i]).collect())
 }
 
 #[cfg(all(test, feature = "gpu"))]
@@ -438,9 +508,14 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// The share of the free card memory a prefill chunk may take is one over this, for a shape that
-/// counts every live buffer itself: a wide residual's, a tiered mixture's or a measured one.
-pub(crate) const COUNTED_SHARE: usize = 2;
+/// `bytes` of estimated work as a pool that reserved `reserved` bytes for work estimated at
+/// `estimate` bytes reserves them; as estimated before any pass.
+pub(crate) fn as_reserved(bytes: u64, reserved: u64, estimate: u64) -> u64 {
+    if estimate == 0 || reserved == 0 {
+        return bytes;
+    }
+    (u128::from(bytes) * u128::from(reserved) / u128::from(estimate)) as u64
+}
 
 /// The most chunks, from 1 to `left`, a span holds when `fits(k)` says whether a span of `k`
 /// chunks fits; `fits` holds for fewer chunks whenever it holds for more.
@@ -818,6 +893,82 @@ impl GenericHeteroTransformer {
         index_pos: usize,
         chunk: usize,
     ) -> Result<Tensor> {
+        // The pass is measured from pools handed back: what the pool then reserves above the
+        // live bytes it held at the start is what the pass needed of the card, the free blocks
+        // the hand-back could not return included.
+        #[cfg(feature = "gpu")]
+        let marks: Vec<(usize, u64)> = {
+            self.hand_back_pools();
+            self.card_ordinals()
+                .into_iter()
+                .map(|card| {
+                    let live = crate::tensor::cuda::pool_mark(card);
+                    crate::tensor::cuda::pool_reserved_mark(card);
+                    (card, live)
+                })
+                .collect()
+        };
+        *self
+            .layer_major_estimate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let out = self.read_layer_major(ids, index_pos, chunk);
+        #[cfg(feature = "gpu")]
+        self.note_layer_major_pool(&marks);
+        out
+    }
+
+    /// Takes in what the pools reserved above the live bytes of `marks` over a layer-major pass
+    /// read in one span, on the card where they reserved the most, beside what the span's
+    /// sizing estimated.
+    #[cfg(feature = "gpu")]
+    fn note_layer_major_pool(&self, marks: &[(usize, u64)]) {
+        let Some(estimate) = self
+            .layer_major_estimate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let reserved = marks
+            .iter()
+            .map(|&(card, live)| {
+                crate::tensor::cuda::pool_reserved_peak(card).saturating_sub(live)
+            })
+            .max()
+            .unwrap_or(0);
+        if estimate == 0 || reserved == 0 {
+            return;
+        }
+        tracing::debug!(
+            "prefill: a layer-major pass reserved {} MB of a card its sizing estimated at {} MB",
+            reserved >> 20,
+            estimate >> 20
+        );
+        // The pass with the largest estimate measures the pool best: a small pass is rounded
+        // to the pool's blocks.
+        let mut kept = self
+            .layer_major_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if estimate >= kept.1 {
+            *kept = (reserved, estimate);
+        }
+    }
+
+    /// `bytes` of estimated work as the pool reserves them: scaled by what the layer-major pass
+    /// with the largest estimate reserved for its estimate.
+    pub(crate) fn as_reserved(&self, bytes: u64) -> u64 {
+        let (reserved, live) = *self
+            .layer_major_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        as_reserved(bytes, reserved, live)
+    }
+
+    /// [`Self::forward_prefill_layer_major`] without its measure.
+    fn read_layer_major(&mut self, ids: &Tensor, index_pos: usize, chunk: usize) -> Result<Tensor> {
         let (_, seq_len) = ids.dims2()?;
         let mut chunk = chunk.max(1);
         self.spec_clear();
@@ -1223,9 +1374,12 @@ impl GenericHeteroTransformer {
             let k = (sized / chunk.max(1)).clamp(1, left.max(1));
             return span_within(k, chunk, cap);
         }
-        let row_bytes =
-            (residual.elem_count() * residual.dtype().size_in_bytes() / rows.max(1)) as u64;
-        let work = self.layer_major_work(chunk, upto);
+        // The pool reserves more than the pass holds live: the bytes are counted as it reserves
+        // them.
+        let row_bytes = self.as_reserved(
+            (residual.elem_count() * residual.dtype().size_in_bytes() / rows.max(1)) as u64,
+        );
+        let work = self.as_reserved(self.layer_major_work(chunk, upto));
         let rooms = self.layer_major_rooms();
         if rooms.is_empty() {
             return span_within(left, chunk, cap);
@@ -1238,10 +1392,12 @@ impl GenericHeteroTransformer {
                 .iter()
                 .copied()
                 .filter(|&(card, free)| {
-                    let grows = growth
-                        .iter()
-                        .find(|(c, _)| *c == card)
-                        .map_or(0, |(_, g)| *g);
+                    let grows = self.as_reserved(
+                        growth
+                            .iter()
+                            .find(|(c, _)| *c == card)
+                            .map_or(0, |(_, g)| *g),
+                    );
                     // The measured chunk's residual is on the card already.
                     !card_holds_span(free, work, grows, ((k - 1) * chunk) as u64, row_bytes)
                 })
@@ -1249,7 +1405,7 @@ impl GenericHeteroTransformer {
         };
         // A card that does not hold one chunk's work stops the pass before it reads on.
         // The caller then reads the prompt in smaller chunks, down to the smallest.
-        if chunk > crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS_MIN {
+        if chunk > 1 {
             // PLACEMENT-EXEMPT: the tightest card only names the card that is short; no card is chosen.
             if let Some(&(card, free)) = short_of(1).iter().min_by_key(|&&(_, free)| free) {
                 tracing::info!(
@@ -1263,6 +1419,24 @@ impl GenericHeteroTransformer {
             }
         }
         let k = span_within(most_chunks(left, |k| short_of(k).is_empty()), chunk, cap);
+        // A span that holds the whole pass leaves its estimate for the pass to be measured
+        // against: the chunk's work, the residuals of the span's rows and what the caches grow
+        // by, on the card that needs the most.
+        if k >= left {
+            let unscaled = self.layer_major_work(chunk, upto);
+            let residuals = ((k * chunk) as u64).saturating_mul(self.layer_major_row_bytes());
+            let growth = self
+                .history_growth_by_card(end_of(k))
+                .iter()
+                .map(|&(_, g)| g)
+                .max()
+                .unwrap_or(0);
+            *self
+                .layer_major_estimate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some(unscaled.saturating_add(residuals).saturating_add(growth));
+        }
         if k < left {
             let tightest = rooms.iter().map(|&(_, free)| free).min().unwrap_or(0);
             let growth = self
@@ -1293,10 +1467,12 @@ impl GenericHeteroTransformer {
     }
 
     /// Card bytes one chunk of `chunk` rows of a layer-major pass reaching position `upto` takes
-    /// for its forward: its rows' work and the history a layer reads back at `upto`.
+    /// for its forward: its rows' work, what they make against the positions before `upto`, and
+    /// the history a layer reads back at `upto`.
     pub(crate) fn layer_major_work(&self, chunk: usize, upto: usize) -> u64 {
         let shape = self.prefill_shape();
-        ((chunk * shape.bytes_per_token + shape.fixed_bytes) as u64)
+        let per_row = shape.bytes_per_token as u64 + self.prefill_row_bytes_at(upto);
+        (chunk as u64 * per_row + shape.fixed_bytes as u64)
             .saturating_add(self.prefill_history_bytes(upto))
     }
 
@@ -1370,12 +1546,15 @@ impl GenericHeteroTransformer {
         }
         #[cfg(feature = "gpu")]
         {
+            // The pools' free blocks the hand-back cannot return serve the pass's allocations.
             self.hand_back_pools();
             self.cuda_devices
                 .values()
                 .filter_map(|d| {
                     let free = crate::inference::place::room::free_now(d)?;
-                    Some((d.as_cuda_device().ok()?.0.ordinal(), free))
+                    let card = d.as_cuda_device().ok()?.0.ordinal();
+                    let (reserved, used) = crate::tensor::cuda::pool_use(card);
+                    Some((card, free.saturating_add(reserved.saturating_sub(used))))
                 })
                 .collect()
         }
@@ -1820,23 +1999,17 @@ impl GenericHeteroTransformer {
             .unwrap_or(0)
     }
 
-    /// What the prefill asks of a card per token and the chunk it runs best at.
+    /// What the prefill asks of a card per token, and the rows its plan keeps room for.
     ///
-    /// A wide residual keeps `streams x dim` f32 per token in the residual and the product a
-    /// combine adds, its mixers' temporaries are bounded to a block of rows, and the chunk it
-    /// wants is the one that gives every routed expert a full tile of the grouped matmul (see
-    /// `hyper::prefill_footprint`).
+    /// A row keeps live what the model's forwards were measured to keep, every buffer counted.
+    /// Before a forward measured it, a row counts what it makes in the widest layer (see
+    /// [`Self::prefill_shape_before_a_forward`]).
     pub fn prefill_shape(&self) -> crate::inference::engine::model_backend::PrefillShape {
-        let mut shape = self.prefill_shape_with(
-            self.layers
-                .iter()
-                .any(|l| l.moe.as_ref().is_some_and(|m| m.tier.is_some())),
-        );
-        // A measured forward counts every buffer it kept live.
+        let mut shape = self.prefill_shape_before_a_forward();
         let measured = self.measured_prefill_row_bytes() as usize;
-        if measured > shape.bytes_per_token {
+        if measured > 0 {
             shape.bytes_per_token = measured;
-            shape.share = shape.share.min(COUNTED_SHARE);
+            shape.fixed_bytes = 0;
         }
 
         // A model on cards is sized from the cards it uses, and a model with layers on the host
@@ -1870,8 +2043,87 @@ impl GenericHeteroTransformer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .terms()
-            .map_or(0, |(_, per_position)| per_position * upto as u64);
+            .map_or(0, |t| t.per_position * upto as u64);
         read_back.max(measured)
+    }
+
+    /// Card bytes each row of a prefill forward reaching position `upto` makes against the
+    /// positions before it, as the forwards measured them: 0 before any forward.
+    pub fn prefill_row_bytes_at(&self, upto: usize) -> u64 {
+        self.prefill_fit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terms()
+            .map_or(0, |t| (t.per_row_position * upto as f64) as u64)
+    }
+
+    /// The spans a layer-major pass of the prompt from position `from` to position `upto` takes
+    /// in chunks of `chunk` rows, read before the pass: each card holds a span's residuals beside
+    /// one chunk's work and what its caches grow by, with `extra` more bytes on the cards it
+    /// names.
+    pub(crate) fn layer_major_spans(
+        &self,
+        chunk: usize,
+        from: usize,
+        upto: usize,
+        extra: &[(usize, u64)],
+    ) -> usize {
+        let chunk = chunk.max(1);
+        let chunks = (upto - from).div_ceil(chunk).max(1);
+        let row_bytes = self.as_reserved(self.layer_major_row_bytes());
+        let work = self.as_reserved(self.layer_major_work(chunk, upto));
+        let rooms = self.layer_major_rooms();
+        let fits = |k: usize| {
+            let growth = self.history_growth_by_card((from + k * chunk).min(upto));
+            rooms.iter().all(|&(card, free)| {
+                let more = extra.iter().find(|e| e.0 == card).map_or(0, |e| e.1);
+                let grows = growth.iter().find(|g| g.0 == card).map_or(0, |g| g.1);
+                card_holds_span(
+                    free.saturating_add(more),
+                    work,
+                    self.as_reserved(grows),
+                    (k * chunk) as u64,
+                    row_bytes,
+                )
+            })
+        };
+        chunks.div_ceil(most_chunks(chunks, fits))
+    }
+
+    /// Whether every card of the model holds the work of one chunk of `chunk` rows of a
+    /// layer-major pass from position `from`, to position `upto`, beside what its caches grow by
+    /// to hold the chunk: the test a pass makes before it reads a span of one chunk.
+    /// True for a model that reads its prompts chunk by chunk.
+    pub fn layer_major_holds_chunk(&self, chunk: usize, from: usize, upto: usize) -> bool {
+        if self.layer_major_row_bytes() == 0 {
+            return true;
+        }
+        let work = self.as_reserved(self.layer_major_work(chunk, upto));
+        let growth = self.history_growth_by_card((from + chunk).min(upto));
+        self.layer_major_rooms().iter().all(|&(card, free)| {
+            let grows = self.as_reserved(
+                growth
+                    .iter()
+                    .find(|(c, _)| *c == card)
+                    .map_or(0, |(_, g)| *g),
+            );
+            card_holds_span(free, work, grows, 0, 0)
+        })
+    }
+
+    /// Card bytes a row of a prompt keeps between layers in a layer-major pass, which a model
+    /// whose experts stream reads its prompts in: the residual of every stream in F32. 0 for a
+    /// model that reads its prompts chunk by chunk.
+    pub fn layer_major_row_bytes(&self) -> u64 {
+        let tiered = self
+            .layers
+            .iter()
+            .any(|l| l.moe.as_ref().is_some_and(|m| m.tier.is_some()));
+        let streams = self.config.hyper.map_or(1, |h| h.streams);
+        match tiered {
+            true => (streams * self.config.embedding_length * std::mem::size_of::<f32>()) as u64,
+            false => 0,
+        }
     }
 
     /// The most card bytes a prefill forward was measured to keep live per row; 0 before one ran
@@ -1938,7 +2190,7 @@ impl GenericHeteroTransformer {
         let Some(card) = crate::inference::place::vram_manager::last_oom_card() else {
             return;
         };
-        let need = (self.prefill_shape().bytes_per_token as u64)
+        let need = (self.prefill_shape().bytes_per_token as u64 + self.prefill_row_bytes_at(upto))
             .saturating_mul(rows as u64)
             .saturating_add(self.prefill_history_bytes(upto));
         // What the driver has free: a pool's unused blocks may not hold the allocation.
@@ -1959,7 +2211,12 @@ impl GenericHeteroTransformer {
     pub(crate) fn note_prefill_kept(&self, rows: usize, upto: usize, kept: u64) {
         let mut fit = self.prefill_fit.lock().unwrap_or_else(|e| e.into_inner());
         fit.add(rows, upto, kept);
-        let Some((per_row, per_position)) = fit.terms() else {
+        let Some(PrefillTerms {
+            per_row,
+            per_position,
+            per_row_position,
+        }) = fit.terms()
+        else {
             return;
         };
         drop(fit);
@@ -1968,72 +2225,44 @@ impl GenericHeteroTransformer {
             .swap(per_row, std::sync::atomic::Ordering::Relaxed);
         if per_row.abs_diff(before) > before / 2 {
             tracing::info!(
-                "prefill: forwards keep {} KB a row and {} B a position live on a card",
+                "prefill: forwards keep {} KB a row, {} B a position and {:.1} B a row and position live on a card",
                 per_row >> 10,
-                per_position
+                per_position,
+                per_row_position
             );
         }
     }
 
-    /// [`Self::prefill_shape`] for a model whose experts do, or do not, run on the card for a wide
-    /// batch: they then keep activations live per routed pair, and the widest chunk is the one that
-    /// shares the experts' copies over the most rows.
-    pub fn prefill_shape_with(
+    /// [`Self::prefill_shape`] before a forward measured a row: what a row makes in the widest
+    /// layer, its residual streams, attention, feed-forward and routed experts read from the
+    /// layers.
+    pub fn prefill_shape_before_a_forward(
         &self,
-        tiered: bool,
     ) -> crate::inference::engine::model_backend::PrefillShape {
-        use crate::inference::engine::model_backend::PrefillShape;
-        let plain = PrefillShape::from_widest_ffn(self.widest_ffn());
+        use crate::inference::engine::model_backend::{LayerRow, PrefillShape};
         let experts = self
             .layers
             .iter()
-            .find_map(|l| l.moe.as_ref())
-            .map(|m| (m.n_experts, m.n_experts_used));
-        let expert_ffn = self
-            .layers
-            .iter()
             .filter_map(|l| l.moe.as_ref())
-            .map(|m| m.expert_ffn_dim)
-            .max()
-            .unwrap_or(0);
-        let base = match self.config.hyper {
-            None => plain,
-            Some(h) => {
-                let fp = super::hyper::prefill_footprint(
-                    h.streams,
-                    self.config.embedding_length,
-                    experts,
-                    expert_ffn,
-                );
-                PrefillShape {
-                    bytes_per_token: fp.bytes_per_token.max(plain.bytes_per_token),
-                    fixed_bytes: fp.fixed_bytes,
-                    target_chunk: fp.target_chunk,
-                    share: COUNTED_SHARE,
-                    cards: 0,
-                }
-            }
-        };
-        let (true, Some((_, used))) = (tiered, experts) else {
-            return base;
-        };
-        // A wide model's already counts its experts' activations.
-        PrefillShape {
-            bytes_per_token: base.bytes_per_token
-                + if self.config.hyper.is_some() {
-                    0
-                } else {
-                    super::expert_tier::prefill_bytes_per_token(
-                        used,
-                        self.config.embedding_length,
-                        expert_ffn,
-                    )
-                },
-            fixed_bytes: base.fixed_bytes,
-            target_chunk: super::hyper::PLANNED_CHUNK_ROWS,
-            share: COUNTED_SHARE,
-            cards: 0,
-        }
+            .map(|m| (m.n_experts, m.n_experts_used, m.expert_ffn_dim))
+            .max_by_key(|&(_, used, width)| used * width);
+        PrefillShape::before_a_forward(&LayerRow {
+            hidden: self.config.embedding_length,
+            streams: self.config.hyper.map_or(1, |h| h.streams),
+            attention: self
+                .layers
+                .iter()
+                .map(|l| (l.n_head + 2 * l.n_kv_head) * l.head_dim)
+                .max()
+                .unwrap_or(0),
+            ffn: self
+                .layers
+                .iter()
+                .map(|l| l.flags.intermediate_size)
+                .max()
+                .unwrap_or(0),
+            experts,
+        })
     }
 
     /// Embed `tokens` -> `[b, hidden]` on the layer-compute device in F16 (the
@@ -5269,7 +5498,15 @@ impl GenericHeteroTransformer {
 
 #[cfg(test)]
 mod prefill_fit_tests {
-    use super::PrefillFit;
+    use super::{as_reserved, PrefillFit, PrefillTerms};
+
+    /// Estimated work is counted as the pool reserved it against its estimate over a pass.
+    #[test]
+    fn work_is_counted_as_the_pool_reserves_it() {
+        assert_eq!(as_reserved(1000, 0, 0), 1000);
+        assert_eq!(as_reserved(1000, 900, 1000), 900);
+        assert_eq!(as_reserved(1000, 2048, 1797), 1139);
+    }
 
     /// Forwards of few rows far into a prompt keep most of their bytes for the history: the fit
     /// gives the part per row a forward of many rows shows, not their bytes over their rows.
@@ -5290,8 +5527,10 @@ mod prefill_fit_tests {
                 per_row * rows as u64 + per_position * upto as u64,
             );
         }
-        let (row, position) = fit.terms().unwrap();
+        let t = fit.terms().unwrap();
+        let (row, position) = (t.per_row, t.per_position);
         assert!(row.abs_diff(per_row) <= per_row / 100, "{row} per row");
+        assert!(t.per_row_position * 2048.0 * 29_472.0 < (per_row / 100) as f64);
         assert!(
             position.abs_diff(per_position) <= per_position / 100,
             "{position} per position"
@@ -5308,7 +5547,63 @@ mod prefill_fit_tests {
         for n in [64usize, 128, 512] {
             fit.add(n, n, 1000 * n as u64);
         }
-        assert_eq!(fit.terms(), Some((1000, 0)));
+        assert_eq!(
+            fit.terms().map(|t| (t.per_row, t.per_position)),
+            Some((1000, 0))
+        );
+    }
+
+    /// Chunks of the same rows further and further into a prompt keep more as each row makes
+    /// its share against the positions before it: the part goes to rows and positions, so a
+    /// halved chunk halves it.
+    #[test]
+    fn what_rows_make_against_the_positions_halves_with_the_rows() {
+        let (per_row, per_row_position) = (374u64 << 10, 13.0);
+        let mut fit = PrefillFit::default();
+        for upto in [3328usize, 6656, 9984, 13_312, 35_853, 93_711] {
+            let kept = per_row as f64 * 3328.0 + per_row_position * 3328.0 * upto as f64;
+            fit.add(3328, upto, kept as u64);
+        }
+        let t = fit.terms().unwrap();
+        assert!(t.per_row.abs_diff(per_row) <= per_row / 100, "{t:?}");
+        assert!((t.per_row_position - per_row_position).abs() <= per_row_position / 100.0);
+        assert_eq!(t.per_position, 0);
+    }
+
+    /// Forwards of varied rows and positions tell the 3 parts apart.
+    #[test]
+    fn varied_forwards_tell_the_three_parts_apart() {
+        let want = PrefillTerms {
+            per_row: 200 << 10,
+            per_position: 2048,
+            per_row_position: 4.0,
+        };
+        let mut fit = PrefillFit::default();
+        for (rows, upto) in [
+            (512, 512),
+            (3328, 6656),
+            (32, 29_440),
+            (1664, 50_000),
+            (64, 90_000),
+        ] {
+            let kept = want.per_row as f64 * rows as f64
+                + want.per_position as f64 * upto as f64
+                + want.per_row_position * rows as f64 * upto as f64;
+            fit.add(rows, upto, kept as u64);
+        }
+        let t = fit.terms().unwrap();
+        assert!(
+            t.per_row.abs_diff(want.per_row) <= want.per_row / 100,
+            "{t:?}"
+        );
+        assert!(
+            t.per_position.abs_diff(want.per_position) <= want.per_position / 100,
+            "{t:?}"
+        );
+        assert!(
+            (t.per_row_position - want.per_row_position).abs() <= 0.04,
+            "{t:?}"
+        );
     }
 }
 

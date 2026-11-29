@@ -36,6 +36,8 @@ pub(crate) struct Ask {
     /// The most positions a request of this model asked the cache to hold, 0 before any.
     /// A window nobody asked for is not cut below it for speed while the cards hold it.
     pub(crate) longest_context: u64,
+    /// The tokens an answer of this model wrote on average, 0 before any.
+    pub(crate) answer_tokens: u64,
     /// The file of the routing counts the model's runs wrote.
     pub(crate) expert_profile: Option<String>,
 }
@@ -63,6 +65,14 @@ impl LlmEngine {
                 .kept()
                 .longest_context
                 .max(pace::Pace::load(&self.config.model_id).map_or(0, |k| k.longest_context)),
+            answer_tokens: {
+                let k = self.pace.kept();
+                let kept = match k.answers {
+                    0 => pace::Pace::load(&self.config.model_id),
+                    _ => Some(k),
+                };
+                kept.map_or(0, |k| k.answer_tokens.checked_div(k.answers).unwrap_or(0))
+            },
             expert_profile: self.config.expert_profile.clone(),
         }
     }
@@ -1173,91 +1183,41 @@ pub(crate) fn plan(
         );
     }
     let block_bytes = block_bytes + adapter_bytes;
+    // The rows of the chunk a plan keeps room for: those at which the card's products of the
+    // model's widest projection stop gaining speed per row, and for routed experts at least the
+    // rows that give each expert a full tile on average.
+    // A routed model keeps them in every plan: its experts give way to the chunk as slots it
+    // lends.
+    // A dense model keeps 1 tile, and the plateau where a plan with it is chosen below.
+    let tile = crate::inference::engine::model_backend::prefill_tile_rows();
+    let floor = crate::inference::engine::model_backend::reserved_chunk_rows(
+        dims.row.experts.map(|(count, used, _)| (count, used)),
+    );
+    let rates = crate::inference::place::chunk_rate::widest_projection(content).and_then(|shape| {
+        // The rows of a timed chunk and of its products fit what the card offers.
+        let &(card, offer) = cuda_devices.first()?;
+        let row_bytes = ((shape.inp + shape.out) * std::mem::size_of::<f32>()) as u64;
+        let ctx = user_context_length.min(context_length) as u64;
+        let most = ctx.min(offer / row_bytes.max(1)) as usize;
+        crate::inference::place::chunk_rate::chunk_rates(card, shape, most).map(|r| (r, shape))
+    });
+    let reserve_rows = rates.as_ref().map_or(tile, |(r, _)| r.plateau).max(floor);
+    let base_rows = match dims.row.experts {
+        Some(_) => reserve_rows,
+        None => tile,
+    };
+    info!(
+        "prefill reserve: the products stop gaining speed at {} rows, the experts take full tiles at {floor} rows: every plan keeps {base_rows} rows",
+        rates.as_ref().map_or(tile, |(r, _)| r.plateau)
+    );
     let demand_at = |ctx: u64| Demand {
         layers: layer_share.map_or(num_layers, |(from, to)| to - from),
         block_bytes,
         head_bytes,
         kv_bytes_per_layer: kv_bytes_at(ctx),
-        runtime_reserve: dims.work_reserve(),
+        runtime_reserve: dims.full_chunk_reserve(ask.prefill_row_bytes, base_rows),
     };
 
-    // Choose the context that yields the best PLAN, not the largest number.
-    // An F-dtype cache honouring a context the cards cannot hold does not fail: it pushes
-    // layers onto the host, and a host layer costs far more than a context window nobody asked
-    // for. So the placement takes the largest context whose plan keeps every layer on the
-    // cards, halving down to the working window.
-    let ctx_for_planning: u64 = if window_asked && matches!(kv_quant, KvQuant::Q4 | KvQuant::Q8) {
-        // The cache grows to the declared context while a long prompt prefills on cards that
-        // hold the weights, so the plan keeps that room: a model that then does not fit takes
-        // the ladder's rungs, not a prefill that runs out of memory part-way. A window nobody
-        // declared takes the else branch: it pushes no layer off the cards for itself.
-        // A quantised cache there keeps the room of the positions the model's prompts asked
-        // for: it grows to them whatever the window.
-        user_context_length.min(context_length) as u64
-    } else {
-        let full = user_context_length as u64;
-        crate::inference::place::llm::context_the_cards_hold(
-            full,
-            lazy_kv_initial_cap,
-            ask.longest_context,
-            matches!(kv_quant, KvQuant::Q4 | KvQuant::Q8),
-            &cuda_devices,
-            crate::inference::place::ladder::card_bandwidth,
-            window_asked,
-            demand_at,
-        )
-    };
-    let demand = demand_at(ctx_for_planning);
-    // A model the cards hold whole with room for a full prefill chunk beside each card's
-    // layers keeps that room: its prompts then cross every layer in whole chunks. One the room
-    // would push onto the host or onto more cards keeps the smaller reserve.
-    let demand = {
-        let roomy = Demand {
-            runtime_reserve: dims.full_chunk_reserve(ask.prefill_row_bytes),
-            ..demand
-        };
-        let on_cards = |d: &Demand| {
-            let plan = d.plan(&cuda_devices);
-            !plan.segments.is_empty()
-                && plan
-                    .segments
-                    .iter()
-                    .all(|s| matches!(s.kind, DeviceKind::Cuda(_)))
-        };
-        let cards =
-            |d: &Demand| crate::inference::place::ladder::cards_of(&d.plan(&cuda_devices)).len();
-        if roomy.runtime_reserve > demand.runtime_reserve
-            && on_cards(&roomy)
-            && cards(&roomy) <= cards(&demand)
-        {
-            info!(
-                "placement keeps {:.2} GB a card for whole prefill chunks",
-                roomy.runtime_reserve as f64 / 1e9
-            );
-            roomy
-        } else {
-            demand
-        }
-    };
-    // Cap user_context_length at the model's GGUF context: the model cannot generate beyond its
-    // trained context. The plan chose its context because the cards can hold it; the cache
-    // must be allocated at that size or the plan promised room the allocation then takes back.
-    // A quantised cache starts at the working window and grows on demand up to the configured
-    // context, past the context the plan sized the cards for.
-    // A growth that a card cannot hold places the request again, with that card keeping more
-    // back.
-    // An F-dtype cache is allocated in full at the context the plan chose.
-    let effective_ctx = if matches!(kv_quant, KvQuant::Q4 | KvQuant::Q8) {
-        user_context_length.min(context_length)
-    } else {
-        user_context_length
-            .min(context_length)
-            .min(ctx_for_planning as usize)
-    };
-
-    // A dense model that does not sit on one card may split every layer across a group of
-    // cards instead of placing them layer by layer: when the file's layers split, the group
-    // holds it, and the measured reads and links predict it faster.
     // What a row costs through a layer: a multiply and an add per weight of the layers'
     // matrices.
     // A mixture layer's experts: a row reads and multiplies the ones it routes to.
@@ -1312,6 +1272,238 @@ pub(crate) fn plan(
                 })
                 .sum::<f64>(),
         );
+
+    // Choose the context that yields the best PLAN, not the largest number.
+    // An F-dtype cache honouring a context the cards cannot hold does not fail: it pushes
+    // layers onto the host, and a host layer costs far more than a context window nobody asked
+    // for. So the placement takes the largest context whose plan keeps every layer on the
+    // cards, halving down to the working window.
+    let ctx_for_planning: u64 = if window_asked && matches!(kv_quant, KvQuant::Q4 | KvQuant::Q8) {
+        // The cache grows to the declared context while a long prompt prefills on cards that
+        // hold the weights, so the plan keeps that room: a model that then does not fit takes
+        // the ladder's rungs, not a prefill that runs out of memory part-way. A window nobody
+        // declared takes the else branch: it pushes no layer off the cards for itself.
+        // A quantised cache there keeps the room of the positions the model's prompts asked
+        // for: it grows to them whatever the window.
+        user_context_length.min(context_length) as u64
+    } else {
+        let full = user_context_length as u64;
+        // A mixture whose routed experts can live in host memory with a cache of them on the
+        // cards gives the cache its room from the experts, not from the layers: the context is
+        // weighed against the layers' other weights, and the experts' cache takes what is left.
+        let split_layers = (layer_share.is_none() && card_mixers.is_none())
+            .then(|| generic_weights.layer_dense_and_expert_bytes(content, num_layers))
+            .flatten()
+            .filter(|_| crate::inference::generic_transformer::expert_tier::header_serves(content))
+            .map(|layers| {
+                // Each layer holds its share of the adapters beside its dense weights.
+                let adapters = adapter_bytes / layers.len().max(1) as u64;
+                layers
+                    .iter()
+                    .map(|&(dense, experts)| (dense + adapters, experts))
+                    .collect::<Vec<_>>()
+            });
+        let dense = split_layers
+            .as_ref()
+            .map(|layers| layers.iter().map(|l| l.0).sum::<u64>());
+        let weighed_at = |ctx: u64| match dense {
+            Some(block_bytes) => Demand {
+                block_bytes,
+                ..demand_at(ctx)
+            },
+            None => demand_at(ctx),
+        };
+        let chosen = crate::inference::place::llm::context_the_cards_hold(
+            full,
+            lazy_kv_initial_cap,
+            ask.longest_context,
+            matches!(kv_quant, KvQuant::Q4 | KvQuant::Q8),
+            &cuda_devices,
+            crate::inference::place::ladder::card_bandwidth,
+            window_asked,
+            weighed_at,
+        );
+        // The window of such a mixture is priced against the experts' slots it displaces: a
+        // token keeps the speed it has at the positions the model's prompts asked for.
+        // A prompt read at the window takes its history back beside the cache's room.
+        let beside_the_slots = || -> Option<u64> {
+            let (layers, r) = (split_layers.as_ref()?, routed?);
+            if window_asked {
+                return None;
+            }
+            // The layers sit where the plan with the routed experts in host memory puts them.
+            let whole = demand_at(chosen);
+            let plan = whole
+                .plan_host_experts(&whole.plan(&cuda_devices), &cuda_devices, layers, true)
+                .unwrap_or_else(|| weighed_at(chosen).plan(&cuda_devices));
+            let reserve = whole.runtime_reserve;
+            let mut cards = Vec::with_capacity(plan.segments.len());
+            let mut counts = Vec::with_capacity(plan.segments.len());
+            for seg in &plan.segments {
+                let DeviceKind::Cuda(index) = seg.kind else {
+                    return None;
+                };
+                let free = cuda_devices.iter().find(|c| c.0 == index)?.1;
+                let Some(speed) = crate::inference::place::ladder::card_speed(index) else {
+                    info!("KV context {chosen}: card {index} has no measured speed to price the experts' slots");
+                    return None;
+                };
+                cards.push(crate::inference::place::speed_cut::CutCard {
+                    index,
+                    free,
+                    budget: free.saturating_sub(reserve),
+                    speed,
+                });
+                counts.push(seg.num_layers());
+            }
+            let hits = routing_hits(ask.expert_profile.as_deref(), num_layers, r.experts)
+                .unwrap_or_default();
+            let widest = layers.iter().map(|l| l.1).max().unwrap_or(0);
+            let host_locks_experts = layers.iter().map(|l| l.1).sum::<u64>()
+                <= crate::inference::place::expert_cache::host_pin_budget();
+            let stack_at = |ctx: u64| crate::inference::place::speed_cut::CutStack {
+                layers,
+                kv_bytes_per_layer: kv_bytes_at(ctx),
+                head_bytes,
+                experts: r.experts,
+                used: r.used,
+                row_flops,
+                prompt_rows: (ctx as usize).max(super::PREFILL_CHUNK_TOKENS),
+                hits: &hits,
+                staged_bytes: crate::inference::place::speed_cut::staged_bytes(widest),
+                host_locks_experts,
+            };
+            // What a layer reads back of its history at the prompt's last chunk: its keys and
+            // values at half width.
+            let history_at = |ctx: u64| {
+                2 * ctx
+                    * (dims.num_kv_heads * dims.head_dim) as u64
+                    * crate::tensor::DType::F16.size_in_bytes() as u64
+            };
+            let token_at = |ctx: u64| stack_at(ctx).time_of(&cards, &counts).map(|t| t.token);
+            let keeps = |ctx: u64| {
+                let stack = stack_at(ctx);
+                let last = counts.len().saturating_sub(1);
+                let mut from = 0;
+                for (k, (card, &c)) in cards.iter().zip(&counts).enumerate() {
+                    let slots =
+                        stack.slots_beside(card, from, from + c, k == last, history_at(ctx));
+                    if slots.is_none_or(|s| s < r.used) {
+                        return false;
+                    }
+                    from += c;
+                }
+                true
+            };
+            let floor = ask
+                .longest_context
+                .clamp(lazy_kv_initial_cap.min(full), full);
+            let least = lazy_kv_initial_cap.min(chosen);
+            let window = crate::inference::place::llm::window_beside_the_slots(
+                chosen, floor, least, token_at, keeps,
+            );
+            if window < chosen {
+                info!(
+                    "KV context {chosen} -> {window}: a token reads {:.0} us at {chosen} and {:.0} us at {window}, the experts' cache keeping its slots beside the cache and a prompt's history",
+                    token_at(chosen).unwrap_or(0.0),
+                    token_at(window).unwrap_or(0.0)
+                );
+            }
+            Some(window)
+        };
+        beside_the_slots().unwrap_or(chosen)
+    };
+    let demand = demand_at(ctx_for_planning);
+    // A model the cards hold whole with room for a full prefill chunk beside each card's
+    // layers keeps that room: its prompts then cross every layer in whole chunks. One the room
+    // would push onto the host or onto more cards keeps the smaller reserve.
+    let demand = {
+        let roomy = Demand {
+            runtime_reserve: dims.full_chunk_reserve(ask.prefill_row_bytes, reserve_rows),
+            ..demand
+        };
+        let on_cards = |d: &Demand| {
+            let plan = d.plan(&cuda_devices);
+            !plan.segments.is_empty()
+                && plan
+                    .segments
+                    .iter()
+                    .all(|s| matches!(s.kind, DeviceKind::Cuda(_)))
+        };
+        let cards =
+            |d: &Demand| crate::inference::place::ladder::cards_of(&d.plan(&cuda_devices)).len();
+        // A roomy plan that moves layers off the cards is priced: the prompt time its chunks
+        // save against the decode time its moved layers lose, over the prompt and the answer
+        // this model's requests were measured to bring.
+        let priced = || -> Option<(f64, f64)> {
+            let (r, shape) = rates.as_ref()?;
+            let answer = ask.answer_tokens;
+            if answer == 0 {
+                return None;
+            }
+            let prompt = ask.longest_context.saturating_sub(answer).max(1) as f64;
+            let probe_bytes = (shape.out * shape.inp) as f64 * shape.dtype.type_size() as f64
+                / shape.dtype.block_size() as f64;
+            let model_bytes = (demand.block_bytes as f64) * demand.layers as f64;
+            let per_row = |rows: usize| model_bytes / probe_bytes / r.rate_at(rows).max(1.0);
+            let saved = prompt * (per_row(tile) - per_row(reserve_rows));
+            let decode = |d: &Demand| {
+                d.decode_secs(
+                    &d.plan(&cuda_devices),
+                    &crate::inference::place::ladder::card_bandwidth,
+                    &crate::inference::place::host_read::host_bandwidth,
+                    None,
+                )
+            };
+            let lost = answer as f64 * (decode(&roomy)? - decode(&demand)?);
+            Some((saved, lost))
+        };
+        let chosen = if roomy.runtime_reserve <= demand.runtime_reserve {
+            None
+        } else if on_cards(&roomy) && cards(&roomy) <= cards(&demand) {
+            Some("every layer stays on the cards".to_string())
+        } else {
+            match priced() {
+                Some((saved, lost)) if saved > lost => Some(format!(
+                    "its chunks save {saved:.2} s of a prompt, its layers off the cards cost {lost:.2} s of an answer"
+                )),
+                _ => None,
+            }
+        };
+        match chosen {
+            Some(why) => {
+                info!(
+                    "placement keeps {:.2} GB a card for prefill chunks of {reserve_rows} rows: {why}",
+                    roomy.runtime_reserve as f64 / 1e9
+                );
+                crate::inference::engine::model_backend::note_reserve_rows(&dims.row, reserve_rows);
+                roomy
+            }
+            None => {
+                crate::inference::engine::model_backend::note_reserve_rows(&dims.row, base_rows);
+                demand
+            }
+        }
+    };
+    // Cap user_context_length at the model's GGUF context: the model cannot generate beyond its
+    // trained context. The plan chose its context because the cards can hold it; the cache
+    // must be allocated at that size or the plan promised room the allocation then takes back.
+    // A quantised cache starts at the working window and grows on demand up to the configured
+    // context, past the context the plan sized the cards for.
+    // A growth that a card cannot hold places the request again, with that card keeping more
+    // back.
+    // An F-dtype cache is allocated in full at the context the plan chose.
+    let effective_ctx = if matches!(kv_quant, KvQuant::Q4 | KvQuant::Q8) {
+        user_context_length.min(context_length)
+    } else {
+        user_context_length
+            .min(context_length)
+            .min(ctx_for_planning as usize)
+    };
+
+    // A dense model that does not sit on one card may split every layer across a group of
+    // cards instead of placing them layer by layer: when the file's layers split, the group
+    // holds it, and the measured reads and links predict it faster.
     // A context nobody asked for gives way to the split: the cache is halved, down to the
     // working window, until each card holds its share of it beside its share of the weights.
     // An asked context is kept.

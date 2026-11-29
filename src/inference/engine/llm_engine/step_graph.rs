@@ -21,8 +21,22 @@ use super::*;
 /// The KV contents stay as they are.
 pub(super) fn hold_kept_graphs(state: &mut LoadedModelState) -> bool {
     #[cfg(feature = "gpu")]
+    take_back_kept_graphs(state);
+    #[cfg(feature = "gpu")]
     if state.kept_graphs.current(state.model.graph_generation()) {
         state.model.suspend_graph_captured();
+        // The model holds them while the prompt is read: it may give their room to the reads.
+        let record_secs = state
+            .kept_graphs
+            .graphs()
+            .and_then(|g| g.step.as_ref())
+            .map(|(g, _)| g.record_secs());
+        if let Some(record_secs) = record_secs {
+            let held: Box<dyn std::any::Any + Send> = Box::new(state.kept_graphs.take());
+            if let Some(back) = state.model.hold_kept_graphs(held, record_secs) {
+                put_back_kept_graphs(state, back);
+            }
+        }
         return true;
     }
     #[cfg(feature = "gpu")]
@@ -30,6 +44,24 @@ pub(super) fn hold_kept_graphs(state: &mut LoadedModelState) -> bool {
     state.model.note_graphs_kept(None);
     state.model.invalidate_graph_state();
     false
+}
+
+/// The kept graphs a model held while a prompt was read come back to `state`; none when the
+/// model gave their room to the prompt.
+#[cfg(feature = "gpu")]
+pub(super) fn take_back_kept_graphs(state: &mut LoadedModelState) {
+    if let Some(held) = state.model.take_kept_graphs() {
+        put_back_kept_graphs(state, held);
+    }
+}
+
+/// Keeps on `state` the graphs a model handed back.
+#[cfg(feature = "gpu")]
+fn put_back_kept_graphs(state: &mut LoadedModelState, held: Box<dyn std::any::Any + Send>) {
+    type Held = Option<(super::decode::DecodeGraphs, (u64, u64))>;
+    if let Ok(held) = held.downcast::<Held>() {
+        state.kept_graphs.put_back(*held);
+    }
 }
 
 /// The position whose replayed step the next replay there gives logits that are not finite.
@@ -146,6 +178,8 @@ impl StepGraph {
         } else {
             info!("🎞️  CUDA graph capture: OFF - the decode runs on no card");
         }
+        take_back_kept_graphs(state);
+        let model = &mut state.model;
         let had = !state.kept_graphs.is_empty();
         let current = state.kept_graphs.take_current(model.graph_generation());
         let kept = match current.filter(|_| ok) {

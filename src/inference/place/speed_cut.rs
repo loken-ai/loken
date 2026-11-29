@@ -191,6 +191,27 @@ impl CutStack<'_> {
         Some(out)
     }
 
+    /// Experts of each of the layers `[from, to)` `card` caches while a prompt is read: beside
+    /// the layers, their cache, the head when `last`, the tier's rooms and `beside` bytes.
+    /// `None` when those do not fit its budget.
+    pub fn slots_beside(
+        &self,
+        card: &CutCard,
+        from: usize,
+        to: usize,
+        last: bool,
+        beside: u64,
+    ) -> Option<usize> {
+        let held: u64 = (from..to)
+            .map(|l| self.layers[l].0.saturating_add(self.kv_bytes_per_layer))
+            .fold(0u64, u64::saturating_add)
+            .saturating_add(if last { self.head_bytes } else { 0 })
+            .saturating_add(self.staged_bytes)
+            .saturating_add(beside);
+        let room = card.budget.checked_sub(held)?;
+        Some(self.slots(room, from, to))
+    }
+
     /// Microseconds of the layers cut `counts` over `cards`, in order.
     /// `None` when a card's layers do not fit it.
     pub fn time_of(&self, cards: &[CutCard], counts: &[usize]) -> Option<StepUs> {

@@ -185,11 +185,8 @@ pub fn context_the_cards_hold(
         demand.token_cost(&plan, &bandwidth)
     };
     let best = token(floor);
-    let slower = |ctx: u64| match (best, token(ctx)) {
-        // The context past what the prompts asked for is traded for any speed.
-        (Some(best), Some(now)) => now > best,
-        _ => false,
-    };
+    // The context past what the prompts asked for is traded for any speed.
+    let slower = |ctx: u64| token_slower(best, token(ctx));
     let mut chosen = full;
     while chosen > floor {
         if host_blocks(&demand_at(chosen), cards) > 0 {
@@ -213,6 +210,41 @@ pub fn context_the_cards_hold(
         );
     }
     chosen
+}
+
+/// Whether a token that costs `now` is slower than one that costs `best`.
+fn token_slower(best: Option<f64>, now: Option<f64>) -> bool {
+    match (best, now) {
+        (Some(best), Some(now)) => now > best,
+        _ => false,
+    }
+}
+
+/// The window, halved from `chosen`, at which a mixture with its routed experts in host memory
+/// keeps the speed of its decode.
+///
+/// `token_at` prices a decoded token at a window: the cache's room is taken from the experts'
+/// cache on the cards, and a missing expert costs its copy.
+/// The window is halved while a token costs more than at `floor`, down to `floor`.
+/// `keeps` says whether every card keeps, at a window, the expert slots a token routes to in
+/// each layer: a window where one does not is halved below `floor`, down to `least`.
+pub fn window_beside_the_slots(
+    chosen: u64,
+    floor: u64,
+    least: u64,
+    token_at: impl Fn(u64) -> Option<f64>,
+    keeps: impl Fn(u64) -> bool,
+) -> u64 {
+    let floor = floor.min(chosen);
+    let best = token_at(floor);
+    let mut window = chosen;
+    while window > floor && (!keeps(window) || token_slower(best, token_at(window))) {
+        window = (window / 2).max(floor);
+    }
+    while window > least && !keeps(window) {
+        window = (window / 2).max(least);
+    }
+    window
 }
 
 /// The cards that hold `demand` with every block split over the first `ranks` of `cards` in
@@ -527,6 +559,42 @@ mod tests {
                 1.0
             }),
             Some(vec![0, 1])
+        );
+    }
+
+    /// A token whose experts lose slots to the cache costs more at a wider window: the window
+    /// is halved until the token costs what it costs at the floor.
+    #[test]
+    fn the_window_keeps_the_speed_of_a_token() {
+        // 1 us a token up to 32768 positions, 2% more each time the window doubles past it.
+        let token = |w: u64| Some(1.0 + 0.02 * (w.max(32_768) / 32_768).ilog2() as f64);
+        let window = window_beside_the_slots(262_144, 8192, 4096, token, |_| true);
+        assert!(token_slower(token(8192), token(window * 2)));
+        assert!(!token_slower(token(8192), token(window)));
+        assert_eq!(window, 32_768);
+    }
+
+    /// The speed never cuts the window below the floor; slots a token routes to do.
+    #[test]
+    fn the_slots_a_token_routes_to_cut_the_window_below_the_floor() {
+        let flat = |_: u64| Some(1.0);
+        assert_eq!(
+            window_beside_the_slots(262_144, 65_536, 4096, flat, |_| true),
+            262_144
+        );
+        let slow = |w: u64| Some(w as f64);
+        assert_eq!(
+            window_beside_the_slots(262_144, 65_536, 4096, slow, |_| true),
+            65_536
+        );
+        let keeps = |w: u64| w <= 16_384;
+        assert_eq!(
+            window_beside_the_slots(262_144, 65_536, 4096, flat, keeps),
+            16_384
+        );
+        assert_eq!(
+            window_beside_the_slots(262_144, 65_536, 4096, flat, |_| false),
+            4096
         );
     }
 }

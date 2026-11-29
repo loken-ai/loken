@@ -40,11 +40,8 @@ pub(crate) struct ModelDims {
     pub(crate) num_heads: usize,
     pub(crate) num_kv_heads: usize,
     pub(crate) head_dim: usize,
-    /// The widest feed-forward of a layer, dense or of one expert; 0 when the header names none.
-    pub(crate) widest_ffn: usize,
-    /// For a model whose residual is wide: what its prefill keeps live on a card per token and the
-    /// chunk it wants (see `generic_transformer::hyper::prefill_footprint`).
-    pub(crate) wide_prefill: Option<crate::inference::generic_transformer::hyper::PrefillFootprint>,
+    /// What a row of its prompts makes in its widest layer, read from the header.
+    pub(crate) row: crate::inference::engine::model_backend::LayerRow,
 }
 
 impl ModelDims {
@@ -83,28 +80,27 @@ impl ModelDims {
             .max()
             .unwrap_or(0) as usize;
         let streams =
-            get_gguf_u32(content, &format!("{arch}.hyper_connection.count")).unwrap_or(0) as usize;
-        let wide_prefill = (streams > 1).then(|| {
-            let experts = get_gguf_u32(content, &format!("{arch}.expert_count"))
-                .zip(get_gguf_u32(content, &format!("{arch}.expert_used_count")))
-                .map(|(n, k)| (n as usize, k as usize));
-            let expert_ffn = get_gguf_u32(content, &format!("{arch}.expert_feed_forward_length"))
-                .unwrap_or(0) as usize;
-            crate::inference::generic_transformer::hyper::prefill_footprint(
-                streams,
-                hidden_size,
-                experts,
-                expert_ffn,
-            )
-        });
+            get_gguf_u32(content, &format!("{arch}.hyper_connection.count")).unwrap_or(1) as usize;
+        let expert_ffn = get_gguf_u32(content, &format!("{arch}.expert_feed_forward_length"))
+            .unwrap_or(0) as usize;
+        let experts = get_gguf_u32(content, &format!("{arch}.expert_count"))
+            .zip(get_gguf_u32(content, &format!("{arch}.expert_used_count")))
+            .map(|(n, k)| (n as usize, k as usize, expert_ffn));
+        let row = crate::inference::engine::model_backend::LayerRow {
+            hidden: hidden_size,
+            streams: streams.max(1),
+            attention: (num_heads + 2 * num_kv_heads) * head_dim,
+            ffn: get_gguf_u32(content, &format!("{arch}.feed_forward_length"))
+                .map_or(widest_ffn, |v| v as usize),
+            experts: experts.filter(|&(n, k, _)| n > 0 && k > 0),
+        };
         Self {
             num_layers,
             hidden_size,
             num_heads,
             num_kv_heads,
             head_dim,
-            widest_ffn,
-            wide_prefill,
+            row,
         }
     }
 
@@ -125,50 +121,35 @@ impl ModelDims {
         kv.saturating_add(self.work_reserve())
     }
 
-    /// What a card keeps free beside the weights and the cache: the cuBLAS workspace and
-    /// the activations of one prefill chunk.
+    /// What a card keeps free beside the weights and the cache: the cuBLAS workspace and the
+    /// activations of a chunk of one tile of the products, the least a prefill reads in.
     pub(crate) fn work_reserve(&self) -> u64 {
-        if let Some(fp) = self.wide_prefill.filter(|w| w.target_chunk > 0) {
-            // A wide residual's prefill takes the whole chunk it wants, counted from the buffers
-            // it keeps live, beside the mixers' block temporaries and the cuBLAS workspace.
-            return crate::inference::place::runtime_demand::CUBLAS_WORKSPACE_BYTES
-                .saturating_add((fp.target_chunk as u64).saturating_mul(fp.bytes_per_token as u64))
-                .saturating_add(fp.fixed_bytes as u64);
-        }
-        crate::inference::place::runtime_demand::llm_work_reserve(
-            self.hidden_size.max(self.num_kv_heads * self.head_dim),
-            PREFILL_CHUNK_TOKENS,
+        let shape =
+            crate::inference::engine::model_backend::PrefillShape::before_a_forward(&self.row);
+        crate::inference::place::runtime_demand::CUBLAS_WORKSPACE_BYTES.saturating_add(
+            crate::inference::engine::model_backend::chunk_bytes(
+                &shape,
+                crate::inference::engine::model_backend::prefill_tile_rows(),
+                0,
+            ),
         )
     }
 
-    /// What a card keeps free so that the prefill's chunk sizing, measured against the card's
-    /// free memory, runs a whole chunk of `PREFILL_CHUNK_TOKENS`: the cuBLAS workspace and the
-    /// chunk's activations over the share of free memory a chunk may take.
+    /// What a card keeps free so that a prefill reads in chunks of `rows` rows: the cuBLAS
+    /// workspace and that chunk's activations.
     ///
     /// `measured` is what an earlier load's prefill forwards kept live per row on a card, 0 when
-    /// none was measured.
-    /// A measured row counts every live buffer, as the model's own prefill shape then does.
-    pub(crate) fn full_chunk_reserve(&self, measured: u64) -> u64 {
-        if self.wide_prefill.is_some() || (self.widest_ffn == 0 && measured == 0) {
-            return self.work_reserve();
+    /// none was measured: the row then counts what it makes in the widest layer.
+    pub(crate) fn full_chunk_reserve(&self, measured: u64, rows: usize) -> u64 {
+        let mut shape =
+            crate::inference::engine::model_backend::PrefillShape::before_a_forward(&self.row);
+        if measured > 0 {
+            shape.bytes_per_token = measured as usize;
         }
-        let declared =
-            crate::inference::engine::model_backend::PrefillShape::from_widest_ffn(self.widest_ffn);
-        let shape = match measured as usize {
-            m if m > declared.bytes_per_token => {
-                crate::inference::engine::model_backend::PrefillShape {
-                    bytes_per_token: m,
-                    share: declared
-                        .share
-                        .min(crate::inference::generic_transformer::hetero::COUNTED_SHARE),
-                    ..declared
-                }
-            }
-            _ => declared,
-        };
-        let chunk = (shape.share * shape.bytes_per_token * PREFILL_CHUNK_TOKENS) as u64;
         crate::inference::place::runtime_demand::CUBLAS_WORKSPACE_BYTES
-            .saturating_add(chunk)
+            .saturating_add(crate::inference::engine::model_backend::chunk_bytes(
+                &shape, rows, 0,
+            ))
             .max(self.work_reserve())
     }
 }

@@ -21,14 +21,11 @@ use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, trace, warn};
 
-/// Prefill compute-batch size: long prompts are forwarded in chunks of this
-/// many tokens so the per-forward activation peak stays bounded at
-/// `chunk x ffn` rather than scaling with the whole prompt. This is the same
-/// knob as llama.cpp/ollama's `num_batch` (default 512) - a COMPUTE batch,
-/// not a memory reserve. Bounding the activation this way is what lets GPU
-/// placement be sized from weights + KV alone, with no activation guess.
-/// Short prompts (`seq <= 512`, the common case) take a single forward and are
-/// byte-identical to the unchunked path.
+/// Rows a chunk takes on the paths that do not size their chunks from the cards' memory: the
+/// batched lanes, the sequence worker, the spliced and codec prompts, and the reserves of the
+/// placements outside the LLM load.
+/// The LLM prefill sizes its chunk from the measured free memory and bytes per row (see
+/// `model_backend::adaptive_prefill_chunk`).
 pub(crate) const PREFILL_CHUNK_TOKENS: usize = 512;
 
 /// Reserved sessions-table key for the single in-memory "resident KV" snapshot
@@ -40,16 +37,6 @@ pub(crate) const PREFILL_CHUNK_TOKENS: usize = 512;
 /// a vision request (the cross-tenant timing side-channel that
 /// session-gating otherwise prevents).
 pub(crate) const GLOBAL_PROMPT_CACHE_KEY: &str = "__loken_global_resident_kv__";
-
-/// Smallest prefill compute-batch the OOM-adaptive prefill will fall back to
-/// before giving up on the GPU path. At 32 tokens the per-forward activation
-/// peak (`32 x widest_ffn x f32`) is ~16x smaller than the 512-token default  -
-/// enough to fit in the few hundred MB of headroom that a near-full 2-GPU TP
-/// model (deepseek-r1:32b) or a co-resident MoE (gemma4:26b) leaves after the
-/// weights + KV cache. Going below 32 buys little (the attention scores tensor
-/// and KV-grow transients no longer dominate) while multiplying launch count,
-/// so 32 is the floor.
-pub(crate) const PREFILL_CHUNK_TOKENS_MIN: usize = 32;
 
 /// Adaptive prefill compute-batch memory. After the OOM-adaptive prefill finds
 /// a chunk size that fits the loaded model on this hardware, it is remembered

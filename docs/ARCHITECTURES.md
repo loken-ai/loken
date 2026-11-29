@@ -702,7 +702,7 @@ The assertion names the measured difference.
 
 | File | Role |
 |---|---|
-| `src/inference/engine/model_backend.rs` | Derives the prefill chunk from the free VRAM and the widest feed-forward. Runs the chunked prefill with its out-of-memory ladder. |
+| `src/inference/engine/model_backend.rs` | Derives the prefill chunk from the free VRAM and the measured bytes per row. Runs the chunked prefill with its out-of-memory ladder. |
 | `src/inference/serve/scheduler.rs` | Iteration-level scheduler. Plans each step: who prefills, who decodes, their block tables. Applies a prefill token budget. Preempts without half-allocating. Pure bookkeeping, tested without a card. |
 | `src/inference/serve/continuous_serve.rs` | Worker thread that owns the model and the paged cache. The only caller of the forward. |
 | `src/inference/serve/batched_forward.rs` | The batched forward as an f32 specification, and the batch-invariance contract a backend meets. |
