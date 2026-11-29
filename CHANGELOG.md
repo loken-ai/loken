@@ -10,6 +10,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Models: serve GLM-5.3 from its FP8 checkpoint on the host.
 - Models: serve the text of Mistral Large 4 from its FP8 checkpoint.
 - Vulkan: run gated attention, shared experts, sigmoid routing and Q5_K weights.
+- Vulkan: run gated delta-rule layers with their state kept on the device.
 - Models: run IQ1_S, IQ1_M and TQ2_0 experts on a card in their own type.
 - Audio: time each word and cut long recordings at their silences.
 - API: preview a model's placement in any weight format with loken fit and /api/models/plan.

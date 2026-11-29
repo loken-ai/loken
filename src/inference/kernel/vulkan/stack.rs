@@ -88,6 +88,37 @@ impl crate::tensor::choice::Kept for Switch {
     }
 }
 
+/// The lanes of the delta rule's scan: those of a row of the state, and those of a workgroup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScanLanes {
+    row: u32,
+    group: u32,
+}
+
+impl crate::tensor::choice::Kept for ScanLanes {
+    fn encode(&self) -> String {
+        format!("{} {}", self.row, self.group)
+    }
+    fn decode(text: &str) -> Option<Self> {
+        let (row, group) = text.split_once(' ')?;
+        Some(Self {
+            row: row.parse().ok()?,
+            group: group.parse().ok()?,
+        })
+    }
+}
+
+/// The convolution's workgroup lanes kept by device, channels, taps and rows.
+static DELTA_CONV_LANES: std::sync::OnceLock<
+    crate::tensor::choice::Remembered<(usize, usize, usize, usize), usize>,
+> = std::sync::OnceLock::new();
+
+/// The scan's lanes kept by device, heads and widths, and rows.
+type ScanKey = (usize, (usize, usize, usize, usize), usize);
+static DELTA_SCAN_LANES: std::sync::OnceLock<
+    crate::tensor::choice::Remembered<ScanKey, ScanLanes>,
+> = std::sync::OnceLock::new();
+
 /// The switch of `m` on `ctx`, read back from the kept picks when they hold it, else timed by
 /// [`timed_switch`] and kept.
 /// A switch that cannot be timed is none: the caller keeps the rule.
@@ -256,6 +287,9 @@ pub struct DenseSpec {
     pub shared_ffn: usize,
     /// How the router scores and weighs the experts.
     pub routing: Routing,
+    /// The gated delta rule of the stack's recurrent layers, none for a stack that only
+    /// attends.
+    pub delta: Option<DeltaShape>,
 }
 
 /// How a router turns its logits into the chosen experts and their weights.
@@ -314,8 +348,115 @@ pub struct SharedTensors<'a> {
 
 /// One layer's tensors, read from the file.
 pub struct LayerTensors<'a> {
-    /// The RMS norm that opens the attention, or none when the attention reads the residual.
+    /// The RMS norm that opens the token mixer, or none when the mixer reads the residual.
     pub attn_norm: Option<Vec<f32>>,
+    pub mixer: MixerTensors<'a>,
+    /// The RMS norm that opens the FFN, or none when the FFN reads the residual.
+    pub ffn_norm: Option<Vec<f32>>,
+    pub ffn: FfnTensors<'a>,
+    /// Norms that close the mixer and the FFN before their outputs join the residual.
+    pub post_attn_norm: Option<Vec<f32>>,
+    pub post_ffn_norm: Option<Vec<f32>>,
+}
+
+/// What mixes a layer's tokens, as the file stores it.
+pub enum MixerTensors<'a> {
+    Attention(AttentionTensors<'a>),
+    Delta(DeltaTensors<'a>),
+}
+
+/// The gated delta rule's tensors: its projections in the file's formats, its small weights
+/// as f32.
+pub struct DeltaTensors<'a> {
+    /// The rows the convolution takes: the queries, the keys, then the values.
+    pub qkv: RawTensor<'a>,
+    /// The rows that gate the output.
+    pub z: RawTensor<'a>,
+    pub gates: GateTensors<'a>,
+    /// The output projection.
+    pub out: RawTensor<'a>,
+    /// The convolution's taps, `[channels, taps]`.
+    pub conv: Vec<f32>,
+    /// Each value head's decay rate, stored negated, and its step bias.
+    pub a: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    /// The weight of the norm of each head's output.
+    pub norm: Vec<f32>,
+}
+
+/// The projections of a value head's decay input `alpha` and of its correction gate `beta`.
+pub enum GateTensors<'a> {
+    Split {
+        alpha: RawTensor<'a>,
+        beta: RawTensor<'a>,
+    },
+    /// One matrix: for each key head, the betas of its value heads, then their alphas.
+    Packed(RawTensor<'a>),
+}
+
+/// The shape of the gated delta rule every recurrent layer of a stack shares.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeltaShape {
+    pub k_heads: usize,
+    pub v_heads: usize,
+    pub k_dim: usize,
+    pub v_dim: usize,
+    /// Taps of the convolution, the current row included.
+    pub taps: usize,
+    /// Value head `h` reads key head `h % k_heads`, else `h / (v_heads / k_heads)`.
+    pub tiled: bool,
+    /// The output norm is gated by `sigmoid(z)`, else by `silu(z)`.
+    pub gate_sigmoid: bool,
+    /// The epsilon of the output norm.
+    pub eps: f32,
+}
+
+impl DeltaShape {
+    /// Channels of the convolution: the queries and keys over the key heads, the values over
+    /// the value heads.
+    pub fn conv_dim(&self) -> usize {
+        2 * self.k_heads * self.k_dim + self.v_heads * self.v_dim
+    }
+
+    /// Values of the convolution's window: the last `taps - 1` rows of every channel.
+    pub fn window_len(&self) -> usize {
+        self.conv_dim() * (self.taps - 1)
+    }
+
+    /// Values of the state: a `[v_dim, k_dim]` matrix for every value head.
+    pub fn state_len(&self) -> usize {
+        self.v_heads * self.v_dim * self.k_dim
+    }
+
+    /// Columns of a row of the projections the step keeps beside the gate: the convolution's
+    /// rows, then the betas and the alphas.
+    fn proj_width(&self) -> usize {
+        self.conv_dim() + 2 * self.v_heads
+    }
+}
+
+/// Why the stack cannot run a gated delta rule of `shape`, or `None` when it can.
+pub fn delta_refusal(shape: &DeltaShape) -> Option<String> {
+    let lanes = super::shaders::delta_row_lanes(shape.k_dim);
+    let runs = shape.taps >= 2
+        && shape.k_heads > 0
+        && shape.v_heads.is_multiple_of(shape.k_heads)
+        && lanes.is_some_and(|l| shape.k_dim.is_multiple_of(l as usize))
+        // The gated norm of the quantiser reads a head over whole lanes of 8 values, within
+        // one subgroup.
+        && shape.v_dim.is_multiple_of(8)
+        && (shape.v_dim / 8).is_power_of_two()
+        && shape.v_dim / 8 <= super::SUBGROUP_LANES as usize;
+    (!runs).then(|| {
+        format!(
+            "vulkan: a delta rule of {}/{} heads of {}x{} with {} taps",
+            shape.k_heads, shape.v_heads, shape.k_dim, shape.v_dim, shape.taps
+        )
+    })
+}
+
+/// A layer's attention, as the file stores it.
+pub struct AttentionTensors<'a> {
     pub q: RawTensor<'a>,
     /// The projection whose sigmoid gates the attention output, lane by lane of every head.
     pub q_gate: Option<RawTensor<'a>>,
@@ -330,12 +471,6 @@ pub struct LayerTensors<'a> {
     pub o_bias: Option<Vec<f32>>,
     /// Each head's sink logit, which joins its softmax denominator and adds no value.
     pub sinks: Option<Vec<f32>>,
-    /// The RMS norm that opens the FFN, or none when the FFN reads the residual.
-    pub ffn_norm: Option<Vec<f32>>,
-    pub ffn: FfnTensors<'a>,
-    /// Norms that close the attention and the FFN before their outputs join the residual.
-    pub post_attn_norm: Option<Vec<f32>>,
-    pub post_ffn_norm: Option<Vec<f32>>,
     /// Keys the layer attends to, the last `window` of them, in a step of a few rows and in a
     /// step of many; 0 for all.
     pub window: usize,
@@ -530,6 +665,159 @@ struct Shared {
 
 struct Layer {
     attn_norm: Option<Buffer>,
+    mixer: Mixing,
+    ffn_norm: Option<Buffer>,
+    ffn: Ffn,
+    post_attn_norm: Option<Buffer>,
+    post_ffn_norm: Option<Buffer>,
+}
+
+/// A layer's token mixer on the device.
+enum Mixing {
+    Attention(Attention),
+    Delta(Delta),
+}
+
+/// The gated delta rule of a layer on the device, with the state it advances.
+struct Delta {
+    qkv: Matrix,
+    z: Matrix,
+    gates: Gates,
+    out: Matrix,
+    conv: Buffer,
+    a: Buffer,
+    dt_bias: Buffer,
+    norm: Buffer,
+    state: Arc<DeltaState>,
+}
+
+/// The projections of the decay inputs and of the correction gates on the device.
+enum Gates {
+    Split { alpha: Matrix, beta: Matrix },
+    Packed(Matrix),
+}
+
+/// The recurrent state of one layer in device memory: the convolution's window
+/// `[channels, taps - 1]` and the state matrices `[v_heads, v_dim, k_dim]`, laid out as the host
+/// keeps them.
+///
+/// A verify that records keeps beside them the window and the state before its rows and after
+/// each of them, in `trail`.
+pub struct DeltaState {
+    ctx: Arc<Context>,
+    window: Buffer,
+    state: Buffer,
+    window_len: usize,
+    state_len: usize,
+    trail: std::sync::Mutex<Option<Buffer>>,
+}
+
+impl DeltaState {
+    fn new(ctx: &Arc<Context>, shape: &DeltaShape) -> anyhow::Result<Self> {
+        let (window_len, state_len) = (shape.window_len(), shape.state_len());
+        Ok(Self {
+            window: ctx.buffer((window_len * 4) as u64, false)?,
+            state: ctx.buffer((state_len * 4) as u64, false)?,
+            ctx: ctx.clone(),
+            window_len,
+            state_len,
+            trail: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// The window and the state, read back from the device.
+    pub fn read(&self) -> anyhow::Result<(Vec<f32>, Vec<f32>)> {
+        let (wb, sb) = ((self.window_len * 4) as u64, (self.state_len * 4) as u64);
+        let staging = self.ctx.buffer(wb + sb, true)?;
+        let dev = self.ctx.device();
+        self.ctx.submit_once(|cmd| unsafe {
+            let w = [vk::BufferCopy::default().size(wb)];
+            dev.cmd_copy_buffer(cmd, self.window.buf, staging.buf, &w);
+            let s = [vk::BufferCopy::default().dst_offset(wb).size(sb)];
+            dev.cmd_copy_buffer(cmd, self.state.buf, staging.buf, &s);
+            let mb = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            dev.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            );
+        })?;
+        let mut all = Vec::with_capacity(self.window_len + self.state_len);
+        staging.read_f32s(self.window_len + self.state_len, &mut all);
+        let state = all.split_off(self.window_len);
+        Ok((all, state))
+    }
+
+    /// Makes `window` and `state` the device's.
+    pub fn write(&self, window: &[f32], state: &[f32]) -> anyhow::Result<()> {
+        if window.len() != self.window_len || state.len() != self.state_len {
+            anyhow::bail!(
+                "vulkan: a delta state of {}+{} values where the layer keeps {}+{}",
+                window.len(),
+                state.len(),
+                self.window_len,
+                self.state_len
+            );
+        }
+        let (wb, sb) = ((self.window_len * 4) as u64, (self.state_len * 4) as u64);
+        let staging = self.ctx.buffer(wb + sb, true)?;
+        staging.write(0, &f32_bytes(window));
+        staging.write(wb as usize, &f32_bytes(state));
+        let dev = self.ctx.device();
+        self.ctx.submit_once(|cmd| unsafe {
+            let w = [vk::BufferCopy::default().size(wb)];
+            dev.cmd_copy_buffer(cmd, staging.buf, self.window.buf, &w);
+            let s = [vk::BufferCopy::default().src_offset(wb).size(sb)];
+            dev.cmd_copy_buffer(cmd, staging.buf, self.state.buf, &s);
+        })
+    }
+
+    /// Values of one entry of the trail: a window and a state.
+    fn entry(&self) -> usize {
+        self.window_len + self.state_len
+    }
+
+    /// The trail, holding at least `entries` entries, made anew when it holds fewer.
+    /// True when it was made anew.
+    fn hold_trail(&self, entries: usize) -> anyhow::Result<bool> {
+        let mut trail = self.trail.lock().unwrap();
+        let want = (entries * self.entry() * 4) as u64;
+        if trail.as_ref().is_some_and(|t| t.size >= want) {
+            return Ok(false);
+        }
+        *trail = Some(self.ctx.buffer(want, false)?);
+        Ok(true)
+    }
+
+    /// Makes entry `at` of the trail the window and the state.
+    fn settle(&self, at: usize) -> anyhow::Result<()> {
+        let trail = self.trail.lock().unwrap();
+        let Some(t) = trail.as_ref() else {
+            anyhow::bail!("vulkan: no verify recorded the delta state");
+        };
+        let (wb, sb) = ((self.window_len * 4) as u64, (self.state_len * 4) as u64);
+        let from = at as u64 * (wb + sb);
+        if from + wb + sb > t.size {
+            anyhow::bail!("vulkan: the verify recorded fewer rows than {at}");
+        }
+        let dev = self.ctx.device();
+        self.ctx.submit_once(|cmd| unsafe {
+            let w = [vk::BufferCopy::default().src_offset(from).size(wb)];
+            dev.cmd_copy_buffer(cmd, t.buf, self.window.buf, &w);
+            let s = [vk::BufferCopy::default().src_offset(from + wb).size(sb)];
+            dev.cmd_copy_buffer(cmd, t.buf, self.state.buf, &s);
+        })
+    }
+}
+
+/// A layer's attention on the device, with its caches.
+struct Attention {
     q: Matrix,
     q_gate: Option<Matrix>,
     k: Matrix,
@@ -542,11 +830,7 @@ struct Layer {
     o: Matrix,
     o_bias: Option<Buffer>,
     sinks: Option<Buffer>,
-    ffn_norm: Option<Buffer>,
-    ffn: Ffn,
     qk_full: bool,
-    post_attn_norm: Option<Buffer>,
-    post_ffn_norm: Option<Buffer>,
     window: u32,
     prefill_window: u32,
     rope: usize,
@@ -554,12 +838,23 @@ struct Layer {
     v_cache: Buffer,
 }
 
-/// The final norm and the output projection, when the stack ends the model.
 impl Layer {
     /// The matrices whose products run on the step's tokens: every one but the routed experts.
     fn dense_matrices_mut(&mut self) -> Vec<&mut Matrix> {
-        let mut all = vec![&mut self.q, &mut self.k, &mut self.v, &mut self.o];
-        all.extend(self.q_gate.as_mut());
+        let mut all = Vec::new();
+        match &mut self.mixer {
+            Mixing::Attention(a) => {
+                all.extend([&mut a.q, &mut a.k, &mut a.v, &mut a.o]);
+                all.extend(a.q_gate.as_mut());
+            }
+            Mixing::Delta(d) => {
+                all.extend([&mut d.qkv, &mut d.z, &mut d.out]);
+                match &mut d.gates {
+                    Gates::Split { alpha, beta } => all.extend([alpha, beta]),
+                    Gates::Packed(ba) => all.push(ba),
+                }
+            }
+        }
         match &mut self.ffn {
             Ffn::Dense { gate, up, down } => all.extend([gate, up, down]),
             Ffn::Experts {
@@ -574,6 +869,7 @@ impl Layer {
     }
 }
 
+/// The final norm and the output projection, when the stack ends the model.
 struct Head {
     norm: Buffer,
     proj: Matrix,
@@ -648,6 +944,12 @@ pub struct VulkanStack {
     order: Buffer,
     tiles: Buffer,
     part: Buffer,
+    /// The delta rule's rows of a step: the projections beside the gate (see
+    /// [`DeltaShape::proj_width`]), the gate, the convolution's output and the scan's output.
+    delta_proj: Buffer,
+    delta_z: Buffer,
+    delta_conv: Buffer,
+    delta_out: Buffer,
     io: Buffer,
     step: Buffer,
     dummy: Buffer,
@@ -659,9 +961,16 @@ pub struct VulkanStack {
     selected: Vec<(usize, f32)>,
     /// The activations against a pair's `down`: [`MAX_TOKENS`] rows of the largest rank held.
     low_rank: Buffer,
-    /// The steps recorded for the adapters in use, by rows, layer range and head.
+    /// The steps recorded for the adapters in use, by rows, layer range, head, and whether
+    /// the step keeps the recurrent states of its rows in their trails.
     /// A change of the adapters in use forgets them.
-    programs: HashMap<(usize, usize, usize, bool), Program>,
+    programs: HashMap<(usize, usize, usize, bool, bool), Program>,
+    /// Whether the steps keep the recurrent states of their rows in the layers' trails.
+    keep_trail: bool,
+    /// Lanes of the delta rule's kernels: a workgroup of the convolution, a row of the scan,
+    /// and a workgroup of the scan.
+    /// The first entry serves a step of up to [`MV_TOKENS`] rows, the second a longer one.
+    delta_lanes: [(u32, u32, u32); 2],
     /// Dispatches a step stops after, where a test wants the rows partway through.
     #[cfg(test)]
     stop_after: Option<usize>,
@@ -704,6 +1013,9 @@ impl VulkanStack {
         if tables.is_empty() {
             anyhow::bail!("vulkan: a stack without a RoPE table");
         }
+        if let Some(why) = s.delta.as_ref().and_then(delta_refusal) {
+            anyhow::bail!("{why}");
+        }
         let f32buf = |v: &[f32]| ctx.upload(&f32_bytes(v));
         let opt = |v: &Option<Vec<f32>>| v.as_deref().map(f32buf).transpose();
         let cache_bytes = (s.ctx * s.n_kv * s.head_dim * 2) as u64;
@@ -711,28 +1023,84 @@ impl VulkanStack {
         let mut gated = false;
         for l in layers {
             let l = l?;
-            if l.rope >= tables.len() {
-                anyhow::bail!("vulkan: a layer names a RoPE table the stack lacks");
-            }
-            gated |= l.q_gate.is_some();
+            let mixer = match &l.mixer {
+                MixerTensors::Attention(a) => {
+                    if a.rope >= tables.len() {
+                        anyhow::bail!("vulkan: a layer names a RoPE table the stack lacks");
+                    }
+                    gated |= a.q_gate.is_some();
+                    Mixing::Attention(Attention {
+                        q: Matrix::upload(&ctx, &a.q, ctx.coop())?,
+                        q_gate: a
+                            .q_gate
+                            .as_ref()
+                            .map(|g| Matrix::upload(&ctx, g, ctx.coop()))
+                            .transpose()?,
+                        k: Matrix::upload(&ctx, &a.k, ctx.coop())?,
+                        v: Matrix::upload(&ctx, &a.v, ctx.coop())?,
+                        q_bias: opt(&a.q_bias)?,
+                        k_bias: opt(&a.k_bias)?,
+                        v_bias: opt(&a.v_bias)?,
+                        q_norm: opt(&a.q_norm)?,
+                        k_norm: opt(&a.k_norm)?,
+                        o: Matrix::upload(&ctx, &a.o, ctx.coop())?,
+                        o_bias: opt(&a.o_bias)?,
+                        sinks: opt(&a.sinks)?,
+                        qk_full: s.n_head * s.head_dim != s.head_dim
+                            && a.q_norm
+                                .as_ref()
+                                .is_some_and(|n| n.len() == s.n_head * s.head_dim),
+                        window: a.window as u32,
+                        prefill_window: a.prefill_window as u32,
+                        rope: a.rope,
+                        k_cache: ctx.buffer(cache_bytes, false)?,
+                        v_cache: ctx.buffer(cache_bytes, false)?,
+                    })
+                }
+                MixerTensors::Delta(d) => {
+                    let Some(shape) = s.delta.as_ref() else {
+                        anyhow::bail!("vulkan: a recurrent layer in a stack without its shape");
+                    };
+                    let cd = shape.conv_dim();
+                    let vw = shape.v_heads * shape.v_dim;
+                    let gate_rows = match &d.gates {
+                        GateTensors::Split { alpha, beta } => alpha.rows + beta.rows,
+                        GateTensors::Packed(ba) => ba.rows,
+                    };
+                    if d.qkv.rows != cd
+                        || d.z.rows != vw
+                        || gate_rows != 2 * shape.v_heads
+                        || d.out.cols != vw
+                        || d.conv.len() != cd * shape.taps
+                        || d.a.len() != shape.v_heads
+                        || d.dt_bias.len() != shape.v_heads
+                        || d.norm.len() != shape.v_dim
+                    {
+                        anyhow::bail!("vulkan: delta-rule tensors that do not match {shape:?}");
+                    }
+                    let up = |t: &RawTensor| Matrix::upload(&ctx, t, ctx.coop());
+                    Mixing::Delta(Delta {
+                        qkv: up(&d.qkv)?,
+                        z: up(&d.z)?,
+                        gates: match &d.gates {
+                            GateTensors::Split { alpha, beta } => Gates::Split {
+                                alpha: up(alpha)?,
+                                beta: up(beta)?,
+                            },
+                            GateTensors::Packed(ba) => Gates::Packed(up(ba)?),
+                        },
+                        out: up(&d.out)?,
+                        conv: f32buf(&d.conv)?,
+                        a: f32buf(&d.a)?,
+                        dt_bias: f32buf(&d.dt_bias)?,
+                        norm: f32buf(&d.norm)?,
+                        state: Arc::new(DeltaState::new(&ctx, shape)?),
+                    })
+                }
+            };
             built.push(Layer {
                 attn_norm: opt(&l.attn_norm)?,
-                q: Matrix::upload(&ctx, &l.q, ctx.coop())?,
-                q_gate: l
-                    .q_gate
-                    .as_ref()
-                    .map(|g| Matrix::upload(&ctx, g, ctx.coop()))
-                    .transpose()?,
-                k: Matrix::upload(&ctx, &l.k, ctx.coop())?,
-                v: Matrix::upload(&ctx, &l.v, ctx.coop())?,
-                q_bias: opt(&l.q_bias)?,
-                k_bias: opt(&l.k_bias)?,
-                v_bias: opt(&l.v_bias)?,
-                q_norm: opt(&l.q_norm)?,
-                k_norm: opt(&l.k_norm)?,
-                o: Matrix::upload(&ctx, &l.o, ctx.coop())?,
-                o_bias: opt(&l.o_bias)?,
-                sinks: opt(&l.sinks)?,
+                mixer,
                 ffn_norm: opt(&l.ffn_norm)?,
                 ffn: match &l.ffn {
                     FfnTensors::Dense { gate, up, down } => Ffn::Dense {
@@ -789,17 +1157,8 @@ impl VulkanStack {
                             .transpose()?,
                     },
                 },
-                qk_full: s.n_head * s.head_dim != s.head_dim
-                    && l.q_norm
-                        .as_ref()
-                        .is_some_and(|n| n.len() == s.n_head * s.head_dim),
                 post_attn_norm: opt(&l.post_attn_norm)?,
                 post_ffn_norm: opt(&l.post_ffn_norm)?,
-                window: l.window as u32,
-                prefill_window: l.prefill_window as u32,
-                rope: l.rope,
-                k_cache: ctx.buffer(cache_bytes, false)?,
-                v_cache: ctx.buffer(cache_bytes, false)?,
             });
         }
         // Each dense matrix shape times its switch once, and every matrix of that shape takes
@@ -826,11 +1185,14 @@ impl VulkanStack {
         let qd = s.n_head * s.head_dim;
         let kvd = s.n_kv * s.head_dim;
         let ffn = s.ffn.max(s.shared_ffn);
-        let kmax = s.hidden.max(qd).max(ffn);
+        let delta_widths = s.delta.map_or((0, 0, 0), |d| {
+            (d.proj_width(), d.v_heads * d.v_dim, d.conv_dim())
+        });
+        let kmax = s.hidden.max(qd).max(ffn).max(delta_widths.1);
         let pairs = t * s.used;
         // Rows the quantiser holds: a step's tokens, or with experts, every chosen pair.
         let act = (t * kmax).max(pairs * s.expert_ffn);
-        Ok(Self {
+        let mut stack = Self {
             layers: built,
             head: None,
             ropes: tables
@@ -860,6 +1222,10 @@ impl VulkanStack {
             order: card(pairs.max(1))?,
             tiles: card(1 + 3 * max_tiles(pairs, s.experts))?,
             part: card(MV_TOKENS * s.n_head * MAX_SPLITS * (s.head_dim + 2))?,
+            delta_proj: card(t * delta_widths.0)?,
+            delta_z: card(t * delta_widths.1)?,
+            delta_conv: card(t * delta_widths.2)?,
+            delta_out: card(t * delta_widths.1)?,
             io: ctx.buffer((t * s.hidden * 4) as u64, true)?,
             step: ctx.buffer(16, true)?,
             dummy: ctx.buffer(16, false)?,
@@ -868,11 +1234,192 @@ impl VulkanStack {
             selected: Vec::new(),
             low_rank: ctx.buffer(16, false)?,
             programs: HashMap::new(),
+            keep_trail: false,
+            delta_lanes: [(ctx.workgroup, 1, ctx.workgroup); 2],
             #[cfg(test)]
             stop_after: None,
             ctx,
             spec,
-        })
+        };
+        stack.delta_lanes = stack.kept_delta_lanes()?;
+        Ok(stack)
+    }
+
+    /// The lanes of the delta rule's kernels on a step of one row and on a step of
+    /// [`MAX_TOKENS`] rows, each kept by [`crate::tensor::choice::kept`].
+    ///
+    /// The convolution's workgroup is timed among the powers of two from a subgroup to the
+    /// mat-vec's workgroup.
+    /// It does not change the bits of the result.
+    /// The scan's lanes of a row are timed among the powers of two that spread the row's columns
+    /// evenly, up to a subgroup.
+    /// Its workgroup is timed among the powers of two from a subgroup, or the row when it is
+    /// wider, to the mat-vec's workgroup.
+    /// They change the order of its sums: at the `reference` level the scan keeps a subgroup a
+    /// row and the mat-vec's workgroup, on every device.
+    fn kept_delta_lanes(&self) -> anyhow::Result<[(u32, u32, u32); 2]> {
+        let wg = self.ctx.workgroup;
+        let (Some(shape), Some(d)) = (
+            self.spec.delta,
+            self.layers.iter().find_map(|l| match &l.mixer {
+                Mixing::Delta(d) => Some(d),
+                Mixing::Attention(_) => None,
+            }),
+        ) else {
+            return Ok([(wg, 1, wg); 2]);
+        };
+        let widest = super::shaders::delta_row_lanes(shape.k_dim).unwrap_or(1);
+        let rule = ScanLanes {
+            row: widest,
+            group: wg.max(widest),
+        };
+        let powers = |from: u32, to: u32| -> Vec<u32> {
+            (from.ilog2()..=to.max(from).ilog2())
+                .map(|b| 1u32 << b)
+                .collect()
+        };
+        let device = crate::tensor::choice::PickDevice {
+            card: self.ctx.info.name.clone(),
+            driver: format!("vulkan driver {:#x}", self.ctx.info.driver_version),
+        };
+        // A step that is not at position 0 reads the state as it lies.
+        self.step.write(0, &1u32.to_le_bytes());
+        let mut picked = [(wg, rule.row, rule.group); 2];
+        for (regime, tokens) in [1, MAX_TOKENS].into_iter().enumerate() {
+            let conv_shape = format!(
+                "{} channels {} taps {tokens} rows",
+                shape.conv_dim(),
+                shape.taps
+            );
+            let conv = crate::tensor::choice::kept(
+                DELTA_CONV_LANES.get_or_init(Default::default),
+                &(self.ctx.info.index, shape.conv_dim(), shape.taps, tokens),
+                ("vulkan delta convolution lanes", &device, &conv_shape),
+                || {
+                    let lanes = powers(super::SUBGROUP_LANES, wg);
+                    let ops = |&l: &u32| self.delta_conv_op(d, tokens, l, &self.dummy, false);
+                    self.fastest(
+                        &lanes,
+                        tokens,
+                        ops,
+                        "vulkan delta convolution lanes",
+                        &conv_shape,
+                    )
+                    .map(|at| lanes[at] as usize)
+                },
+            )
+            .map_or(wg, |l| l as u32);
+            let scan_shape = format!(
+                "{}/{} heads of {}x{}, {tokens} rows",
+                shape.k_heads, shape.v_heads, shape.k_dim, shape.v_dim
+            );
+            let scan = match crate::tensor::choice::fixed_order() {
+                true => rule,
+                false => crate::tensor::choice::kept(
+                    DELTA_SCAN_LANES.get_or_init(Default::default),
+                    &(
+                        self.ctx.info.index,
+                        (shape.k_heads, shape.v_heads, shape.k_dim, shape.v_dim),
+                        tokens,
+                    ),
+                    ("vulkan delta scan lanes", &device, &scan_shape),
+                    || {
+                        let choices: Vec<ScanLanes> = powers(1, widest)
+                            .into_iter()
+                            .flat_map(|row| {
+                                powers(row.max(super::SUBGROUP_LANES), wg)
+                                    .into_iter()
+                                    .map(move |group| ScanLanes { row, group })
+                            })
+                            .collect();
+                        let ops = |c: &ScanLanes| {
+                            self.delta_scan(d, tokens, (c.row, c.group), &self.dummy, false)
+                        };
+                        self.fastest(
+                            &choices,
+                            tokens,
+                            ops,
+                            "vulkan delta scan lanes",
+                            &scan_shape,
+                        )
+                        .map(|at| choices[at])
+                    },
+                )
+                .unwrap_or(rule),
+            };
+            picked[regime] = (conv, scan.row, scan.group);
+        }
+        Ok(picked)
+    }
+
+    /// The place in `choices` of the one whose dispatch `op` runs fastest on a step of `tokens`
+    /// rows, none when the device cannot time them.
+    ///
+    /// Each choice runs as a command buffer of enough dispatches back to back that its submit
+    /// is a small share of its time.
+    /// The choices are timed in turn, round after round, until the fastest is told apart from
+    /// each other one or tied with it.
+    fn fastest<C: std::fmt::Debug>(
+        &self,
+        choices: &[C],
+        tokens: usize,
+        op: impl Fn(&C) -> Op,
+        kind: &str,
+        shape: &str,
+    ) -> Option<usize> {
+        let reps = (MAX_TOKENS / tokens).max(1);
+        let programs: Vec<Program> = choices
+            .iter()
+            .map(|c| {
+                let ops: Vec<Op> = (0..reps).map(|_| op(c)).collect();
+                self.record_ops(&ops, tokens, false)
+            })
+            .collect::<anyhow::Result<_>>()
+            .ok()?;
+        let runs: Vec<Box<dyn Fn() -> anyhow::Result<f64> + '_>> = programs
+            .iter()
+            .map(|p| -> Box<dyn Fn() -> anyhow::Result<f64> + '_> {
+                Box::new(move || {
+                    let start = std::time::Instant::now();
+                    self.ctx.run(p.cmd)?;
+                    Ok(start.elapsed().as_secs_f64())
+                })
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let fastest = |t: &crate::tensor::choice::Timings| {
+            (0..t.median.len()).min_by(|&a, &b| t.median[a].total_cmp(&t.median[b]))
+        };
+        let timed = crate::tensor::choice::self_timed(&runs, |t| {
+            fastest(t).is_some_and(|f| (0..t.median.len()).all(|i| i == f || t.settled(f, i)))
+        });
+        drop(runs);
+        let dev = self.ctx.device();
+        for p in programs {
+            unsafe {
+                dev.destroy_command_pool(p.pool, None);
+                dev.destroy_descriptor_pool(p.descriptors, None);
+            }
+        }
+        let t = timed.ok()?;
+        let at = fastest(&t)?;
+        crate::tensor::choice::log_pick(
+            kind,
+            shape,
+            &format!(
+                "vulkan device {} {}",
+                self.ctx.info.index, self.ctx.info.name
+            ),
+            &format!("{:?}", choices[at]),
+            &format!(
+                "medians {:?} us of {reps} dispatches for {:?}, {} rounds in {} ms",
+                t.median.iter().map(|v| v.round()).collect::<Vec<_>>(),
+                choices,
+                t.rounds,
+                started.elapsed().as_millis()
+            ),
+        );
+        Some(at)
     }
 
     /// Puts the model's final norm and output projection on the device, so a step that ends
@@ -950,11 +1497,15 @@ impl VulkanStack {
     /// The matrix of projection `site` of layer `l`: none for the projections of routed
     /// experts.
     fn projection(l: &Layer, site: usize) -> Option<&Matrix> {
+        let attention = match &l.mixer {
+            Mixing::Attention(a) => Some(a),
+            Mixing::Delta(_) => None,
+        };
         match (site, &l.ffn) {
-            (low_rank::Q, _) => Some(&l.q),
-            (low_rank::K, _) => Some(&l.k),
-            (low_rank::V, _) => Some(&l.v),
-            (low_rank::O, _) => Some(&l.o),
+            (low_rank::Q, _) => attention.map(|a| &a.q),
+            (low_rank::K, _) => attention.map(|a| &a.k),
+            (low_rank::V, _) => attention.map(|a| &a.v),
+            (low_rank::O, _) => attention.map(|a| &a.o),
             (low_rank::GATE, Ffn::Dense { gate, .. }) => Some(gate),
             (low_rank::UP, Ffn::Dense { up, .. }) => Some(up),
             (low_rank::DOWN, Ffn::Dense { down, .. }) => Some(down),
@@ -1088,6 +1639,40 @@ impl VulkanStack {
         self.spec.ctx
     }
 
+    /// The recurrent states of the stack's layers, each with the layer that keeps it.
+    pub fn delta_states(&self) -> Vec<(usize, Arc<DeltaState>)> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| match &l.mixer {
+                Mixing::Delta(d) => Some((i, d.state.clone())),
+                Mixing::Attention(_) => None,
+            })
+            .collect()
+    }
+
+    /// Whether one of the layers `[from, to)` advances a recurrent state.
+    fn has_delta(&self, from: usize, to: usize) -> bool {
+        self.layers[from..to]
+            .iter()
+            .any(|l| matches!(l.mixer, Mixing::Delta(_)))
+    }
+
+    /// Whether the next steps keep, in each recurrent layer's trail, its state before their rows
+    /// and after each of them, for [`Self::settle`] to return to.
+    pub fn keep_trails(&mut self, on: bool) {
+        self.keep_trail = on;
+    }
+
+    /// Makes every recurrent layer's state the one the last step that kept trails left after
+    /// its first `kept` rows.
+    pub fn settle(&self, kept: usize) -> anyhow::Result<()> {
+        for (_, state) in self.delta_states() {
+            state.settle(kept)?;
+        }
+        Ok(())
+    }
+
     /// Runs `rows` (`[tokens, hidden]`, the first at position `index_pos`) through the stack's
     /// layers `[from, to)` and returns the rows that leave the last one.
     pub fn forward(
@@ -1141,6 +1726,19 @@ impl VulkanStack {
                 self.spec.ctx.min(self.table_len)
             );
         }
+        let trail = self.keep_trail && self.has_delta(from, to);
+        if trail {
+            if tokens > MAX_TOKENS {
+                anyhow::bail!("vulkan: a verify of {tokens} rows is longer than a step");
+            }
+            let mut made = false;
+            for (_, state) in self.delta_states() {
+                made |= state.hold_trail(tokens + 1)?;
+            }
+            if made {
+                self.forget_programs();
+            }
+        }
         let mut out = Vec::with_capacity(rows.len());
         let mut logits = None;
         let mut start = 0;
@@ -1152,9 +1750,9 @@ impl VulkanStack {
                 .write(0, &f32_bytes(&rows[start * h..(start + n) * h]));
             self.step
                 .write(0, &((index_pos + start) as u32).to_le_bytes());
-            let key = (n, from, to, with_head);
+            let key = (n, from, to, with_head, trail);
             if !self.programs.contains_key(&key) {
-                let program = self.record(n, from, to, with_head)?;
+                let program = self.record(n, from, to, with_head, trail)?;
                 self.programs.insert(key, program);
             }
             self.ctx.run(self.programs[&key].cmd)?;
@@ -1183,6 +1781,32 @@ impl VulkanStack {
         tokens: usize,
         barrier: bool,
     ) {
+        self.matvec_into(
+            ops,
+            w,
+            y,
+            (0, w.rows),
+            bias,
+            accumulate,
+            scale,
+            tokens,
+            barrier,
+        );
+    }
+
+    /// [`Self::matvec`] into the columns of `y` from `at`, its rows `stride` values apart.
+    fn matvec_into(
+        &self,
+        ops: &mut Vec<Op>,
+        w: &Matrix,
+        y: &Buffer,
+        (at, stride): (usize, usize),
+        bias: Option<&Buffer>,
+        accumulate: bool,
+        scale: Option<f32>,
+        tokens: usize,
+        barrier: bool,
+    ) {
         let rows = w.rows as u32;
         let flags = u32::from(accumulate)
             | (u32::from(bias.is_some()) << 1)
@@ -1197,7 +1821,16 @@ impl VulkanStack {
         ];
         let mut args = [0u32; 16];
         let scale = scale.unwrap_or(1.0).to_bits();
-        args[..8].copy_from_slice(&[rows, w.cols as u32, tokens as u32, 0, 0, flags, scale, rows]);
+        args[..8].copy_from_slice(&[
+            rows,
+            w.cols as u32,
+            tokens as u32,
+            0,
+            at as u32,
+            flags,
+            scale,
+            stride as u32,
+        ]);
         match mat_mat_for(w, tokens) {
             Some((kernel, tile)) => ops.push(self.op(
                 kernel,
@@ -1553,184 +2186,17 @@ impl VulkanStack {
     }
 
     /// The dispatches of a step of `tokens` rows through layers `[from, to)`.
-    fn ops(&self, tokens: usize, from: usize, to: usize, head: bool) -> Vec<Op> {
+    ///
+    /// With `trail`, each recurrent layer keeps its state before the rows and after each of
+    /// them in its trail.
+    fn ops(&self, tokens: usize, from: usize, to: usize, head: bool, trail: bool) -> Vec<Op> {
         let s = &self.spec;
-        let t = tokens as u32;
         let mut ops = Vec::new();
         for (li, l) in self.layers.iter().enumerate().take(to).skip(from) {
-            let qkv = [low_rank::Q, low_rank::K, low_rank::V];
-            let mut opening = vec![&l.q, &l.k, &l.v];
-            opening.extend(&l.q_gate);
-            ops.push(self.opening_quant(
-                l.attn_norm.as_ref(),
-                tokens,
-                quant_flags(&opening, tokens) | self.low_rank_flag(li, &qkv),
-            ));
-            let mut projections = vec![
-                (&l.q, &self.q_raw, l.q_bias.as_ref(), false),
-                (&l.k, &self.k_raw, l.k_bias.as_ref(), false),
-                (&l.v, &self.v_raw, l.v_bias.as_ref(), false),
-            ];
-            if let Some(g) = &l.q_gate {
-                projections.push((g, &self.attn_gate, None, false));
+            match &l.mixer {
+                Mixing::Attention(at) => self.attention_ops(&mut ops, tokens, li, l, at),
+                Mixing::Delta(d) => self.delta_ops(&mut ops, tokens, l, d, trail),
             }
-            self.products(&mut ops, tokens, &projections);
-            for (site, y) in qkv.into_iter().zip([&self.q_raw, &self.k_raw, &self.v_raw]) {
-                self.low_rank_ops(&mut ops, li, site, y, 1.0, tokens);
-            }
-            if l.qk_full {
-                for (raw, norm, width) in [
-                    (&self.q_raw, l.q_norm.as_ref(), s.n_head * s.head_dim),
-                    (&self.k_raw, l.k_norm.as_ref(), s.n_kv * s.head_dim),
-                ] {
-                    let mut a = [0u32; 16];
-                    a[..4].copy_from_slice(&[tokens as u32, width as u32, 1, s.eps.to_bits()]);
-                    ops.push(self.op(
-                        "post_norm",
-                        &[raw, norm.unwrap_or(&self.dummy), raw],
-                        a,
-                        [t, 1, 1],
-                        true,
-                    ));
-                }
-            }
-            let prep = |heads: usize, norm: Option<&Buffer>| {
-                let mut a = [0u32; 16];
-                a[..8].copy_from_slice(&[
-                    heads as u32,
-                    s.head_dim as u32,
-                    u32::from(norm.is_some()),
-                    s.eps.to_bits(),
-                    s.rope_dim as u32,
-                    u32::from(s.rope_adjacent),
-                    s.n_kv as u32,
-                    self.table_half as u32,
-                ]);
-                a
-            };
-            ops.push(
-                self.op(
-                    "prep_q",
-                    &[
-                        &self.q_raw,
-                        l.q_norm
-                            .as_ref()
-                            .filter(|_| !l.qk_full)
-                            .unwrap_or(&self.dummy),
-                        &self.q,
-                        &self.dummy,
-                        &self.dummy,
-                        &self.step,
-                        &self.ropes[l.rope].0,
-                        &self.ropes[l.rope].1,
-                    ],
-                    prep(s.n_head, l.q_norm.as_ref().filter(|_| !l.qk_full)),
-                    [s.n_head as u32, t, 1],
-                    true,
-                ),
-            );
-            ops.push(
-                self.op(
-                    "prep_kv",
-                    &[
-                        &self.k_raw,
-                        l.k_norm
-                            .as_ref()
-                            .filter(|_| !l.qk_full)
-                            .unwrap_or(&self.dummy),
-                        &l.k_cache,
-                        &self.v_raw,
-                        &l.v_cache,
-                        &self.step,
-                        &self.ropes[l.rope].0,
-                        &self.ropes[l.rope].1,
-                    ],
-                    prep(s.n_kv, l.k_norm.as_ref().filter(|_| !l.qk_full)),
-                    [s.n_kv as u32, t, 1],
-                    false,
-                ),
-            );
-            let mut a = [0u32; 16];
-            a[..5].copy_from_slice(&[
-                s.n_head as u32,
-                s.n_kv as u32,
-                s.head_dim as u32,
-                s.attn_scale.to_bits(),
-                s.ctx as u32,
-            ]);
-            a[7] = s.attn_softcap.unwrap_or(0.0).to_bits();
-            a[8] = u32::from(l.sinks.is_some());
-            let sinks = l.sinks.as_ref().unwrap_or(&self.dummy);
-            let wide = s.head_dim > 128;
-            if tokens > MV_TOKENS {
-                a[5] = t;
-                a[6] = l.prefill_window;
-                ops.push(self.op(
-                    if wide {
-                        "attn_tiled_wide"
-                    } else {
-                        "attn_tiled"
-                    },
-                    &[
-                        &self.q, &l.k_cache, &l.v_cache, &self.attn, sinks, &self.step,
-                    ],
-                    a,
-                    [
-                        s.n_kv as u32,
-                        t.div_ceil(super::shaders::ATTN_ROWS / (s.n_head / s.n_kv) as u32),
-                        1,
-                    ],
-                    true,
-                ));
-            } else {
-                // Enough workgroups to fill the card: the keys are cut into slices.
-                let splits = (ATTENTION_GROUPS / (s.n_head * tokens)).clamp(1, MAX_SPLITS) as u32;
-                a[5] = splits;
-                a[6] = l.window;
-                ops.push(self.op(
-                    if wide { "attention_wide" } else { "attention" },
-                    &[
-                        &self.q,
-                        &l.k_cache,
-                        &l.v_cache,
-                        &self.part,
-                        &self.dummy,
-                        &self.step,
-                    ],
-                    a,
-                    [s.n_head as u32, t, splits],
-                    true,
-                ));
-                ops.push(self.op(
-                    "attention_join",
-                    &[&self.part, &self.dummy, &self.dummy, &self.attn, sinks],
-                    a,
-                    [s.n_head as u32, t, 1],
-                    true,
-                ));
-            }
-            // A gated output is the attention times the sigmoid of its gate.
-            let (mode, gate) = match &l.q_gate {
-                Some(_) => (5, &self.attn_gate),
-                None => (0, &self.dummy),
-            };
-            ops.push(self.quant(
-                mode,
-                &self.attn,
-                gate,
-                tokens,
-                s.n_head * s.head_dim,
-                0,
-                quant_flags(&[&l.o], tokens) | self.low_rank_flag(li, &[low_rank::O]),
-            ));
-            self.closing_product(
-                &mut ops,
-                tokens,
-                &l.o,
-                l.o_bias.as_ref(),
-                l.post_attn_norm.as_ref(),
-                (li, low_rank::O),
-            );
             match &l.ffn {
                 Ffn::Dense { gate, up, down } => {
                     let gate_up = [low_rank::GATE, low_rank::UP];
@@ -1783,13 +2249,422 @@ impl VulkanStack {
         ops
     }
 
-    fn record(&self, tokens: usize, from: usize, to: usize, head: bool) -> anyhow::Result<Program> {
+    /// The attention of layer `li`, from its opening norm to the product that closes it.
+    fn attention_ops(
+        &self,
+        ops: &mut Vec<Op>,
+        tokens: usize,
+        li: usize,
+        l: &Layer,
+        at: &Attention,
+    ) {
+        let s = &self.spec;
+        let t = tokens as u32;
+        let qkv = [low_rank::Q, low_rank::K, low_rank::V];
+        let mut opening = vec![&at.q, &at.k, &at.v];
+        opening.extend(&at.q_gate);
+        ops.push(self.opening_quant(
+            l.attn_norm.as_ref(),
+            tokens,
+            quant_flags(&opening, tokens) | self.low_rank_flag(li, &qkv),
+        ));
+        let mut projections = vec![
+            (&at.q, &self.q_raw, at.q_bias.as_ref(), false),
+            (&at.k, &self.k_raw, at.k_bias.as_ref(), false),
+            (&at.v, &self.v_raw, at.v_bias.as_ref(), false),
+        ];
+        if let Some(g) = &at.q_gate {
+            projections.push((g, &self.attn_gate, None, false));
+        }
+        self.products(ops, tokens, &projections);
+        for (site, y) in qkv.into_iter().zip([&self.q_raw, &self.k_raw, &self.v_raw]) {
+            self.low_rank_ops(ops, li, site, y, 1.0, tokens);
+        }
+        if at.qk_full {
+            for (raw, norm, width) in [
+                (&self.q_raw, at.q_norm.as_ref(), s.n_head * s.head_dim),
+                (&self.k_raw, at.k_norm.as_ref(), s.n_kv * s.head_dim),
+            ] {
+                let mut a = [0u32; 16];
+                a[..4].copy_from_slice(&[tokens as u32, width as u32, 1, s.eps.to_bits()]);
+                ops.push(self.op(
+                    "post_norm",
+                    &[raw, norm.unwrap_or(&self.dummy), raw],
+                    a,
+                    [t, 1, 1],
+                    true,
+                ));
+            }
+        }
+        let prep = |heads: usize, norm: Option<&Buffer>| {
+            let mut a = [0u32; 16];
+            a[..8].copy_from_slice(&[
+                heads as u32,
+                s.head_dim as u32,
+                u32::from(norm.is_some()),
+                s.eps.to_bits(),
+                s.rope_dim as u32,
+                u32::from(s.rope_adjacent),
+                s.n_kv as u32,
+                self.table_half as u32,
+            ]);
+            a
+        };
+        ops.push(
+            self.op(
+                "prep_q",
+                &[
+                    &self.q_raw,
+                    at.q_norm
+                        .as_ref()
+                        .filter(|_| !at.qk_full)
+                        .unwrap_or(&self.dummy),
+                    &self.q,
+                    &self.dummy,
+                    &self.dummy,
+                    &self.step,
+                    &self.ropes[at.rope].0,
+                    &self.ropes[at.rope].1,
+                ],
+                prep(s.n_head, at.q_norm.as_ref().filter(|_| !at.qk_full)),
+                [s.n_head as u32, t, 1],
+                true,
+            ),
+        );
+        ops.push(
+            self.op(
+                "prep_kv",
+                &[
+                    &self.k_raw,
+                    at.k_norm
+                        .as_ref()
+                        .filter(|_| !at.qk_full)
+                        .unwrap_or(&self.dummy),
+                    &at.k_cache,
+                    &self.v_raw,
+                    &at.v_cache,
+                    &self.step,
+                    &self.ropes[at.rope].0,
+                    &self.ropes[at.rope].1,
+                ],
+                prep(s.n_kv, at.k_norm.as_ref().filter(|_| !at.qk_full)),
+                [s.n_kv as u32, t, 1],
+                false,
+            ),
+        );
+        let mut a = [0u32; 16];
+        a[..5].copy_from_slice(&[
+            s.n_head as u32,
+            s.n_kv as u32,
+            s.head_dim as u32,
+            s.attn_scale.to_bits(),
+            s.ctx as u32,
+        ]);
+        a[7] = s.attn_softcap.unwrap_or(0.0).to_bits();
+        a[8] = u32::from(at.sinks.is_some());
+        let sinks = at.sinks.as_ref().unwrap_or(&self.dummy);
+        let wide = s.head_dim > 128;
+        if tokens > MV_TOKENS {
+            a[5] = t;
+            a[6] = at.prefill_window;
+            ops.push(self.op(
+                if wide {
+                    "attn_tiled_wide"
+                } else {
+                    "attn_tiled"
+                },
+                &[
+                    &self.q,
+                    &at.k_cache,
+                    &at.v_cache,
+                    &self.attn,
+                    sinks,
+                    &self.step,
+                ],
+                a,
+                [
+                    s.n_kv as u32,
+                    t.div_ceil(super::shaders::ATTN_ROWS / (s.n_head / s.n_kv) as u32),
+                    1,
+                ],
+                true,
+            ));
+        } else {
+            // Enough workgroups to fill the card: the keys are cut into slices.
+            let splits = (ATTENTION_GROUPS / (s.n_head * tokens)).clamp(1, MAX_SPLITS) as u32;
+            a[5] = splits;
+            a[6] = at.window;
+            ops.push(self.op(
+                if wide { "attention_wide" } else { "attention" },
+                &[
+                    &self.q,
+                    &at.k_cache,
+                    &at.v_cache,
+                    &self.part,
+                    &self.dummy,
+                    &self.step,
+                ],
+                a,
+                [s.n_head as u32, t, splits],
+                true,
+            ));
+            ops.push(self.op(
+                "attention_join",
+                &[&self.part, &self.dummy, &self.dummy, &self.attn, sinks],
+                a,
+                [s.n_head as u32, t, 1],
+                true,
+            ));
+        }
+        // A gated output is the attention times the sigmoid of its gate.
+        let (mode, gate) = match &at.q_gate {
+            Some(_) => (5, &self.attn_gate),
+            None => (0, &self.dummy),
+        };
+        ops.push(self.quant(
+            mode,
+            &self.attn,
+            gate,
+            tokens,
+            s.n_head * s.head_dim,
+            0,
+            quant_flags(&[&at.o], tokens) | self.low_rank_flag(li, &[low_rank::O]),
+        ));
+        self.closing_product(
+            ops,
+            tokens,
+            &at.o,
+            at.o_bias.as_ref(),
+            l.post_attn_norm.as_ref(),
+            (li, low_rank::O),
+        );
+    }
+
+    /// The gated delta rule of a layer: its opening norm, its projections, the convolution, the
+    /// scan, the gated norm and the output projection into the residual.
+    fn delta_ops(&self, ops: &mut Vec<Op>, tokens: usize, l: &Layer, d: &Delta, trail: bool) {
+        let Some(shape) = self.spec.delta else {
+            return;
+        };
+        let t = tokens as u32;
+        let (cd, vw, width) = (
+            shape.conv_dim(),
+            shape.v_heads * shape.v_dim,
+            shape.proj_width(),
+        );
+        let mut opening = vec![&d.qkv, &d.z];
+        match &d.gates {
+            Gates::Split { alpha, beta } => opening.extend([alpha, beta]),
+            Gates::Packed(ba) => opening.push(ba),
+        }
+        ops.push(self.opening_quant(l.attn_norm.as_ref(), tokens, quant_flags(&opening, tokens)));
+        self.matvec_into(
+            ops,
+            &d.qkv,
+            &self.delta_proj,
+            (0, width),
+            None,
+            false,
+            None,
+            tokens,
+            true,
+        );
+        self.matvec_into(
+            ops,
+            &d.z,
+            &self.delta_z,
+            (0, vw),
+            None,
+            false,
+            None,
+            tokens,
+            false,
+        );
+        // The betas of each group of value heads, then their alphas.
+        match &d.gates {
+            Gates::Split { alpha, beta } => {
+                for (w, at) in [(beta, cd), (alpha, cd + shape.v_heads)] {
+                    self.matvec_into(
+                        ops,
+                        w,
+                        &self.delta_proj,
+                        (at, width),
+                        None,
+                        false,
+                        None,
+                        tokens,
+                        false,
+                    );
+                }
+            }
+            Gates::Packed(ba) => {
+                self.matvec_into(
+                    ops,
+                    ba,
+                    &self.delta_proj,
+                    (cd, width),
+                    None,
+                    false,
+                    None,
+                    tokens,
+                    false,
+                );
+            }
+        }
+        let trail_buf = d.state.trail.lock().unwrap();
+        let trail_of = trail_buf.as_ref().filter(|_| trail).unwrap_or(&self.dummy);
+        let (conv_lanes, row_lanes, scan_lanes) = self.delta_lanes[usize::from(tokens > MV_TOKENS)];
+        ops.push(self.delta_conv_op(d, tokens, conv_lanes, trail_of, trail));
+        ops.push(self.delta_scan(d, tokens, (row_lanes, scan_lanes), trail_of, trail));
+        drop(trail_buf);
+        let mut a = [0u32; 16];
+        a[..8].copy_from_slice(&[
+            t,
+            vw as u32,
+            0,
+            shape.eps.to_bits(),
+            quant_flags(&[&d.out], tokens),
+            6,
+            shape.v_dim as u32,
+            u32::from(shape.gate_sigmoid),
+        ]);
+        ops.push(self.op(
+            "quant",
+            &[
+                &self.delta_out,
+                &self.delta_z,
+                &d.norm,
+                &self.xq,
+                &self.xm,
+                &self.xn,
+            ],
+            a,
+            [t, 1, 1],
+            true,
+        ));
+        self.closing_product(
+            ops,
+            tokens,
+            &d.out,
+            None,
+            l.post_attn_norm.as_ref(),
+            (usize::MAX, low_rank::O),
+        );
+    }
+
+    /// The convolution of the delta rule `d` over a step of `tokens` rows on workgroups of
+    /// `lanes` lanes, keeping the windows of the rows in `trail_of` with `trail`.
+    fn delta_conv_op(
+        &self,
+        d: &Delta,
+        tokens: usize,
+        lanes: u32,
+        trail_of: &Buffer,
+        trail: bool,
+    ) -> Op {
+        let shape = self.spec.delta.expect("a stack with a delta rule");
+        let cd = shape.conv_dim();
+        let entry = (shape.window_len() + shape.state_len()) as u32;
+        let mut a = [0u32; 16];
+        a[..6].copy_from_slice(&[
+            cd as u32,
+            shape.taps as u32,
+            tokens as u32,
+            shape.proj_width() as u32,
+            u32::from(trail),
+            entry,
+        ]);
+        self.op(
+            super::shaders::delta_conv_kernel(lanes),
+            &[
+                &self.delta_proj,
+                &d.conv,
+                &self.delta_conv,
+                &d.state.window,
+                &self.dummy,
+                &self.step,
+                &self.dummy,
+                trail_of,
+            ],
+            a,
+            [(cd as u32).div_ceil(lanes), 1, 1],
+            true,
+        )
+    }
+
+    /// The scan of the delta rule `d` over a step of `tokens` rows, `lanes` lanes a row of the
+    /// state and a workgroup, keeping the states of the rows in `trail_of` with `trail`.
+    fn delta_scan(
+        &self,
+        d: &Delta,
+        tokens: usize,
+        (row_lanes, scan_lanes): (u32, u32),
+        trail_of: &Buffer,
+        trail: bool,
+    ) -> Op {
+        let shape = self.spec.delta.expect("a stack with a delta rule");
+        let (cd, width) = (shape.conv_dim(), shape.proj_width());
+        let per = match &d.gates {
+            Gates::Split { .. } => shape.v_heads,
+            Gates::Packed(_) => shape.v_heads / shape.k_heads,
+        };
+        let entry = (shape.window_len() + shape.state_len()) as u32;
+        let t = tokens as u32;
+        let rows = scan_lanes / row_lanes;
+        let mut a = [0u32; 16];
+        a[..13].copy_from_slice(&[
+            shape.k_heads as u32,
+            shape.v_heads as u32,
+            shape.k_dim as u32,
+            shape.v_dim as u32,
+            t,
+            width as u32,
+            cd as u32,
+            per as u32,
+            u32::from(shape.tiled),
+            u32::from(trail),
+            entry,
+            shape.window_len() as u32,
+            (1.0 / (shape.k_dim as f32).sqrt()).to_bits(),
+        ]);
+        self.op(
+            super::shaders::delta_scan_kernel(shape.k_dim, row_lanes, rows),
+            &[
+                &self.delta_conv,
+                &self.delta_proj,
+                &d.a,
+                &d.dt_bias,
+                &d.state.state,
+                &self.step,
+                &self.delta_out,
+                trail_of,
+            ],
+            a,
+            [shape.v_heads as u32, (shape.v_dim as u32).div_ceil(rows), 1],
+            true,
+        )
+    }
+
+    fn record(
+        &self,
+        tokens: usize,
+        from: usize,
+        to: usize,
+        head: bool,
+        trail: bool,
+    ) -> anyhow::Result<Program> {
         #[allow(unused_mut)]
-        let mut ops = self.ops(tokens, from, to, head);
+        let mut ops = self.ops(tokens, from, to, head, trail);
         #[cfg(test)]
         if let Some(n) = self.stop_after {
             ops.truncate(n);
         }
+        self.record_ops(&ops, tokens, head)
+    }
+
+    /// The command buffer of `ops` on a step of `tokens` rows: the rows go in before them and
+    /// come out after them, with the logits when `head` is set.
+    fn record_ops(&self, ops: &[Op], tokens: usize, head: bool) -> anyhow::Result<Program> {
         let dev = self.ctx.device();
         let sets = ops.len().max(1) as u32;
         let sizes = [vk::DescriptorPoolSize::default()
@@ -1910,6 +2785,18 @@ impl VulkanStack {
 
 #[cfg(test)]
 impl VulkanStack {
+    /// The lanes of the delta rule's kernels on a step of `tokens` rows, see
+    /// [`Self::delta_lanes`].
+    pub fn delta_lanes(&self, tokens: usize) -> (u32, u32, u32) {
+        self.delta_lanes[usize::from(tokens > MV_TOKENS)]
+    }
+
+    /// Runs the delta rule's kernels on `lanes` from the next step on, whatever its rows.
+    pub fn set_delta_lanes(&mut self, lanes: (u32, u32, u32)) {
+        self.delta_lanes = [lanes; 2];
+        self.forget_programs();
+    }
+
     /// Stops every step after its first `n` dispatches (all of them for `None`).
     pub fn stop_after(&mut self, n: Option<usize>) {
         self.stop_after = n;
@@ -1919,7 +2806,7 @@ impl VulkanStack {
     /// The position of the first dispatch of a step of `tokens` rows through layer 0 whose
     /// kernel name starts with `prefix`.
     pub fn first_dispatch(&self, tokens: usize, prefix: &str) -> Option<usize> {
-        self.ops(tokens, 0, 1, false)
+        self.ops(tokens, 0, 1, false, false)
             .iter()
             .position(|o| o.kernel.starts_with(prefix))
     }
@@ -1931,7 +2818,7 @@ impl VulkanStack {
         tokens: usize,
         index_pos: usize,
     ) -> anyhow::Result<Vec<(&'static str, f64)>> {
-        let ops = self.ops(tokens, 0, self.layers.len(), self.head.is_some());
+        let ops = self.ops(tokens, 0, self.layers.len(), self.head.is_some(), false);
         let dev = self.ctx.device();
         let n = ops.len() as u32 + 1;
         let pool = unsafe {

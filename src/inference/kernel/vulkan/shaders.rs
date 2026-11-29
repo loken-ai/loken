@@ -65,14 +65,18 @@ fn mxw(qs: u32, hf: u32) -> u32 {
 /// With flag 2 and `n` a multiple of 128, the 4 blocks of each 128 values share one scale.
 /// Args: rows, n, src_off, eps, flags (1: also write the transformed values as f32 to `xn`,
 /// 2: share the scale across 128 values), mode (0 copy, 1 RMS norm with weight `b`,
-/// 2 `silu(a) * b`, 3 the same with GELU, 4 the clamped SwiGLU, 5 `a * sigmoid(b)`), alpha,
-/// limit.
+/// 2 `silu(a) * b`, 3 the same with GELU, 4 the clamped SwiGLU, 5 `a * sigmoid(b)`, 6 the gated
+/// group norm), then for mode 4 alpha and limit, for mode 6 the group width and the gate.
 /// The clamped SwiGLU is `g * sigmoid(alpha * g) * (1 + u)`.
 /// `g` is `a` capped at `limit`, `u` is `b` clamped to `[-limit, limit]`.
+/// The gated group norm RMS-normalises each group of `a` with the weight `w` of a group, then
+/// multiplies by `sigmoid(b)` when the gate is 1, by `silu(b)` when it is 0.
+/// A group spans whole lanes of one subgroup.
 /// One workgroup per row; eight values a lane, four lanes a block.
 const QUANT: &str = r#"
 @group(0) @binding(0) var<storage, read> a: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> b: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> xq: array<u32>;
 @group(0) @binding(4) var<storage, read_write> xm: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> xn: array<vec4<f32>>;
@@ -97,6 +101,11 @@ fn val(i: u32, base: u32, mode: u32, scale: f32) -> vec4<f32> {
         return g / (vec4<f32>(1.0) + exp(-argf(6u) * g)) * (vec4<f32>(1.0) + u);
     }
     if (mode == 5u) { return v / (vec4<f32>(1.0) + exp(-b[base + i])); }
+    if (mode == 6u) {
+        let z = b[base + i];
+        let gate = select(z / (vec4<f32>(1.0) + exp(-z)), vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(-z)), arg(7u) == 1u);
+        return v * scale * w[i % (arg(6u) / 4u)] * gate;
+    }
     return v;
 }
 @compute @workgroup_size(256)
@@ -127,6 +136,12 @@ fn main(
     let units = ((n / 8u) + 255u) / 256u * 256u;
     for (var u = li; u < units; u = u + 256u) {
         let valid = u * 8u < n;
+        if (mode == 6u) {
+            var ss = 0.0;
+            if (valid) { let r0 = a[base + 2u * u]; let r1 = a[base + 2u * u + 1u]; ss = dot(r0, r0) + dot(r1, r1); }
+            for (var m = 1u; m < arg(6u) / 8u; m = m << 1u) { ss = ss + subgroupShuffleXor(ss, m); }
+            scale = inverseSqrt(ss / f32(arg(6u)) + argf(3u));
+        }
         var v0 = vec4<f32>(0.0);
         var v1 = vec4<f32>(0.0);
         if (valid) { v0 = val(2u * u, base, mode, scale); v1 = val(2u * u + 1u, base, mode, scale); }
@@ -157,6 +172,163 @@ fn main(
                 xn[row * n4 + 2u * u + 1u] = v1;
             }
         }
+    }
+}
+"#;
+
+/// The causal depthwise convolution of the gated delta rule, then SiLU: one lane a channel
+/// over every row of the step.
+/// Each row's output is `sum_j taps[j] * x[row - taps + 1 + j]`.
+/// A row before the step reads the window, which holds the last `taps - 1` inputs of each
+/// channel.
+/// At position 0 the window holds zeros.
+/// The window then takes the step's last inputs.
+/// Args: channels, taps, rows, the row stride of the inputs, trail flag, values of a trail
+/// entry.
+/// With the trail flag, entry 0 of the trail takes the window before the rows and entry
+/// `t + 1` the window after row `t`.
+const DELTA_CONV: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> taps: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<storage, read_write> win: array<f32>;
+@group(0) @binding(5) var<storage, read> step: array<u32>;
+@group(0) @binding(7) var<storage, read_write> trail: array<f32>;
+// The input of channel `c` at row `r` of the step, before it for a negative `r`.
+fn input(c: u32, r: i32, wl: u32, fresh: bool) -> f32 {
+    if (r >= 0) { return x[u32(r) * arg(3u) + c]; }
+    if (fresh) { return 0.0; }
+    return win[c * wl + u32(i32(wl) + r)];
+}
+@compute @workgroup_size(WG)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let c = gid.x;
+    let cd = arg(0u);
+    if (c >= cd) { return; }
+    let ck = arg(1u);
+    let wl = ck - 1u;
+    let nt = arg(2u);
+    let keep = arg(4u) != 0u;
+    let e = arg(5u);
+    let fresh = step[0] == 0u;
+    if (keep) {
+        for (var j = 0u; j < wl; j = j + 1u) { trail[c * wl + j] = input(c, i32(j) - i32(wl), wl, fresh); }
+    }
+    for (var t = 0u; t < nt; t = t + 1u) {
+        var acc = taps[c * ck + wl] * x[t * arg(3u) + c];
+        for (var j = 0u; j < wl; j = j + 1u) {
+            acc = acc + taps[c * ck + j] * input(c, i32(t) - i32(wl) + i32(j), wl, fresh);
+        }
+        y[t * cd + c] = acc / (1.0 + exp(-acc));
+        if (keep) {
+            for (var j = 0u; j < wl; j = j + 1u) {
+                trail[(t + 1u) * e + c * wl + j] = input(c, i32(t) + 1 - i32(wl) + i32(j), wl, fresh);
+            }
+        }
+    }
+    // Ascending, each slot reads a later one before it is written.
+    for (var j = 0u; j < wl; j = j + 1u) { win[c * wl + j] = input(c, i32(nt) - i32(wl) + i32(j), wl, fresh); }
+}
+"#;
+
+/// The scan of the gated delta rule over the rows of a step.
+/// `LPR` lanes hold one row of a value head's state, each lane `CPL` of its columns.
+/// A workgroup holds `RPW` rows.
+/// For each row of the step, the queries and keys of the head's key head are L2-normalised and
+/// the query scaled.
+/// The state decays by `exp(a * softplus(alpha + dt_bias))`, takes the correction
+/// `sigmoid(beta) * (v - S k)` along `k`, and is read by `q`.
+/// At position 0 the state starts at zeros.
+/// Args: key heads, value heads, k_dim, v_dim, rows, the row stride of the gates, the column of
+/// the first beta, value heads a key head holds in the packed gates (all of them when split),
+/// tiled heads, trail flag, values of a trail entry, values of the window that opens an entry,
+/// the query scale.
+/// The betas of a group of value heads are followed by their alphas.
+/// With the trail flag, entry 0 of the trail takes the state before the rows and entry `t + 1`
+/// the state after row `t`.
+const DELTA_SCAN: &str = r#"
+@group(0) @binding(0) var<storage, read> cv: array<f32>;
+@group(0) @binding(1) var<storage, read> gates: array<f32>;
+@group(0) @binding(2) var<storage, read> ra: array<f32>;
+@group(0) @binding(3) var<storage, read> dtb: array<f32>;
+@group(0) @binding(4) var<storage, read_write> st: array<f32>;
+@group(0) @binding(5) var<storage, read> step: array<u32>;
+@group(0) @binding(6) var<storage, read_write> o: array<f32>;
+@group(0) @binding(7) var<storage, read_write> trail: array<f32>;
+// The sum of `x` over the lanes of a row.
+fn rowsum(x: f32) -> f32 {
+    var v = x;
+SHUFFLES    return v;
+}
+@compute @workgroup_size(WGS)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let kg = arg(0u);
+    let vg = arg(1u);
+    let kd = arg(2u);
+    let vd = arg(3u);
+    let nt = arg(4u);
+    let h = wid.x;
+    let r = wid.y * RPWu + li / LPRu;
+    let lane = li % LPRu;
+    // Every lane takes part in the sums: a row past the head's reads its last row.
+    let live = r < vd;
+    let rr = min(r, vd - 1u);
+    let jh = select(h / (vg / kg), h % kg, arg(8u) != 0u);
+    let qk = kg * kd;
+    let cd = 2u * qk + vg * vd;
+    let fresh = step[0] == 0u;
+    let keep = arg(9u) != 0u;
+    let e = arg(10u);
+    let wl = arg(11u);
+    let at = (h * vd + rr) * kd + lane;
+    var s: array<f32, CPL>;
+    for (var i = 0u; i < CPLu; i = i + 1u) { s[i] = select(st[at + i * LPRu], 0.0, fresh); }
+    if (keep && live) {
+        for (var i = 0u; i < CPLu; i = i + 1u) { trail[wl + at + i * LPRu] = s[i]; }
+    }
+    let per = arg(7u);
+    let bi = arg(6u) + (h / per) * 2u * per + h % per;
+    let scale = argf(12u);
+    for (var t = 0u; t < nt; t = t + 1u) {
+        let row = t * cd;
+        var q: array<f32, CPL>;
+        var k: array<f32, CPL>;
+        var qs = 0.0;
+        var ks = 0.0;
+        for (var i = 0u; i < CPLu; i = i + 1u) {
+            let col = jh * kd + lane + i * LPRu;
+            q[i] = cv[row + col];
+            k[i] = cv[row + qk + col];
+            qs = qs + q[i] * q[i];
+            ks = ks + k[i] * k[i];
+        }
+        let qn = sqrt(rowsum(qs) + 1e-6);
+        let kn = sqrt(rowsum(ks) + 1e-6);
+        let v = cv[row + 2u * qk + h * vd + rr];
+        let gr = t * arg(5u) + bi;
+        let sp = log(1.0 + exp(gates[gr + per] + dtb[h]));
+        let decay = exp(ra[h] * sp);
+        let beta = 1.0 / (1.0 + exp(-gates[gr]));
+        var kv = 0.0;
+        for (var i = 0u; i < CPLu; i = i + 1u) {
+            k[i] = k[i] / kn;
+            s[i] = s[i] * decay;
+            kv = kv + s[i] * k[i];
+        }
+        let delta = (v - rowsum(kv)) * beta;
+        var rd = 0.0;
+        for (var i = 0u; i < CPLu; i = i + 1u) {
+            s[i] = s[i] + delta * k[i];
+            rd = rd + s[i] * (q[i] / qn * scale);
+        }
+        rd = rowsum(rd);
+        if (live && lane == 0u) { o[t * vg * vd + h * vd + rr] = rd; }
+        if (keep && live) {
+            for (var i = 0u; i < CPLu; i = i + 1u) { trail[(t + 1u) * e + wl + at + i * LPRu] = s[i]; }
+        }
+    }
+    if (live) {
+        for (var i = 0u; i < CPLu; i = i + 1u) { st[at + i * LPRu] = s[i]; }
     }
 }
 "#;
@@ -1594,6 +1766,41 @@ pub(super) fn router_kernel(experts: usize) -> &'static str {
     }
 }
 
+/// The most lanes that hold one row of a delta rule's state of `k_dim` columns: a subgroup, or
+/// fewer lanes for a narrower row.
+/// None when the columns do not spread evenly over them.
+pub(super) fn delta_row_lanes(k_dim: usize) -> Option<u32> {
+    let lanes = super::SUBGROUP_LANES.min(k_dim as u32);
+    (lanes > 0 && lanes.is_power_of_two() && (k_dim as u32).is_multiple_of(lanes)).then_some(lanes)
+}
+
+/// The name of the delta rule's scan for rows of `k_dim` columns, `lanes` lanes a row and
+/// `rows` rows a workgroup.
+pub(super) fn delta_scan_kernel(k_dim: usize, lanes: u32, rows: u32) -> &'static str {
+    intern(format!(
+        "delta_scan.{lanes}.{}.{rows}",
+        k_dim as u32 / lanes
+    ))
+}
+
+/// The name of the delta rule's convolution on workgroups of `lanes` lanes.
+pub(super) fn delta_conv_kernel(lanes: u32) -> &'static str {
+    intern(format!("delta_conv.{lanes}"))
+}
+
+/// `name`, kept for the life of the process: each distinct name is stored once.
+fn intern(name: String) -> &'static str {
+    static NAMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
+        std::sync::OnceLock::new();
+    let mut names = NAMES.get_or_init(Default::default).lock().unwrap();
+    if let Some(n) = names.get(name.as_str()) {
+        return n;
+    }
+    let n: &'static str = Box::leak(name.into_boxed_str());
+    names.insert(n);
+    n
+}
+
 /// The experts' version of mat-vec kernel `mv`.
 pub(super) fn expert_kernel(mv: &str) -> &'static str {
     match mv {
@@ -1726,6 +1933,33 @@ fn source(name: &str, wg: u32) -> anyhow::Result<String> {
         return Ok(format!(
             "enable f16;\nenable wgpu_cooperative_matrix;\n{HEAD}{body}"
         ));
+    }
+    if let Some(lanes) = name
+        .strip_prefix("delta_conv.")
+        .and_then(|n| n.parse::<u32>().ok())
+    {
+        return Ok(format!(
+            "{HEAD}{}",
+            DELTA_CONV.replace("WG", &lanes.to_string())
+        ));
+    }
+    if let Some(rest) = name.strip_prefix("delta_scan.") {
+        let parts: Vec<u32> = rest.split('.').filter_map(|n| n.parse().ok()).collect();
+        let [lpr, cpl, rpw] = parts[..] else {
+            anyhow::bail!("vulkan: no kernel {name}");
+        };
+        let sum: String = (0..lpr.ilog2())
+            .rev()
+            .map(|b| format!("    v = v + subgroupShuffleXor(v, {}u);\n", 1 << b))
+            .collect();
+        let body = DELTA_SCAN
+            .replace("SHUFFLES", &sum)
+            .replace("WGS", &(lpr * rpw).to_string())
+            .replace("RPWu", &format!("{rpw}u"))
+            .replace("LPRu", &format!("{lpr}u"))
+            .replace("CPLu", &format!("{cpl}u"))
+            .replace("CPL", &cpl.to_string());
+        return Ok(format!("{HEAD}{body}"));
     }
     if let Some(ep) = name
         .strip_prefix("router")

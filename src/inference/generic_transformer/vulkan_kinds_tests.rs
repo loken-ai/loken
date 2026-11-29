@@ -36,6 +36,15 @@ impl Toy {
     /// A decoder of [`LAYERS`] layers under architecture key `arch`, with its embeddings, its
     /// head and the attention norms of every layer.
     fn new(arch: &str, dtype: GgmlDType) -> Self {
+        Self::of_widths(arch, dtype, (HIDDEN, HEADS, FFN))
+    }
+
+    /// [`Self::new`] over a residual of `hidden`, with `heads` heads and an FFN of `ffn`.
+    fn of_widths(
+        arch: &str,
+        dtype: GgmlDType,
+        (hidden, heads, ffn): (usize, usize, usize),
+    ) -> Self {
         let mut toy = Self {
             arch: arch.to_string(),
             meta: Vec::new(),
@@ -47,21 +56,21 @@ impl Toy {
             .push(("general.architecture".into(), Value::String(arch.into())));
         for (k, v) in [
             ("block_count", LAYERS),
-            ("embedding_length", HIDDEN),
-            ("feed_forward_length", FFN),
-            ("attention.head_count", HEADS),
-            ("attention.head_count_kv", HEADS),
+            ("embedding_length", hidden),
+            ("feed_forward_length", ffn),
+            ("attention.head_count", heads),
+            ("attention.head_count_kv", heads),
             ("context_length", 128),
         ] {
             toy.key(k, Value::U32(v as u32));
         }
         toy.key("attention.layer_norm_rms_epsilon", Value::F32(1e-5));
         toy.key("rope.freq_base", Value::F32(10000.0));
-        toy.matrix_in("token_embd.weight", VOCAB, HIDDEN, GgmlDType::F32);
-        toy.matrix_in("output.weight", VOCAB, HIDDEN, GgmlDType::F32);
-        toy.norm("output_norm.weight", HIDDEN);
+        toy.matrix_in("token_embd.weight", VOCAB, hidden, GgmlDType::F32);
+        toy.matrix_in("output.weight", VOCAB, hidden, GgmlDType::F32);
+        toy.norm("output_norm.weight", hidden);
         for il in 0..LAYERS {
-            toy.norm(&format!("blk.{il}.attn_norm.weight"), HIDDEN);
+            toy.norm(&format!("blk.{il}.attn_norm.weight"), hidden);
         }
         toy
     }
@@ -221,7 +230,12 @@ fn load_on(path: &std::path::Path, kind: DeviceKind) -> GenericHeteroTransformer
         total_layers: LAYERS,
         host_experts_from: None,
     };
-    GenericHeteroTransformer::from_gguf(content, &mmap[..], &HashMap::new(), &plan).unwrap()
+    // A card placement runs on the card the plan names.
+    let cards: HashMap<usize, Device> = match kind {
+        DeviceKind::Cuda(i) => HashMap::from([(i, Device::cuda_if_available(i).unwrap())]),
+        _ => HashMap::new(),
+    };
+    GenericHeteroTransformer::from_gguf(content, &mmap[..], &cards, &plan).unwrap()
 }
 
 /// The logits of a prompt longer than a mat-vec step, then of 3 decoded tokens.
@@ -391,6 +405,343 @@ fn sigmoid_routing_runs_on_vulkan() {
         vulkan_matches_host(&path, &what, tolerance(dtype));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+}
+
+/// Key heads, value heads and the width of a head of the toy delta rules: 2 value heads a key
+/// head, and rows wider than a subgroup.
+const DELTA_K_HEADS: usize = 2;
+const DELTA_V_HEADS: usize = 4;
+const DELTA_DIM: usize = 64;
+const DELTA_TAPS: usize = 4;
+
+/// A hybrid of a gated delta rule in layer 0 and a gated attention in layer 1, each followed
+/// by its FFN: dense, or routed beside a gated shared expert.
+/// The delta rule's gates are 2 matrices, or one packed by key head.
+fn delta_toy(arch: &str, dtype: GgmlDType, packed: bool, tiled: bool) -> Toy {
+    let mut toy = Toy::new(arch, dtype);
+    for (k, v) in [
+        ("ssm.conv_kernel", DELTA_TAPS),
+        ("ssm.state_size", DELTA_DIM),
+        ("ssm.group_count", DELTA_K_HEADS),
+        ("ssm.time_step_rank", DELTA_V_HEADS),
+        ("ssm.inner_size", DELTA_V_HEADS * DELTA_DIM),
+        ("full_attention_interval", LAYERS),
+    ] {
+        toy.key(k, Value::U32(v as u32));
+    }
+    toy.key("ssm.v_head_reordered", Value::Bool(tiled));
+    let qkv = 2 * DELTA_K_HEADS * DELTA_DIM + DELTA_V_HEADS * DELTA_DIM;
+    let inner = DELTA_V_HEADS * DELTA_DIM;
+    toy.matrix("blk.0.attn_qkv.weight", qkv, HIDDEN);
+    toy.matrix("blk.0.attn_gate.weight", inner, HIDDEN);
+    if packed {
+        toy.matrix("blk.0.ssm_ba.weight", 2 * DELTA_V_HEADS, HIDDEN);
+    } else {
+        toy.matrix("blk.0.ssm_alpha.weight", DELTA_V_HEADS, HIDDEN);
+        toy.matrix("blk.0.ssm_beta.weight", DELTA_V_HEADS, HIDDEN);
+    }
+    let taps = toy.values(qkv * DELTA_TAPS);
+    toy.entries.push(GgufEntry {
+        name: "blk.0.ssm_conv1d.weight".into(),
+        dims: vec![qkv, DELTA_TAPS],
+        dtype: GgmlDType::F32,
+        data: taps.iter().flat_map(|x| (4.0 * x).to_le_bytes()).collect(),
+    });
+    // The decay rates are stored negated.
+    toy.vector("blk.0.ssm_a", DELTA_V_HEADS, -1.0);
+    toy.vector("blk.0.ssm_dt.bias", DELTA_V_HEADS, 0.0);
+    toy.norm("blk.0.ssm_norm.weight", DELTA_DIM);
+    toy.matrix("blk.0.ssm_out.weight", HIDDEN, inner);
+    toy.matrix("blk.1.attn_q.weight", 2 * HEADS * HEAD_DIM, HIDDEN);
+    toy.matrix("blk.1.attn_k.weight", HIDDEN, HIDDEN);
+    toy.matrix("blk.1.attn_v.weight", HIDDEN, HIDDEN);
+    toy.matrix("blk.1.attn_output.weight", HIDDEN, HIDDEN);
+    toy.norm("blk.1.attn_q_norm.weight", HEAD_DIM);
+    toy.norm("blk.1.attn_k_norm.weight", HEAD_DIM);
+    match packed {
+        false => {
+            for il in 0..LAYERS {
+                toy.norm(&format!("blk.{il}.post_attention_norm.weight"), HIDDEN);
+                toy.matrix(&format!("blk.{il}.ffn_gate.weight"), FFN, HIDDEN);
+                toy.matrix(&format!("blk.{il}.ffn_up.weight"), FFN, HIDDEN);
+                toy.matrix(&format!("blk.{il}.ffn_down.weight"), HIDDEN, FFN);
+            }
+        }
+        true => {
+            toy.routed_ffn();
+            for il in 0..LAYERS {
+                let p = format!("blk.{il}");
+                // The routed FFN's norm goes under the stem the family stores it with.
+                let norm = toy
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.name == format!("{p}.ffn_norm.weight"))
+                    .unwrap();
+                norm.name = format!("{p}.post_attention_norm.weight");
+                toy.matrix(&format!("{p}.ffn_gate_shexp.weight"), FFN, HIDDEN);
+                toy.matrix(&format!("{p}.ffn_up_shexp.weight"), FFN, HIDDEN);
+                toy.matrix(&format!("{p}.ffn_down_shexp.weight"), HIDDEN, FFN);
+                toy.vector(&format!("{p}.ffn_gate_inp_shexp.weight"), HIDDEN, 0.0);
+            }
+        }
+    }
+    toy
+}
+
+/// A gated delta rule beside a gated attention: its gates split or packed, its value heads
+/// reading their key heads in blocks or tiled, with a dense FFN or routed experts.
+#[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a Vulkan device")]
+fn a_gated_delta_rule_runs_on_vulkan() {
+    for (arch, dtype, packed, tiled) in [
+        ("qwen35", GgmlDType::F32, false, false),
+        ("qwen35", GgmlDType::Q8_0, false, true),
+        ("qwen3next", GgmlDType::F32, true, false),
+        ("qwen3next", GgmlDType::Q8_0, true, false),
+    ] {
+        let path = delta_toy(arch, dtype, packed, tiled).write("delta");
+        let m = load_on(&path, DeviceKind::Cpu);
+        assert!(
+            m.layers[0].mixer.is_recurrent(),
+            "{arch}: the toy's layer 0 holds no delta rule"
+        );
+        drop(m);
+        let what = format!("delta rule {arch} {dtype:?} packed {packed} tiled {tiled}");
+        vulkan_matches_host(&path, &what, tolerance(dtype));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+/// The logits of `ids` at `pos`, flat.
+fn step(m: &mut GenericHeteroTransformer, ids: &[u32], pos: usize, all: bool) -> Vec<f32> {
+    let t = Tensor::new(ids, &Device::Cpu)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap();
+    let l = match all {
+        true => m.forward_all(&t, pos).unwrap(),
+        false => m.forward(&t, pos).unwrap(),
+    };
+    l.to_device(&Device::Cpu)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap()
+}
+
+/// A delta rule whose state a Vulkan device holds gives the same logits after a snapshot and
+/// a restore of its state, and after a verify cut back to its first row, as without them.
+#[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a Vulkan device")]
+fn a_delta_state_on_vulkan_returns_where_it_was() {
+    let path = delta_toy("qwen35", GgmlDType::Q8_0, false, false).write("delta-state");
+    let prompt: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    let n = prompt.len();
+    for d in crate::inference::kernel::vulkan::devices() {
+        let mut m = load_on(&path, DeviceKind::Vulkan(d.index));
+        assert!(!m.vulkan.is_empty(), "{}: no layer on Vulkan", d.name);
+        step(&mut m, &prompt, 0, false);
+        let kept = m.layers[0].mixer.snapshot().unwrap().unwrap();
+        let first = step(&mut m, &[5], n, false);
+        let second = step(&mut m, &[17], n + 1, false);
+        // A restore puts the state back on the device before the next step.
+        m.layers[0].mixer.restore(&kept).unwrap();
+        assert_eq!(
+            step(&mut m, &[5], n, false),
+            first,
+            "{}: a restored state gives other logits",
+            d.name
+        );
+        // The state the device read back is the host's after the same prompt.
+        let mut host = load_on(&path, DeviceKind::Cpu);
+        step(&mut host, &prompt, 0, false);
+        let matrices = |s: &super::mixer::MixerState| match s {
+            super::mixer::MixerState::DeltaNet(Some(super::mixer::SsmState::Host { conv, h })) => {
+                (conv.clone(), h.clone())
+            }
+            _ => panic!("a delta state not held as host values"),
+        };
+        let (want_conv, want_h) = matrices(&host.layers[0].mixer.snapshot().unwrap().unwrap());
+        let (got_conv, got_h) = matrices(&kept);
+        for (what, got, want) in [("window", got_conv, want_conv), ("state", got_h, want_h)] {
+            let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let err = got
+                .iter()
+                .zip(&want)
+                .fold(0f32, |a, (g, w)| a.max((g - w).abs()));
+            println!("delta {what} {}: {err:.3e} of {scale:.3e}", d.name);
+            assert!(
+                err <= tolerance(GgmlDType::Q8_0) * scale,
+                "{}: the device's {what} is {err} from the host's",
+                d.name
+            );
+        }
+        // A verify of 3 rows cut back to its first row leaves the state that row left.
+        m.layers[0].mixer.restore(&kept).unwrap();
+        step(&mut m, &[5, 17, 29], n, true);
+        m.trim_kv(n + 1);
+        assert_eq!(
+            step(&mut m, &[17], n + 1, false),
+            second,
+            "{}: a verify cut back gives other logits",
+            d.name
+        );
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// The first part of the Qwen3.8 IQ1_M split file in the Hugging Face tree, `None` when the
+/// tree does not hold it.
+fn qwen38_first_part() -> Option<std::path::PathBuf> {
+    let tree = crate::config::Config::load_test().get_hf_models_dir();
+    let repo = "models--ISTA-DASLab--Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+    let snapshots = [tree.join("hub"), tree]
+        .into_iter()
+        .map(|t| t.join(repo).join("snapshots"))
+        .find(|p| p.is_dir())?;
+    let mut found = Vec::new();
+    for snap in std::fs::read_dir(&snapshots).ok()?.flatten() {
+        for dir in std::fs::read_dir(snap.path()).ok()?.flatten() {
+            for f in std::fs::read_dir(dir.path()).ok()?.flatten() {
+                if f.file_name()
+                    .to_string_lossy()
+                    .ends_with("IQ1_M-00001-of-00002.gguf")
+                {
+                    found.push(f.path());
+                }
+            }
+        }
+    }
+    found.sort();
+    found.into_iter().next()
+}
+
+/// A hybrid whose layer 0 is the gated delta rule of layer 0 of the Qwen3.8 IQ1_M file, its
+/// tensors copied as the file stores them, beside a gated attention layer of the same width.
+/// The header gives the file's delta-rule dimensions.
+/// The FFNs, the norms, the embeddings and the head are the toy's, in `dtype`.
+fn qwen38_delta_toy(path: &std::path::Path, dtype: GgmlDType) -> Toy {
+    let file = std::fs::File::open(path).unwrap();
+    let mmap = unsafe { memmap2::Mmap::map(&file).unwrap() };
+    let content = gguf_file::Content::read(&mut std::io::Cursor::new(&mmap[..])).unwrap();
+    let meta = |k: &str| match content.metadata.get(&format!("qwen4exp.{k}")) {
+        Some(v) => v.to_u32().unwrap() as usize,
+        None => panic!("the file has no qwen4exp.{k}"),
+    };
+    let hidden = meta("embedding_length");
+    let ffn = 2 * hidden;
+    let (heads, head_dim) = (hidden / 128, 128);
+    let mut toy = Toy::of_widths("qwen35", dtype, (hidden, heads, ffn));
+    for k in [
+        "ssm.conv_kernel",
+        "ssm.state_size",
+        "ssm.group_count",
+        "ssm.time_step_rank",
+        "ssm.inner_size",
+    ] {
+        toy.key(k, Value::U32(meta(k) as u32));
+    }
+    toy.key("full_attention_interval", Value::U32(LAYERS as u32));
+    // The file's value heads read their key heads tiled.
+    toy.key("ssm.v_head_reordered", Value::Bool(true));
+    for stem in [
+        "attn_qkv.weight",
+        "attn_gate.weight",
+        "ssm_alpha.weight",
+        "ssm_beta.weight",
+        "ssm_conv1d.weight",
+        "ssm_a",
+        "ssm_dt.bias",
+        "ssm_norm.weight",
+        "ssm_out.weight",
+    ] {
+        let name = format!("blk.0.{stem}");
+        let t = content
+            .tensor_mapped(&mmap[..], &name, &Device::Cpu)
+            .unwrap();
+        toy.entries.push(GgufEntry {
+            name,
+            dims: t.shape().dims().to_vec(),
+            dtype: t.dtype(),
+            data: t.data().unwrap().into_owned(),
+        });
+    }
+    toy.matrix("blk.1.attn_q.weight", 2 * heads * head_dim, hidden);
+    toy.matrix("blk.1.attn_k.weight", hidden, hidden);
+    toy.matrix("blk.1.attn_v.weight", hidden, hidden);
+    toy.matrix("blk.1.attn_output.weight", hidden, heads * head_dim);
+    toy.norm("blk.1.attn_q_norm.weight", head_dim);
+    toy.norm("blk.1.attn_k_norm.weight", head_dim);
+    for il in 0..LAYERS {
+        toy.norm(&format!("blk.{il}.post_attention_norm.weight"), hidden);
+        toy.matrix(&format!("blk.{il}.ffn_gate.weight"), ffn, hidden);
+        toy.matrix(&format!("blk.{il}.ffn_up.weight"), ffn, hidden);
+        toy.matrix(&format!("blk.{il}.ffn_down.weight"), hidden, ffn);
+    }
+    toy
+}
+
+/// Decoded tokens a second of `m` after the toy prompt, over `steps` steps.
+fn decode_rate(m: &mut GenericHeteroTransformer, steps: usize) -> f64 {
+    let prompt: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    step(m, &prompt, 0, false);
+    let start = std::time::Instant::now();
+    for i in 0..steps {
+        step(m, &[(i % VOCAB) as u32], prompt.len() + i, false);
+    }
+    steps as f64 / start.elapsed().as_secs_f64()
+}
+
+/// The gated delta rule of the Qwen3.8 IQ1_M file, on every Vulkan device, gives the host's
+/// logits within the Q8_0 bound, and on a HIP or CUDA card of the build as well.
+/// Prints the decode rate of each placement.
+#[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the Qwen3.8 IQ1_M checkpoint"
+)]
+fn the_qwen38_delta_rule_runs_on_vulkan() {
+    let Some(part) = qwen38_first_part() else {
+        eprintln!("no Qwen3.8 IQ1_M file, skipped");
+        return;
+    };
+    let dtype = GgmlDType::Q8_0;
+    let path = qwen38_delta_toy(&part, dtype).write("qwen38-delta");
+    let what = "Qwen3.8 delta rule";
+    vulkan_matches_host(&path, what, tolerance(dtype));
+    let steps = 64;
+    let mut host = load_on(&path, DeviceKind::Cpu);
+    let want = logits(&mut host);
+    println!("{what}: host {:.1} tok/s", decode_rate(&mut host, steps));
+    drop(host);
+    for d in crate::inference::kernel::vulkan::devices() {
+        let mut m = load_on(&path, DeviceKind::Vulkan(d.index));
+        println!(
+            "{what}: vulkan {}: {:.1} tok/s",
+            d.name,
+            decode_rate(&mut m, steps)
+        );
+    }
+    #[cfg(feature = "gpu")]
+    if crate::tensor::Device::cuda_if_available(0).is_ok_and(|d| d.is_cuda()) {
+        let mut m = load_on(&path, DeviceKind::Cuda(0));
+        let got = logits(&mut m);
+        for (step, (g, w)) in got.iter().zip(&want).enumerate() {
+            let scale = w.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let err = g.iter().zip(w).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
+            println!("{what} card 0 step {step}: {err:.3e} of {scale:.3e}");
+            assert!(
+                err <= tolerance(dtype) * scale,
+                "{what}: card 0 step {step} off the host"
+            );
+        }
+        let mut m = load_on(&path, DeviceKind::Cuda(0));
+        println!("{what}: card 0: {:.1} tok/s", decode_rate(&mut m, steps));
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 /// Why the Vulkan layers refuse each model of the store, read from its header.

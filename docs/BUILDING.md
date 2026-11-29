@@ -152,7 +152,12 @@ An attention output gated by the sigmoid of a gate the query projection carries 
 The routed experts of a mixture run there when they are held as 1 stack each of gate, up and down, at most 256 of them.
 The router scores the experts by a softmax, or by a sigmoid with a bias for the choice, a renormalisation and a scale.
 A shared SwiGLU expert runs beside them, weighed by the sigmoid of its scalar gate when the file gives one.
-A recurrent layer of a hybrid model runs on the host between them.
+A gated delta rule runs there too, its gates in 2 matrices or packed in 1, its state kept in device memory.
+The lanes of its convolution and of its scan are timed once per device and shape, and kept with the other kernel picks.
+At the `reference` level the scan runs a subgroup a row on every device.
+The host reads that state back for a snapshot, the state cache or a forward on the host, and writes it back after a restore.
+A draft verify keeps the state after each of its rows on the device, and a cut back takes the state of the last row kept.
+Another recurrent layer of a hybrid model runs on the host between them.
 Their weights count in the `size_vram` that `/api/ps` reports.
 A model of another shape stays off Vulkan and loads on the host.
 The context reads the storage binding limit and the allocation limit of the device.

@@ -1191,6 +1191,11 @@ impl GenericHeteroTransformer {
         if self.layers.iter().any(|l| l.cpu_q8_kv.is_some()) {
             return Some("a layer keeps its KV in the host Q8 cache");
         }
+        if !self.vulkan.is_empty() {
+            return Some(
+                "a layer keeps its KV on a Vulkan device, which a stored state does not read",
+            );
+        }
         None
     }
 

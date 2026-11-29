@@ -365,7 +365,55 @@ fn copy_state_in_place(dst: &MixerState, src: &MixerState) -> Result<()> {
     }
 }
 
+/// A recurrent state that the device of another runtime keeps while it runs the mixer.
+pub trait HeldState: Send + Sync {
+    /// The convolution's window and the state matrices, laid out as the host keeps them.
+    fn read(&self) -> Result<(Vec<f32>, Vec<f32>)>;
+    /// Makes `window` and `state` the device's.
+    fn write(&self, window: &[f32], state: &[f32]) -> Result<()>;
+}
+
+/// Which copy of a lent state holds the state the mixer stands at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Current {
+    Host,
+    Device,
+    Both,
+}
+
+/// A mixer's state lent to the device of another runtime, and which copy is current.
+struct Lent {
+    held: std::sync::Arc<dyn HeldState>,
+    current: Current,
+}
+
 impl Mixer {
+    /// Lends the state to the device of another runtime, which runs the mixer from then on:
+    /// `false`, with nothing lent, for a mixer whose state has no such form.
+    pub(super) fn lend(&mut self, held: std::sync::Arc<dyn HeldState>) -> bool {
+        match self {
+            Mixer::DeltaNet(m) => {
+                m.lent = Some(Lent {
+                    held,
+                    current: Current::Host,
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Makes the device the state is lent to hold the state the mixer stands at, before a step
+    /// that starts at `index_pos` runs there.
+    /// At position 0 the device starts from zeros.
+    /// The device's copy is current after the step.
+    pub(super) fn hand_to_device(&mut self, index_pos: usize) -> Result<()> {
+        match self {
+            Mixer::DeltaNet(m) => m.hand_to_device(index_pos),
+            _ => Ok(()),
+        }
+    }
+
     /// Makes, once, the buffers a verify window of up to `rows` rows keeps its rows' inputs
     /// in, for a mixer that returns to its kept rows by running them again from those inputs:
     /// `false` for a mixer that does not.
@@ -591,6 +639,11 @@ impl Mixer {
             Mixer::Attention | Mixer::Absent => return Ok(()),
             Mixer::ShortConv(m) => m.state.clone().map(|s| MixerState::ShortConv(Some(s))),
             Mixer::Ssm(m) => m.state.clone().map(|s| MixerState::Ssm(Some(s))),
+            Mixer::DeltaNet(m) if m.device_current() => {
+                return Err(crate::tensor::Error::msg(
+                    "the state is on the device of another runtime",
+                ));
+            }
             Mixer::DeltaNet(m) => m.state.clone().map(|s| MixerState::DeltaNet(Some(s))),
             Mixer::Mla(_) | Mixer::LatentMqa(_) | Mixer::CompressedBand(_) => {
                 return Err(crate::tensor::Error::msg(
@@ -653,7 +706,10 @@ impl Mixer {
             Mixer::Attention | Mixer::Absent => {}
             Mixer::ShortConv(m) => restart_conv(&mut m.state, None, &mut m.moves),
             Mixer::Ssm(m) => restart_ssm(&mut m.state, None, &mut m.moves),
-            Mixer::DeltaNet(m) => restart_ssm(&mut m.state, None, &mut m.moves),
+            Mixer::DeltaNet(m) => {
+                restart_ssm(&mut m.state, None, &mut m.moves);
+                m.host_moved();
+            }
             Mixer::Mla(m) => {
                 if m.state.take().is_some() {
                     m.moves += 1;
@@ -695,9 +751,7 @@ impl Mixer {
             Mixer::Ssm(m) => Some(MixerState::Ssm(
                 m.state.as_ref().map(SsmState::deep_copy).transpose()?,
             )),
-            Mixer::DeltaNet(m) => Some(MixerState::DeltaNet(
-                m.state.as_ref().map(SsmState::deep_copy).transpose()?,
-            )),
+            Mixer::DeltaNet(m) => Some(MixerState::DeltaNet(m.current_state()?)),
             Mixer::Mla(m) => Some(MixerState::Mla(m.state.clone())),
             Mixer::LatentMqa(m) => Some(MixerState::LatentMqa(m.state.clone())),
             Mixer::CompressedBand(m) => Some(MixerState::CompressedBand(m.state.clone())),
@@ -760,6 +814,7 @@ impl Mixer {
             (Mixer::DeltaNet(m), MixerState::DeltaNet(s)) => {
                 m.state = s.as_ref().map(SsmState::deep_copy).transpose()?;
                 m.moves += 1;
+                m.host_moved();
                 Ok(())
             }
             (Mixer::Mla(m), MixerState::Mla(s)) => {
@@ -1447,6 +1502,8 @@ pub struct GatedDeltaNet {
     window: Option<WindowRows>,
     /// The window's row the forward's rows stand at, set for a window's forward only.
     window_at: Option<usize>,
+    /// The state lent to the device of another runtime, when one runs the mixer.
+    lent: Option<Lent>,
 }
 
 /// The inputs of the recurrence a verify window's rows give it, F32 in buffers made once:
@@ -1580,7 +1637,81 @@ impl GatedDeltaNet {
             moves: 0,
             window: None,
             window_at: None,
+            lent: None,
         })
+    }
+
+    /// The host weights the device of another runtime runs the mixer with: the convolution's
+    /// taps `[conv_dim, conv_kernel]`, the decay rates, the step biases and the output norm's
+    /// weight.
+    pub(super) fn host_weights(&self) -> [&[f32]; 4] {
+        let w = &self.host;
+        [&w.conv_w, &w.a, &w.dt_bias, &w.norm]
+    }
+
+    /// The epsilon of the output norm.
+    pub(super) fn eps(&self) -> f64 {
+        self.eps
+    }
+
+    /// Whether only the device the state is lent to holds the state the mixer stands at.
+    fn device_current(&self) -> bool {
+        self.lent
+            .as_ref()
+            .is_some_and(|l| l.current == Current::Device)
+    }
+
+    /// A copy of the state the mixer stands at, read from the device when only it holds it.
+    fn current_state(&self) -> Result<Option<SsmState>> {
+        match &self.lent {
+            Some(l) if l.current == Current::Device => {
+                let (conv, h) = l.held.read()?;
+                Ok(Some(SsmState::Host { conv, h }))
+            }
+            _ => self.state.as_ref().map(SsmState::deep_copy).transpose(),
+        }
+    }
+
+    /// Takes the state back from the device when only it holds it.
+    fn pull(&mut self) -> Result<()> {
+        if let Some(l) = self.lent.as_mut().filter(|l| l.current == Current::Device) {
+            let (conv, h) = l.held.read()?;
+            self.state = Some(SsmState::Host { conv, h });
+            l.current = Current::Both;
+        }
+        Ok(())
+    }
+
+    /// Notes that the host state moved: the device takes it before its next step.
+    fn host_moved(&mut self) {
+        if let Some(l) = self.lent.as_mut() {
+            l.current = Current::Host;
+        }
+    }
+
+    /// See [`Mixer::hand_to_device`].
+    fn hand_to_device(&mut self, index_pos: usize) -> Result<()> {
+        let Some(l) = self.lent.as_mut() else {
+            return Ok(());
+        };
+        if index_pos == 0 {
+            self.state = None;
+        } else if l.current == Current::Host {
+            let d = self.dims;
+            match &self.state {
+                Some(SsmState::Host { conv, h }) => l.held.write(conv, h)?,
+                Some(SsmState::Card { conv, h }) => l.held.write(
+                    &conv.flatten_all()?.to_vec1::<f32>()?,
+                    &h.flatten_all()?.to_vec1::<f32>()?,
+                )?,
+                None => l.held.write(
+                    &vec![0f32; d.conv_dim() * (d.conv_kernel - 1)],
+                    &vec![0f32; d.v_heads * d.v_dim * d.k_dim],
+                )?,
+            }
+        }
+        l.current = Current::Device;
+        Ok(())
     }
 
     /// Whether a decode row runs through the fused card recurrence, the path that advances
@@ -1646,7 +1777,15 @@ impl GatedDeltaNet {
         }
     }
 
+    /// The mixed rows of `x`, the state taken back first from the device it is lent to.
     pub fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+        self.pull()?;
+        let y = self.forward_here(x, index_pos);
+        self.host_moved();
+        y
+    }
+
+    fn forward_here(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
         let (b, seq, _) = x.dims3()?;
         if index_pos == 0 {
             restart_ssm(&mut self.state, Some(b), &mut self.moves);

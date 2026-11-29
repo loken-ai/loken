@@ -777,6 +777,148 @@ mod qwen35 {
         let fx = super::Fixture::open_tag(TAG);
         super::first_layers_match(TAG, super::first_attending(&fx) + 1, 0.1);
     }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
+    fn greedy_through_state_paths() {
+        super::greedy_through_state_paths(TAG);
+    }
+}
+
+/// The 9B model of the family: the same text through the same state paths.
+mod qwen35_9b {
+    const TAG: &str = "qwen3.5:latest";
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "model-tests"),
+        ignore = "needs a checkpoint in the model store"
+    )]
+    fn greedy_through_state_paths() {
+        super::greedy_through_state_paths(TAG);
+    }
+}
+
+/// The greedy continuation of `prompt` from a model that read it, its first token `first`.
+fn greedy_from(m: &mut GenericHeteroTransformer, prompt: &[u32], first: u32) -> Vec<u32> {
+    let mut tokens = vec![first];
+    for i in 0..STEPS - 1 {
+        tokens.push(argmax(
+            &m.forward(&ids(&tokens[i..=i]), prompt.len() + i).unwrap(),
+        ));
+    }
+    tokens
+}
+
+/// The greedy continuation of `prompt` decoded through draft verifies of 3 rows: the last token
+/// and 2 guesses, the tokens of `text` that follow it in one round in 2 and wrong ones in the
+/// other.
+/// Each verify keeps the rows whose guess its argmax confirms and cuts the model back to them.
+fn greedy_by_drafts(
+    m: &mut GenericHeteroTransformer,
+    prompt: &[u32],
+    text: &[u32],
+    vocab: u32,
+) -> Vec<u32> {
+    let n = prompt.len();
+    let mut tokens = vec![argmax(&m.forward(&ids(prompt), 0).unwrap())];
+    let mut round = 0;
+    while tokens.len() < STEPS {
+        let at = tokens.len();
+        let pos = n + at - 1;
+        let guess = |k: usize| {
+            let right = text.get(at + k).copied().unwrap_or(0);
+            match round % 2 {
+                0 => right,
+                _ => (right + 1) % vocab,
+            }
+        };
+        let rows = [tokens[at - 1], guess(0), guess(1)];
+        let logits = host_vec(&m.forward_all(&ids(&rows), pos).unwrap());
+        let width = logits.len() / rows.len();
+        let mut kept = 1;
+        for r in 0..rows.len() {
+            let pick = top2(&logits[r * width..(r + 1) * width]).0 as u32;
+            tokens.push(pick);
+            if r + 1 < rows.len() && pick == rows[r + 1] {
+                kept += 1;
+            } else {
+                break;
+            }
+        }
+        m.trim_kv(pos + kept);
+        round += 1;
+    }
+    tokens.truncate(STEPS);
+    tokens
+}
+
+/// On every Vulkan device that holds the whole model, its greedy text is the host's token for
+/// token, and stays so through a restore of every recurrent state and through draft verifies
+/// cut back to the rows kept.
+fn greedy_through_state_paths(tag: &str) {
+    let fx = Fixture::open_tag(tag);
+    let tokenizer =
+        crate::inference::engine::llm_engine::build_tokenizer_from_gguf(&self_content(&fx.mmap))
+            .unwrap();
+    let prompt = tokenizer.encode(TEXT, false).unwrap().get_ids().to_vec();
+    let decode = |t: &[u32]| tokenizer.decode(t, false).unwrap_or_default();
+    let n = prompt.len();
+    let (want, host_rate) = greedy(&mut fx.build(&fx.host()), &prompt);
+    println!("{tag}: host {host_rate:.1} tok/s {:?}", decode(&want));
+    release_host();
+    for d in crate::inference::kernel::vulkan::devices() {
+        release_host();
+        let Some(mut m) = whole_on(&fx, tag, &d) else {
+            continue;
+        };
+        let (got, rate) = greedy(&mut m, &prompt);
+        println!(
+            "{tag}: vulkan {}: {rate:.1} tok/s {:?}",
+            d.name,
+            decode(&got)
+        );
+        assert_eq!(
+            got, want,
+            "{tag} vulkan {}: the greedy text is not the host's",
+            d.name
+        );
+        // Every recurrent state read back after the prompt and restored after 8 more tokens.
+        let logits = host_vec(&m.forward(&ids(&prompt), 0).unwrap());
+        let first = top2(&logits).0 as u32;
+        let kept: Vec<_> = m
+            .layers
+            .iter()
+            .map(|l| l.mixer.snapshot().unwrap())
+            .collect();
+        greedy_from(&mut m, &prompt, first);
+        for (l, k) in m.layers.iter_mut().zip(&kept) {
+            if let Some(k) = k {
+                l.mixer.restore(k).unwrap();
+            }
+        }
+        m.trim_kv(n);
+        let again = greedy_from(&mut m, &prompt, first);
+        assert_eq!(
+            again, got,
+            "{tag} vulkan {}: a restore changes the text",
+            d.name
+        );
+        let vocab = logits.len() as u32;
+        let drafted = greedy_by_drafts(&mut m, &prompt, &got, vocab);
+        assert_eq!(
+            drafted, got,
+            "{tag} vulkan {}: drafts change the text",
+            d.name
+        );
+        println!(
+            "{tag}: vulkan {}: the same text through a restore and drafts",
+            d.name
+        );
+    }
 }
 
 /// A shared expert weighed by the sigmoid of its scalar gate beside the routed experts, behind a

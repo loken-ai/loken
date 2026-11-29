@@ -6370,6 +6370,7 @@ impl GenericHeteroTransformer {
                     _ => None,
                 },
             )?;
+            model.vulkan.lend_states(&mut model.layers)?;
         }
 
         // The layers the plan gives an OpenCL device go there likewise.

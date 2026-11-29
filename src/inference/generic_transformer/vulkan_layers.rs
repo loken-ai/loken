@@ -1,11 +1,18 @@
 //! The layers a placement gives a Vulkan device.
 //!
 //! Each Vulkan segment of the plan holds its layers in [`VulkanStack`]s built from the file's
-//! blocks, one stack for each run of layers that attend.
-//! A layer of the segment that does not attend, as a recurrent one, runs on the host.
+//! blocks, one stack for each run of layers that attend or advance a gated delta rule.
+//! Another layer of the segment, as another recurrent one, runs on the host.
 //! The host keeps its own build of the stacks' layers, which no forward runs; the layer loop
 //! hands a stack's rows to it and takes the rows it returns. The stack's caches
 //! are positional, so a forward from `index_pos` overwrites what a cut cache dropped.
+//!
+//! A delta rule's state lives in device memory while the stack runs the layer.
+//! The host mixer holds it lent (see [`super::mixer::HeldState`]).
+//! The mixer reads it back for a snapshot or a host forward, and writes it to the device after
+//! a restore, before the next step.
+//! A verify keeps each state before its rows and after each of them on the device, and a cut
+//! back to the rows kept takes the state they left.
 //!
 //! Without the `vulkan` feature the set is always empty.
 
@@ -17,6 +24,25 @@ use crate::tensor::quantized::GgmlDType;
 #[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 pub(super) type RawRead<'a> = dyn Fn(&str) -> Result<Option<(crate::tensor::quantized::GgmlDType, usize, usize, Vec<u8>)>>
     + 'a;
+
+/// A delta rule's state in a stack, as the host mixer reads and writes it.
+#[cfg(feature = "vulkan")]
+struct DeviceHeld(std::sync::Arc<crate::inference::kernel::vulkan::stack::DeltaState>);
+
+#[cfg(feature = "vulkan")]
+impl super::mixer::HeldState for DeviceHeld {
+    fn read(&self) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.0
+            .read()
+            .map_err(|e| crate::tensor::Error::msg(format!("{e:#}")))
+    }
+
+    fn write(&self, window: &[f32], state: &[f32]) -> Result<()> {
+        self.0
+            .write(window, state)
+            .map_err(|e| crate::tensor::Error::msg(format!("{e:#}")))
+    }
+}
 
 #[cfg(feature = "vulkan")]
 struct Segment {
@@ -36,6 +62,10 @@ pub(crate) struct VulkanLayers {
     /// that ran it holds the output head.
     #[cfg(feature = "vulkan")]
     logits: Option<Vec<f32>>,
+    /// The segments whose last step kept the trails of their recurrent states, and the rows
+    /// of that step.
+    #[cfg(feature = "vulkan")]
+    trails: Vec<(usize, usize)>,
 }
 
 impl VulkanLayers {
@@ -79,24 +109,36 @@ impl VulkanLayers {
 
     /// Runs `hidden` (`[1, rows, hidden]`, the first row at `index_pos`) through layers
     /// `[from, to)`, which one segment holds, and returns the rows on the host.
+    /// `layers` are the host builds of those layers, whose recurrent states the segment holds
+    /// lent.
+    /// A verify that records keeps each recurrent state before its rows and after each of them.
     pub(crate) fn run(
         &mut self,
         hidden: Tensor,
         index_pos: usize,
         from: usize,
         to: usize,
+        layers: &mut [GenericTransformerLayer],
     ) -> Result<Tensor> {
         #[cfg(feature = "vulkan")]
         {
-            let seg = self
+            let at = self
                 .segments
-                .iter_mut()
-                .find(|s| s.from <= from && to <= s.to)
+                .iter()
+                .position(|s| s.from <= from && to <= s.to)
                 .ok_or_else(|| {
                     crate::tensor::Error::msg(format!(
                         "no Vulkan segment holds layers {from}..{to}"
                     ))
                 })?;
+            for l in layers.iter_mut() {
+                l.mixer.hand_to_device(index_pos)?;
+            }
+            let recording = layers
+                .iter()
+                .any(|l| l.spec_record && l.mixer.is_recurrent());
+            let seg = &mut self.segments[at];
+            seg.stack.keep_trails(recording);
             let shape = hidden.dims().to_vec();
             let rows = hidden
                 .to_device(&Device::Cpu)?
@@ -113,15 +155,63 @@ impl VulkanLayers {
                     .forward(&rows, index_pos, local_from, local_to)
                     .map(|rows| (rows, None))
             };
+            seg.stack.keep_trails(false);
             let (out, logits) = run.map_err(|e| crate::tensor::Error::msg(format!("{e:#}")))?;
             self.logits = logits;
+            if recording {
+                self.trails.push((at, shape[1]));
+            }
             Tensor::from_vec(out, shape, &Device::Cpu)
         }
         #[cfg(not(feature = "vulkan"))]
         {
-            let _ = (index_pos, from, to);
+            let _ = (index_pos, from, to, layers);
             Ok(hidden)
         }
+    }
+
+    /// Lends each recurrent state a stack holds to the host mixer of its layer, among `layers`,
+    /// the host builds of the model's layers that [`Self::build`] took.
+    pub(super) fn lend_states(&self, layers: &mut [GenericTransformerLayer]) -> Result<()> {
+        #[cfg(feature = "vulkan")]
+        for seg in &self.segments {
+            for (i, state) in seg.stack.delta_states() {
+                let held = std::sync::Arc::new(DeviceHeld(state));
+                if !layers[seg.from + i].mixer.lend(held) {
+                    return Err(crate::tensor::Error::msg(format!(
+                        "vulkan({}): layer {} keeps no state to lend",
+                        seg.device,
+                        seg.from + i
+                    )));
+                }
+            }
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = layers;
+        Ok(())
+    }
+
+    /// Returns every recurrent state the last verify kept to the state its first `kept` rows
+    /// left.
+    pub(crate) fn spec_settle(&mut self, kept: usize) -> Result<()> {
+        #[cfg(feature = "vulkan")]
+        for (at, rows) in std::mem::take(&mut self.trails) {
+            if kept < rows {
+                self.segments[at]
+                    .stack
+                    .settle(kept)
+                    .map_err(|e| crate::tensor::Error::msg(format!("{e:#}")))?;
+            }
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = kept;
+        Ok(())
+    }
+
+    /// Forgets what the last verify kept.
+    pub(crate) fn spec_clear(&mut self) {
+        #[cfg(feature = "vulkan")]
+        self.trails.clear();
     }
 
     /// The logits the output head on the device gave for the step that just ran, `[1, vocab]`,
@@ -275,15 +365,15 @@ impl VulkanLayers {
                 let DeviceKind::Vulkan(device) = seg.kind else {
                     continue;
                 };
-                let attends = |at: usize| layers[at - first].attends();
+                let on_stack = |at: usize| runs_on_stack(&layers[at - first]);
                 let mut start = seg.layer_start;
                 while start < seg.layer_end {
-                    if !attends(start) {
+                    if !on_stack(start) {
                         start += 1;
                         continue;
                     }
                     let end = (start..seg.layer_end)
-                        .find(|&at| !attends(at))
+                        .find(|&at| !on_stack(at))
                         .unwrap_or(seg.layer_end);
                     let (from, to) = (start - first, end - first);
                     let head = head_norm.filter(|_| end == plan.total_layers);
@@ -315,10 +405,42 @@ impl VulkanLayers {
             Ok(Self {
                 segments,
                 logits: None,
+                trails: Vec::new(),
             })
         }
         #[cfg(not(feature = "vulkan"))]
         Ok(Self::default())
+    }
+}
+
+/// Whether a stack runs `l`'s token mixer: attention, or a gated delta rule whose shape the
+/// stack runs.
+#[cfg(feature = "vulkan")]
+fn runs_on_stack(l: &GenericTransformerLayer) -> bool {
+    match &l.mixer {
+        super::mixer::Mixer::Attention => true,
+        super::mixer::Mixer::DeltaNet(m) => {
+            crate::inference::kernel::vulkan::stack::delta_refusal(&delta_shape(m)).is_none()
+        }
+        _ => false,
+    }
+}
+
+/// The shape the stack runs the gated delta rule `m` in.
+#[cfg(feature = "vulkan")]
+fn delta_shape(
+    m: &super::mixer::GatedDeltaNet,
+) -> crate::inference::kernel::vulkan::stack::DeltaShape {
+    let d = m.dims;
+    crate::inference::kernel::vulkan::stack::DeltaShape {
+        k_heads: d.k_heads,
+        v_heads: d.v_heads,
+        k_dim: d.k_dim,
+        v_dim: d.v_dim,
+        taps: d.conv_kernel,
+        tiled: d.v_heads_tiled,
+        gate_sigmoid: d.gate_sigmoid,
+        eps: m.eps() as f32,
     }
 }
 
@@ -481,7 +603,10 @@ fn refusal(
     }
     for l in layers {
         let shape = [
-            (!l.attends(), "a recurrent layer"),
+            (
+                !runs_on_stack(l),
+                "a recurrent layer of a kind the Vulkan layers do not run",
+            ),
             (
                 l.moe.as_ref().is_some_and(unsupported_experts),
                 "routed experts of a kind the Vulkan layers do not run",
@@ -560,8 +685,8 @@ fn build_stack(
     head_norm: Option<&Tensor>,
 ) -> anyhow::Result<crate::inference::kernel::vulkan::VulkanStack> {
     use crate::inference::kernel::vulkan::stack::{
-        matrix_refusal, runs_format, DenseSpec, FfnTensors, LayerTensors, RawTensor, Routing,
-        SharedTensors,
+        matrix_refusal, runs_format, AttentionTensors, DeltaTensors, DenseSpec, FfnTensors,
+        GateTensors, LayerTensors, MixerTensors, RawTensor, Routing, SharedTensors,
     };
     let routing_of = |m: Option<&super::moe_weights::MoeWeights>| match m
         .and_then(|m| m.sigmoid_routing.as_ref())
@@ -637,7 +762,22 @@ fn build_stack(
             .map(|(alpha, limit)| (alpha as f32, limit as f32)),
         shared_ffn: 0,
         routing: routing_of(layers.iter().find_map(|l| l.moe.as_ref())),
+        delta: None,
     };
+    fn delta_of(l: &GenericTransformerLayer) -> Option<&super::mixer::GatedDeltaNet> {
+        match &l.mixer {
+            super::mixer::Mixer::DeltaNet(m) => Some(m),
+            _ => None,
+        }
+    }
+    spec.delta = layers.iter().find_map(delta_of).map(delta_shape);
+    if layers
+        .iter()
+        .filter_map(delta_of)
+        .any(|m| Some(delta_shape(m)) != spec.delta)
+    {
+        anyhow::bail!("delta rules of different shapes across the layers");
+    }
     if layers
         .iter()
         .filter_map(|l| l.moe.as_ref())
@@ -673,9 +813,12 @@ fn build_stack(
             read(&name)?.ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
         Ok((rows, cols))
     };
-    // The key heads are the rows of the key projection, the same in every layer.
+    // The key heads are the rows of the key projection, the same in every layer that attends.
     // A file may give a count for each layer, which the config does not read.
-    let kv_rows = shape(0, "attn_k")?.0;
+    let kv_rows = match layers.iter().position(|l| l.attends()) {
+        Some(il) => shape(il, "attn_k")?.0,
+        None => spec.n_kv * spec.head_dim,
+    };
     if !kv_rows.is_multiple_of(spec.head_dim) {
         anyhow::bail!("a key projection of {kv_rows} rows");
     }
@@ -771,33 +914,69 @@ fn build_stack(
                     n => host(n.weight()).map(Some),
                 }
             };
-            // A gated output's query projection holds each head's query rows, then its gate rows.
-            let q = raw(format!("{p}.attn_q.weight"))?;
-            let (q, q_gate) = match config.attn_output_gate {
-                true => {
-                    let (q, gate) = split_heads(q, config.n_head)?;
-                    (q, Some(gate))
+            let mixer = match delta_of(l) {
+                Some(m) => {
+                    let [conv, a, dt_bias, norm] = m.host_weights();
+                    // The gates are 2 matrices, or one that packs both by key head.
+                    let gates = match read(&format!("{p}.ssm_ba.weight"))? {
+                        Some(_) => GateTensors::Packed(raw(format!("{p}.ssm_ba.weight"))?),
+                        None => GateTensors::Split {
+                            alpha: raw(format!("{p}.ssm_alpha.weight"))?,
+                            beta: raw(format!("{p}.ssm_beta.weight"))?,
+                        },
+                    };
+                    MixerTensors::Delta(DeltaTensors {
+                        qkv: raw(format!("{p}.attn_qkv.weight"))?,
+                        z: raw(format!("{p}.attn_gate.weight"))?,
+                        gates,
+                        out: raw(format!("{p}.ssm_out.weight"))?,
+                        conv: conv.to_vec(),
+                        a: a.to_vec(),
+                        dt_bias: dt_bias.to_vec(),
+                        norm: norm.to_vec(),
+                    })
                 }
-                false => (q, None),
+                None => {
+                    // A gated output's query projection holds each head's query rows, then its
+                    // gate rows.
+                    let q = raw(format!("{p}.attn_q.weight"))?;
+                    let (q, q_gate) = match config.attn_output_gate {
+                        true => {
+                            let (q, gate) = split_heads(q, config.n_head)?;
+                            (q, Some(gate))
+                        }
+                        false => (q, None),
+                    };
+                    let k = raw(format!("{p}.attn_k.weight"))?;
+                    if k.rows != kv_rows {
+                        anyhow::bail!("{p}: key projections of different heads across the layers");
+                    }
+                    MixerTensors::Attention(AttentionTensors {
+                        q,
+                        q_gate,
+                        k,
+                        v: raw(format!("{p}.attn_v.weight"))?,
+                        q_bias: bias(&l.attn_q_bias)?,
+                        k_bias: bias(&l.attn_k_bias)?,
+                        v_bias: bias(&l.attn_v_bias)?,
+                        q_norm: norm_of(&l.attn_q_norm)?,
+                        k_norm: norm_of(&l.attn_k_norm)?,
+                        // The output projection is stored under either stem.
+                        o: match read(&format!("{p}.attn_output.weight"))? {
+                            Some(_) => raw(format!("{p}.attn_output.weight"))?,
+                            None => raw(format!("{p}.attn_out.weight"))?,
+                        },
+                        o_bias: bias(&l.attn_output_bias)?,
+                        sinks: bias(&l.attn_sinks)?,
+                        window: l.sliding_window.unwrap_or(0),
+                        prefill_window: l.prefill_mask_window.unwrap_or(0),
+                        rope: table_of[i],
+                    })
+                }
             };
             let layer = LayerTensors {
                 attn_norm: pre_norm(&l.attn_norm)?,
-                q,
-                q_gate,
-                k: raw(format!("{p}.attn_k.weight"))?,
-                v: raw(format!("{p}.attn_v.weight"))?,
-                q_bias: bias(&l.attn_q_bias)?,
-                k_bias: bias(&l.attn_k_bias)?,
-                v_bias: bias(&l.attn_v_bias)?,
-                q_norm: norm_of(&l.attn_q_norm)?,
-                k_norm: norm_of(&l.attn_k_norm)?,
-                // The output projection is stored under either stem.
-                o: match read(&format!("{p}.attn_output.weight"))? {
-                    Some(_) => raw(format!("{p}.attn_output.weight"))?,
-                    None => raw(format!("{p}.attn_out.weight"))?,
-                },
-                o_bias: bias(&l.attn_output_bias)?,
-                sinks: bias(&l.attn_sinks)?,
+                mixer,
                 ffn_norm: pre_norm(
                     l.ffn_norm
                         .as_ref()
@@ -806,13 +985,7 @@ fn build_stack(
                 ffn,
                 post_attn_norm: norm_of(&l.post_attn_norm)?,
                 post_ffn_norm: norm_of(&l.post_ffn_norm)?,
-                window: l.sliding_window.unwrap_or(0),
-                prefill_window: l.prefill_mask_window.unwrap_or(0),
-                rope: table_of[i],
             };
-            if layer.k.rows != kv_rows {
-                anyhow::bail!("{p}: key projections of different heads across the layers");
-            }
             if let FfnTensors::Experts { down, shared, .. } = &layer.ffn {
                 if down.cols != spec.expert_ffn {
                     anyhow::bail!("{p}: experts of different widths across the layers");

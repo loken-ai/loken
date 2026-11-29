@@ -199,6 +199,7 @@ impl GenericHeteroTransformer {
         for l in &mut self.layers {
             l.spec = None;
         }
+        self.vulkan.spec_clear();
     }
 
     /// The model is cut back to `new_len` tokens: when that is inside the rows of the verify just
@@ -212,9 +213,13 @@ impl GenericHeteroTransformer {
             for l in &mut self.layers {
                 l.spec = None;
             }
+            self.vulkan.spec_clear();
             return;
         }
         let kept = new_len - w.base;
+        if let Err(e) = self.vulkan.spec_settle(kept) {
+            tracing::warn!("a Vulkan segment did not return to the rows kept: {e}");
+        }
         for l in &mut self.layers {
             if let Err(e) = l.spec_settle(kept) {
                 tracing::warn!("a layer did not return to the rows kept: {e}");

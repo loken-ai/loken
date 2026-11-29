@@ -293,3 +293,154 @@ fn cache_store_rounds_to_nearest() {
         assert_eq!((bk, bv), (0, 0), "{}", d.name);
     }
 }
+
+/// A stack of one delta-rule layer of `shape` over a residual of `hidden`, its matrices F32
+/// and its FFN one block wide, on device `device`.
+fn delta_stack(
+    device: usize,
+    hidden: usize,
+    shape: super::stack::DeltaShape,
+) -> super::VulkanStack {
+    use super::stack::{
+        DeltaTensors, DenseSpec, FfnTensors, GateTensors, LayerTensors, MixerTensors, Routing,
+    };
+    let f32_matrix = |rows: usize, cols: usize, seed: u32| RawTensor {
+        dtype: GgmlDType::F32,
+        rows,
+        cols,
+        bytes: std::borrow::Cow::Owned(
+            values(rows * cols, seed)
+                .iter()
+                .flat_map(|v| (v * 0.05).to_le_bytes())
+                .collect(),
+        ),
+    };
+    let (cd, vw, vg) = (shape.conv_dim(), shape.v_heads * shape.v_dim, shape.v_heads);
+    let ffn = 32;
+    let head_dim = shape.k_dim;
+    let spec = DenseSpec {
+        hidden,
+        n_head: 1,
+        n_kv: 1,
+        head_dim,
+        ffn,
+        eps: 1e-6,
+        rope_dim: head_dim,
+        rope_adjacent: false,
+        attn_scale: 1.0,
+        ctx: 64,
+        gelu: false,
+        experts: 0,
+        used: 0,
+        expert_ffn: 0,
+        norm_topk: false,
+        residual_scale: None,
+        attn_softcap: None,
+        swiglu_clamp: None,
+        shared_ffn: 0,
+        routing: Routing::Softmax,
+        delta: Some(shape),
+    };
+    let layer = LayerTensors {
+        attn_norm: Some(vec![1.0; hidden]),
+        mixer: MixerTensors::Delta(DeltaTensors {
+            qkv: f32_matrix(cd, hidden, 1),
+            z: f32_matrix(vw, hidden, 2),
+            gates: GateTensors::Split {
+                alpha: f32_matrix(vg, hidden, 3),
+                beta: f32_matrix(vg, hidden, 4),
+            },
+            out: f32_matrix(hidden, vw, 5),
+            conv: values(cd * shape.taps, 6),
+            a: vec![-1.0; vg],
+            dt_bias: vec![0.0; vg],
+            norm: vec![1.0; shape.v_dim],
+        }),
+        ffn_norm: Some(vec![1.0; hidden]),
+        ffn: FfnTensors::Dense {
+            gate: f32_matrix(ffn, hidden, 7),
+            up: f32_matrix(ffn, hidden, 8),
+            down: f32_matrix(hidden, ffn, 9),
+        },
+        post_attn_norm: None,
+        post_ffn_norm: None,
+    };
+    let half = head_dim / 2;
+    let table = (vec![1.0; spec.ctx * half], vec![0.0; spec.ctx * half]);
+    super::VulkanStack::new(device, spec, [Ok(layer)], &[table], half).unwrap()
+}
+
+/// Microseconds the delta rule's convolution and scan take on a step of `tokens` rows, the
+/// least of `runs` timed steps.
+fn delta_times(stack: &super::VulkanStack, tokens: usize, runs: usize) -> (f64, f64) {
+    let mut best = (f64::MAX, f64::MAX);
+    for _ in 0..runs {
+        let times = stack.profile(tokens, 5).unwrap();
+        let of = |prefix: &str| {
+            times
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(_, us)| us)
+                .sum::<f64>()
+        };
+        best = (best.0.min(of("delta_conv")), best.1.min(of("delta_scan")));
+    }
+    best
+}
+
+/// The lanes of the delta rule's kernels around the ones the stack picks when it is built,
+/// timed at the shapes of the 0.8B and the 9B qwen3.5 models and of Qwen3.8, on a decode step
+/// and on a prefill step.
+/// Prints each choice's time beside the picked one's.
+#[test]
+#[ignore = "a microbench: run by hand on a machine with Vulkan devices"]
+fn delta_lanes_sweep() {
+    use super::stack::DeltaShape;
+    let shapes = [
+        ("qwen3.5 0.8b", 1024, 16, 16),
+        ("qwen3.5 9b", 4096, 16, 32),
+        ("qwen3.8", 2560, 16, 48),
+    ];
+    for d in super::devices() {
+        for (name, hidden, k_heads, v_heads) in shapes {
+            let shape = DeltaShape {
+                k_heads,
+                v_heads,
+                k_dim: 128,
+                v_dim: 128,
+                taps: 4,
+                tiled: false,
+                gate_sigmoid: false,
+                eps: 1e-6,
+            };
+            let mut stack = delta_stack(d.index, hidden, shape);
+            let tuned = [1, super::stack::MAX_TOKENS].map(|t| (t, stack.delta_lanes(t)));
+            for (tokens, derived) in tuned {
+                stack.set_delta_lanes(derived);
+                let base = delta_times(&stack, tokens, 20);
+                println!(
+                    "{} {name} tokens {tokens}: derived {derived:?}: conv {:.1} us, scan {:.1} us",
+                    d.name, base.0, base.1
+                );
+                for conv in [32, 64, 128, 256, 512] {
+                    stack.set_delta_lanes((conv, derived.1, derived.2));
+                    let t = delta_times(&stack, tokens, 20);
+                    println!("  conv lanes {conv}: {:.1} us", t.0);
+                }
+                for row in [2, 4, 8, 16, 32] {
+                    for rows in [1, 2, 4, 8, 16, 32, 64]
+                        .into_iter()
+                        .filter(|r| row * r <= 256)
+                    {
+                        stack.set_delta_lanes((derived.0, row, row * rows));
+                        let t = delta_times(&stack, tokens, 20);
+                        println!(
+                            "  scan {row} lanes a row, {rows} rows a workgroup: {:.1} us",
+                            t.1
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

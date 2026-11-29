@@ -4015,7 +4015,13 @@ impl GenericHeteroTransformer {
             // A Vulkan segment takes the rows on the host and gives them back there.
             if let Some(end) = self.vulkan.end_of(seg_start) {
                 let end = end.min(upto);
-                hidden = self.vulkan.run(hidden, index_pos, seg_start, end)?;
+                hidden = self.vulkan.run(
+                    hidden,
+                    index_pos,
+                    seg_start,
+                    end,
+                    &mut self.layers[seg_start..end],
+                )?;
                 current_cuda_idx = None;
                 on_cuda = false;
                 seg_start = end;
