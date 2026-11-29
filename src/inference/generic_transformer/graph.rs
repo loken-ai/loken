@@ -323,9 +323,7 @@ impl GenericHeteroTransformer {
             }
         }
         // A cached layer whose host share is served through a mailbox records like any other.
-        if l.moe.as_ref().is_some_and(|m| {
-            m.decodes_through_host() && !m.tier.as_ref().is_some_and(|t| t.graph_ready())
-        }) {
+        if l.moe.as_ref().is_some_and(|m| !m.records_its_experts()) {
             return Some("some routed experts are in host memory");
         }
         None

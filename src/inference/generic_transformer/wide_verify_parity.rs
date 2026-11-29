@@ -43,9 +43,52 @@ fn first_part() -> Option<std::path::PathBuf> {
     found.into_iter().next()
 }
 
+/// The split set at `path` with the draft head beside it as one more part, read under the
+/// loader's names as a served load reads it.
+fn open_with_head(path: &std::path::Path) -> SplitGguf {
+    let head = crate::tensor::quantized::gguf_source::draft_head_beside(path);
+    let mut split = SplitGguf::open_with(path, head.as_slice()).expect("the file opens");
+    if head.is_some() {
+        let content = split.merged_content();
+        let meta = |key: &str| {
+            let arch = content
+                .metadata
+                .get("general.architecture")?
+                .to_string()
+                .ok()?;
+            content
+                .metadata
+                .get(&format!("{arch}.{key}"))?
+                .to_u32()
+                .ok()
+        };
+        let last = split.parts().len() - 1;
+        let listing = crate::inference::load::mtp_head::checkpoint_listing(
+            &split.parts()[last].content,
+            meta("block_count").expect("the layer count") as usize,
+            meta("attention.indexer.key_length").expect("the indexer's key rows") as usize,
+        );
+        if let Some(listing) = listing {
+            split.relist(last, &listing).expect("the head relists");
+        }
+    }
+    split
+}
+
 /// The model with every layer on [`PARITY_CARD`] and every routed expert on the host, the Q8
 /// cache a served model gets, and the card. `None` without the model or a card.
 fn load(ctx: usize) -> Option<(GenericHeteroTransformer, Device)> {
+    load_as(ctx, None, false)
+}
+
+/// [`load`] with the card's budget for the layers and the experts' cache set to `budget`
+/// bytes when given, and the draft head beside the model when `head`. A budget the layers
+/// take whole leaves the cache no slot.
+fn load_as(
+    ctx: usize,
+    budget: Option<u64>,
+    head: bool,
+) -> Option<(GenericHeteroTransformer, Device)> {
     let Some(path) = first_part() else {
         eprintln!("the model is not in the tree");
         return None;
@@ -54,11 +97,15 @@ fn load(ctx: usize) -> Option<(GenericHeteroTransformer, Device)> {
         eprintln!("no CUDA device");
         return None;
     };
-    let split = SplitGguf::open(&path).expect("the file opens");
+    let split = if head {
+        open_with_head(&path)
+    } else {
+        SplitGguf::open(&path).expect("the file opens")
+    };
     let layers = super::wide_sparse_real_card_tests::layers_of(&split);
     let free = crate::inference::place::expert_cache::free_now(&card);
     let mut plan = HeteroPlan::forced_gpu(layers, layers, PARITY_CARD);
-    plan.segments[0].free_memory_bytes = free.saturating_sub(CARD_RESERVE);
+    plan.segments[0].free_memory_bytes = budget.unwrap_or(free.saturating_sub(CARD_RESERVE));
     plan.host_experts_from = Some(0);
     let cards: HashMap<usize, Device> = [(PARITY_CARD, card.clone())].into_iter().collect();
     let m = GenericHeteroTransformer::from_split_gguf(
@@ -405,6 +452,39 @@ fn wide_window_stages_follow_the_steps() {
         first.is_none(),
         "a stage of the window differs from its step"
     );
+}
+
+/// A card whose budget leaves the experts' cache no slot runs every routed expert on the host,
+/// the draft head's among them: its decode steps and its guesses are finite.
+#[cfg(feature = "gpu")]
+#[test]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the tree and an idle CUDA card"
+)]
+fn wide_experts_on_the_host_without_a_slot_decode() {
+    use crate::inference::engine::decode_step::VERIFY_ROWS;
+    let Some((mut m, card)) = load_as(SHORT_CONTEXT, Some(0), true) else {
+        return;
+    };
+    assert!(m.has_draft_head(), "the model's draft head");
+    m.set_capture_feature(true);
+    let prompt = prompt(SHORT_PROMPT);
+    let ids = Tensor::new(prompt.as_slice(), &card)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap();
+    let first = host_rows(&m.forward(&ids, 0).unwrap());
+    let mut next = argmax(first.last().unwrap()) as u32;
+    let mut guessed = 0;
+    for i in 0..EAGER_STEPS {
+        guessed += m.draft_tokens(&[next], VERIFY_ROWS - 1, 0.0).unwrap().len();
+        let x = Tensor::new(&[next], &card).unwrap().unsqueeze(0).unwrap();
+        let row = host_rows(&m.forward(&x, prompt.len() + i).unwrap()).remove(0);
+        assert!(row.iter().all(|v| v.is_finite()), "step {i} is not finite");
+        next = argmax(&row) as u32;
+    }
+    assert!(guessed > 0, "the draft head guessed nothing");
 }
 
 /// The bits flipped in a token to make a draft the steps did not take.

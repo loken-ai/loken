@@ -690,7 +690,8 @@ impl GenericHeteroTransformer {
 
 #[cfg(feature = "gpu")]
 impl GenericHeteroTransformer {
-    /// The card the head's layer runs on, when it runs on one and the head's logits are there.
+    /// The card the head's layer runs on, when it runs on one, the head's logits are there and
+    /// a recorded step can run the layer's experts.
     fn draft_card(&self) -> Option<Device> {
         let d = self.draft.as_ref()?;
         let dev = d.layer.cos.device().clone();
@@ -698,8 +699,13 @@ impl GenericHeteroTransformer {
             (Some(_), Some(head)) => head.same_device(&dev),
             _ => false,
         };
-        (dev.is_cuda() && head_there && d.layer.hyper.is_some() && d.layer.ngram.is_none())
-            .then_some(dev)
+        let experts_recorded = d.layer.moe.as_ref().is_none_or(|m| m.records_its_experts());
+        (dev.is_cuda()
+            && head_there
+            && experts_recorded
+            && d.layer.hyper.is_some()
+            && d.layer.ngram.is_none())
+        .then_some(dev)
     }
 
     /// Ready the buffers of recorded rows at `at`: the embeddings of `tokens` (none for the head

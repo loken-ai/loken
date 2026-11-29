@@ -1159,6 +1159,16 @@ impl MoeWeights {
         self.experts_on_host() && !self.tier.as_ref().is_some_and(|t| t.is_resident())
     }
 
+    /// Whether a recorded step can run this layer's experts.
+    ///
+    /// Experts the card holds record as kernels.
+    /// A host share served through the tier's mailbox records too.
+    /// A host share the step's own thread computes does not: a recording runs no kernel, so
+    /// the host would read a router choice that was never written.
+    pub fn records_its_experts(&self) -> bool {
+        !self.decodes_through_host() || self.tier.as_ref().is_some_and(|t| t.graph_ready())
+    }
+
     /// The expert stacks this layer's prefill reads on the host, if its prefill goes there.
     ///
     /// The host expert loop reads its weights through a repacked layout it builds on first
