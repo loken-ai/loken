@@ -796,6 +796,9 @@ pub struct GenericHeteroTransformer {
     /// The tokens the running request's answer is expected to write, which its caches take
     /// beside the prompt's positions.
     answer_tokens: usize,
+    /// The positions a growth ahead of the steps could not take in the running request: the
+    /// steps grow the caches as they write from there.
+    ahead_refused: usize,
     /// The positions the last request asked the caches to hold: its prompt and its answer.
     context_need: usize,
     /// The most card bytes a prefill forward was measured to keep live per row, beside the

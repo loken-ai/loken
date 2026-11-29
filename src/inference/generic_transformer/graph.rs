@@ -3854,6 +3854,7 @@ impl GenericHeteroTransformer {
     /// Sets the tokens the running request's answer is expected to write.
     pub fn set_answer_tokens(&mut self, tokens: usize) {
         self.answer_tokens = tokens;
+        self.ahead_refused = usize::MAX;
     }
 
     /// The tokens the running request's answer is expected to write.

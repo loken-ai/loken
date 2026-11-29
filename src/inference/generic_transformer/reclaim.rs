@@ -233,7 +233,7 @@ impl GenericHeteroTransformer {
     #[cfg(feature = "gpu")]
     pub fn grow_caches_ahead(&mut self, pos: usize) {
         let ahead = self.answer_tokens;
-        if ahead == 0 || self.capturing() {
+        if ahead == 0 || self.capturing() || pos.saturating_add(ahead) >= self.ahead_refused {
             return;
         }
         let mut short = false;
@@ -243,6 +243,9 @@ impl GenericHeteroTransformer {
                     .grow_layer_within(i, pos, ahead, GrowthRoom::Kept, GrowthSize::Doubling)
                     .is_err_and(|e| crate::inference::place::ladder::is_out_of_memory(&e));
             }
+        }
+        if short {
+            self.ahead_refused = pos.saturating_add(ahead);
         }
         // No row needed the room yet: the shortage is no card's.
         if short {
@@ -286,10 +289,18 @@ impl GenericHeteroTransformer {
             return Ok(());
         }
         let ahead = rows.saturating_add(self.answer_tokens);
-        let short_ahead = match ahead > rows {
+        // A growth ahead that the card refused in this request is not asked again at a later
+        // position: the steps grow the caches as they write.
+        let short_ahead = match ahead > rows && pos.saturating_add(ahead) < self.ahead_refused {
             true => match self.grow_layer_within(i, pos, ahead, GrowthRoom::Kept, size) {
                 Ok(()) => return Ok(()),
-                Err(e) => crate::inference::place::ladder::is_out_of_memory(&e),
+                Err(e) => {
+                    let short = crate::inference::place::ladder::is_out_of_memory(&e);
+                    if short {
+                        self.ahead_refused = pos.saturating_add(ahead);
+                    }
+                    short
+                }
             },
             false => false,
         };
