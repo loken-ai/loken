@@ -738,7 +738,7 @@ impl GenericHeteroTransformer {
         (0..segs)
             .flat_map(|seg| {
                 (seg > 0)
-                    .then_some(VerifyOp::Hop(seg - 1))
+                    .then(|| VerifyOp::Hop(seg - 1))
                     .into_iter()
                     .chain(std::iter::once(VerifyOp::Run(seg)))
             })
