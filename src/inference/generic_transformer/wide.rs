@@ -309,6 +309,8 @@ impl GenericTransformerLayer {
             let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
             hc.attn.mix_pending_on_card(&x.r, x.pending_write(), true)
         })?;
+        #[cfg(test)]
+        super::trace_stage("mix_token", &mixed);
         let out = staged("token mixer", &dev, false, || match self.mixer {
             mixer::Mixer::Attention => {
                 let mut o = match self.sparse.is_some() {
@@ -325,6 +327,8 @@ impl GenericTransformerLayer {
                 self.attn_output.forward(&m)
             }
         })?;
+        #[cfg(test)]
+        super::trace_stage("token mixer", &out);
         let x = WideRows::pending(r, out, inj.expect("the token mixer's mixer writes back"));
         // The feed-forward's router and experts read F32: the mixer writes it, and the
         // experts' sum goes back without a cast either way.
@@ -332,7 +336,11 @@ impl GenericTransformerLayer {
             let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
             hc.ffn.mix_pending_on_card(&x.r, x.pending_write(), false)
         })?;
+        #[cfg(test)]
+        super::trace_stage("mix_ffn", &mixed);
         let out = self.feed_forward(&mixed, &dev)?;
+        #[cfg(test)]
+        super::trace_stage("experts", &out);
         Ok(WideRows::pending(
             r,
             out,

@@ -16,7 +16,7 @@ const PARITY_REPO: &str = "models--ISTA-DASLab--Qwen3.8-Flash-Next-GSQ-RCO-Coder
 const PARITY_CARD: usize = 0;
 
 /// The decode steps the test runs.
-const PARITY_STEPS: usize = 48;
+const PARITY_STEPS: usize = 320;
 
 /// What the load leaves free on the card for the cache, the step and the prefill.
 const CARD_RESERVE: u64 = 3 << 30;
@@ -105,20 +105,34 @@ fn row_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0f32, f32::max)
 }
 
-/// The prompt the test decodes after: ids spread over the vocabulary.
-fn prompt() -> Vec<u32> {
-    (0..24u32).map(|i| 1000 + (i * 37) % 20000).collect()
+/// The prompt of `len` tokens the test decodes after: ids spread over the vocabulary.
+fn prompt(len: usize) -> Vec<u32> {
+    (0..len as u32).map(|i| 1000 + (i * 37) % 20000).collect()
 }
 
-/// The model back to the prompt read again from its start: the n-gram history follows the
-/// sequence and goes back only with it.
-fn restart(m: &mut GenericHeteroTransformer, card: &Device) {
+/// The model back to the prompt of `len` tokens read again from its start: the n-gram history
+/// follows the sequence and goes back only with it.
+fn restart(m: &mut GenericHeteroTransformer, card: &Device, len: usize) {
     m.trim_kv(0);
-    let ids = Tensor::new(prompt().as_slice(), card)
-        .unwrap()
-        .unsqueeze(0)
-        .unwrap();
-    m.forward(&ids, 0).unwrap();
+    read_prompt(m, card, len);
+}
+
+/// The prompt of `len` tokens read from position 0 in chunks of [`PROMPT_CHUNK`] rows, the
+/// expert caches lending their extra slots first as a served prefill has them: the logits of
+/// its last chunk.
+fn read_prompt(m: &mut GenericHeteroTransformer, card: &Device, len: usize) -> Tensor {
+    m.lend_expert_cache(len, 0);
+    let ids = prompt(len);
+    let mut last = None;
+    for from in (0..len).step_by(PROMPT_CHUNK) {
+        let to = (from + PROMPT_CHUNK).min(len);
+        let chunk = Tensor::new(&ids[from..to], card)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        last = Some(m.forward(&chunk, from).unwrap());
+    }
+    last.expect("a prompt of at least one token")
 }
 
 /// One decode step of `token` at `pos` through the body the recorded step runs, uncaptured: its
@@ -137,19 +151,15 @@ fn graph_step(m: &mut GenericHeteroTransformer, token: u32, pos: usize) -> Vec<f
     row
 }
 
-/// The decode steps through the body the recorded step runs, uncaptured: the rows a served
-/// decode gives, the greedy tokens, and the prompt's length.
+/// The decode steps after a prompt of `len` tokens through the body the recorded step runs,
+/// uncaptured: the rows a served decode gives, the greedy tokens, and the prompt's length.
 fn graph_steps(
     m: &mut GenericHeteroTransformer,
     card: &Device,
+    len: usize,
 ) -> (Vec<u32>, usize, Vec<Vec<f32>>) {
-    let prompt = prompt();
-    let ids = Tensor::new(prompt.as_slice(), card)
-        .unwrap()
-        .unsqueeze(0)
-        .unwrap();
-    let first = host_rows(&m.forward(&ids, 0).unwrap());
-    let base = prompt.len();
+    let first = host_rows(&read_prompt(m, card, len));
+    let base = len;
     let mut tokens = vec![argmax(first.last().unwrap()) as u32];
     let mut decoded = Vec::with_capacity(PARITY_STEPS);
     for i in 0..PARITY_STEPS {
@@ -170,16 +180,50 @@ fn graph_steps(
     ignore = "needs the model in the tree and an idle CUDA card"
 )]
 fn wide_verify_rows_match_the_decode_steps() {
-    let Some((mut m, card)) = load(1024) else {
+    let Some((mut m, card)) = load(SHORT_CONTEXT) else {
         return;
     };
-    let (tokens, base, decoded) = graph_steps(&mut m, &card);
+    verify_rows_match_steps(&mut m, &card, SHORT_PROMPT);
+}
+
+/// [`wide_verify_rows_match_the_decode_steps`] after a prompt longer than the indexer's budget:
+/// each query keeps some blocks of the cache and leaves the others.
+#[cfg(feature = "gpu")]
+#[test]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the tree and an idle CUDA card"
+)]
+fn wide_verify_rows_match_the_decode_steps_past_the_budget() {
+    let Some((mut m, card)) = load(LONG_CONTEXT) else {
+        return;
+    };
+    let room = m
+        .layers
+        .iter()
+        .filter_map(|l| l.sparse.as_ref())
+        .map(qsa::SparseAttention::card_room)
+        .max()
+        .expect("the model has indexed layers");
+    let len = 2 * room;
+    assert!(
+        len + PARITY_STEPS < LONG_CONTEXT,
+        "the prompt and the steps fit the context"
+    );
+    verify_rows_match_steps(&mut m, &card, len);
+}
+
+/// The decode steps after a prompt of `len` tokens against the rows of the recorded windows
+/// that verify the same tokens.
+#[cfg(feature = "gpu")]
+fn verify_rows_match_steps(m: &mut GenericHeteroTransformer, card: &Device, len: usize) {
+    let (tokens, base, decoded) = graph_steps(m, card, len);
     println!("greedy tokens: {:?}", &tokens[..16]);
     if let Some(why) = m.verify_window_block() {
         panic!("no recorded window: {why}");
     }
     let most = m.verify_window_rows();
-    let stream = crate::tensor::cuda_ext::stream_of(&card).unwrap();
+    let stream = crate::tensor::cuda_ext::stream_of(card).unwrap();
     let report = |what: &str, rows: &[Vec<f32>], at: usize| -> (usize, usize, f32) {
         let (mut differing, mut flipped, mut worst) = (0, 0, 0f32);
         let mut line = Vec::new();
@@ -195,7 +239,7 @@ fn wide_verify_rows_match_the_decode_steps() {
     };
     // Recorded windows, run eagerly, every row kept.
     let mut window = (0usize, 0usize, 0f32);
-    restart(&mut m, &card);
+    restart(m, card, len);
     let mut at = 0usize;
     let mut width = 2usize;
     while at + 1 < PARITY_STEPS {
@@ -218,7 +262,7 @@ fn wide_verify_rows_match_the_decode_steps() {
     assert_eq!(window.0, 0, "a recorded window's row differs from its step");
     // Windows whose last rows carry wrong drafts, cut back to the rows before them: each kept
     // row is its step, and so is every row after the cut.
-    restart(&mut m, &card);
+    restart(m, card, len);
     let mut cut = (0usize, 0usize, 0f32);
     let mut at = 0usize;
     let mut width = 2usize;
@@ -241,7 +285,7 @@ fn wide_verify_rows_match_the_decode_steps() {
         // A plain step of the recorded body after the window, as a decode takes one when the
         // head has no guess.
         if at < PARITY_STEPS {
-            let row = graph_step(&mut m, tokens[at], base + at);
+            let row = graph_step(m, tokens[at], base + at);
             let d = row_diff(&row, &decoded[at]);
             cut.0 += usize::from(d > 0.0);
             cut.2 = cut.2.max(d);
@@ -258,10 +302,10 @@ fn wide_verify_rows_match_the_decode_steps() {
     );
     assert_eq!(cut.0, 0, "a row after a cut differs from its step");
     // An eager decode step, as the steps before the recording run: the recorded step's bits.
-    restart(&mut m, &card);
+    restart(m, card, len);
     let mut eager = 0usize;
     for (i, step) in decoded.iter().enumerate().take(EAGER_STEPS) {
-        let ids = Tensor::new(&tokens[i..=i], &card)
+        let ids = Tensor::new(&tokens[i..=i], card)
             .unwrap()
             .unsqueeze(0)
             .unwrap();
@@ -279,8 +323,102 @@ fn wide_verify_rows_match_the_decode_steps() {
     );
 }
 
+/// The first verify window whose row differs from its step, stage by stage: the stages of the
+/// window's row and of the step, layer by layer, until the first that differs.
+#[cfg(feature = "gpu")]
+#[test]
+#[cfg_attr(
+    not(all(feature = "card-tests", feature = "model-tests")),
+    ignore = "needs the model in the tree and an idle CUDA card"
+)]
+fn wide_window_stages_follow_the_steps() {
+    let Some((mut m, card)) = load(SHORT_CONTEXT) else {
+        return;
+    };
+    let m = &mut m;
+    let (tokens, base, decoded) = graph_steps(m, &card, SHORT_PROMPT);
+    let most = m.verify_window_rows();
+    restart(m, &card, SHORT_PROMPT);
+    let (mut at, mut width) = (0usize, 2usize);
+    let mut found = None;
+    while at + 1 < PARITY_STEPS && found.is_none() {
+        let rows = width.min(PARITY_STEPS - at).min(most);
+        m.verify_window_prepare(base + at, &tokens[at..at + rows])
+            .unwrap();
+        let got = host_rows(&m.forward_verify_window(rows).unwrap());
+        found = (0..rows)
+            .find(|&r| row_diff(&got[r], &decoded[at + r]) > 0.0)
+            .map(|r| (at, rows, r));
+        match found {
+            Some(_) => m.verify_window_settle(0).unwrap(),
+            None => m.verify_window_settle(rows).unwrap(),
+        }
+        if found.is_none() {
+            at += rows;
+            width = (width % most + 1).max(2);
+        }
+    }
+    m.invalidate_graph_state();
+    let Some((at, rows, r)) = found else {
+        println!("no window differs from its steps");
+        return;
+    };
+    // The window again from the state before it, traced.
+    super::stage_trace(false);
+    m.verify_window_prepare(base + at, &tokens[at..at + rows])
+        .unwrap();
+    m.forward_verify_window(rows).unwrap();
+    let window = super::stage_trace(true);
+    m.verify_window_settle(0).unwrap();
+    m.invalidate_graph_state();
+    // The steps up to the row, the row's step traced.
+    for i in 0..r {
+        graph_step(m, tokens[at + i], base + at + i);
+    }
+    super::stage_trace(false);
+    graph_step(m, tokens[at + r], base + at + r);
+    let step = super::stage_trace(true);
+    m.invalidate_graph_state();
+    println!("window rows {at}..{} differs at row {r}", at + rows);
+    assert_eq!(window.len(), step.len(), "the same stages ran");
+    let stages = 5;
+    let mut first = None;
+    for (i, ((name, w), (_, s))) in window.iter().zip(&step).enumerate() {
+        let width = s.len();
+        let row = match w.len() == rows * width {
+            true => &w[r * width..(r + 1) * width],
+            false => {
+                println!(
+                    "stage {i} ({name}): {} values for {rows} rows of {width}",
+                    w.len()
+                );
+                continue;
+            }
+        };
+        let d = row_diff(row, s);
+        if d > 0.0 && first.is_none() {
+            first = Some((i / stages, *name, d));
+        }
+    }
+    println!("first differing stage: {first:?}");
+    assert!(
+        first.is_none(),
+        "a stage of the window differs from its step"
+    );
+}
+
 /// The bits flipped in a token to make a draft the steps did not take.
 const WRONG_DRAFT: u32 = 1;
 
 /// The eager decode steps the test holds against the recorded step's body.
 const EAGER_STEPS: usize = 8;
+
+/// The context and the prompt of the test whose queries keep every token.
+const SHORT_CONTEXT: usize = 1024;
+const SHORT_PROMPT: usize = 24;
+
+/// The context of the test whose queries keep only some blocks.
+const LONG_CONTEXT: usize = 8192;
+
+/// Rows of a chunk a test reads its prompt in.
+const PROMPT_CHUNK: usize = 512;

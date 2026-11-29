@@ -212,6 +212,8 @@ impl GenericTransformerLayer {
             let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
             hc.attn.mix_pending_on_card(&x.r, x.pending_write(), true)
         })?;
+        #[cfg(test)]
+        super::trace_stage("mix_token", &mixed);
         if let Some(buffer) = self.verify_keep.as_ref().and_then(|k| k.mixed.as_ref()) {
             buffer.slice_set(&mixed.to_dtype(buffer.dtype())?, 1, row0)?;
         }
@@ -248,6 +250,8 @@ impl GenericTransformerLayer {
                 self.attn_output.forward(&m?)
             }
         })?;
+        #[cfg(test)]
+        super::trace_stage("token mixer", &out);
         let x = WideRows::pending(r, out, inj.expect("the token mixer's mixer writes back"));
         let x = match ffn_from {
             0 => x,
@@ -257,7 +261,11 @@ impl GenericTransformerLayer {
             let hc = self.hyper.as_ref().expect("a wide layer has its mixers");
             hc.ffn.mix_pending_on_card(&x.r, x.pending_write(), false)
         })?;
+        #[cfg(test)]
+        super::trace_stage("mix_ffn", &mixed);
         let out = self.feed_forward(&mixed, &dev)?;
+        #[cfg(test)]
+        super::trace_stage("experts", &out);
         Ok(WideRows::pending(
             r,
             out,
@@ -868,11 +876,17 @@ impl GenericHeteroTransformer {
         }
         let width = self.config.embedding_length;
         // The norm and the head apart, as the eager decode and the recorded step run them.
+        // The final mixer takes each row alone through the step's own tensor ops, so a row
+        // gives the bits of its step.
         let normed = match self.output_hyper.as_ref() {
             Some(oh) => {
-                let xn = oh.normed_on_card(&h)?;
-                let (mixed, _) = oh.mix_on_card(&xn, false)?;
-                mixed.reshape((rows, width))?
+                let h = h.to_device(&oh.device())?;
+                let mut parts = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let (mixed, _) = oh.mix(&h.narrow(1, r, 1)?.contiguous()?)?;
+                    parts.push(mixed.reshape((1, width))?);
+                }
+                Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0)?
             }
             None => {
                 let w = self.output_norm_cuda_weight.as_ref().ok_or_else(|| {

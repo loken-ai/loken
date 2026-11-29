@@ -246,6 +246,41 @@ pub(crate) mod wide_sparse_variant_tests;
 pub mod wide_sparse_variants;
 #[cfg(all(test, feature = "cuda"))]
 mod wide_verify_parity;
+
+#[cfg(test)]
+thread_local! {
+    /// The stages of the wide layers a test traces, in the order they ran: `None` when no test
+    /// traces.
+    static STAGE_TRACE: std::cell::RefCell<Option<Vec<(&'static str, Vec<f32>)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps `t`, the output of stage `name` of a wide layer, while a test traces.
+#[cfg(test)]
+pub(crate) fn trace_stage(name: &'static str, t: &Tensor) {
+    STAGE_TRACE.with(|c| {
+        if let Some(kept) = c.borrow_mut().as_mut() {
+            let host = t
+                .to_dtype(DType::F32)
+                .and_then(|t| t.flatten_all())
+                .and_then(|t| t.to_vec1::<f32>())
+                .unwrap_or_default();
+            kept.push((name, host));
+        }
+    });
+}
+
+/// Starts tracing the wide layers' stages, `false`, or ends it and gives back what ran, `true`.
+#[cfg(test)]
+pub(crate) fn stage_trace(end: bool) -> Vec<(&'static str, Vec<f32>)> {
+    STAGE_TRACE.with(|c| match end {
+        true => c.borrow_mut().take().unwrap_or_default(),
+        false => {
+            *c.borrow_mut() = Some(Vec::new());
+            Vec::new()
+        }
+    })
+}
 #[cfg(test)]
 mod window_verify_tests;
 pub use config::*;
