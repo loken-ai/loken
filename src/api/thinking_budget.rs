@@ -39,6 +39,15 @@ impl Family {
     }
 
     /// What ends a reasoning that was cut: its closing tag and what opens the answer.
+    /// Bytes of the longest closing tag: no tag takes more tokens.
+    fn longest_closing() -> usize {
+        [Family::Think, Family::Harmony, Family::Gemma]
+            .iter()
+            .map(|f| f.closing().len())
+            .max()
+            .unwrap_or(0)
+    }
+
     fn closing(self) -> &'static str {
         match self {
             Family::Think => "\n</think>\n\n",
@@ -170,10 +179,13 @@ where
 {
     let cap = params.max_tokens;
     let first_cap = cap.map_or(budget.tokens, |c| c.min(budget.tokens));
+    // The first pass sizes the answer's room for the whole request: the closing tag and the
+    // second pass are written after it.
     let first = generate(
         String::new(),
         GenerationParams {
             max_tokens: Some(first_cap),
+            request_max_tokens: Some(cap.map(|c| c.saturating_add(Family::longest_closing()))),
             ..params.clone()
         },
     )
@@ -323,7 +335,7 @@ mod tests {
     fn scripted(
         script: Vec<GenerationResult>,
     ) -> (
-        std::sync::Arc<std::sync::Mutex<Vec<(String, Option<usize>)>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Option<usize>, Option<usize>)>>>,
         impl Fn(
             String,
             GenerationParams,
@@ -333,7 +345,9 @@ mod tests {
         let log = calls.clone();
         let script = std::sync::Mutex::new(script.into_iter());
         (calls, move |suffix, params: GenerationParams| {
-            log.lock().unwrap().push((suffix, params.max_tokens));
+            log.lock()
+                .unwrap()
+                .push((suffix, params.max_tokens, params.answer_cap()));
             std::future::ready(Ok(script.lock().unwrap().next().unwrap()))
         })
     }
@@ -357,10 +371,16 @@ mod tests {
         assert_eq!((out.eval_count, out.prompt_eval_count), (7, 10));
         assert_eq!(out.finish_reason, FinishReason::Eos);
         let calls = calls.lock().unwrap().clone();
-        assert_eq!(calls[0], (String::new(), Some(4)));
+        // The first pass sizes the answer's room for the request's cap and a closing tag.
+        let room = 20 + Family::longest_closing();
+        assert_eq!(calls[0], (String::new(), Some(4), Some(room)));
         assert_eq!(
             calls[1],
-            ("thinking hard\n</think>\n\n".to_string(), Some(16))
+            (
+                "thinking hard\n</think>\n\n".to_string(),
+                Some(16),
+                Some(16)
+            )
         );
     }
 
@@ -412,7 +432,7 @@ mod tests {
         assert_eq!(out.finish_reason, FinishReason::MaxTokens);
         assert_eq!(
             calls.lock().unwrap().clone(),
-            vec![(String::new(), Some(3))]
+            vec![(String::new(), Some(3), Some(3 + Family::longest_closing()))]
         );
     }
 

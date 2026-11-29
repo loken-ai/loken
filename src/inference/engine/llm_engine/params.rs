@@ -554,6 +554,10 @@ pub struct GenerationResult {
 pub struct GenerationParams {
     /// Max tokens to generate (overrides config.max_tokens if set)
     pub max_tokens: Option<usize>,
+    /// The cap of the whole request when this pass is the first of several over one prompt.
+    /// The passes after it go on from where it stops, so the answer's room is sized on it.
+    /// `Some(None)` is a request without a cap.
+    pub request_max_tokens: Option<Option<usize>>,
     /// Conversation-so-far token prefix (ollama `context`), prepended before the
     /// window clamp so the history is what the window trims.
     pub prefix_tokens: Option<Vec<u32>>,
@@ -707,6 +711,11 @@ impl RequestRules {
 }
 
 impl GenerationParams {
+    /// The tokens the request's answer may write over all its passes.
+    pub fn answer_cap(&self) -> Option<usize> {
+        self.request_max_tokens.unwrap_or(self.max_tokens)
+    }
+
     /// Whether the request was abandoned.
     pub fn cancelled(&self) -> bool {
         self.cancel

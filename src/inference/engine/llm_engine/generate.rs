@@ -361,7 +361,7 @@ impl LlmEngine {
         let config = self.config.clone();
         let kv_disk = self.kv_disk.clone();
         let prompt = prompt.to_string();
-        let answer_tokens = self.answer_tokens(params.max_tokens);
+        let answer_tokens = self.answer_tokens(params.answer_cap());
         let context_pace = self.pace.clone();
         // Spec-decode: load the drafter, when one is configured, before the
         // blocking decode; capture a cheap Arc-clone engine for use inside. Output

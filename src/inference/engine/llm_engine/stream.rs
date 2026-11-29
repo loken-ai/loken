@@ -358,7 +358,7 @@ impl LlmEngine {
         let resolved = resolve_gen_params(&params, &defaults, ctx_len, tokens.len());
         // The window of the next placement takes the prompts the model is asked for.
         self.pace
-            .note_context((tokens.len() + self.answer_tokens(params.max_tokens)) as u64);
+            .note_context((tokens.len() + self.answer_tokens(params.answer_cap())) as u64);
         let max_new = resume
             .as_ref()
             .map_or(resolved.max_tokens, |r| r.max_new)
@@ -830,7 +830,7 @@ impl LlmEngine {
         // back-pressure - matches Ollama's eval_duration semantics so
         // lokprof computes comparable tok/s in stream mode.
         let stream_stats_slot = self.stream_stats_slot();
-        let answer_tokens = self.answer_tokens(params.max_tokens);
+        let answer_tokens = self.answer_tokens(params.answer_cap());
         let context_pace = self.pace.clone();
         // Spec-decode: capture the drafter engine + a runtime Handle. The stream
         // decode runs on a raw std::thread with NO tokio context, so the lazy drafter

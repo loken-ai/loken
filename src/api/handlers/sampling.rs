@@ -449,6 +449,7 @@ impl SamplingRequest {
             prefix_tokens: None,
             // A negative cap is Ollama's "until EOS".
             max_tokens: self.max_tokens.and_then(|v| usize::try_from(v).ok()),
+            request_max_tokens: None,
             temperature: self.temperature.map(|v| v as f32),
             top_p: self.top_p.map(|v| v as f32),
             top_k: self.top_k.and_then(|v| usize::try_from(v).ok()),
