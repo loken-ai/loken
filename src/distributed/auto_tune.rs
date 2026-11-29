@@ -129,6 +129,7 @@ pub fn auto_dense_distribution(
     nodes: &[(String, NodeProfile)],
     first: usize,
     rtt_ms: &[(&str, &str, f64)],
+    is_clean: impl Fn(usize) -> bool,
 ) -> Option<super::cut_plan::TimePlan> {
     use super::cut_plan::{plan_dense_by_time, CutCosts, TimedNode};
     let timed: Vec<TimedNode> = nodes
@@ -144,6 +145,7 @@ pub fn auto_dense_distribution(
         &timed,
         first,
         &CutCosts::from_rtt_ms(rtt_ms),
+        is_clean,
     )
 }
 

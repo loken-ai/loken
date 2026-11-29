@@ -71,6 +71,14 @@ pub fn mrope_cos_sin(
     ))
 }
 
+/// The position the text after `pos` resumes at: past every axis of every row.
+pub fn mrope_next(pos: &[[i32; 3]]) -> usize {
+    pos.iter()
+        .flat_map(|p| p.iter().copied())
+        .max()
+        .map_or(0, |m| m as usize + 1)
+}
+
 impl GenericHeteroTransformer {
     /// Splices the output of `tower` into the text stream at runs of `image_token`, for a tower
     /// read from a projector file beside the model's.
@@ -131,6 +139,39 @@ impl GenericHeteroTransformer {
         items: &[(Tensor, (usize, usize))],
         outputs: super::hetero::Outputs,
     ) -> Result<(Option<Tensor>, usize)> {
+        let (spliced, pos) = self.splice_prompt(prompt, items)?;
+        let chunk = crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS;
+        let mut logits = None;
+        // The normed rows of every chunk, when they are asked for.
+        let mut rows = Vec::new();
+        let mut off = 0;
+        while off < pos.len() {
+            let n = chunk.min(pos.len() - off);
+            let hidden = spliced.narrow(1, off, n)?;
+            let (chunk_logits, normed) = self.at_mrope_positions(&pos[off..off + n], |m| {
+                let (hidden, on_cuda) = m.run_layers(hidden, None, off, n)?;
+                m.output_stage_with(hidden, on_cuda, n, false, outputs)
+            })?;
+            logits = chunk_logits;
+            rows.extend(normed);
+            off += n;
+        }
+        let next = mrope_next(&pos);
+        if outputs == super::hetero::Outputs::NormedRows {
+            let all = Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0)?;
+            return Ok((Some(all), next));
+        }
+        Ok((logits, next))
+    }
+
+    /// The embeddings of `prompt` with the tower's rows of each item of `items` over the
+    /// placeholder of the same rank, `[1, rows, hidden]`, and the M-RoPE position of each row.
+    /// Each placeholder expands to the merged grid of its item.
+    pub(crate) fn splice_prompt(
+        &self,
+        prompt: &[u32],
+        items: &[(Tensor, (usize, usize))],
+    ) -> Result<(Tensor, Vec<[i32; 3]>)> {
         let vision = self
             .spliced_vision
             .as_ref()
@@ -192,56 +233,41 @@ impl GenericHeteroTransformer {
         }
         let spliced = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 1)?;
 
-        let pos = mrope_positions(&ids, token, &grids);
-        let next = pos
-            .iter()
-            .flat_map(|p| p.iter().copied())
-            .max()
-            .unwrap_or(-1) as usize
-            + 1;
-        let chunk = crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS;
-        let mut logits = None;
-        // The normed rows of every chunk, when they are asked for.
-        let mut rows = Vec::new();
-        let mut off = 0;
-        while off < ids.len() {
-            let n = chunk.min(ids.len() - off);
-            for layer in self.layers.iter_mut() {
-                if matches!(layer.mixer, super::mixer::Mixer::Attention) {
-                    let rope_dim = match layer.rope_dim {
-                        0 => layer.head_dim,
-                        d => d,
-                    };
-                    let (cos, sin) = mrope_cos_sin(
-                        &pos[off..off + n],
-                        rope_dim,
-                        layer.rope_base,
-                        &layer.cos.device(),
-                    )?;
-                    layer.rope_rows = Some((
-                        cos.to_dtype(layer.cos.dtype())?,
-                        sin.to_dtype(layer.sin.dtype())?,
-                    ));
-                }
-            }
-            let out = self
-                .run_layers(spliced.narrow(1, off, n)?, None, off, n)
-                .and_then(|(hidden, on_cuda)| {
-                    self.output_stage_with(hidden, on_cuda, n, false, outputs)
-                });
-            for layer in self.layers.iter_mut() {
-                layer.rope_rows = None;
-            }
-            let (chunk_logits, normed) = out?;
-            logits = chunk_logits;
-            rows.extend(normed);
-            off += n;
+        Ok((spliced, mrope_positions(&ids, token, &grids)))
+    }
+
+    /// Runs `f` with every attention layer rotating its rows at the M-RoPE positions `pos`,
+    /// one per row `f` runs.
+    /// The layers rotate at their scalar positions again once `f` returns, whatever it gave.
+    pub(crate) fn at_mrope_positions<T>(
+        &mut self,
+        pos: &[[i32; 3]],
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let out = self.set_mrope_rows(pos).and_then(|()| f(self));
+        for layer in self.layers.iter_mut() {
+            layer.rope_rows = None;
         }
-        if outputs == super::hetero::Outputs::NormedRows {
-            let all = Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0)?;
-            return Ok((Some(all), next));
+        out
+    }
+
+    /// Sets the rotary tables of every attention layer to the M-RoPE positions `pos`.
+    fn set_mrope_rows(&mut self, pos: &[[i32; 3]]) -> Result<()> {
+        for layer in self.layers.iter_mut() {
+            if matches!(layer.mixer, super::mixer::Mixer::Attention) {
+                let rope_dim = match layer.rope_dim {
+                    0 => layer.head_dim,
+                    d => d,
+                };
+                let (cos, sin) =
+                    mrope_cos_sin(pos, rope_dim, layer.rope_base, &layer.cos.device())?;
+                layer.rope_rows = Some((
+                    cos.to_dtype(layer.cos.dtype())?,
+                    sin.to_dtype(layer.sin.dtype())?,
+                ));
+            }
         }
-        Ok((logits, next))
+        Ok(())
     }
 }
 

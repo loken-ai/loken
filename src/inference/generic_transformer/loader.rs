@@ -6232,8 +6232,11 @@ impl GenericHeteroTransformer {
             }
             None => None,
         };
+        // Only the share that holds the n-gram layer keeps the table its rows are gathered from.
         let ngram_model = match &config.ngram {
-            Some(meta) if config.hyper.is_some() => {
+            Some(meta)
+                if config.hyper.is_some() && (share_start..share_end).contains(&meta.layer) =>
+            {
                 let table = source.read("per_layer_token_embd.weight", &Device::Cpu)?;
                 Some(NgramModel {
                     table: super::ngram::NgramTable::new(table, meta)?,

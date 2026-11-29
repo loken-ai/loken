@@ -743,3 +743,85 @@ fn adapters_run_on_opencl() {
         adapters_on_device(DeviceKind::OpenCL(i), &what, &|m| !m.opencl.is_empty());
     }
 }
+
+/// The logits of the prompt, then of each next token fed in turn, from an empty cache, through
+/// the backend a request reaches, as the bits each float holds.
+fn run_backend(model: &mut dyn ModelBackend) -> Vec<Vec<u32>> {
+    model.trim_kv(0);
+    let bits = |t: &Tensor| floats_of(t).iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let mut out = Vec::new();
+    let x = Tensor::new(&PROMPT[..], &Device::Cpu)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap();
+    out.push(bits(&model.forward(&x, 0).unwrap()));
+    for (i, t) in NEXT.iter().enumerate() {
+        let x = Tensor::new(&[*t], &Device::Cpu)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        out.push(bits(&model.forward(&x, PROMPT.len() + i).unwrap()));
+    }
+    out
+}
+
+/// A model cut across nodes applies the adapters a request selects on every segment.
+/// At every cut, a head over a tail on loopback gives the bits of the whole model, with the
+/// adapter selected and then with none.
+#[test]
+fn a_cut_model_applies_the_selected_adapters_on_every_segment() {
+    let layers = layer_count();
+    let dir = scratch("cut");
+    full_adapter().write(&dir, "full");
+    let file = dir.join("full.safetensors");
+    // The share `[from, to)` placed as the engine places a layer share, the adapter resident.
+    let share = |from: usize, to: usize| {
+        let plan = HeteroPlan::calculate_with_kv(to - from, 1 << 20, &[], &[], 1.0, 0)
+            .shifted(from, layers);
+        let mut model = load_on(&base(), &plan);
+        model.load_adapter("full", &file).unwrap();
+        model
+    };
+    let mut whole = GenericBackend(load(&base()));
+    whole.0.load_adapter("full", &file).unwrap();
+    let full = vec![("full".to_string(), 1.0f32)];
+    whole.select_adapters(&full).unwrap();
+    let adapted = run_backend(&mut whole);
+    whole.select_adapters(&[]).unwrap();
+    assert_ne!(
+        run_backend(&mut whole),
+        adapted,
+        "the adapter changes the logits"
+    );
+    for cut in 1..layers {
+        let tail = share(cut, layers);
+        assert_eq!(tail.segment_unsupported_reason(), None, "cut at {cut}");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            crate::inference::serve::pipeline_segment::serve_segment(tail, None, listener).unwrap();
+        });
+        let mut head = match crate::inference::engine::pipeline_head::PipelineHeadBackend::connect(
+            share(0, cut),
+            addr,
+            cut,
+        ) {
+            Ok(head) => head,
+            Err((_, e)) => panic!("{e}"),
+        };
+        for wanted in [full.clone(), Vec::new()] {
+            whole.select_adapters(&wanted).unwrap();
+            head.select_adapters(&wanted).unwrap();
+            assert_eq!(
+                run_backend(&mut head),
+                run_backend(&mut whole),
+                "cut at {cut}, {} adapter(s) selected",
+                wanted.len()
+            );
+        }
+        assert!(head.unusable().is_none(), "cut at {cut}");
+        drop(head);
+        server.join().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

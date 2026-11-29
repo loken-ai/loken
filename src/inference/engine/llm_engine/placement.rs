@@ -1291,9 +1291,11 @@ pub(crate) fn plan(
         // A mixture whose routed experts can live in host memory with a cache of them on the
         // cards gives the cache its room from the experts, not from the layers: the context is
         // weighed against the layers' other weights, and the experts' cache takes what is left.
-        let split_layers = (layer_share.is_none() && card_mixers.is_none())
+        let split_layers = card_mixers
+            .is_none()
             .then(|| generic_weights.layer_dense_and_expert_bytes(content, num_layers))
             .flatten()
+            .map(|all| all[from..to].to_vec())
             .filter(|_| crate::inference::generic_transformer::expert_tier::header_serves(content))
             .map(|layers| {
                 // Each layer holds its share of the adapters beside its dense weights.
@@ -1647,9 +1649,11 @@ pub(crate) fn plan(
     // Whether the routed experts left on the host can have a cache of them on the cards: the
     // file says, from its stacks' formats.
     let cached_experts = crate::inference::generic_transformer::expert_tier::header_serves(content);
+    // A share weighs only its own layers.
     let layer_bytes = generic_weights
         .layer_dense_and_expert_bytes(content, num_layers)
-        .filter(|_| layer_share.is_none() && card_mixers.is_none());
+        .map(|all| all[from..to].to_vec())
+        .filter(|_| card_mixers.is_none());
     let expert_split = layer_bytes.as_ref().and_then(|layers| {
         demand.plan_host_experts(&first_plan, &cuda_devices, layers, cached_experts)
     });
@@ -1657,7 +1661,8 @@ pub(crate) fn plan(
     // follows the speeds as far as each card's room and its cache of experts allow.
     let expert_split = match (expert_split, &layer_bytes, routed) {
         (Some(p), Some(layers), Some(r)) if cached_experts => {
-            let hits = routing_hits(ask.expert_profile.as_deref(), num_layers, r.experts);
+            let hits = routing_hits(ask.expert_profile.as_deref(), num_layers, r.experts)
+                .map(|all| all[from..to].to_vec());
             match hits {
                 Some(hits) => {
                     let widest = layers.iter().map(|l| l.1).max().unwrap_or(0);

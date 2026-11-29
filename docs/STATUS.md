@@ -481,18 +481,12 @@ The 1-card node itself varies between runs past about 25 tokens.
 
 In the tests, a 2-way and a 4-way split are bit-identical to 1 part on the host.
 
-Sharding refuses a model, with the reason, when its layers:
-
-- Run through Vulkan or OpenCL.
-- Take per-layer inputs.
-- Share KV.
-- Keep a recurrent state.
-- Hold experts in host memory.
-- Carry an adapter or an image tower.
+Sharding refuses a model, with the reason, when its layers run through Vulkan or OpenCL.
+A model with an image tower runs it on the first segment.
 
 A Sinkhorn wide-residual model is cut on the generic route.
 Its boundary carries the mixer state, and a verify cut back crosses with it.
-A model with a block draft stays whole.
+A cut model gives up its block draft.
 A loopback test of the toy model through the engine is bit-identical to 1 node.
 
 A verify batch crosses the pipeline: the last segment answers with the logits of every position.

@@ -159,11 +159,24 @@ impl GenericHeteroTransformer {
             .as_ref()
             .and_then(|ng| self.layers[ng.meta.layer].ngram.as_ref())
             .map(|ple| ple.history.clone());
+        self.spec_open_rows(ids.len(), index_pos)?;
+        // The window also keeps the ids and the n-gram history a cut back restores.
+        if let Some(w) = self.spec_window.as_mut() {
+            w.ngram = ngram;
+            w.ids = ids;
+        }
+        Ok(())
+    }
+
+    /// [`Self::spec_open`] for a segment that reads a boundary rather than token ids: the layers
+    /// keep their state before the rows, and the window carries no n-gram history to restore.
+    pub(super) fn spec_open_rows(&mut self, rows: usize, index_pos: usize) -> Result<()> {
+        self.spec_clear();
         self.spec_window = Some(Window {
             base: index_pos,
-            rows: ids.len(),
-            ngram,
-            ids,
+            rows,
+            ngram: None,
+            ids: Vec::new(),
         });
         self.spec_recording = true;
         for l in &mut self.layers {

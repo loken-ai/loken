@@ -671,7 +671,7 @@ fn split_heads(
 
 #[cfg(all(test, feature = "vulkan"))]
 #[path = "vulkan_kinds_tests.rs"]
-mod kinds_tests;
+pub(crate) mod kinds_tests;
 
 #[cfg(feature = "vulkan")]
 fn build_stack(

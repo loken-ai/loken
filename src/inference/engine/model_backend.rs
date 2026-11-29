@@ -655,6 +655,12 @@ pub(crate) trait ModelBackend: Send {
         None
     }
 
+    /// Whether a cut at each position in the stack is allowed, indexed by cut position.
+    /// An empty list allows every cut.
+    fn placement_cut_allowed(&self) -> Vec<bool> {
+        Vec::new()
+    }
+
     /// What this model's layers cost to run on this node, measured now with the cache left
     /// empty, when the model can be cut into segments. `None` (default) for one that cannot.
     fn segment_profile(&mut self) -> Option<SegmentProfile> {
@@ -3280,6 +3286,10 @@ impl ModelBackend for GenericBackend {
 
     fn placement_model_inputs(&self) -> Option<(Vec<u64>, u64, u64, u64)> {
         self.0.wide_placement_inputs()
+    }
+
+    fn placement_cut_allowed(&self) -> Vec<bool> {
+        self.0.placement_cut_allowed()
     }
 
     fn card_residency(&self) -> Option<Vec<(usize, u64)>> {

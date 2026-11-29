@@ -247,7 +247,8 @@ impl GenericHeteroTransformer {
     ///
     /// Returns the bytes its pairs hold on their devices.
     /// A file already resident under `name` is not read again.
-    /// A file that corrects no projection of this model is refused.
+    /// The whole model refuses a file that corrects none of its projections.
+    /// A segment of a cut model keeps such a file with no pair.
     pub fn load_adapter(&mut self, name: &str, path: &std::path::Path) -> Result<u64> {
         if let Some(pairs) = self.adapter_library.pairs(name) {
             return Ok(pairs.iter().map(AdapterPair::bytes).sum());
@@ -277,10 +278,15 @@ impl GenericHeteroTransformer {
                 up,
             });
         }
+        // A segment that holds none of the layers the adapter corrects keeps its name with no pair.
+        // Selecting the adapter there applies it to nothing.
         if pairs.is_empty() {
-            return Err(Error(format!(
-                "adapter {name} matched no projection on this checkpoint"
-            )));
+            let (first, held_to, n) = self.segment_range();
+            if first == 0 && held_to == n {
+                return Err(Error(format!(
+                    "adapter {name} matched no projection on this checkpoint"
+                )));
+            }
         }
         let bytes = pairs.iter().map(AdapterPair::bytes).sum();
         self.adapter_library

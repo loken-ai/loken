@@ -830,6 +830,18 @@ impl GenericHeteroTransformer {
         }
     }
 
+    /// Gives up the block draft: no layer adds its input to a capture from then on.
+    pub(super) fn drop_block_draft(&mut self) {
+        if let Some(ws) = self.wide_sparse.as_mut() {
+            ws.draft = None;
+        }
+        for layer in self.layers.iter_mut() {
+            if let Some(block) = layer.sinkhorn.as_mut() {
+                block.capture = None;
+            }
+        }
+    }
+
     fn set_block_draft(&mut self, draft: BlockDraft) {
         if let Some(ws) = self.wide_sparse.as_mut() {
             ws.draft = Some(draft);

@@ -1899,20 +1899,34 @@ fn _assert_generate_future_send(e: &LlmEngine, prompt: &str, params: GenerationP
 
 #[cfg(test)]
 mod block_draft_tests;
+#[cfg(test)]
+mod hyper_pipeline_tests;
 #[cfg(all(test, feature = "gpu"))]
 mod kept_pool_tests;
+#[cfg(test)]
+mod moe_pipeline_tests;
 #[cfg(all(test, feature = "gpu"))]
 mod multi_model_card_tests;
 #[cfg(test)]
 mod multi_vector_tests;
+#[cfg(all(test, feature = "opencl"))]
+mod opencl_pipeline_tests;
+#[cfg(test)]
+mod ple_pipeline_tests;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod quality;
+#[cfg(test)]
+mod recurrent_pipeline_tests;
 #[cfg(test)]
 mod rerun_tests;
 #[cfg(test)]
 mod sampling_tests;
 #[cfg(test)]
+mod shared_kv_pipeline_tests;
+#[cfg(test)]
 mod vision_count_tests;
+#[cfg(all(test, feature = "vulkan"))]
+mod vulkan_pipeline_tests;
 #[cfg(test)]
 mod wide_load_tests;
 #[cfg(test)]

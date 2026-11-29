@@ -4,7 +4,8 @@
 //! layers over the boundary it receives, and the last runs its layers and the output head.
 //! Each segment keeps the KV cache of its own layers, so a boundary is the only thing that
 //! crosses between nodes. The boundary of a prefill chunk and of a decode step is the same
-//! tensor, `[1, tokens, hidden]`.
+//! tensor, `[1, tokens, hidden]`: of a wide residual, all its streams at once, `[1, tokens,
+//! streams * hidden]`.
 
 #[allow(unused_imports)]
 use super::*;
@@ -29,43 +30,77 @@ impl GenericHeteroTransformer {
     /// what its own layers need, so a model whose layers read state kept outside them stays
     /// whole.
     pub fn segment_unsupported_reason(&self) -> Option<&'static str> {
-        if !self.vulkan.is_empty() {
-            return Some("its layers run through Vulkan");
+        // A model with per-layer inputs (PLE) is cut through the PLE boundary frame: the head
+        // builds every layer's inputs and hands on those of the layers after it; each later
+        // segment reads the inputs of its own layers and hands on the rest.
+        // A hyper wide residual keeps every state its layers need inside them: the boundary
+        // carries all its streams, and the last segment's final mixer is the output norm.
+        // The n-gram rows of the tokens are gathered for the layers before any of them runs.
+        // A layer that reads another layer's cache sits in the segment of that layer.
+        let (first, _, _) = self.segment_range();
+        if first != 0 && !self.cut_allowed(first) {
+            return Some("its first layer needs n-gram rows or a cache held before the cut");
         }
-        if !self.opencl.is_empty() {
-            return Some("its layers run through OpenCL");
-        }
-        if self.ple_dim > 0 {
-            return Some("its layers take per-layer inputs built from the tokens");
-        }
-        if self.config.shared_kv_layers > 0 {
-            return Some("its later layers read the KV cache of earlier ones");
-        }
-        if self.config.hyper.is_some() || self.ngram.is_some() {
-            return Some("its residual stream is wide and mixed outside the layers");
-        }
-        if self.spliced_vision.is_some() {
-            return Some("it carries an image tower that splices into the embeddings");
-        }
-        if !self.adapters.is_empty() || !self.selected_adapters().is_empty() {
-            return Some("an adapter is applied to its layers");
-        }
-        if self.has_block_draft() {
-            return Some("its block draft reads the layers of every range of the stack");
-        }
-        // A Sinkhorn wide residual hands its mixer state on in its wide boundary.
-        // A cut inside the verify just recorded crosses with it.
-        if !self.cuts_wide() && self.layers.iter().any(|l| !l.attends()) {
-            return Some("a layer keeps a recurrent state that a cache trim cannot cut");
-        }
-        if self
+        // A selection of adapters crosses the cut as a frame: every segment applies it to its
+        // own layers, and a segment holding none of them applies it to nothing.
+        // A share gives up the block draft, which reads the layers of every range of the stack.
+        // A recurrent layer keeps its state inside the segment that runs it.
+        // A cut back inside the verify just recorded returns each layer to the state it had
+        // and takes in only the rows that stay, so the segment resumes as the whole model does.
+        // A segment holds and runs the experts of its own layers, so a mixture whose routed
+        // experts sit in host memory cuts the same way a dense model does.
+        None
+    }
+
+    /// Whether a cut before layer `at` is allowed.
+    /// The n-gram block hashes the token ids, which only the first segment has.
+    /// A cut at or before the n-gram layer would leave it without them.
+    /// A layer that reads the KV cache of an earlier layer stays in that layer's segment.
+    pub fn cut_allowed(&self, at: usize) -> bool {
+        // The deepest layer that holds the n-gram block, in the full stack.
+        let deepest = self
             .layers
             .iter()
-            .any(|l| l.moe.as_ref().is_some_and(|m| m.experts_on_host()))
-        {
-            return Some("routed experts are held in host memory");
+            .rposition(|l| l.ngram.is_some())
+            .map(|i| self.first_layer + i);
+        // A model without n-gram features allows every cut.
+        if !deepest.is_none_or(|d| at > d) {
+            return false;
         }
-        None
+        // A cut that puts a reader and its donor in different segments is refused.
+        let n = self.config.n_layers;
+        let shared = self.config.shared_kv_layers;
+        if shared == 0 {
+            return true;
+        }
+        let first_shared = n - shared;
+        // Readers are the last `shared` layers of the whole stack.
+        // For each reader at or after the cut, check whether its donor is before the cut.
+        for (i, layer) in self.layers.iter().enumerate() {
+            let r = self.first_layer + i;
+            if r < first_shared || r < at {
+                continue;
+            }
+            // The donor is the nearest earlier non-shared layer with the same head_dim.
+            let donor_local = (0..i)
+                .rev()
+                .find(|&j| {
+                    let whole = self.first_layer + j;
+                    whole < first_shared
+                        && self.layers[j].head_dim == layer.head_dim
+                });
+            match donor_local {
+                Some(j) if self.first_layer + j >= at => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether a cut at each position in the stack is allowed, indexed by cut position.
+    pub fn placement_cut_allowed(&self) -> Vec<bool> {
+        let n = self.config.n_layers;
+        (0..n).map(|at| self.cut_allowed(at)).collect()
     }
 
     /// Elements one layer's cache holds per token: K and V of every KV head.
@@ -84,6 +119,11 @@ impl GenericHeteroTransformer {
         self.layers.len()
     }
 
+    /// The per-layer input width, 0 for a model without per-layer inputs.
+    pub fn segment_ple_dim(&self) -> usize {
+        self.ple_dim
+    }
+
     /// The layers `[from, to)` of the stack this model holds, and the stack's length.
     pub fn segment_range(&self) -> (usize, usize, usize) {
         (
@@ -94,57 +134,129 @@ impl GenericHeteroTransformer {
     }
 
     /// The boundary the first segment hands on: the embeddings of `ids` through every layer
-    /// this model holds, `[1, tokens, hidden]` on the host.
-    pub fn segment_head_forward(&mut self, ids: &Tensor, index_pos: usize) -> Result<Tensor> {
+    /// this model holds, `[1, tokens, hidden]` on the host, and the per-layer inputs of the
+    /// layers after this segment, `[1, tokens, ple_dim]` each, when the model has them.
+    pub fn segment_head_forward(
+        &mut self,
+        ids: &Tensor,
+        index_pos: usize,
+    ) -> Result<(Tensor, Option<Vec<Tensor>>)>
+    {
         let (_, seq_len) = ids.dims2()?;
         let (hidden, ple) = self.embed_stage(ids, index_pos)?;
-        let (hidden, _) = self.run_layers(hidden, ple, index_pos, seq_len)?;
-        hidden.to_device(&Device::Cpu)
+        let (own, rest) = match ple {
+            Some((own, rest)) => (Some(own), rest),
+            None => (None, Vec::new()),
+        };
+        let (hidden, _) = self.run_layers(hidden, own, index_pos, seq_len)?;
+        let hidden = hidden.to_device(&Device::Cpu)?;
+        let rest = match rest.is_empty() {
+            true => None,
+            false => Some(
+                rest.into_iter()
+                    .map(|t| t.to_device(&Device::Cpu))
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+        };
+        Ok((hidden, rest))
     }
 
     /// [`Self::segment_head_forward`] for the rows of a verify: each row computes as the decode
     /// step it stands for, as [`Self::forward_all`] computes it on the whole model.
-    pub fn segment_head_forward_all(&mut self, ids: &Tensor, index_pos: usize) -> Result<Tensor> {
-        let _order = super::hetero::verify_order(ids.dim(1)?, index_pos);
-        self.segment_head_forward(ids, index_pos)
+    pub fn segment_head_forward_all(
+        &mut self,
+        ids: &Tensor,
+        index_pos: usize,
+    ) -> Result<(Tensor, Option<Vec<Tensor>>)>
+    {
+        // A verify over a recurrent head records its layers' states before the rows, so a cut
+        // back over the rows rejected restores them, as the whole model's verify does.
+        let rows = ids.dim(1)?;
+        let recording = super::hetero::is_verify(rows, index_pos) && self.is_recurrent();
+        if recording {
+            self.spec_open(ids, index_pos)?;
+        }
+        let _order = super::hetero::verify_order(rows, index_pos);
+        let out = self.segment_head_forward(ids, index_pos);
+        if recording {
+            self.spec_close(out.is_ok());
+        }
+        out
     }
 
     /// [`Self::segment_interior_forward`] for the rows of a verify, each row as its decode step.
     pub fn segment_interior_forward_all(
         &mut self,
         hidden: Tensor,
+        ple_inputs: Option<Vec<Tensor>>,
         index_pos: usize,
     ) -> Result<Tensor> {
-        let _order = super::hetero::verify_order(hidden.dim(1)?, index_pos);
-        self.segment_interior_forward(hidden, index_pos)
+        // A verify over a recurrent interior segment records its layers' states before the rows.
+        let rows = hidden.dim(1)?;
+        let recording = super::hetero::is_verify(rows, index_pos) && self.is_recurrent();
+        if recording {
+            self.spec_open_rows(rows, index_pos)?;
+        }
+        let _order = super::hetero::verify_order(rows, index_pos);
+        let out = self.segment_interior_forward(hidden, ple_inputs, index_pos);
+        if recording {
+            self.spec_close(out.is_ok());
+        }
+        out
     }
 
     /// The boundary an interior segment hands on: the boundary it received through every
-    /// layer this model holds, on the host.
-    pub fn segment_interior_forward(&mut self, hidden: Tensor, index_pos: usize) -> Result<Tensor> {
+    /// layer this model holds, on the host. It takes the per-layer inputs of its own layers.
+    pub fn segment_interior_forward(
+        &mut self,
+        hidden: Tensor,
+        ple_inputs: Option<Vec<Tensor>>,
+        index_pos: usize,
+    ) -> Result<Tensor> {
         let seq_len = hidden.dim(1)?;
         self.mark_prefill(seq_len);
-        let (hidden, _) = self.run_layers(hidden, None, index_pos, seq_len)?;
+        let (hidden, _) = self.run_layers(hidden, ple_inputs, index_pos, seq_len)?;
         hidden.to_device(&Device::Cpu)
     }
 
     /// The logits the last segment answers with: the boundary it received through every layer
     /// this model holds, the final norm and the output head, `[1, vocab]` for the last token.
-    pub fn segment_tail_forward(&mut self, hidden: Tensor, index_pos: usize) -> Result<Tensor> {
+    /// It takes the per-layer inputs of its own layers when the frame carries them.
+    pub fn segment_tail_forward(
+        &mut self,
+        hidden: Tensor,
+        ple_inputs: Option<Vec<Tensor>>,
+        index_pos: usize,
+    ) -> Result<Tensor> {
         let seq_len = hidden.dim(1)?;
         self.mark_prefill(seq_len);
-        let (hidden, on_cuda) = self.run_layers(hidden, None, index_pos, seq_len)?;
+        let (hidden, on_cuda) = self.run_layers(hidden, ple_inputs, index_pos, seq_len)?;
         self.output_stage(hidden, on_cuda, seq_len, false)
     }
 
     /// [`Self::segment_tail_forward`] for a verify: the logits of every token of the boundary,
     /// `[1, tokens, vocab]`, each row computed as its decode step.
-    pub fn segment_tail_forward_all(&mut self, hidden: Tensor, index_pos: usize) -> Result<Tensor> {
+    pub fn segment_tail_forward_all(
+        &mut self,
+        hidden: Tensor,
+        ple_inputs: Option<Vec<Tensor>>,
+        index_pos: usize,
+    ) -> Result<Tensor> {
+        // A verify over a recurrent tail records its layers' states before the rows, so a cut
+        // back over the rows rejected restores them, as the whole model's verify does.
         let seq_len = hidden.dim(1)?;
+        let recording = super::hetero::is_verify(seq_len, index_pos) && self.is_recurrent();
+        if recording {
+            self.spec_open_rows(seq_len, index_pos)?;
+        }
         let _order = super::hetero::verify_order(seq_len, index_pos);
         self.mark_prefill(seq_len);
-        let (hidden, on_cuda) = self.run_layers(hidden, None, index_pos, seq_len)?;
-        self.output_stage(hidden, on_cuda, seq_len, true)
+        let (hidden, on_cuda) = self.run_layers(hidden, ple_inputs, index_pos, seq_len)?;
+        let out = self.output_stage(hidden, on_cuda, seq_len, true);
+        if recording {
+            self.spec_close(out.is_ok());
+        }
+        out
     }
 
     fn mark_prefill(&self, seq_len: usize) {
@@ -163,6 +275,7 @@ impl GenericHeteroTransformer {
         if from >= to || to > n {
             crate::tensor::bail!("layers [{from}, {to}) are not within the {n} this model holds");
         }
+        self.drop_block_draft();
         self.layers.truncate(to);
         self.layers.drain(..from);
         self.layer_devs.truncate(to);
@@ -277,9 +390,9 @@ mod tests {
         assert_eq!(first.segment_layers(), 1);
         for (toks, pos) in steps() {
             let want = row(&whole.forward(&ids(&toks), pos).unwrap());
-            let h = first.segment_head_forward(&ids(&toks), pos).unwrap();
-            let h = middle.segment_interior_forward(h, pos).unwrap();
-            let got = row(&last.segment_tail_forward(h, pos).unwrap());
+            let (h, _) = first.segment_head_forward(&ids(&toks), pos).unwrap();
+            let h = middle.segment_interior_forward(h, None, pos).unwrap();
+            let got = row(&last.segment_tail_forward(h, None, pos).unwrap());
             assert_eq!(got, want, "step at position {pos}");
         }
         tiny_model::remove(&path);
@@ -297,8 +410,8 @@ mod tests {
         assert_eq!((head.segment_layers(), tail.segment_layers()), (2, 1));
         for (toks, pos) in steps() {
             let want = row(&whole.forward(&ids(&toks), pos).unwrap());
-            let h = head.segment_head_forward(&ids(&toks), pos).unwrap();
-            let got = row(&tail.segment_tail_forward(h, pos).unwrap());
+            let (h, _) = head.segment_head_forward(&ids(&toks), pos).unwrap();
+            let got = row(&tail.segment_tail_forward(h, None, pos).unwrap());
             assert_eq!(got, want, "step at position {pos}");
         }
         assert!(head.narrow_to_layers(1, 1).is_err());
@@ -320,8 +433,8 @@ mod tests {
                    toks: &[u32],
                    pos: usize| {
             let want = row(&whole.forward(&ids(toks), pos).unwrap());
-            let h = head.segment_head_forward(&ids(toks), pos).unwrap();
-            assert_eq!(row(&tail.segment_tail_forward(h, pos).unwrap()), want);
+            let (h, _) = head.segment_head_forward(&ids(toks), pos).unwrap();
+            assert_eq!(row(&tail.segment_tail_forward(h, None, pos).unwrap()), want);
         };
         run(&mut whole, &mut head, &mut tail, &[1, 4, 2, 9, 3], 0);
         for m in [&mut whole, &mut head, &mut tail] {
@@ -349,6 +462,29 @@ mod tests {
         assert_eq!(rates.card_ms, None);
         assert!(rates.host_ms.is_some_and(|ms| ms > 0.0));
         assert_eq!(m.kv_len().unwrap_or(0), 0);
+        tiny_model::remove(&path);
+    }
+
+    /// A model without n-gram features allows every cut.
+    #[test]
+    fn cut_allowed_allows_every_position_without_ngram() {
+        let path = tiny_model::write("cuts", LAYERS);
+        let m = tiny_model::load(&path, LAYERS);
+        for at in 0..LAYERS {
+            assert!(m.cut_allowed(at), "cut at {at} allowed");
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// A model without shared KV allows every cut.
+    #[test]
+    fn cut_allowed_allows_every_cut_without_shared_kv() {
+        let path = tiny_model::write("cuts", LAYERS);
+        let m = tiny_model::load(&path, LAYERS);
+        assert_eq!(m.config.shared_kv_layers, 0);
+        for at in 0..LAYERS {
+            assert!(m.cut_allowed(at), "cut at {at} allowed");
+        }
         tiny_model::remove(&path);
     }
 }

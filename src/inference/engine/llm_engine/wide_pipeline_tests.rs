@@ -87,9 +87,10 @@ fn a_share_of_a_wide_file_holds_its_layers() {
             }
         }
         let whole = generic_of(toy_files(layout, true).0);
-        assert!(
-            whole.segment_unsupported_reason().is_some(),
-            "a model with a block draft is not cut"
+        assert_eq!(
+            whole.segment_unsupported_reason(),
+            None,
+            "a model with a block draft is cut"
         );
     }
 }

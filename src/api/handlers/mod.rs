@@ -1902,6 +1902,7 @@ impl APIServer {
                     if cluster.config.is_clustered() {
                         if let Some((attn, ebytes, ws, act)) = engine.placement_model_inputs().await
                         {
+                            let cuts = engine.placement_cut_allowed().await;
                             let local_cards: u64 = self.usable_cards().iter().sum();
                             let local = crate::distributed::cut_plan::NodeProfile {
                                 vram: local_cards,
@@ -1916,7 +1917,8 @@ impl APIServer {
                                 .map(|(a, b, r)| (a.as_str(), b.as_str(), *r))
                                 .collect();
                             match crate::distributed::auto_tune::auto_distribution(
-                                &attn, ebytes, ws, act, &nodes, &rtt_refs, |_| true,
+                                &attn, ebytes, ws, act, &nodes, &rtt_refs,
+                                |at| cuts.get(at).copied().unwrap_or(true),
                             ) {
                                 Some(plan) if plan.segments.len() > 1 => {
                                     match self
@@ -2615,12 +2617,14 @@ impl APIServer {
             nodes.len()
         );
         // This node is first in the nodes: it holds the request and starts the stack.
+        let cuts = engine.placement_cut_allowed().await;
         let plan = crate::distributed::auto_tune::auto_dense_distribution(
             &inputs.layer_bytes,
             inputs.head_bytes,
             &nodes,
             0,
             &rtt_refs,
+            |at| cuts.get(at).copied().unwrap_or(true),
         );
         let Some(plan) = plan else {
             info!("cluster auto-tune {model_id}: no arrangement of the measured nodes holds the model");

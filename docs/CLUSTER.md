@@ -206,7 +206,13 @@ When a split pays, the head calls `/api/pipeline/tail` on every later segment, t
 The tail reloads its layers through its own placement ladder and needs the model file locally.  
 A failure logs `pipeline not formed (...); one node`, and the head serves alone.
 
-A split is refused for models whose layers read state outside themselves: per-layer inputs, shared KV, recurrent state, experts held in host memory, an adapter or an image tower.
+Each segment keeps the recurrent states, the wide residual streams and the routed experts of its own layers.
+A cut never falls at or before the layer that holds n-gram features, which hash the token ids only the first segment has.
+A layer that reads the KV cache of an earlier layer stays in the segment of that layer.
+A request's adapters reach every segment, and each applies them to its own layers.
+The first segment builds the per-layer inputs of every layer, and each segment takes those of its own layers.
+The first segment runs the image tower, and the spliced rows cross each cut with their rotary positions.
+A cut model gives up its block draft and decodes without it.
 
 ## The wire between nodes
 
@@ -246,6 +252,8 @@ Pipeline frames:
 | Boundary | Position of the first token | `[1, tokens, hidden]` in the stream's dtype. The answer is `[1, vocab]` f32 logits. |
 | Verify boundary | Top bit set | The answer holds the logits of every token, `[1, tokens, vocab]`. |
 | Streamed chunk | Bit 30 set | A boundary of a prompt chunk that is not the last. No answer. |
+| PLE boundary | As a boundary | One `Q8` byte for the operation, the tokens and the hidden width, the hidden state, then the per-layer inputs of the later layers, f32. The answer is a boundary's. |
+| Positioned boundary | As a boundary | One `Q8` byte for the operation, the tokens and the hidden width, the hidden state, then the 3 rotary positions of each row, i32. The answer is a boundary's. |
 | Cut | Length to cut the KV caches back to | One `Q8` byte for the operation. The answer is an empty `Q8` frame. |
 | End | none | One `Q8` byte. Every segment drops the KV of the sequence. The answer is an empty `Q8` frame. |
 | Failure | 1 when the sequence waits for room, else 0 | A non-empty `Q8` answer holding the message. |

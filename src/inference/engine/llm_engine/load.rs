@@ -2302,4 +2302,95 @@ mod tower_tests {
             .unwrap();
         assert_eq!(rows, again);
     }
+
+    /// The layers `[from, to)` of the tiny model at `path`, loaded as the engine loads a share.
+    fn tiny_share(
+        path: &std::path::Path,
+        from: usize,
+        to: usize,
+        layers: usize,
+    ) -> GenericHeteroTransformer {
+        let plan = crate::inference::place::layer_executor::HeteroPlan::calculate_with_kv(
+            to - from,
+            1 << 20,
+            &[],
+            &[],
+            1.0,
+            0,
+        )
+        .shifted(from, layers);
+        let g = crate::tensor::quantized::gguf_file::open_mapped(path).unwrap();
+        let bytes = g.mmap.clone();
+        GenericHeteroTransformer::from_gguf(g.content, &bytes[..], &HashMap::new(), &plan).unwrap()
+    }
+
+    /// The logits as the bits each float holds, so a cut is compared without a tolerance.
+    fn bits(t: &Tensor) -> Vec<u32> {
+        let v = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// A model whose tower splices into its embeddings, cut on loopback: the head runs the
+    /// tower and hands on the spliced rows with their positions.
+    /// At every cut, head plus tail give the bits of the model run whole, for the prompt and
+    /// the decode steps after it.
+    #[test]
+    fn a_cut_spliced_model_gives_the_bits_of_the_whole_model() {
+        use crate::inference::engine::model_backend::ModelBackend;
+        use crate::inference::engine::pipeline_head::PipelineHeadBackend;
+        use crate::inference::generic_transformer::tiny_model;
+        const LAYERS: usize = 3;
+        let path = tiny_model::write("vision-cut", LAYERS);
+        let dir = crate::test_dir("loken-vision-cut");
+        std::fs::create_dir_all(&dir).unwrap();
+        let projector = dir.join("mmproj.gguf");
+        write_projector(&projector, tiny_model::load(&path, LAYERS).hidden_size());
+        let with_tower =
+            |text| try_wrap_with_vision(text, Some(&projector), 0, &[PLACEHOLDER]).unwrap();
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(32, 32, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 5) as u8, 40])
+        }));
+        let item = crate::inference::media::image_processor::preprocess_qwen35vl(
+            &image,
+            crate::inference::engine::llm_engine::QWEN35_IMAGE_PREPROC,
+            &Device::Cpu,
+        )
+        .unwrap();
+        let items = std::slice::from_ref(&item);
+        let prompt = [1, PLACEHOLDER.1, 2, 9];
+        let ids = |t: u32| Tensor::from_vec(vec![t], (1usize, 1usize), &Device::Cpu).unwrap();
+        for cut in 1..LAYERS {
+            let mut whole = with_tower(tiny_model::load(&path, LAYERS));
+            let (want, next) = whole.forward_qwen35_vision(&prompt, items, &Device::Cpu).unwrap();
+            let tail = tiny_share(&path, cut, LAYERS, LAYERS);
+            assert_eq!(tail.segment_unsupported_reason(), None, "cut at {cut}");
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                crate::inference::serve::pipeline_segment::serve_segment(tail, None, listener)
+                    .unwrap();
+            });
+            let head = match with_tower(tiny_share(&path, 0, cut, LAYERS)).take_generic() {
+                Ok(model) => model,
+                Err(_) => panic!("the share is a generic transformer"),
+            };
+            let mut head = match PipelineHeadBackend::connect(head, addr, cut) {
+                Ok(head) => head,
+                Err((_, e)) => panic!("{e}"),
+            };
+            assert!(head.is_qwen35_vision(), "cut at {cut}: the head reads images");
+            let (got, at) = head.forward_qwen35_vision(&prompt, items, &Device::Cpu).unwrap();
+            assert_eq!(at, next, "cut at {cut}: the next position");
+            assert_eq!(bits(&got), bits(&want), "cut at {cut}: the spliced prompt");
+            for (k, token) in [3u32, 7, 4].into_iter().enumerate() {
+                let want = whole.forward(&ids(token), next + k).unwrap();
+                let got = head.forward(&ids(token), next + k).unwrap();
+                assert_eq!(bits(&got), bits(&want), "cut at {cut}: decode step {k}");
+            }
+            drop(head);
+            server.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        tiny_model::remove(&path);
+    }
 }

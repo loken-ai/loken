@@ -157,6 +157,7 @@ mod sequence_kv;
 pub use sequence_kv::{Refusal, SequenceKv, Sequences};
 mod speculate;
 mod splice;
+pub(crate) use splice::mrope_next;
 #[cfg(test)]
 pub(crate) mod state_cache_tests;
 #[cfg(test)]
@@ -172,7 +173,7 @@ mod verify_decode_parity;
 mod verify_rows_cpu_tests;
 mod verify_window;
 pub use verify_window::VERIFY_OUTGREW;
-mod vulkan_layers;
+pub(crate) mod vulkan_layers;
 #[cfg(all(test, feature = "vulkan"))]
 mod vulkan_parity;
 mod wide;

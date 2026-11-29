@@ -300,6 +300,43 @@ fn the_generic_model_takes_the_draft_its_file_carries() {
     }
 }
 
+/// A model with a block draft can be cut: each range gives up the draft, and a prompt through
+/// the head and the tail gives the bits of the whole model with its draft.
+#[test]
+fn a_cut_model_gives_up_its_draft_and_runs_as_the_whole_model() {
+    let bits = |t: Tensor| -> Vec<u32> {
+        let v = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        v.iter().map(|x| x.to_bits()).collect()
+    };
+    for layout in LAYOUTS {
+        let make = || generic_of(toy_files(layout, true).0);
+        let mut whole = make();
+        assert_eq!(whole.segment_unsupported_reason(), None);
+        let n = whole.segment_layers();
+        let tokens = prompt();
+        let want = bits(whole.forward(&ids(&tokens), 0).unwrap());
+        for cut in 1..n {
+            let mut head = make();
+            head.narrow_to_layers(0, cut).unwrap();
+            let mut tail = make();
+            tail.narrow_to_layers(cut, n).unwrap();
+            for range in [&head, &tail] {
+                assert!(!range.has_block_draft(), "cut at {cut}");
+                assert!(
+                    range
+                        .layers
+                        .iter()
+                        .all(|l| l.sinkhorn.as_ref().is_none_or(|b| b.capture.is_none())),
+                    "cut at {cut}: no layer adds to a capture"
+                );
+            }
+            let boundary = head.wide_head_forward(&ids(&tokens), 0, false).unwrap();
+            let got = bits(tail.wide_tail_forward(&boundary, false).unwrap());
+            assert_eq!(got, want, "cut at {cut}");
+        }
+    }
+}
+
 /// The rows the generic capture holds have the recorded bits of the rows the V4.1 state
 /// captured at the draft's target layers: the last window of a prompt, then each decoded token's.
 #[test]

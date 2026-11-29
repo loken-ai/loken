@@ -25,7 +25,7 @@
 use super::model_backend::{BoxedModelBackend, Capabilities, ModelBackend, PrefillShape};
 use crate::inference::generic_transformer::{GenericHeteroTransformer, Refusal, Sequences};
 use crate::inference::serve::pipeline_segment::{Logits, SegmentLink};
-use crate::tensor::Tensor;
+use crate::tensor::{Device, Tensor};
 
 /// The sequence the serial calls of the engine run.
 pub(crate) const SERIAL: u32 = 0;
@@ -40,6 +40,8 @@ pub(crate) struct PipelineHeadBackend {
     sequences: Sequences,
     /// The id the next sequence opened takes.
     next_sequence: u32,
+    /// The selection of adapters the segments after this head were last told to apply.
+    sent_adapters: Vec<(String, f32)>,
 }
 
 /// 1 forward of a sequence among several.
@@ -114,6 +116,7 @@ impl PipelineHeadBackend {
             broken: None,
             sequences: Sequences::default(),
             next_sequence: SERIAL + 1,
+            sent_adapters: Vec::new(),
         })
     }
 
@@ -236,11 +239,14 @@ impl PipelineHeadBackend {
             let b = self.model.wide_head_forward(x, index_pos, all_rows)?;
             return self.link.post_wide_boundary(&b, all_rows);
         }
-        let hidden = match all_rows {
+        let (hidden, ple) = match all_rows {
             true => self.model.segment_head_forward_all(x, index_pos)?,
             false => self.model.segment_head_forward(x, index_pos)?,
         };
-        self.link.post_boundary(&hidden, index_pos, all_rows)
+        match ple {
+            Some(rest) => self.link.post_ple_boundary(&hidden, rest, index_pos, all_rows),
+            None => self.link.post_boundary(&hidden, index_pos, all_rows),
+        }
     }
 
     /// The rows `x` from `index_pos`, a chunk of a prompt that is not its last, through the
@@ -250,8 +256,11 @@ impl PipelineHeadBackend {
             let b = self.model.wide_head_forward(x, index_pos, false)?;
             return self.link.wide_boundary_more(&b);
         }
-        let hidden = self.model.segment_head_forward(x, index_pos)?;
-        self.link.boundary_more(&hidden, index_pos)
+        let (hidden, ple) = self.model.segment_head_forward(x, index_pos)?;
+        match ple {
+            Some(rest) => self.link.post_ple_boundary_more(&hidden, rest, index_pos),
+            None => self.link.boundary_more(&hidden, index_pos),
+        }
     }
 
     /// The rows of `x` from `from` to `seq_len`, in chunks of `chunk_tokens`, streamed down the
@@ -380,6 +389,21 @@ impl ModelBackend for PipelineHeadBackend {
         self.broken.clone()
     }
 
+    /// Select the adapters on this head's own layers, then tell the segments after it the
+    /// selection when it is not the one they already hold: each applies it to its own layers.
+    /// A selection the segments already hold crosses the link not at all.
+    fn select_adapters(&mut self, wanted: &[(String, f32)]) -> crate::tensor::Result<()> {
+        self.check()?;
+        self.model.select_adapters(wanted)?;
+        let held: Vec<(String, f32)> = wanted.to_vec();
+        if held == self.sent_adapters {
+            return Ok(());
+        }
+        self.link.adapters(wanted)?;
+        self.sent_adapters = held;
+        Ok(())
+    }
+
     fn forward(&mut self, x: &Tensor, index_pos: usize) -> crate::tensor::Result<Tensor> {
         self.exchange(x, index_pos, false)
     }
@@ -483,6 +507,10 @@ impl ModelBackend for PipelineHeadBackend {
         self.model.wide_placement_inputs()
     }
 
+    fn placement_cut_allowed(&self) -> Vec<bool> {
+        self.model.placement_cut_allowed()
+    }
+
     fn card_residency(&self) -> Option<Vec<(usize, u64)>> {
         self.model.wide_card_residency()
     }
@@ -493,6 +521,68 @@ impl ModelBackend for PipelineHeadBackend {
 
     fn into_serial(self: Box<Self>) -> Result<BoxedModelBackend, BoxedModelBackend> {
         Err(self)
+    }
+
+    fn is_vision_model(&self) -> bool {
+        self.model.spliced_image_token().is_some()
+    }
+
+    fn is_qwen35_vision(&self) -> bool {
+        self.model.spliced_image_token().is_some()
+    }
+
+    fn qwen35_image_token(&self) -> Option<u32> {
+        self.model.spliced_image_token()
+    }
+
+    /// The tower runs here and the spliced rows stream down the pipeline in chunks, each a
+    /// positioned boundary.
+    /// A failure cuts every segment back to an empty cache.
+    fn forward_qwen35_vision(
+        &mut self,
+        prompt_tokens: &[u32],
+        items: &[(Tensor, (usize, usize))],
+        _device: &Device,
+    ) -> crate::tensor::Result<(Tensor, usize)> {
+        self.check()?;
+        self.serial()?;
+        let read = self.stream_spliced(prompt_tokens, items);
+        if read.is_err() {
+            self.cut(0);
+        }
+        read
+    }
+}
+
+impl PipelineHeadBackend {
+    /// The spliced prompt of `prompt_tokens` and `items` through the head's layers, each chunk
+    /// handed on as a positioned boundary, and the last chunk's logits with the next position.
+    fn stream_spliced(
+        &mut self,
+        prompt_tokens: &[u32],
+        items: &[(Tensor, (usize, usize))],
+    ) -> crate::tensor::Result<(Tensor, usize)> {
+        let (spliced, pos) = self.model.splice_prompt(prompt_tokens, items)?;
+        if pos.is_empty() {
+            crate::tensor::bail!("empty spliced prefill");
+        }
+        let chunk = crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS;
+        let mut off = 0;
+        while off < pos.len() {
+            let n = chunk.min(pos.len() - off);
+            let rows = &pos[off..off + n];
+            let hidden = spliced.narrow(1, off, n)?;
+            let hidden = self
+                .model
+                .at_mrope_positions(rows, |m| m.segment_interior_forward(hidden, None, off))?;
+            match off + n == pos.len() {
+                true => self.link.post_positioned_boundary(&hidden, rows, off)?,
+                false => self.link.positioned_boundary_more(&hidden, rows, off)?,
+            }
+            off += n;
+        }
+        let logits = self.link.receive_logits()?.ready()?;
+        Ok((logits, crate::inference::generic_transformer::mrope_next(&pos)))
     }
 }
 

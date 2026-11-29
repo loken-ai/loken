@@ -4412,11 +4412,13 @@ impl GenericHeteroTransformer {
         // K/V. Resolve the donor and pass its padded KV buffer.
         let n_layers = self.layers.len();
         let shared_kv_n = self.config.shared_kv_layers;
-        let first_kv_shared = if shared_kv_n > 0 {
-            n_layers - shared_kv_n
+        // The first shared layer in the whole stack, moved to this segment's index space.
+        let first_shared = if shared_kv_n > 0 {
+            self.config.n_layers - shared_kv_n
         } else {
-            n_layers
+            self.config.n_layers
         };
+        let first_kv_shared = first_shared.saturating_sub(self.first_layer);
         for layer_idx in 0..n_layers {
             if first_kv_shared > 0 && layer_idx >= first_kv_shared {
                 // Donor = nearest earlier non-shared layer with matching head_dim.

@@ -307,11 +307,22 @@ const FORMATS: [GgmlDType; 2] = [GgmlDType::F32, GgmlDType::Q8_0];
 /// F32 weights are held to the bound of the routed experts of a real model.
 /// Q8_0 weights read int8 activations rounded apart from the host's, and are held to the bound
 /// of a float checkpoint.
-fn tolerance(dtype: GgmlDType) -> f32 {
+pub(crate) fn tolerance(dtype: GgmlDType) -> f32 {
     match dtype {
         GgmlDType::F32 => 0.01,
         _ => 0.05,
     }
+}
+
+/// A plain F32 decoder the Vulkan stack runs, written under `tag`; its file path.
+/// The same toy `a_plain_decoder_runs_on_vulkan` builds: attention with a query of
+/// one row per head lane and a dense FFN, in F32.
+#[cfg(all(test, feature = "vulkan"))]
+pub(crate) fn plain_decoder(tag: &str) -> std::path::PathBuf {
+    let mut toy = Toy::new("llama", GgmlDType::F32);
+    toy.attention(HEADS * HEAD_DIM);
+    toy.dense_ffn();
+    toy.write(tag)
 }
 
 /// A decoder of none of the kinds below: the gap of each format with nothing new in it.

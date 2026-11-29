@@ -118,6 +118,14 @@ impl LlmEngine {
             .and_then(|s| s.model.placement_model_inputs())
     }
 
+    /// Whether a cut at each position in the stack is allowed, indexed by cut position.
+    pub async fn placement_cut_allowed(&self) -> Vec<bool> {
+        let state = self.model_state.lock().await;
+        state
+            .as_ref()
+            .map_or(Vec::new(), |s| s.model.placement_cut_allowed())
+    }
+
     /// Where the loaded model's weights are read from: whether some are on the host (a layer,
     /// or experts streamed from there), and whether some are on a card (a layer, or weights a
     /// card holds for layers that run on the host). `None` when no model is loaded.

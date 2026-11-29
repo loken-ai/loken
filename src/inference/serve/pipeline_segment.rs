@@ -21,6 +21,10 @@
 //!    operation; the answer is an empty `Q8` frame;
 //!  - end: one `Q8` byte; every segment drops the caches of the sequence, and the answer is an
 //!    empty `Q8` frame;
+//!  - adapters: the operation byte then, for each adapter the request selects, its name's byte
+//!    length as 4 little-endian bytes, the name and its strength as 4 little-endian f32 bytes;
+//!    every segment applies the selection to its own layers and hands the frame on, and the last
+//!    answers with an empty `Q8` frame;
 //!  - failure: a non-empty `Q8` answer, whose bytes are the message. Its `layer_id` is
 //!    [`WAIT`] when the sequence found no room on a segment.
 //!
@@ -41,6 +45,17 @@
 //!    The answer is a boundary's answer.
 //!  - wide cut: the cut's byte, then the bytes of a `WideSettle` when the cut keeps part of a
 //!    verify.
+//!  - PLE boundary: a `Q8` frame, the operation byte then the bytes of the hidden state
+//!    (`[1, tokens, hidden]` f32) then the bytes of the per-layer inputs of the layers after
+//!    the sender (`[1, tokens, layers_after, ple_dim]` f32). `layer_id` carries the position
+//!    bits as a boundary's, and the optional ALL_ROWS bit. An interior segment takes the
+//!    per-layer inputs of its own layers and hands on the rest; the last segment uses its own.
+//!    The answer is a boundary's answer.
+//!  - positioned boundary: a `Q8` frame, the operation byte then the bytes of the hidden state
+//!    (`[1, tokens, hidden]` f32) then the M-RoPE position `(t, h, w)` of every row as 3 i32.
+//!    `layer_id` carries the position bits as a boundary's. Every segment rotates its rows at
+//!    those positions and hands the frame on with its own hidden state.
+//!    The answer is a boundary's answer.
 
 use crate::distributed::wire::{read_frame, write_frame, FrameHeader, WireDType};
 use crate::distributed::wire_link::WireLink;
@@ -64,6 +79,22 @@ const OP_END: u8 = 3;
 /// The bytes after it are the message, and its `layer_id` is the answer's.
 const OP_FAIL: u8 = 4;
 
+/// The operation of a `Q8` frame that carries the adapters a request selects.
+/// The bytes after it are the selection, and every segment applies it to its own layers.
+const OP_ADAPTERS: u8 = 5;
+
+/// The operation of a `Q8` frame that carries a PLE boundary: the hidden state and the
+/// per-layer inputs of the layers after the segment that sent it. The bytes after the
+/// operation byte are the hidden state's f32 values, then the per-layer inputs' f32 values
+/// flattened over `[tokens, layers, ple_dim]`. The frame's `shape` holds the hidden state's
+/// own shape `[1, tokens, hidden]`; the model's `ple_dim` and the layers after the segment
+/// give the rest of the dimensions.
+const OP_PLE: u8 = 6;
+
+/// The operation of a `Q8` frame that carries a positioned boundary: the hidden state and the
+/// M-RoPE position of each of its rows, which a spliced image gives the rows of a prompt.
+const OP_POSITIONED: u8 = 7;
+
 /// The bit of a boundary's `layer_id` that asks for the logits of every token.
 const ALL_ROWS: u32 = 1 << 31;
 
@@ -75,6 +106,45 @@ const WAIT: u32 = 1;
 
 fn invalid(msg: impl Into<String>) -> crate::tensor::Error {
     crate::tensor::Error::msg(msg.into())
+}
+
+/// The selection of adapters an `OP_ADAPTERS` frame carries, after its operation byte: each
+/// name's byte length as 4 little-endian bytes, the name, then its strength as 4 little-endian
+/// f32 bytes.
+fn encode_selection(wanted: &[(String, f32)]) -> crate::tensor::Result<Vec<u8>> {
+    let mut bytes = vec![OP_ADAPTERS];
+    for (name, strength) in wanted {
+        let width = u32::try_from(name.len()).map_err(|_| invalid("an adapter name above u32"))?;
+        bytes.extend(width.to_le_bytes());
+        bytes.extend(name.as_bytes());
+        bytes.extend(strength.to_bits().to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+/// The selection an `OP_ADAPTERS` frame carries, after its operation byte.
+fn decode_selection(bytes: &[u8]) -> crate::tensor::Result<Vec<(String, f32)>> {
+    let mut wanted: Vec<(String, f32)> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        if rest.len() < 4 {
+            return Err(invalid("an adapter name length is cut"));
+        }
+        let width = usize::try_from(u32::from_le_bytes(rest[..4].try_into().expect("a length")));
+        let width = width.map_err(|_| invalid("an adapter name length above usize"))?;
+        if rest.len() < width + 8 {
+            return Err(invalid("an adapter selection is cut"));
+        }
+        let name = String::from_utf8(rest[4..4 + width].to_vec())
+            .map_err(|_| invalid("an adapter name is not text"))?;
+        let strength = f32::from_bits(u32::from_le_bytes(
+            rest[4 + width..8 + width].try_into().expect("a strength"),
+        ));
+        wanted.push((name, strength));
+        at += 8 + width;
+    }
+    Ok(wanted)
 }
 
 /// A tensor of the dtypes a residual stream or logits take, as a frame's parts.
@@ -135,6 +205,123 @@ fn position(index_pos: usize) -> crate::tensor::Result<u32> {
         .ok()
         .filter(|p| p & (ALL_ROWS | MORE) == 0)
         .ok_or_else(|| invalid("position above 2^30"))
+}
+
+/// The operation byte `op`, the shape of `hidden` as two u32 LE values (tokens, hidden width)
+/// and its f32 values: the start of a PLE or a positioned boundary frame.
+fn encode_hidden_payload(op: u8, hidden: &Tensor) -> crate::tensor::Result<Vec<u8>> {
+    let h = hidden.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.contiguous()?;
+    let (_, tokens, width) = h.dims3()?;
+    let dim = |n: usize| {
+        u32::try_from(n).map_err(|_| invalid("pipeline segment: boundary too wide"))
+    };
+    let mut bytes = vec![op];
+    bytes.extend(dim(tokens)?.to_le_bytes());
+    bytes.extend(dim(width)?.to_le_bytes());
+    for v in h.flatten_all()?.to_vec1::<f32>()? {
+        bytes.extend(v.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+/// The f32 LE values of `bytes` as a host tensor of `shape`.
+fn f32_tensor(bytes: &[u8], shape: Vec<usize>) -> crate::tensor::Result<Tensor> {
+    let values: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    Tensor::from_vec(values, shape, &Device::Cpu)
+}
+
+/// The hidden state at the start of a PLE or a positioned boundary frame, on the host, and
+/// the bytes after it.
+/// A payload shorter than the shape it names is an error.
+fn decode_hidden_payload(payload: &[u8]) -> crate::tensor::Result<(Tensor, &[u8])> {
+    let short = || invalid("pipeline segment: boundary frame too short");
+    let word = |at: usize| -> crate::tensor::Result<usize> {
+        let b = payload.get(at..at + 4).ok_or_else(short)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    let (tokens, width) = (word(1)?, word(5)?);
+    // A byte count past `usize` is short.
+    let hidden_end = tokens
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|n| n.checked_add(9))
+        .ok_or_else(short)?;
+    let hidden = f32_tensor(payload.get(9..hidden_end).ok_or_else(short)?, vec![1, tokens, width])?;
+    Ok((hidden, &payload[hidden_end..]))
+}
+
+/// The bytes of a PLE boundary frame: the start of [`encode_hidden_payload`], then the
+/// per-layer inputs' f32 values flattened over `[tokens, layers_after, ple_dim]`.
+fn encode_ple_payload(hidden: &Tensor, ple: Vec<Tensor>) -> crate::tensor::Result<Vec<u8>> {
+    let mut bytes = encode_hidden_payload(OP_PLE, hidden)?;
+    for t in ple {
+        for v in t.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()? {
+            bytes.extend(v.to_le_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
+/// The hidden state and the per-layer inputs of a PLE boundary frame, on the host.
+/// The tokens and the hidden width are read from the payload; `ple_dim` is the model's width.
+/// A payload whose length does not match those shapes is an error.
+fn decode_ple_payload(
+    payload: &[u8],
+    ple_dim: usize,
+) -> crate::tensor::Result<(Tensor, Vec<Tensor>)> {
+    let (hidden, rest) = decode_hidden_payload(payload)?;
+    let tokens = hidden.dim(1)?;
+    let per_layer = tokens.checked_mul(ple_dim).and_then(|n| n.checked_mul(4)).unwrap_or(0);
+    if per_layer == 0 || !rest.len().is_multiple_of(per_layer) {
+        return Err(invalid(
+            "pipeline segment: PLE boundary inputs do not fill whole layers",
+        ));
+    }
+    let ple = rest
+        .chunks_exact(per_layer)
+        .map(|layer| f32_tensor(layer, vec![1, tokens, ple_dim]))
+        .collect::<crate::tensor::Result<Vec<_>>>()?;
+    Ok((hidden, ple))
+}
+
+/// The bytes of a positioned boundary frame: the start of [`encode_hidden_payload`], then the
+/// M-RoPE position `(t, h, w)` of each row of `hidden` as 3 i32 LE values.
+fn encode_positioned_payload(hidden: &Tensor, pos: &[[i32; 3]]) -> crate::tensor::Result<Vec<u8>> {
+    if pos.len() != hidden.dim(1)? {
+        return Err(invalid(format!(
+            "pipeline segment: {} positions for {} rows",
+            pos.len(),
+            hidden.dim(1)?
+        )));
+    }
+    let mut bytes = encode_hidden_payload(OP_POSITIONED, hidden)?;
+    for v in pos.iter().flatten() {
+        bytes.extend(v.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+/// The hidden state and the M-RoPE position of each of its rows of a positioned boundary
+/// frame, on the host.
+/// A payload that does not hold one position per row is an error.
+fn decode_positioned_payload(payload: &[u8]) -> crate::tensor::Result<(Tensor, Vec<[i32; 3]>)> {
+    let (hidden, rest) = decode_hidden_payload(payload)?;
+    if hidden.dim(1)?.checked_mul(12) != Some(rest.len()) {
+        return Err(invalid(
+            "pipeline segment: a positioned boundary holds one position per row",
+        ));
+    }
+    let pos = rest
+        .chunks_exact(12)
+        .map(|r| {
+            let axis = |k: usize| i32::from_le_bytes([r[k], r[k + 1], r[k + 2], r[k + 3]]);
+            [axis(0), axis(4), axis(8)]
+        })
+        .collect();
+    Ok((hidden, pos))
 }
 
 /// What comes back to the head for a frame, as a frame's parts.
@@ -245,6 +432,83 @@ impl SegmentLink {
             .map_err(link_error)
     }
 
+    /// Hand `hidden` and the per-layer inputs `ple` of the layers after this segment to the next
+    /// segment, as a PLE boundary frame, and await the answer.
+    pub fn ple_boundary(
+        &mut self,
+        hidden: &Tensor,
+        ple: Vec<Tensor>,
+        index_pos: usize,
+        all_rows: bool,
+    ) -> crate::tensor::Result<Tensor> {
+        self.post_ple_boundary(hidden, ple, index_pos, all_rows)?;
+        self.receive_logits()?.ready()
+    }
+
+    /// Hand `hidden` and the per-layer inputs `ple` of the layers after this segment to the next
+    /// segment as a PLE boundary frame. [`Self::receive_logits`] reads the answer, after the
+    /// answers of the frames posted before.
+    pub fn post_ple_boundary(
+        &mut self,
+        hidden: &Tensor,
+        ple: Vec<Tensor>,
+        index_pos: usize,
+        all_rows: bool,
+    ) -> crate::tensor::Result<()> {
+        let bytes = encode_ple_payload(hidden, ple)?;
+        let pos = position(index_pos)?;
+        let pos = if all_rows { pos | ALL_ROWS } else { pos };
+        self.link
+            .post(self.sequence, pos, WireDType::Q8, vec![bytes.len() as u32], &bytes)
+            .map_err(link_error)
+    }
+
+    /// Hand `hidden`, a chunk of a prompt that is not its last, and the per-layer inputs `ple`
+    /// of the layers after this segment to the next segment, with no answer awaited.
+    pub fn post_ple_boundary_more(
+        &mut self,
+        hidden: &Tensor,
+        ple: Vec<Tensor>,
+        index_pos: usize,
+    ) -> crate::tensor::Result<()> {
+        let bytes = encode_ple_payload(hidden, ple)?;
+        let pos = position(index_pos)? | MORE;
+        self.link
+            .send(self.sequence, pos, WireDType::Q8, vec![bytes.len() as u32], &bytes)
+            .map_err(link_error)
+    }
+
+    /// Hand `hidden` and the M-RoPE position `pos` of each of its rows to the next segment as
+    /// a positioned boundary frame, the last chunk of a prompt. [`Self::receive_logits`] reads
+    /// the answer, after the answers of the frames posted before.
+    pub fn post_positioned_boundary(
+        &mut self,
+        hidden: &Tensor,
+        pos: &[[i32; 3]],
+        index_pos: usize,
+    ) -> crate::tensor::Result<()> {
+        let bytes = encode_positioned_payload(hidden, pos)?;
+        let at = position(index_pos)?;
+        self.link
+            .post(self.sequence, at, WireDType::Q8, vec![bytes.len() as u32], &bytes)
+            .map_err(link_error)
+    }
+
+    /// Hand `hidden`, a chunk of a prompt that is not its last, and the M-RoPE position `pos` of
+    /// each of its rows to the next segment, with no answer awaited.
+    pub fn positioned_boundary_more(
+        &mut self,
+        hidden: &Tensor,
+        pos: &[[i32; 3]],
+        index_pos: usize,
+    ) -> crate::tensor::Result<()> {
+        let bytes = encode_positioned_payload(hidden, pos)?;
+        let at = position(index_pos)? | MORE;
+        self.link
+            .send(self.sequence, at, WireDType::Q8, vec![bytes.len() as u32], &bytes)
+            .map_err(link_error)
+    }
+
     /// Hand `hidden`, a chunk of a prompt that is not its last, to the next segment, with no
     /// answer awaited. The prompt's last chunk goes by [`Self::boundary`].
     pub fn boundary_more(
@@ -339,6 +603,12 @@ impl SegmentLink {
     /// Drop the caches every later segment keeps for the sequence.
     pub fn end(&mut self) -> crate::tensor::Result<()> {
         self.control(0, vec![OP_END])
+    }
+
+    /// Tell every later segment the adapters its next frames select, each at its strength.
+    /// An empty list clears them. Every segment applies the selection to its own layers.
+    pub fn adapters(&mut self, wanted: &[(String, f32)]) -> crate::tensor::Result<()> {
+        self.control(0, encode_selection(wanted)?)
     }
 
     fn control(&mut self, layer_id: u32, bytes: Vec<u8>) -> crate::tensor::Result<()> {
@@ -464,7 +734,7 @@ fn handle(seg: &mut Segment<'_>, h: &FrameHeader, payload: &[u8]) -> Option<Repl
             };
             return answer_or_hand_on(seg, h, reply);
         }
-        Some(Some(OP_WIDE)) | None => {}
+        Some(Some(OP_WIDE)) | Some(Some(OP_PLE)) | Some(Some(OP_POSITIONED)) | None => {}
         Some(_) => {
             // A cut or an end gives up any streamed prompt of the sequence.
             seg.streams.remove(&seq);
@@ -534,6 +804,13 @@ fn control(
             seg.sequences.end(seg.model, seq);
             payload.to_vec()
         }
+        Some(&OP_ADAPTERS) => {
+            // The selection names adapters by name: each segment resolves what it holds and
+            // applies the selection to its own layers.
+            seg.model
+                .select_adapters(&decode_selection(&payload[1..])?)?;
+            payload.to_vec()
+        }
         Some(&OP_CUT) => {
             let new_len = h.layer_id as usize;
             let settle = match payload.len() > 1 {
@@ -590,7 +867,8 @@ fn run_boundary(
     more: bool,
 ) -> crate::tensor::Result<(usize, Option<Reply>)> {
     let all_rows = h.layer_id & ALL_ROWS != 0;
-    let wide = h.dtype == WireDType::Q8;
+    let wide = h.dtype == WireDType::Q8 && payload.first() == Some(&OP_WIDE);
+    let ple_in = h.dtype == WireDType::Q8 && payload.first() == Some(&OP_PLE);
     if wide != seg.model.cuts_wide() {
         return Err(invalid(match wide {
             true => "a wide boundary reached a model whose residual is not wide",
@@ -611,6 +889,8 @@ fn run_boundary(
         )));
     }
     (seg.pace)(h)?;
+    let ple_dim = seg.model.segment_ple_dim();
+    let own_layers = seg.model.segment_layers();
     let model = &mut *seg.model;
     // What the segment hands on, as a frame's parts, and the position after the chunk.
     let (out, end) = match wide_in {
@@ -632,19 +912,61 @@ fn run_boundary(
             (out, end)
         }
         None => {
-            let hidden = from_frame(h, payload)?;
-            let end = first + hidden.dim(1)?;
-            let out = match (seg.down.is_some(), all_rows) {
-                (true, true) => model.segment_interior_forward_all(hidden, first)?,
-                (true, false) => model.segment_interior_forward(hidden, first)?,
-                (false, true) => model
-                    .segment_tail_forward_all(hidden, first)?
-                    .to_dtype(DType::F32)?,
-                (false, false) => model
-                    .segment_tail_forward(hidden, first)?
-                    .to_dtype(DType::F32)?,
+            let positioned = h.dtype == WireDType::Q8 && payload.first() == Some(&OP_POSITIONED);
+            let (hidden, ple_in, pos) = match (ple_in, positioned) {
+                (true, _) => {
+                    let (h, p) = decode_ple_payload(payload, ple_dim)?;
+                    (h, Some(p), None)
+                }
+                (false, true) => {
+                    let (h, p) = decode_positioned_payload(payload)?;
+                    (h, None, Some(p))
+                }
+                (false, false) => (from_frame(h, payload)?, None, None),
             };
-            (to_frame(&out)?, end)
+            let end = first + hidden.dim(1)?;
+            // The segment uses the per-layer inputs of its own layers and hands on the rest.
+            // A frame that carries the inputs of fewer layers than the segment holds is an error.
+            let (own, rest) = match ple_in {
+                Some(mut own) => {
+                    if own.len() < own_layers {
+                        return Err(invalid(
+                            "pipeline segment: PLE boundary misses the inputs of its layers",
+                        ));
+                    }
+                    let rest = own.split_off(own_layers);
+                    (Some(own), (!rest.is_empty()).then_some(rest))
+                }
+                None => (None, None),
+            };
+            let down = seg.down.is_some();
+            let forward = |model: &mut GenericHeteroTransformer| match (down, all_rows) {
+                (true, true) => model.segment_interior_forward_all(hidden, own, first),
+                (true, false) => model.segment_interior_forward(hidden, own, first),
+                (false, true) => model
+                    .segment_tail_forward_all(hidden, own, first)?
+                    .to_dtype(DType::F32),
+                (false, false) => model
+                    .segment_tail_forward(hidden, own, first)?
+                    .to_dtype(DType::F32),
+            };
+            // A positioned boundary's rows rotate at the positions it carries.
+            let out = match &pos {
+                Some(pos) => model.at_mrope_positions(pos, forward)?,
+                None => forward(model)?,
+            };
+            let out = match (down, rest, pos) {
+                (true, Some(rest), _) => {
+                    let bytes = encode_ple_payload(&out, rest)?;
+                    (WireDType::Q8, vec![bytes.len() as u32], bytes)
+                }
+                (true, None, Some(pos)) => {
+                    let bytes = encode_positioned_payload(&out, &pos)?;
+                    (WireDType::Q8, vec![bytes.len() as u32], bytes)
+                }
+                _ => to_frame(&out)?,
+            };
+            (out, end)
         }
     };
     let (dtype, shape, bytes) = out;
@@ -789,6 +1111,51 @@ mod tests {
 
     const LAYERS: usize = 4;
 
+    /// A selection of several adapters crosses the link whole: each name with its strength.
+    #[test]
+    fn a_selection_of_adapters_reads_back_as_written() {
+        let wanted = vec![("attention".to_string(), 0.5f32), ("full".to_string(), 1.0)];
+        let bytes = encode_selection(&wanted).unwrap();
+        assert_eq!(bytes[0], OP_ADAPTERS);
+        assert_eq!(decode_selection(&bytes[1..]).unwrap(), wanted);
+        assert!(decode_selection(&bytes[1..bytes.len() - 1]).is_err());
+    }
+
+    /// A PLE boundary crosses the link whole: the hidden state and each later layer's inputs.
+    /// A frame cut short, or whose inputs do not fill whole layers, is refused.
+    #[test]
+    fn a_ple_boundary_reads_back_as_written() {
+        let values = |n: usize, from: f32| (0..n).map(|i| from + i as f32).collect::<Vec<_>>();
+        let hidden = Tensor::from_vec(values(2 * 3, 0.0), (1usize, 2usize, 3usize), &Device::Cpu)
+            .unwrap();
+        let layer = |from| Tensor::from_vec(values(2 * 4, from), (1usize, 2usize, 4usize), &Device::Cpu)
+            .unwrap();
+        let bytes = encode_ple_payload(&hidden, vec![layer(10.0), layer(20.0)]).unwrap();
+        assert_eq!(bytes[0], OP_PLE);
+        let (h, ple) = decode_ple_payload(&bytes, 4).unwrap();
+        assert_eq!(row(&h), row(&hidden));
+        assert_eq!(ple.len(), 2);
+        assert_eq!(row(&ple[1]), row(&layer(20.0)));
+        assert!(decode_ple_payload(&bytes[..bytes.len() - 4], 4).is_err());
+        assert!(decode_ple_payload(&bytes[..6], 4).is_err());
+    }
+
+    /// A positioned boundary reads back as written, and one without a position per row fails.
+    #[test]
+    fn a_positioned_boundary_reads_back_as_written() {
+        let values = (0..2 * 3).map(|i| i as f32).collect::<Vec<_>>();
+        let hidden = Tensor::from_vec(values, (1usize, 2usize, 3usize), &Device::Cpu).unwrap();
+        let pos = [[4, 4, 4], [5, 6, 7]];
+        let bytes = encode_positioned_payload(&hidden, &pos).unwrap();
+        assert_eq!(bytes[0], OP_POSITIONED);
+        let (h, back) = decode_positioned_payload(&bytes).unwrap();
+        assert_eq!(row(&h), row(&hidden));
+        assert_eq!(back, pos.to_vec());
+        assert!(decode_positioned_payload(&bytes[..bytes.len() - 12]).is_err());
+        assert!(decode_positioned_payload(&bytes[..6]).is_err());
+        assert!(encode_positioned_payload(&hidden, &pos[..1]).is_err());
+    }
+
     fn ids(v: &[u32]) -> Tensor {
         Tensor::from_vec(v.to_vec(), (1usize, v.len()), &Device::Cpu).unwrap()
     }
@@ -849,8 +1216,8 @@ mod tests {
                    toks: &[u32],
                    pos: usize| {
             let want = row(&whole.forward(&ids(toks), pos).unwrap());
-            let boundary = head.segment_head_forward(&ids(toks), pos).unwrap();
-            let got = row(&link.boundary(&boundary, pos).unwrap());
+            let (h, _) = head.segment_head_forward(&ids(toks), pos).unwrap();
+            let got = row(&link.boundary(&h, pos).unwrap());
             assert_eq!(got, want, "tokens {toks:?} at {pos} over cuts {cuts:?}");
         };
         run(&mut whole, &mut head, &mut link, &[1, 4, 2, 9, 3, 5], 0);
@@ -859,8 +1226,8 @@ mod tests {
         // A verify batch: every token's logits come back through the whole chain.
         let batch = ids(&[5, 1]);
         let want = row(&whole.forward_all(&batch, 8).unwrap());
-        let boundary = head.segment_head_forward_all(&batch, 8).unwrap();
-        let got = row(&link.boundary_all(&boundary, 8).unwrap());
+        let (h, _) = head.segment_head_forward_all(&batch, 8).unwrap();
+        let got = row(&link.boundary_all(&h, 8).unwrap());
         assert_eq!(got, want, "verify over cuts {cuts:?}");
         whole.trim_kv(8);
         head.trim_kv(8);

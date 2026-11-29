@@ -239,10 +239,172 @@ fn write_wide_full(
     path
 }
 
+/// Streams and rank of the tiny wide residual: the copies of a row a cut boundary carries, and
+/// the rank of each mixer's gate.
+pub(crate) const HYPER_STREAMS: usize = 2;
+pub(crate) const HYPER_RANK: usize = 4;
+
+/// The header keys of the tiny wide residual, beside those of [`metadata`].
+fn hyper_keys() -> Vec<(String, Value)> {
+    [
+        (
+            "llama.hyper_connection.count".into(),
+            Value::U32(HYPER_STREAMS as u32),
+        ),
+        (
+            "llama.hyper_connection.low_rank".into(),
+            Value::U32(HYPER_RANK as u32),
+        ),
+    ]
+    .to_vec()
+}
+
+/// The tensors of a model of `layers` blocks with a hyper wide residual: those of [`entries`]
+/// beside the two mixers every layer carries and the mixer that stands for the final norm.
+/// A mixer reads the whole residual, so its gate takes `streams * EMBD` columns.
+pub(crate) fn hyper_entries(layers: usize) -> Vec<GgufEntry> {
+    let mut seed = 7u32;
+    let mut entry = |name: String, dims: Vec<usize>| -> GgufEntry {
+        let n: usize = dims.iter().product();
+        let data = (0..n)
+            .flat_map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (((seed >> 16) as f32 / 65536.0 - 0.5) * 0.4).to_le_bytes()
+            })
+            .collect();
+        GgufEntry {
+            name,
+            dims,
+            dtype: GgmlDType::F32,
+            data,
+        }
+    };
+    // The norm scale of every stream, the gate down to the rank, the gate back to the streams
+    // and the per-stream write weights.
+    let mut mixer = |stem: String, inject: bool| -> Vec<GgufEntry> {
+        let wide = HYPER_STREAMS * EMBD;
+        let parts = [
+            entry(format!("{stem}_norm.weight"), vec![wide]),
+            entry(format!("{stem}_down.weight"), vec![HYPER_RANK, wide]),
+            entry(format!("{stem}_up.weight"), vec![wide, HYPER_RANK]),
+        ];
+        match inject {
+            true => parts
+                .into_iter()
+                .chain([entry(
+                    format!("{stem}_inject.weight"),
+                    vec![HYPER_STREAMS, wide],
+                )])
+                .collect(),
+            false => parts.into_iter().collect(),
+        }
+    };
+    let per_layer: Vec<GgufEntry> = (0..layers)
+        .flat_map(|il| {
+            mixer(format!("blk.{il}.hc_attn"), true)
+                .into_iter()
+                .chain(mixer(format!("blk.{il}.hc_ffn"), true))
+        })
+        .collect();
+    // The final mixer writes back to nothing: it collapses the streams into the row the head
+    // reads, so it carries no write weights.
+    entries(layers)
+        .into_iter()
+        .chain(mixer("output_hc".into(), false))
+        .chain(per_layer)
+        .collect()
+}
+
+/// The model of [`write`] with a hyper wide residual, written as [`write`] writes it.
+pub(crate) fn write_hyper(tag: &str, layers: usize) -> std::path::PathBuf {
+    let dir = crate::test_dir(&format!("loken-tiny-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.gguf");
+    let keys: Vec<(String, Value)> = metadata(layers).into_iter().chain(hyper_keys()).collect();
+    write_gguf_with_metadata(&path, &keys, &hyper_entries(layers)).unwrap();
+    path
+}
+
 pub(crate) fn remove(path: &std::path::Path) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// The per-layer input width of the tiny PLE model: small enough to keep the table tiny.
+pub(crate) const PLE_DIM: usize = 4;
+
+/// The header keys that make a tiny model carry per-layer inputs, beside those of [`metadata`].
+fn ple_keys() -> Vec<(String, Value)> {
+    [
+        (
+            "llama.embedding_length_per_layer_input".into(),
+            Value::U32(PLE_DIM as u32),
+        ),
+    ]
+    .to_vec()
+}
+
+/// The tensors of a model of `layers` blocks with per-layer inputs: those of [`entries`] beside
+/// the global PLE tensors and the per-layer PLE tensors every layer carries.
+pub(crate) fn ple_entries(layers: usize) -> Vec<GgufEntry> {
+    let mut seed = 7u32;
+    let mut entry = |name: String, dims: Vec<usize>| -> GgufEntry {
+        let n: usize = dims.iter().product();
+        let data = (0..n)
+            .flat_map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (((seed >> 16) as f32 / 65536.0 - 0.5) * 0.4).to_le_bytes()
+            })
+            .collect();
+        GgufEntry {
+            name,
+            dims,
+            dtype: GgmlDType::F32,
+            data,
+        }
+    };
+    let norm = |name: String, width: usize| GgufEntry {
+        name,
+        dims: vec![width],
+        dtype: GgmlDType::F32,
+        data: (0..width)
+            .flat_map(|_| 1.0f32.to_le_bytes())
+            .collect(),
+    };
+    let wide = layers * PLE_DIM;
+    let globals = [
+        entry("per_layer_token_embd.weight".into(), vec![VOCAB, wide]),
+        entry("per_layer_model_proj.weight".into(), vec![wide, EMBD]),
+        norm("per_layer_proj_norm.weight".into(), PLE_DIM),
+    ];
+    let per_layer: Vec<GgufEntry> = (0..layers)
+        .flat_map(|il| {
+            [
+                entry(format!("blk.{il}.inp_gate.weight"), vec![PLE_DIM, EMBD]),
+                entry(format!("blk.{il}.proj.weight"), vec![EMBD, PLE_DIM]),
+                norm(format!("blk.{il}.post_norm.weight"), EMBD),
+            ]
+        })
+        .collect();
+    entries(layers)
+        .into_iter()
+        .chain(globals)
+        .chain(per_layer)
+        .collect()
+}
+
+/// The model of [`write`] with per-layer inputs, written as [`write`] writes it.
+pub(crate) fn write_ple(tag: &str, layers: usize) -> std::path::PathBuf {
+    let dir = crate::test_dir(&format!("loken-tiny-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.gguf");
+    let keys: Vec<(String, Value)> =
+        metadata(layers).into_iter().chain(ple_keys()).collect();
+    write_gguf_with_metadata(&path, &keys, &ple_entries(layers)).unwrap();
+    path
 }
 
 /// The model at `path` loaded whole on the host, its cache unquantised.

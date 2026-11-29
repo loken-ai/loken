@@ -1098,7 +1098,11 @@ impl LlmEngine {
                             let model = with_companion_draft(model, &model_file, layer_share);
                             try_wrap_with_vision(
                                 model,
-                                projector_blob.as_deref().filter(|_| layer_share.is_none()),
+                                // The tower's rows splice in before the first layer.
+                                // A share loads it when it holds that layer.
+                                projector_blob
+                                    .as_deref()
+                                    .filter(|_| layer_share.is_none_or(|(first, _)| first == 0)),
                                 demand.whole().saturating_sub(demand.block_bytes + demand.head_bytes),
                                 &vision_vocab,
                             )?

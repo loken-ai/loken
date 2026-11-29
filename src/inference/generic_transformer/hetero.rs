@@ -983,7 +983,7 @@ impl GenericHeteroTransformer {
             let (h, p) = self.embed_stage(&ids.narrow(1, off, n)?, index_pos + off)?;
             ngram_rows.push(self.ngram.as_ref().and_then(|g| g.pending.clone()));
             hidden.push(Some(h));
-            ple.push(p);
+            ple.push(p.map(|(own, _)| own));
             spans.push((off, n));
             off += n;
         }
@@ -3976,7 +3976,8 @@ impl GenericHeteroTransformer {
         let mut since = std::time::Instant::now();
         let (hidden, ple_inputs) = self.embed_stage(input_ids, index_pos)?;
         forward_mark("forward: embedding", &mut since);
-        let (hidden, on_cuda) = self.run_layers(hidden, ple_inputs, index_pos, seq_len)?;
+        let (hidden, on_cuda) =
+            self.run_layers(hidden, ple_inputs.map(|(own, _)| own), index_pos, seq_len)?;
         forward_mark("forward: layers", &mut since);
         // A prompt chunk also goes through the draft head, so the head's cache holds the prompt
         // by the time the first token is drafted.
@@ -4046,7 +4047,7 @@ impl GenericHeteroTransformer {
         &mut self,
         input_ids: &Tensor,
         index_pos: usize,
-    ) -> Result<(Tensor, Option<Vec<Tensor>>)> {
+    ) -> Result<(Tensor, Option<(Vec<Tensor>, Vec<Tensor>)>)> {
         let (_, seq_len) = input_ids.dims2()?;
 
         // Small-model CPU prefill: route the activation quantize onto the same
@@ -4104,10 +4105,13 @@ impl GenericHeteroTransformer {
         };
 
         // -- Compute PLE per-layer inputs (Gemma4) ------------------------
-        let ple_inputs: Option<Vec<Tensor>> = if self.ple_dim > 0 {
+        let ple_inputs: Option<(Vec<Tensor>, Vec<Tensor>)> = if self.ple_dim > 0 {
             if let (Some(model_proj), Some(proj_norm)) = (&self.ple_model_proj, &self.ple_proj_norm)
             {
-                let n_layers = self.layers.len();
+                // Use the whole stack's layer count: the projection projects to every layer's
+                // PLE slice, not only the segment's own. A segment then keeps its own slice for
+                // its layers and hands the rest on with the boundary.
+                let n_layers = self.config.n_layers;
                 let (b, seq_h, _) = hidden.dims3()?;
                 let ple_scale = (self.ple_dim as f64).sqrt();
                 // Token embeddings: use Embedding if available, else QTensor per-row dequant.
@@ -4169,7 +4173,23 @@ impl GenericHeteroTransformer {
                 for i in 0..n_layers {
                     per_layer.push(ple.i((.., i, ..))?.reshape((b, seq_h, self.ple_dim))?);
                 }
-                Some(per_layer)
+                // The segment's own layers keep their PLE inputs for `run_layers`; the rest
+                // cross the boundary to the segments that run those layers.
+                let (own, rest) = match self.layers.len() < n_layers {
+                    true => {
+                        let mut own = Vec::new();
+                        let mut rest = Vec::new();
+                        for (i, t) in per_layer.into_iter().enumerate() {
+                            match i >= self.first_layer && i < self.first_layer + self.layers.len() {
+                                true => own.push(t),
+                                false => rest.push(t),
+                            }
+                        }
+                        (own, rest)
+                    }
+                    false => (per_layer, Vec::new()),
+                };
+                Some((own, rest))
             } else {
                 None
             }
@@ -4322,13 +4342,14 @@ impl GenericHeteroTransformer {
 
             // Shared KV: layers >= first_kv_own compute their own K/V;
             // layers after that reuse K/V from reference layers.
-            let n_layers = self.layers.len();
             let shared_kv_n = self.config.shared_kv_layers;
-            let first_kv_shared = if shared_kv_n > 0 {
-                n_layers - shared_kv_n
+            // The first shared layer in the whole stack, moved to this segment's index space.
+            let first_shared = if shared_kv_n > 0 {
+                self.config.n_layers - shared_kv_n
             } else {
-                n_layers
+                self.config.n_layers
             };
+            let first_kv_shared = first_shared.saturating_sub(self.first_layer);
 
             // Run all layers in segment
             // THE per-layer loop of the decode path: every request walks the placement
