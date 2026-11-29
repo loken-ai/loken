@@ -21,6 +21,28 @@ pub fn flash_decode(
     kv_len: usize,
     head_dim: usize,
 ) -> Result<Option<Tensor>> {
+    flash_decode_split(
+        q,
+        k,
+        v,
+        (mask, sinks),
+        scale,
+        (batch, n_head, n_kv, kv_len, head_dim),
+        None,
+    )
+}
+
+/// [`flash_decode`] with the keys cut in `nsplit` splits when given, 1 for the serial kernel, in
+/// the splits the card takes otherwise: the microbench sweeps the count around the card's.
+pub fn flash_decode_split(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    (mask, sinks): (Option<&Tensor>, Option<&Tensor>),
+    scale: f32,
+    (batch, n_head, n_kv, kv_len, head_dim): (usize, usize, usize, usize, usize),
+    nsplit: Option<usize>,
+) -> Result<Option<Tensor>> {
     use crate::tensor::cuda_ext::DevicePtr;
     use crate::tensor::StorageView::Cuda as C;
     use core::ffi::c_void;
@@ -33,6 +55,13 @@ pub fn flash_decode(
     {
         return Ok(None);
     }
+    let shape = (batch, n_head, n_kv, kv_len, head_dim);
+    let forced = match nsplit {
+        Some(n) => Some(n),
+        None => timed_decode_splits(q, (mask, sinks), shape, |n| {
+            flash_decode_split(q, k, v, (mask, sinks), scale, shape, Some(n)).map(drop)
+        }),
+    };
     let q = q.contiguous()?;
     let kst_lay = k.layout();
     let kst = kst_lay.stride();
@@ -84,19 +113,11 @@ pub fn flash_decode(
                     as *const f32;
             }
         }
-        // Split-K when kv is large: the serial one-warp/head scan leaves the GPU
-        // idle (qwen3.5 launch-bound). Tiered nsplit (held to {32,64,128} so the F32
-        // scratch is one of 3 fixed sizes - same mempool-friendliness as the gpt-oss
-        // path). Mathematically identical to the serial kernel (log-sum-exp merge).
-        let nsplit: usize = if kv_len >= 3072 {
-            128
-        } else if kv_len >= 1024 {
-            64
-        } else if kv_len >= 384 {
-            32
-        } else {
-            1
-        };
+        // Split-K when kv is long: the serial scan, a warp a head, leaves the card idle.
+        // A power of two keeps the F32 scratch to few sizes as kv grows.
+        // Mathematically identical to the serial kernel (log-sum-exp merge).
+        let resident = card_resident_warps(&q).unwrap_or(batch * n_head);
+        let nsplit = forced.unwrap_or_else(|| decode_splits(resident, batch * n_head, kv_len));
         if nsplit > 1 {
             let part_m =
                 unsafe { Tensor::empty((batch, n_head, nsplit), DType::F32, &q.device())? };
@@ -928,4 +949,86 @@ mod sigmoid_mul_tests {
             .fold(0f32, f32::max);
         assert!(gap < 2e-3, "gap {gap}");
     }
+}
+
+/// The splits of [`flash_decode`] over these inputs, timed once per card, shape and power of two
+/// of keys at its first call outside a graph recording: `None` at the `reference` level and
+/// while a graph records, and the caller takes [`decode_splits`].
+///
+/// `run` runs the attention at a split count.
+/// Every power of two up to the square root of the keys is timed on the call's own inputs.
+/// Past that root the combine reads more partials than a split scans keys.
+/// The count of the lowest median wins.
+pub fn timed_decode_splits(
+    q: &Tensor,
+    (mask, sinks): (Option<&Tensor>, Option<&Tensor>),
+    (batch, n_head, n_kv, kv_len, head_dim): (usize, usize, usize, usize, usize),
+    run: impl Fn(usize) -> Result<()>,
+) -> Option<usize> {
+    type Key = (usize, usize, usize, usize, usize, bool, bool, usize);
+    static CHOSEN: std::sync::OnceLock<crate::tensor::choice::Remembered<Key, usize>> =
+        std::sync::OnceLock::new();
+    let device = q.device();
+    if crate::tensor::choice::fixed_order() || crate::tensor::cuda_ext::capture_active(&device) {
+        return None;
+    }
+    let ordinal = device.as_cuda_device().ok()?.0.ordinal();
+    let bucket = kv_len.next_power_of_two();
+    let key = (
+        ordinal,
+        batch,
+        n_head,
+        n_kv,
+        head_dim,
+        mask.is_some(),
+        sinks.is_some(),
+        bucket,
+    );
+    let chosen = CHOSEN.get_or_init(Default::default);
+    let id = crate::tensor::cuda::pick_identity(&device.as_cuda_device().ok()?.0);
+    let shape = format!("{key:?}");
+    crate::tensor::choice::kept(
+        chosen,
+        &key,
+        ("decode attention splits", &id, &shape),
+        || {
+            let counts: Vec<usize> = std::iter::successors(Some(1usize), |n| Some(n * 2))
+                .take_while(|n| *n <= kv_len.isqrt().max(1))
+                .collect();
+            let started = std::time::Instant::now();
+            let run = &run;
+            let runs: Vec<Box<dyn Fn() -> Result<()> + '_>> = counts
+                .iter()
+                .map(|&n| Box::new(move || run(n)) as Box<dyn Fn() -> Result<()> + '_>)
+                .collect();
+            let t = crate::tensor::choice::timings(
+                &runs,
+                1,
+                || Ok(()),
+                || device.synchronize(),
+                |t| (1..runs.len()).all(|i| (0..i).all(|j| t.settled(i, j))),
+            )
+            .ok()?;
+            let best = (0..counts.len()).min_by(|a, b| t.median[*a].total_cmp(&t.median[*b]))?;
+            crate::tensor::choice::log_pick(
+                "decode attention splits",
+                &format!(
+                "{batch} rows x {n_head} heads over {n_kv}, head {head_dim}, up to {bucket} keys"
+            ),
+                &format!("card {ordinal}"),
+                &counts[best].to_string(),
+                &format!(
+                    "medians {:?} us for {:?} splits at {kv_len} keys, {} rounds in {} ms",
+                    t.median
+                        .iter()
+                        .map(|v| (v * 10.0).round() / 10.0)
+                        .collect::<Vec<_>>(),
+                    counts,
+                    t.rounds,
+                    started.elapsed().as_millis()
+                ),
+            );
+            Some(counts[best])
+        },
+    )
 }

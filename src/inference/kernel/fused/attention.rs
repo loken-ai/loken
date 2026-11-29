@@ -23,6 +23,34 @@ pub fn paged_flash_decode(
     block_size: usize,
     max_blocks: usize,
 ) -> Result<Option<Tensor>> {
+    paged_flash_decode_split(
+        q,
+        kp,
+        vp,
+        block_table,
+        seq_lens,
+        scale,
+        (batch, n_head, n_kv, head_dim),
+        (block_size, max_blocks),
+        None,
+    )
+}
+
+/// [`paged_flash_decode`] with the KV cut in `nsplit` splits when given, in the splits the card
+/// takes otherwise: the microbench sweeps the count around the card's.
+#[allow(clippy::too_many_arguments)]
+pub fn paged_flash_decode_split(
+    q: &Tensor,
+    kp: &Tensor,
+    vp: &Tensor,
+    block_table: &Tensor,
+    seq_lens: &Tensor,
+    scale: f32,
+    (batch, n_head, n_kv, head_dim): (usize, usize, usize, usize),
+    (block_size, max_blocks): (usize, usize),
+    nsplit: Option<usize>,
+) -> Result<Option<Tensor>> {
+    let forced = nsplit;
     use crate::tensor::cuda_ext::DevicePtr;
     use crate::tensor::StorageView::Cuda as C;
     use core::ffi::c_void;
@@ -39,19 +67,12 @@ pub fn paged_flash_decode(
     let out = unsafe { Tensor::empty((batch, n_head, head_dim), DType::F16, &q.device())? };
     let dev = q.device().as_cuda_device()?;
     let stream = dev.cuda_stream().cu_stream() as i64;
-    // KV-split: split each (head,batch) KV scan across `nsplit` z-blocks so a single
-    // low-batch decode FILLS the GPU instead of running just n_head warps serially over
-    // the whole sequence (the batch=1 long-context collapse). `nsplit` depends only on
-    // batchxn_head (constant per CUDA-graph capture); the per-split KV range is derived
-    // from on-device `seq_lens` at exec time, so it stays correct as the sequence grows
-    // across graph replays. Well-filled grids (large batch) keep `nsplit==1` -> the plain
-    // serial kernel, no combine overhead.
-    // A/B: 512->1024 won (+6-14%); 1024->2048 NEUTRAL (mistral-nemo
-    // CB N=1/8/16 = 88/388/535 vs 90/390/527, all ±2% noise) - 1024 is the
-    // occupancy sweet spot; extra splits' combine overhead offsets the fill.
-    // The residual N=8 vs-vLLM gap is in the mmq GEMM / attention kernel, NOT here.
-    const TARGET_WARPS: usize = 1024;
-    const MAX_NSPLIT: usize = 64;
+    // KV-split: each (head, batch) KV scan is cut across `nsplit` z-blocks, so a decode of
+    // few rows fills the card instead of running a warp a head over the whole sequence.
+    // `nsplit` depends on the grid and the block table's width alone, constant per graph.
+    // Each split reads its KV range from the on-device `seq_lens`, so it stays correct as the
+    // sequence grows across replays.
+    // A grid that fills the card's resident warps keeps `nsplit` 1: the plain kernel.
     // The query heads one block of the GQA kernel serves, sharing their KV head; `None` for a
     // shape only the one-warp-per-head kernels take.
     let gqa_heads = paged_gqa_heads(n_head, n_kv, head_dim, feat, q.layout().start_offset());
@@ -60,7 +81,18 @@ pub fn paged_flash_decode(
         None => batch * n_head,
     }
     .max(1);
-    let nsplit = TARGET_WARPS.div_ceil(lanes).clamp(1, MAX_NSPLIT);
+    let resident = card_resident_warps(&q).unwrap_or(lanes);
+    let capacity = max_blocks * block_size;
+    let nsplit = forced
+        .or_else(|| {
+            timed_paged_splits(
+                &q,
+                (kp, vp),
+                (batch, n_head, n_kv, head_dim),
+                (block_size, max_blocks),
+            )
+        })
+        .unwrap_or_else(|| paged_splits(resident, lanes, head_dim, capacity));
     let parts = if nsplit > 1 {
         let n = batch * n_head * nsplit;
         let pm = unsafe { Tensor::empty((n,), DType::F32, &q.device())? };
@@ -198,6 +230,150 @@ pub fn paged_flash_decode(
     Ok(None)
 }
 
+/// Warps the card of `t` holds resident at once, or `None` off a card.
+pub(crate) fn card_resident_warps(t: &Tensor) -> Option<usize> {
+    let dev = t.device().as_cuda_device().ok()?;
+    dev.0.mmq_device_info().ok().map(|i| i.resident_warps())
+}
+
+/// The splits of a decode attention over `kv_len` keys whose grid runs `warps` warps for each
+/// split: a power of two, so the scratch takes few sizes as the cache grows.
+/// Enough splits that the grid fills the card's `resident` warps.
+/// No more than the square root of `kv_len`.
+/// A split scans its keys one after another and the combine reads the splits one after another,
+/// so the 2 serial runs are equal there and their sum is shortest.
+/// 1 when no split pays: the plain kernel.
+pub(crate) fn decode_splits(resident: usize, warps: usize, kv_len: usize) -> usize {
+    let fill = resident.div_ceil(warps.max(1)).next_power_of_two();
+    let balance = kv_len.isqrt().max(1);
+    let balance = 1usize << balance.ilog2();
+    fill.min(balance)
+}
+
+/// The splits of the paged decode for this shape on the card of `q`, timed once per card and
+/// shape: `None` at the `reference` level, while a graph records, or when the timing fails, and
+/// the caller takes [`paged_splits`].
+///
+/// The split count is fixed for a graph while the keys grow, so the timing runs every sequence
+/// at the block table's capacity.
+/// It reads the call's own key and value pool `kp`, `vp`: the kernel only reads them, so their
+/// contents do not matter, and no memory grows with the capacity.
+/// The timed block table walks the pool's pages.
+/// Its scratch is first taken once without the retrying allocation: on a card without that
+/// room the timing is left out, so it never makes the pool give memory back.
+/// Every power of two up to twice [`paged_balance`] is timed, and the count of the lowest
+/// median wins.
+pub fn timed_paged_splits(
+    q: &Tensor,
+    (kp, vp): (&Tensor, &Tensor),
+    (batch, n_head, n_kv, head_dim): (usize, usize, usize, usize),
+    (block_size, max_blocks): (usize, usize),
+) -> Option<usize> {
+    type Key = (usize, usize, usize, usize, usize, usize, usize);
+    static CHOSEN: OnceLock<crate::tensor::choice::Remembered<Key, usize>> = OnceLock::new();
+    let device = q.device();
+    if crate::tensor::choice::fixed_order() || crate::tensor::cuda_ext::capture_active(&device) {
+        return None;
+    }
+    let card = device.as_cuda_device().ok()?;
+    let ordinal = card.0.ordinal();
+    let key = (
+        ordinal, batch, n_head, n_kv, head_dim, block_size, max_blocks,
+    );
+    let id = crate::tensor::cuda::pick_identity(&card.0);
+    let shape = format!("{key:?}");
+    let place = ("paged decode attention splits", &id, shape.as_str());
+    crate::tensor::choice::kept(CHOSEN.get_or_init(Default::default), &key, place, || {
+        let started = std::time::Instant::now();
+        let capacity = max_blocks * block_size;
+        let pages = (kp.dims().first().copied().unwrap_or(0) / block_size.max(1)).max(1);
+        let most = 2 * paged_balance(head_dim, capacity);
+        let counts: Vec<usize> = std::iter::successors(Some(1usize), |n| Some(n * 2))
+            .take_while(|n| *n <= most.min(max_blocks.max(1)))
+            .collect();
+        // The output and the partials of the widest count, taken once without a retry.
+        let widest = counts.last().copied().unwrap_or(1);
+        let scratch = batch * n_head * (head_dim + widest * (head_dim + 2));
+        drop(unsafe { card.0.stream().alloc::<f32>(scratch) }.ok()?);
+        let table: Vec<i32> = (0..batch * max_blocks)
+            .map(|i| (i % pages) as i32)
+            .collect();
+        let table = Tensor::from_vec(table, (batch, max_blocks), &device).ok()?;
+        let lens = Tensor::from_vec(vec![capacity as i32; batch], batch, &device).ok()?;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let (table, lens) = (&table, &lens);
+        let runs: Vec<Box<dyn Fn() -> Result<()> + '_>> = counts
+            .iter()
+            .map(|&n| {
+                Box::new(move || {
+                    paged_flash_decode_split(
+                        q,
+                        kp,
+                        vp,
+                        table,
+                        lens,
+                        scale,
+                        (batch, n_head, n_kv, head_dim),
+                        (block_size, max_blocks),
+                        Some(n),
+                    )
+                    .map(drop)
+                }) as Box<dyn Fn() -> Result<()> + '_>
+            })
+            .collect();
+        let t = crate::tensor::choice::timings(
+            &runs,
+            1,
+            || Ok(()),
+            || device.synchronize(),
+            |t| (1..runs.len()).all(|i| (0..i).all(|j| t.settled(i, j))),
+        )
+        .ok()?;
+        let best = (0..counts.len()).min_by(|a, b| t.median[*a].total_cmp(&t.median[*b]))?;
+        crate::tensor::choice::log_pick(
+            "paged decode attention splits",
+            &format!("{batch} rows x {n_head} heads over {n_kv}, head {head_dim}, {capacity} keys"),
+            &format!("card {ordinal}"),
+            &counts[best].to_string(),
+            &format!(
+                "medians {:?} us for {:?} splits, {} rounds in {} ms",
+                t.median
+                    .iter()
+                    .map(|v| (v * 10.0).round() / 10.0)
+                    .collect::<Vec<_>>(),
+                counts,
+                t.rounds,
+                started.elapsed().as_millis()
+            ),
+        );
+        Some(counts[best])
+    })
+}
+
+/// The most splits of the paged decode over a block table of `capacity` keys at head `head_dim`:
+/// the square root of the steps a split takes over the capacity.
+/// The combine reads the splits one after another while a split scans its steps one after
+/// another.
+/// A step is the tokens a block holds at a time: each of its warps holds 32 lanes over rows of
+/// `head_dim / 8` lanes.
+pub(crate) fn paged_balance(head_dim: usize, capacity: usize) -> usize {
+    let step = (32 / (head_dim / 8).max(1)).max(1) * PAGED_GQA_WARPS;
+    (capacity / step).isqrt().max(1)
+}
+
+/// The splits of the paged decode whose grid runs `lanes` warps a split: as many as fill the
+/// card's `resident` warps, at most [`paged_balance`].
+pub fn paged_splits(resident: usize, lanes: usize, head_dim: usize, capacity: usize) -> usize {
+    resident
+        .div_ceil(lanes.max(1))
+        .min(paged_balance(head_dim, capacity))
+        .max(1)
+}
+
+/// The warps one (head, split) of the multi-warp split decode kernel runs (`W` in
+/// `tp_mw_flash_decode_split`).
+const MULTI_WARP_SPLIT_WARPS: usize = 4;
+
 /// The warps of one block of the paged GQA decode kernel (`PGQ_WARPS` in `flash_decode_f16.cu`).
 const PAGED_GQA_WARPS: usize = 4;
 
@@ -224,20 +400,106 @@ fn paged_gqa_heads(
     [4, 2, 1].into_iter().find(|gb| groups.is_multiple_of(*gb))
 }
 
-/// Split count over the KV axis for flash-prefill (batch==1). The plain grid has
-/// `nqblk*n_head` warps (~1024 at seq_q=512); at late chunks each warp serially
-/// scans the whole KV, starving the GPU. Split so total blocks fill the device
-/// (~target warps), but keep each split's KV chunk >= a few WMMA tiles so the
-/// per-split fixed cost (Q stage + combine) stays amortized.
-pub(super) fn pick_prefill_nsplit(n_head: usize, seq_q: usize, seq_kv: usize) -> usize {
-    const TARGET_WARPS: usize = 8192;
-    const MAX_NSPLIT: usize = 32;
-    let nqblk = seq_q.div_ceil(16);
-    let base_warps = (nqblk * n_head).max(1);
-    let by_fill = TARGET_WARPS.div_ceil(base_warps);
-    // Don't over-split short KV: keep >= 256 kv tokens (16 tiles) per split.
-    let by_work = (seq_kv / 256).max(1);
-    by_fill.min(by_work).clamp(1, MAX_NSPLIT)
+/// Split count over the KV axis for flash-prefill (batch==1) on the card of `q`.
+/// The plain grid has a warp for each 16 queries of each head.
+/// At late chunks each warp scans the whole KV alone and the card starves.
+/// Enough splits that the grid fills the card's resident warps.
+/// No more than the square root of the KV tiles of 16 keys a warp scans.
+/// A split scans its tiles one after another and the combine reads the splits one after another,
+/// so the 2 serial runs are equal there and their sum is shortest.
+pub(crate) fn pick_prefill_nsplit(q: &Tensor, n_head: usize, seq_q: usize, seq_kv: usize) -> usize {
+    // Queries and keys of one tensor-core tile of the kernel.
+    const TILE: usize = 16;
+    let base_warps = (seq_q.div_ceil(TILE) * n_head).max(1);
+    let resident = card_resident_warps(q).unwrap_or(base_warps);
+    let by_fill = resident.div_ceil(base_warps);
+    let by_work = (seq_kv / TILE).isqrt().max(1);
+    let nsplit = by_fill.min(by_work).max(1);
+    crate::tensor::choice::log_pick_once(&("prefill splits", resident, base_warps, nsplit), || {
+        [
+            "flash prefill splits".into(),
+            format!("{seq_q} queries x {n_head} heads"),
+            format!("{resident} resident warps"),
+            nsplit.to_string(),
+            format!("first at {seq_kv} keys"),
+        ]
+    });
+    nsplit
+}
+
+/// The splits of [`flash_prefill_f16`] over these inputs, timed once per card, shape and power
+/// of two of queries and of keys: `None` at the `reference` level, while a graph records, or
+/// when the timing fails, and the caller takes [`pick_prefill_nsplit`].
+/// Every power of two up to the square root of the key tiles of 16 is timed on the call's own
+/// inputs, and the count of the lowest median wins.
+pub fn timed_prefill_splits(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    (n_head, n_kv): (usize, usize),
+    scale: f32,
+    window: i32,
+) -> Option<usize> {
+    type Key = (usize, usize, usize, usize, usize, usize, bool);
+    static CHOSEN: OnceLock<crate::tensor::choice::Remembered<Key, usize>> = OnceLock::new();
+    let device = q.device();
+    if crate::tensor::choice::fixed_order() || crate::tensor::cuda_ext::capture_active(&device) {
+        return None;
+    }
+    let (_, _, seq_q, hd) = q.dims4().ok()?;
+    let seq_kv = k.dims4().ok()?.2;
+    let ordinal = device.as_cuda_device().ok()?.0.ordinal();
+    let (q_bucket, kv_bucket) = (seq_q.next_power_of_two(), seq_kv.next_power_of_two());
+    let key = (ordinal, n_head, n_kv, hd, q_bucket, kv_bucket, window > 0);
+    let id = crate::tensor::cuda::pick_identity(&device.as_cuda_device().ok()?.0);
+    let shape = format!("{key:?}");
+    let place = ("flash prefill splits", &id, shape.as_str());
+    crate::tensor::choice::kept(CHOSEN.get_or_init(Default::default), &key, place, || {
+        // Queries and keys of one tensor-core tile of the kernel.
+        const TILE: usize = 16;
+        let started = std::time::Instant::now();
+        let counts: Vec<usize> = std::iter::successors(Some(1usize), |n| Some(n * 2))
+            .take_while(|n| *n <= (seq_kv / TILE).isqrt().max(1))
+            .collect();
+        let runs: Vec<Box<dyn Fn() -> Result<()> + '_>> = counts
+            .iter()
+            .map(|&n| {
+                Box::new(move || {
+                    flash_prefill_f16_split(q, k, v, (n_head, n_kv), scale, window, Some(n))
+                        .map(drop)
+                }) as Box<dyn Fn() -> Result<()> + '_>
+            })
+            .collect();
+        let t = crate::tensor::choice::timings(
+            &runs,
+            1,
+            || Ok(()),
+            || device.synchronize(),
+            |t| (1..runs.len()).all(|i| (0..i).all(|j| t.settled(i, j))),
+        )
+        .ok()?;
+        let best = (0..counts.len()).min_by(|a, b| t.median[*a].total_cmp(&t.median[*b]))?;
+        crate::tensor::choice::log_pick(
+            "flash prefill splits",
+            &format!(
+                "{n_head} heads over {n_kv}, head {hd}, up to {q_bucket} queries over {kv_bucket} keys"
+            ),
+            &format!("card {ordinal}"),
+            &counts[best].to_string(),
+            &format!(
+                "medians {:?} us for {:?} splits at {seq_q} queries over {seq_kv} keys, {} rounds \
+                 in {} ms",
+                t.median
+                    .iter()
+                    .map(|v| (v * 10.0).round() / 10.0)
+                    .collect::<Vec<_>>(),
+                counts,
+                t.rounds,
+                started.elapsed().as_millis()
+            ),
+        );
+        Some(counts[best])
+    })
 }
 
 /// Whether the build carries the DiT flash kernel for `card`: the AMD build for a card with
@@ -281,6 +543,9 @@ pub fn flash_dit_bf16(
     // than along the raster index - the difference between a neighbourhood and a full-width
     // strip, and at a 64-patch-wide frame that is most of the cost.
     grid_w: usize,
+    // Patches of one frame at the resolution the model was trained at: the most of its own
+    // frame a patch attends to.
+    native_tokens: usize,
 ) -> Result<Option<Tensor>> {
     use crate::tensor::cuda_ext::DevicePtr;
     use crate::tensor::StorageView::Cuda as C;
@@ -351,6 +616,7 @@ pub fn flash_dit_bf16(
                     scale,
                     frame_tokens as i32,
                     grid_w as i32,
+                    native_tokens as i32,
                     stream,
                 );
             } else {
@@ -366,6 +632,7 @@ pub fn flash_dit_bf16(
                     scale,
                     frame_tokens as i32,
                     grid_w as i32,
+                    native_tokens as i32,
                     stream,
                 );
             }
@@ -426,7 +693,7 @@ pub fn flash_prefill_parts_f16(
     let q = q.to_dtype(DType::F16)?.contiguous()?;
     let k = k.to_dtype(DType::F16)?.contiguous()?;
     let v = v.to_dtype(DType::F16)?.contiguous()?;
-    let nsplit = pick_prefill_nsplit(n_head, seq_q, seq_kv);
+    let nsplit = pick_prefill_nsplit(&q, n_head, seq_q, seq_kv);
     let parts = unsafe {
         Tensor::empty(
             (n_head * seq_q * nsplit * (hd + 2),),
@@ -498,6 +765,21 @@ pub fn flash_prefill_f16(
     scale: f32,
     window: i32,
 ) -> Result<Option<Tensor>> {
+    flash_prefill_f16_split(q, k, v, (n_head, n_kv), scale, window, None)
+}
+
+/// [`flash_prefill_f16`] with the keys cut in `nsplit` splits when given, in the splits the card
+/// takes otherwise: the microbench sweeps the count around the card's.
+pub fn flash_prefill_f16_split(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    (n_head, n_kv): (usize, usize),
+    scale: f32,
+    window: i32,
+    nsplit: Option<usize>,
+) -> Result<Option<Tensor>> {
+    let forced = nsplit;
     use crate::tensor::cuda_ext::DevicePtr;
     use crate::tensor::StorageView::Cuda as C;
     use core::ffi::c_void;
@@ -547,10 +829,11 @@ pub fn flash_prefill_f16(
         // Split-K over the KV axis for batch==1 when the KV scan is long enough to
         // starve the plain (nqblk*n_head)-warp grid - nsplitx more blocks fill the
         // GPU at late prefill chunks (seq_q=512 fixed but seq_kv -> full prompt).
-        let nsplit = if b == 1 {
-            pick_prefill_nsplit(n_head, seq_q, seq_kv)
-        } else {
-            1
+        let nsplit = match (b, forced) {
+            (1, Some(n)) => n.max(1),
+            (1, None) => timed_prefill_splits(&q, &k, &v, (n_head, n_kv), scale, window)
+                .unwrap_or_else(|| pick_prefill_nsplit(&q, n_head, seq_q, seq_kv)),
+            _ => 1,
         };
         if nsplit > 1 {
             let n_rows = n_head * seq_q; // combine touches exactly these rows (batch==1)
@@ -747,61 +1030,54 @@ pub fn gptoss_flash_decode_win(
                     as *const f32;
             }
         }
-        // Split-K Flash-Decoding: the single-warp kernel scans the whole kv_len
-        // serially (one warp/head -> GPU idle). Fresh nsys (lfm2 decode)
-        // measured the serial kernel at 110 µs avg vs the split-K variant at 24 µs
-        // (4.6x) across the kv 15-1024 band - i.e. the serial path is slower at ALL
-        // but tiny kv, because parallelism (not bandwidth) is the bound. The previous
-        // kv>=1024 gate was set conservatively before that profile existed; lower it to
-        // 256 so the bulk of a hybrid-MoE decode (lfm2/gpt-oss attn layers) runs the
-        // parallel path. Below 256 the serial warp is cheap enough that the split's
-        // combine + 2 scratch allocs are not worth it, so it stays on the proven path.
-        // nsplit is still held CONSTANT (32) so the per-call F32 scratch is a fixed
-        // size - the async mempool reuses one block instead of fragmenting on kv_len.
-        // TIERED split count (fresh nsys, gpt-oss long-ctx decode): each split
-        // is ONE warp scanning split_len=ceil(kv/nsplit) positions serially, so per-call
-        // cost is ∝ split_len. At kv 3.5K the fixed nsplit=32 left ~110 positions/warp =
-        // 80 µs/layer - the context-growing part of the decode. More splits -> less serial
-        // scan/warp. The kernel uses `nsplit` as the partial-buffer STRIDE, so the scratch
-        // must be allocated at exactly `nsplit` (a CAP-sized buffer with a smaller nsplit
-        // would alias heads). Tiers {32,64,128} keep that to 3 distinct alloc sizes that a
-        // monotonically-growing kv crosses only twice per decode - no mempool fragmentation
-        // churn (the original reason nsplit was held constant). kv 256-1024 stays at 32, so
-        // the validated lfm2-medium win is bit-identical. Split-K is bit-exact at any tier.
-        // Low gate >=64 (was >=256): a fresh nsys (gpt-oss long-ctx decode)
-        // measured the serial warp at 27.5 µs/layer for kv=128
-        // (the gpt-oss sliding-window span) vs 13+3.3 µs for split-K at
-        // kv≈430 - the serial scan is the slower path well below the old 256
-        // gate, consistent with the earlier lfm2 nsys (serial slower at ALL
-        // but tiny kv). Same nsplit=32 ⇒ same scratch size as the 256 tier
-        // (no new mempool bucket).
-        // Multi-warp token-per-lane variant (a go/no-go probe): at hd64
-        // batch=1 no-sinks/no-mask (lfm2-class; gpt-oss always carries sinks ->
-        // stays on the proven path) and kv >= 1024, 4 warps cooperate per
-        // (head,split) with half2 loads + smem merge - x1.39 kernel-level over
-        // the single-warp split-K at kv 2.5K. nsplit ≈ kv/512 rounded to a power
-        // of two (the probe's operating point), so the scratch has few distinct
-        // sizes and, like the tiers below, a growing kv crosses each once.
-        let use_mw = batch == 1 && sinks_c.is_none() && mask_c.is_none() && kv_len >= 1024;
+        // Split-K Flash-Decoding: the single-warp kernel scans the whole kv_len serially, a warp
+        // a head, and leaves the card idle.
+        // The split kernel gives each (head, split) a warp, and the multi-warp one gives it
+        // `MULTI_WARP_SPLIT_WARPS` warps that share its keys.
+        // The kernel uses `nsplit` as the stride of its partials, so the scratch is allocated
+        // at exactly `nsplit`: a power of two keeps it to few sizes as kv grows.
+        // Split-K is bit-exact at any split count.
+        let resident = card_resident_warps(&q).unwrap_or(batch * n_head);
+        let one_warp = decode_splits(resident, batch * n_head, kv_len);
+        // The multi-warp kernel serves a row with no sinks and no mask, at head 64, batch 1, once
+        // its single-warp splits stop at the card's fill with each split longer than the
+        // combine: more warps on a split then shorten its scan.
+        let fill = resident
+            .div_ceil((batch * n_head).max(1))
+            .next_power_of_two();
+        let use_mw = batch == 1
+            && sinks_c.is_none()
+            && mask_c.is_none()
+            && one_warp == fill
+            && kv_len / one_warp.max(1) > one_warp;
         let nsplit = if use_mw {
-            if kv_len >= 8192 {
-                16
-            } else if kv_len >= 4096 {
-                8
-            } else if kv_len >= 2048 {
-                4
-            } else {
-                2
-            }
-        } else if kv_len >= 3072 {
-            128
-        } else if kv_len >= 1024 {
-            64
-        } else if kv_len >= 64 {
-            32
+            decode_splits(resident, n_head * MULTI_WARP_SPLIT_WARPS, kv_len)
         } else {
-            1
+            one_warp
         };
+        let ordinal = dev.0.ordinal();
+        crate::tensor::choice::log_pick_once(
+            &(
+                "split-K decode splits",
+                ordinal,
+                batch,
+                n_head,
+                use_mw,
+                nsplit,
+            ),
+            || {
+                [
+                    "split-K decode attention splits".into(),
+                    format!(
+                        "{batch} rows x {n_head} heads{}",
+                        if use_mw { ", 4 warps a split" } else { "" }
+                    ),
+                    format!("card {ordinal}"),
+                    nsplit.to_string(),
+                    format!("{resident} resident warps, first at {kv_len} keys"),
+                ]
+            },
+        );
         if nsplit > 1 {
             // F32 scratch at exactly `nsplit` (matches the kernel's stride).
             let part_m =

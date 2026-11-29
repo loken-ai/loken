@@ -18,6 +18,7 @@
     X(72) X(80) X(88) X(96) X(104) X(112) X(120) X(128)
 
 /// How many weight rows one tile covers. Volta and later hold twice as many.
+/// The device code fixes it per architecture (`get_mmq_y_device`): the host states the same rule.
 static int mmq_rows_per_tile(const int cc) {
     if (GGML_CUDA_CC_IS_AMD(cc)) {
         const int gen = GGML_CUDA_CC_AMD_GEN(cc);
@@ -50,6 +51,33 @@ static int mmq_granularity_host(const int mmq_x, const int cc) {
     return 8;
 }
 
+/// Blocks of the tile kernel `mmq_x` wide that one multiprocessor holds at once, at least 1.
+template <ggml_type type, int mmq_x>
+static int mmq_resident_blocks(const int nbytes_shared, const int threads) {
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, mmq_x, false>), nbytes_shared);
+    int blocks = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, (mul_mat_q<type, mmq_x, false>),
+                                                      threads, nbytes_shared) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 1;
+    }
+    return blocks > 0 ? blocks : 1;
+}
+
+/// [`mmq_resident_blocks`] for a width chosen at run time, 1 for a width not built.
+template <ggml_type type>
+static int mmq_resident_blocks_at(const int mmq_x, const int nbytes_shared, const int threads) {
+    switch (mmq_x) {
+#define MMQ_RESIDENT_WIDTH(w)                                                                 \
+    case w:                                                                                   \
+        return mmq_resident_blocks<type, w>(nbytes_shared, threads);
+        MMQ_TILE_WIDTHS(MMQ_RESIDENT_WIDTH)
+#undef MMQ_RESIDENT_WIDTH
+        default:
+            return 1;
+    }
+}
+
 /// Launch one already-chosen tile width.
 ///
 /// Two kernels rather than one: `need_check` guards every row index against the edge of the
@@ -62,6 +90,7 @@ static void mmq_launch_tile(float *tmp_fixup, const mmq_args &args, cudaStream_t
                             const int cc, const int nsm, const size_t smpbo,
                             const int warp_size_host) {
     const int mmq_y = mmq_rows_per_tile(cc);
+    // The device code is built for blocks of 256 threads (`mmq_nwarps`).
     const int nwarps = 256 / warp_size_host;
     const int nbytes_shared = mmq_get_nbytes_shared<type>(mmq_x, mmq_y, cc, warp_size_host, nwarps);
     const int nty = (args.nrows_x + mmq_y - 1) / mmq_y;
@@ -146,29 +175,52 @@ static void mmq_launch_tile(float *tmp_fixup, const mmq_args &args, cudaStream_t
 /// occupancy. Tensor-core tiles are laid out in groups of sixteen rather than eight, so a
 /// width that is not a multiple of the granularity cannot be built at all.
 ///
+/// Without stream-k, each tile is a block and the blocks run in waves over the multiprocessors.
+/// A width then costs its waves times its width: the waves its blocks take at the blocks a
+/// multiprocessor holds, each wave as long as one tile of that width.
+/// The cheapest width wins, the widest among equal costs.
+///
 /// Returns the width launched, or 0 when none fits and nothing ran.
 template <ggml_type type>
 static int mmq_launch(float *tmp_fixup, const mmq_args &args, cudaStream_t stream, const int cc,
                       const int nsm, const size_t smpbo, const int warp_size_host) {
     const int mmq_x_max = mmq_x_max_host(cc);
     const int mmq_y = mmq_rows_per_tile(cc);
+    // The device code is built for blocks of 256 threads (`mmq_nwarps`).
     const int nwarps = 256 / warp_size_host;
+    const int64_t row_tiles = (args.nrows_x + mmq_y - 1) / mmq_y;
+    const int64_t layers = (int64_t) args.nchannels_y * args.nsamples_y;
 
     int best = 0;
     int fewest_tiles = INT_MAX;
+    int64_t lowest_cost = INT64_MAX;
     for (int mmq_x = 8; mmq_x <= mmq_x_max && fewest_tiles > 1; mmq_x += 8) {
         const int granularity = mmq_granularity_host(mmq_x, cc);
         if (mmq_x % granularity != 0) {
             continue;
         }
-        if (mmq_get_nbytes_shared<type>(mmq_x, mmq_y, cc, warp_size_host, nwarps) > smpbo) {
+        const int nbytes_shared =
+            mmq_get_nbytes_shared<type>(mmq_x, mmq_y, cc, warp_size_host, nwarps);
+        if (nbytes_shared > smpbo) {
             continue;
         }
         const int tiles = (args.ncols_max + mmq_x - 1) / mmq_x;
-        if (tiles < fewest_tiles) {
-            best = mmq_x;
-            fewest_tiles = tiles;
+        if (args.use_stream_k) {
+            if (tiles < fewest_tiles) {
+                best = mmq_x;
+                fewest_tiles = tiles;
+            }
+            continue;
         }
+        const int64_t slots = (int64_t) nsm *
+            mmq_resident_blocks_at<type>(mmq_x, nbytes_shared, nwarps * warp_size_host);
+        const int64_t waves = (row_tiles * tiles * layers + slots - 1) / slots;
+        const int64_t cost = waves * mmq_x;
+        if (cost <= lowest_cost) {
+            best = mmq_x;
+            lowest_cost = cost;
+        }
+        fewest_tiles = tiles;
     }
 
     switch (best) {

@@ -149,6 +149,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Load configuration from config.toml
             info!("");
             info!("📝 Loading configuration from config.toml...");
+            // The file the configuration is read from, none when the defaults serve.
+            let mut config_file = Config::default_path();
             let mut config = match Config::load_default() {
                 Ok(config) => {
                     info!("✅ Successfully loaded config.toml");
@@ -159,6 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err(e.into());
                 }
                 Err(e) => {
+                    config_file = None;
                     warn!("⚠️  Failed to load config.toml: {}. Using defaults.", e);
                     warn!(
                         "   Make sure config.toml exists in the current directory: {:?}",
@@ -232,6 +235,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loken::tensor::cuda_ext::set_gemm_reduced_precision(fidelity.reduces_gemm());
             loken::tensor::quantized::set_half_rows(fidelity.narrows());
             loken::tensor::layer::set_host_narrows(fidelity.narrows());
+            loken::tensor::choice::set_fixed_order(
+                fidelity == loken::inference::engine::llm_engine::Fidelity::Reference,
+            );
+            // The timed kernel picks of this machine are kept beside the configuration file.
+            loken::tensor::choice::set_store(config_file.as_deref());
 
             // Initialize NVML and detect GPUs
             info!("🔧 Initializing NVML (NVIDIA Management Library)...");

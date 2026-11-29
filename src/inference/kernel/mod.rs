@@ -38,6 +38,10 @@ pub(crate) use cuda_launchers;
 /// The error carries the `[oom]` marker, so the pressure ladder reads it as a card out of memory.
 #[cfg(feature = "gpu")]
 pub(crate) fn launch_status(status: i32, launcher: &str) -> crate::tensor::Result<()> {
+    // Status 3: the card refused a kernel's launch shape.
+    if status == 3 {
+        crate::tensor::bail!("{launcher}: the card refused the launch (status 3)");
+    }
     if status != 0 {
         crate::tensor::bail!(
             "[oom] {launcher}: launch skipped because a scratch allocation failed (status {status})"

@@ -922,7 +922,7 @@ mod flash_dit_tests {
                     .to_device(&dev)
                     .unwrap();
                     let got =
-                        crate::inference::kernel::fused::flash_dit_bf16(&t, &t, &t, 1.0, 0, 0)
+                        crate::inference::kernel::fused::flash_dit_bf16(&t, &t, &t, 1.0, 0, 0, 0)
                             .unwrap();
                     assert!(
                         got.is_none(),
@@ -960,7 +960,7 @@ mod flash_dit_tests {
             let want = super::sdpa_tc(&q, &k, &v, None, false, scale, 1.0)
                 .unwrap()
                 .to_vec_f32();
-            let got = crate::inference::kernel::fused::flash_dit_bf16(&q, &k, &v, scale, 0, 0)
+            let got = crate::inference::kernel::fused::flash_dit_bf16(&q, &k, &v, scale, 0, 0, 0)
                 .unwrap()
                 .unwrap_or_else(|| {
                     panic!("kernel declined [{b},{h},{s},{hd}] on {:?}", dev.location())
@@ -1011,22 +1011,25 @@ mod flash_dit_tests {
             let _ = super::sdpa_tc(&q, &k, &v, None, false, scale, 1.0).unwrap();
             sync();
             let tiled = t.elapsed().as_secs_f64() * 1e3;
-            let _ =
-                crate::inference::kernel::fused::flash_dit_bf16(&q, &k, &v, scale, 0, 0).unwrap();
+            let _ = crate::inference::kernel::fused::flash_dit_bf16(&q, &k, &v, scale, 0, 0, 0)
+                .unwrap();
             sync();
             let t = std::time::Instant::now();
-            let _ =
-                crate::inference::kernel::fused::flash_dit_bf16(&q, &k, &v, scale, 0, 0).unwrap();
+            let _ = crate::inference::kernel::fused::flash_dit_bf16(&q, &k, &v, scale, 0, 0, 0)
+                .unwrap();
             sync();
             let flash = t.elapsed().as_secs_f64() * 1e3;
-            // And with the radial mask on: 21504 tokens is 21 latent frames of 32x32.
-            let ft = 1024usize;
+            // And with the radial mask on: 21504 tokens is 21 latent frames of 32x32, a
+            // model trained at frames of 52x30 patches.
+            let (ft, native) = (1024usize, 52 * 30);
             let _ =
-                crate::inference::kernel::fused::flash_dit_bf16(&q, &k, &v, scale, ft, 32).unwrap();
+                crate::inference::kernel::fused::flash_dit_bf16(&q, &k, &v, scale, ft, 32, native)
+                    .unwrap();
             sync();
             let t = std::time::Instant::now();
             let _ =
-                crate::inference::kernel::fused::flash_dit_bf16(&q, &k, &v, scale, ft, 32).unwrap();
+                crate::inference::kernel::fused::flash_dit_bf16(&q, &k, &v, scale, ft, 32, native)
+                    .unwrap();
             sync();
             let radial = t.elapsed().as_secs_f64() * 1e3;
             let tflops = 4.0 * (s as f64) * (s as f64) * (hd * h) as f64 / 1e12;

@@ -1590,6 +1590,19 @@ impl CudaFunction {
             Func::Hip(f) => f.cu_function(),
         }
     }
+
+    /// Lets a launch of this kernel take `bytes` of dynamic shared memory, up to the card's
+    /// opt-in limit.
+    /// An AMD card gives a block its whole local memory without asking.
+    pub fn allow_dynamic_shared(&self, bytes: u32) -> Result<(), DriverError> {
+        match &self.inner {
+            Func::Cuda(f) => cuda(f.set_attribute(
+                cd::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                bytes as i32,
+            )),
+            Func::Hip(_) => Ok(()),
+        }
+    }
 }
 
 /// A kernel launch being assembled: the kernel, its stream and its arguments.

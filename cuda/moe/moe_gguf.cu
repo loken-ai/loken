@@ -177,6 +177,20 @@ struct moe_launch {
     dim3 block;
 };
 
+/// The warps every mat-vec block this thread launches takes in place of the launch's own
+/// count, 0 for none: the host's timing of the count sets it around each launch.
+static thread_local int forced_mat_vec_warps = 0;
+
+/// The warps of a mat-vec block: `own`, or the count the microbench forces.
+/// A warp owns whole rows, so the count moves no bits.
+static int mat_vec_warps(int own) {
+    return forced_mat_vec_warps > 0 ? forced_mat_vec_warps : own;
+}
+
+/// Makes every mat-vec block this thread launches take `warps` warps, 0 for the launch's own
+/// count.
+extern "C" void loken_moe_force_mat_vec_warps(int warps) { forced_mat_vec_warps = warps; }
+
 static moe_launch mat_vec_launch(int cols, int pairs, int warps, int rows_per_warp) {
     moe_launch shape;
     shape.grid  = dim3(ceil_div(cols, warps * rows_per_warp), pairs, 1);
@@ -495,7 +509,7 @@ extern "C" int loken_moe_gemm_gguf(
     // per-SM to 1 for ROWS_PER_WARP=2 with K=2048 K-quants, which underutilizes SMs when
     // grid.x is small (e.g. moe_intermediate=768 -> grid.x=96). Keep =1; experiment with larger
     // only when the matmul shape favours it.
-    const int nWraps = 4;
+    const int nWraps = mat_vec_warps(4);
     constexpr int ROWS_PER_WARP = 1;
     const moe_launch shape = mat_vec_launch(size_n, size_m, nWraps, ROWS_PER_WARP);
     const moe_dims dims = { num_experts, topk, size_m, size_n, size_k, kx_padded, nullptr, nullptr, 0, nullptr, nullptr };
@@ -507,6 +521,8 @@ extern "C" int loken_moe_gemm_gguf(
 #undef MOE_CASE
         default: break;
     }
+    // A block shape the card refuses fails the launch, and the caller sees it.
+    if (cudaGetLastError() != cudaSuccess) return 3;
     return 0;
 }
 
@@ -796,7 +812,7 @@ static int down_reduce_impl(
     // typically much larger than gate/up's size_n=moe_inter, so the
     // grid is already big at nWraps=4; leaving =2 for symmetry and
     // marginally better SM occupancy on small batches.
-    const int nWraps = 2;
+    const int nWraps = mat_vec_warps(2);
     const moe_launch shape = mat_vec_launch(size_n, size_m, nWraps, 1);
     const moe_dims dims = { num_experts, topk, size_m, size_n, size_k, kx_padded, alt_weights, nullptr, alt_from, live, alt_at };
 
@@ -807,6 +823,8 @@ static int down_reduce_impl(
 #undef MOE_CASE
         default: break;
     }
+    // A block shape the card refuses fails the launch, and the caller sees it.
+    if (cudaGetLastError() != cudaSuccess) return 3;
     if (pair_rows != nullptr) return 0;
     if (add_after) {
         const int threads = 256;
@@ -1031,7 +1049,7 @@ static int gate_up_silu_mul_impl(
     // work across more SMs. For typical MoE intermediate sizes (768) at
     // nWraps=4 we'd only generate 192 blocks (1.5/SM on a 128-SM card).
     // nWraps=2 doubles block count to 384, ~3 blocks/SM - better.
-    const int nWraps = 2;
+    const int nWraps = mat_vec_warps(2);
     constexpr int ROWS_PER_WARP = 1;
     const moe_launch shape = mat_vec_launch(size_n, size_m, nWraps, ROWS_PER_WARP);
     const moe_dims dims = { num_experts, topk, size_m, size_n, size_k, kx_padded, alt_gate, alt_up, alt_from, live, alt_at };
@@ -1043,6 +1061,8 @@ static int gate_up_silu_mul_impl(
 #undef MOE_CASE
         default: break;
     }
+    // A block shape the card refuses fails the launch, and the caller sees it.
+    if (cudaGetLastError() != cudaSuccess) return 3;
     return 0;
 }
 
@@ -1115,7 +1135,7 @@ extern "C" int loken_moe_gemm_gguf_gate_up_swiglu_oai(
         stage_activation(inputs, size_m / topk, size_k, kx_padded, stream);
     if (y_q8_1.ptr == nullptr) return 1;
 
-    const int nWraps = 2;
+    const int nWraps = mat_vec_warps(2);
     constexpr int ROWS_PER_WARP = 1;
     const moe_launch shape = mat_vec_launch(size_n, size_m, nWraps, ROWS_PER_WARP);
     const moe_dims dims = { num_experts, topk, size_m, size_n, size_k, kx_padded, nullptr, nullptr, 0, nullptr, nullptr };
@@ -1127,6 +1147,8 @@ extern "C" int loken_moe_gemm_gguf_gate_up_swiglu_oai(
 #undef MOE_CASE
         default: break;
     }
+    // A block shape the card refuses fails the launch, and the caller sees it.
+    if (cudaGetLastError() != cudaSuccess) return 3;
     return 0;
 }
 
@@ -1209,7 +1231,7 @@ extern "C" int loken_moe_gemm_gguf_gate_up_swiglu_limited(
         stage_activation(inputs, size_m / topk, size_k, kx_padded, stream);
     if (y_q8_1.ptr == nullptr) return 1;
 
-    const int nWraps = 2;
+    const int nWraps = mat_vec_warps(2);
     constexpr int ROWS_PER_WARP = 1;
     const moe_launch shape = mat_vec_launch(size_n, size_m, nWraps, ROWS_PER_WARP);
     const moe_dims dims = { num_experts, topk, size_m, size_n, size_k, kx_padded, nullptr, nullptr, 0, nullptr, nullptr };
@@ -1221,6 +1243,8 @@ extern "C" int loken_moe_gemm_gguf_gate_up_swiglu_limited(
 #undef MOE_CASE
         default: break;
     }
+    // A block shape the card refuses fails the launch, and the caller sees it.
+    if (cudaGetLastError() != cudaSuccess) return 3;
     return 0;
 }
 
@@ -1316,7 +1340,7 @@ extern "C" int loken_moe_gemm_gguf_gate_up_gelu_mul_concat(
         stage_activation(inputs, size_m / topk, size_k, kx_padded, stream);
     if (y_q8_1.ptr == nullptr) return 1;
 
-    const int nWraps = 2;
+    const int nWraps = mat_vec_warps(2);
     constexpr int ROWS_PER_WARP = 1;
     const moe_launch shape = mat_vec_launch(size_n, size_m, nWraps, ROWS_PER_WARP);
     const moe_dims dims = { num_experts, topk, size_m, size_n, size_k, kx_padded, nullptr, nullptr, 0, nullptr, nullptr };
@@ -1328,6 +1352,8 @@ extern "C" int loken_moe_gemm_gguf_gate_up_gelu_mul_concat(
 #undef MOE_CASE
         default: break;
     }
+    // A block shape the card refuses fails the launch, and the caller sees it.
+    if (cudaGetLastError() != cudaSuccess) return 3;
     return 0;
 }
 

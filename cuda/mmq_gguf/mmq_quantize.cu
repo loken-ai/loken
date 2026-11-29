@@ -19,6 +19,13 @@
 
 #include "mmq_common.cuh"
 #include "mmq_gguf.cuh"
+#include "mmq_launch.cuh"
+
+/// The floats the stream-k fixup of one tiled matmul holds: a tile of the widest width this
+/// card builds for each block of the stream-k grid, one block a multiprocessor.
+extern "C" int64_t loken_mmq_fixup_floats(int cc, int nsm) {
+    return (int64_t) nsm * mmq_x_max_host(cc) * mmq_rows_per_tile(cc);
+}
 
 // Four values per thread, so one block covers 512 activation values.
 #define MMQ_QUANTIZE_THREADS 128

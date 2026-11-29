@@ -197,11 +197,13 @@ cuda_launchers! {
         down_scale: *const f32, inject_scale: *const f32);
     loken_hc_up_mean(xn: *const f32, up: *const c_void, low: *const f32, mixed: *mut c_void,
         rows: i32, s: i32, d: i32, r: i32, out_f16: i32, half_w: i32, up_scale: *const f32);
-    loken_hc_mix_down(r: *const f32, out: *const c_void, inj_prev: *const f32, out_f16: i32,
+    loken_hc_mix_down(residual: *const f32, out: *const c_void, inj_prev: *const f32,
+        out_f16: i32,
         gamma: *const f32, eps: f32, down: *const c_void, inject: *const c_void,
         down_scale: *const f32, inject_scale: *const f32, half_w: i32, low: *mut f32,
         inj: *mut f32, rs: *mut f32, rows: i32, s: i32, d: i32, r: i32, i: i32) -> i32;
-    loken_hc_mix_up(r: *const f32, out: *const c_void, inj_prev: *const f32, out_f16: i32,
+    loken_hc_mix_up(residual: *const f32, out: *const c_void, inj_prev: *const f32,
+        out_f16: i32,
         gamma: *const f32, rs: *const f32, low: *const f32, up: *const c_void,
         up_scale: *const f32, half_w: i32, mixed: *mut c_void, mixed_f16: i32, r_new: *mut f32,
         rows: i32, s: i32, d: i32, r: i32) -> i32;
@@ -477,6 +479,11 @@ cuda_launchers! {
     loken_rms_quantize_q8_1(
         x: *const f32, w_norm: *const f32, y_q8_1: *mut c_void, hidden: i32,
         rms_eps: f32);
+}
+extern "C" {
+    /// Makes every expert mat-vec block this thread launches take `warps` warps, 0 for the
+    /// launch's own count.
+    pub(crate) fn loken_moe_force_mat_vec_warps(warps: i32);
 }
 cuda_launchers! {
     loken_moe_gemm_gguf(

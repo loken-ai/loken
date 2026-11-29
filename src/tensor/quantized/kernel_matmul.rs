@@ -13,6 +13,10 @@ use super::*;
 
 mod cpu;
 #[cfg(feature = "gpu")]
+mod crossover;
+#[cfg(all(feature = "gpu", feature = "microbench"))]
+pub use crossover::KERNELS as MATVEC_KERNELS;
+#[cfg(feature = "gpu")]
 mod kat;
 mod mmq;
 mod repack;
@@ -20,17 +24,6 @@ mod repack;
 #[cfg(feature = "gpu")]
 use kat::kat_bad;
 
-/// The most rows one launch of the matvec kernels takes for a `[.., k]` weight of `dtype`:
-/// the crossover past which the tiled GEMM's weight reuse wins, where that GEMM can run this
-/// storage, and the matvec family's own bound where it cannot.
-#[cfg(feature = "gpu")]
-pub fn matvec_rows(dtype: GgmlDType, k: usize) -> usize {
-    if mmq_supports(dtype) && k.is_multiple_of(mmq_qk(dtype)) {
-        5
-    } else {
-        8
-    }
-}
 thread_local! {
     static DECODE_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -667,7 +660,7 @@ impl QKernelMatMul {
         let k = self.k;
         // A one-row call with a small K takes the small-K kernels, which serve several rows a
         // block (`smallk_single`).
-        let y = if rows > 1 && DecodeOrder::active() {
+        let y = if self.sums_in_order(qdev, rows) {
             crate::tensor::cuda::mmvq_decode_order::<f32>(
                 qdev,
                 tag,
@@ -767,7 +760,7 @@ impl QKernelMatMul {
         let mut odims = a.lead.clone();
         odims.push(self.n);
         let tag = self.kernel_tag()?;
-        let decode_order = a.rows > 1 && DecodeOrder::active();
+        let decode_order = self.sums_in_order(qdev, a.rows);
         let smallk = a.rows == 1 && self.smallk_single(self.k);
         let (k, n, rows) = (self.k, self.n, a.rows);
         let (storage, device) = match a.dtype {
@@ -1066,12 +1059,15 @@ impl QKernelMatMul {
 
     /// Whether `forward` serves `rows` F32 activation rows with the mat-vec kernels.
     #[cfg(feature = "gpu")]
-    fn takes_matvec(&self, qdev: &crate::tensor::cuda::CudaDevice, rows: usize) -> bool {
+    fn takes_matvec(
+        &self,
+        qdev: &std::sync::Arc<crate::tensor::cuda::CudaDevice>,
+        rows: usize,
+    ) -> bool {
         self.blob.is_some()
-            && ((1..=matvec_rows(self.dtype, self.k)).contains(&rows)
-                || (rows > 1 && DecodeOrder::active()))
             && !kat_bad(&KAT_BAD_MMVQ, qdev.ordinal())
             && self.kernel_tag().is_ok()
+            && ((rows > 1 && DecodeOrder::active()) || self.matvec_serves(qdev, rows))
     }
 
     /// Whether a one-row call over this weight takes a small-K mat-vec: a K whose row the
@@ -1465,19 +1461,9 @@ impl QKernelMatMul {
         if let (crate::tensor::Device::Cuda(qdev), Some(blob)) = (&self.device, self.blob.as_ref())
         {
             let xdt = x.dtype();
-            // MMVQ (GEMV-family) vs MMQ (tiled GEMM) crossover. MMVQ wins for very
-            // small batches; MMQ's weight-reuse wins once the batch is wide enough
-            // to amortize the load - an A/B (mistral-nemo, CB mid-concurrency)
-            // showed rows>=6 gain ~+25% on MMQ (N=8 270->337 tok/s), rows<=5 stay on
-            // MMVQ. But ONLY drop to 5 when MMQ can actually run this quant - else
-            // rows 6-8 would fall through to the slow dequant-F32 path, so keep the
-            // old MMVQ-through-8 boundary for non-MMQ quants (no regression).
-            let mmvq_max = matvec_rows(self.dtype, self.k);
             // Rows that must each reproduce a one-row call stay on the mat-vec kernels
             // whatever their count.
-            let decode_order = rows > 1 && DecodeOrder::active();
-            if ((1..=mmvq_max).contains(&rows) || decode_order)
-                && !kat_bad(&KAT_BAD_MMVQ, qdev.ordinal())
+            if !kat_bad(&KAT_BAD_MMVQ, qdev.ordinal())
                 && self.kernel_tag().is_ok()
                 && matches!(
                     xdt,
@@ -1485,11 +1471,11 @@ impl QKernelMatMul {
                         | crate::tensor::DType::F16
                         | crate::tensor::DType::BF16
                 )
+                && ((rows > 1 && DecodeOrder::active()) || self.matvec_serves(qdev, rows))
             {
-                // hot decode path (rows=1) + small batches (rows 2..=8  -
-                // forward_all/PLD/short prefill): production batched MMVQ,
-                // the same dispatch boundary as the fork's fast_mmvq
-                // (MMVQ_MAX_BATCH=8). MMQ only beyond that, like the facade.
+                let decode_order = self.sums_in_order(qdev, rows);
+                // The decode step and the row counts `matvec_serves` gives the mat-vec
+                // kernels take the batched mat-vec.
                 // Activation dtype dispatch mirrors fast_mmvq::try_fwd:
                 // F32/F16/BF16 each quantize directly and produce output in
                 // the SAME dtype (f16-carrier models - qwen3.5 DeltaNet  -

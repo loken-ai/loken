@@ -46,6 +46,8 @@ pub struct DeviceInfo {
     pub index: usize,
     pub name: String,
     pub vendor_id: u32,
+    /// The driver's version, as the device states it.
+    pub driver_version: u32,
     /// Bytes the largest device-local heap holds.
     pub total: u64,
 }
@@ -116,6 +118,7 @@ fn open_instance() -> anyhow::Result<Instance> {
                 index,
                 name,
                 vendor_id: props.vendor_id,
+                driver_version: props.driver_version,
                 total,
             },
         ));

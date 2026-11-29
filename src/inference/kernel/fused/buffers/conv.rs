@@ -986,7 +986,7 @@ pub fn fused_post_norm_add_norm(
     let ndev = cuda_dev.native();
     if !f32s
         || attn_out.shape() != residual.shape()
-        || !crate::tensor::cuda::wide_row_block(rows, cols)
+        || !crate::tensor::cuda::wide_row_block(ndev, rows, cols)
         || !crate::tensor::cuda::prequant_row(ndev, rows, cols)
     {
         return Ok(None);
@@ -1021,7 +1021,8 @@ pub fn fused_post_norm_add_norm(
         b.arg(&eps_post);
         b.arg(&eps_ffn);
         b.arg(&cols_i32);
-        unsafe { b.launch(crate::tensor::cuda::row_norm_cfg(rows, cols, true)) }
+        let cfg = crate::tensor::cuda::wide_norm_cfg(ndev, &func, rows, cols)?;
+        unsafe { b.launch(cfg) }
             .map_err(|e| crate::tensor::Error::msg(format!("fused_post_norm_add_norm: {e}")))?;
         crate::tensor::cuda::stash_prequant(&stream, no_s, cols, q81);
     }
@@ -1070,8 +1071,14 @@ pub fn fused_add_rmsnorm_dual(
 
     let cuda_dev = x.device().as_cuda_device()?;
     let ptx = get_ptx(&cuda_dev)?;
-    let (kname, cfg) = crate::tensor::cuda::add_rms_norm_launch(rows, cols);
+    let (kname, cfg) = crate::tensor::cuda::add_rms_norm_launch(cuda_dev.native(), rows, cols);
     let func = cuda_dev.get_or_load_custom_func(kname, "loken_fused", ptx)?;
+    crate::tensor::cuda::allow_dynamic_shared(
+        cuda_dev.native(),
+        &func.func,
+        cfg.shared_mem_bytes,
+        crate::tensor::cuda::WIDE_NORM_STATIC_SMEM,
+    )?;
 
     let (x_store, x_layout) = x.storage_and_layout();
     let (r_store, r_layout) = residual.storage_and_layout();
@@ -1103,6 +1110,12 @@ pub fn fused_add_rmsnorm_dual(
             // The normed row also leaves quantised, for the mat-vec that reads it.
             let stream = ndev.stream();
             let qf = ndev.mmvq_fn("add_rmsnorm_dual_wide_q8_1_f32")?;
+            crate::tensor::cuda::allow_dynamic_shared(
+                ndev,
+                &qf,
+                cfg.shared_mem_bytes,
+                crate::tensor::cuda::WIDE_NORM_STATIC_SMEM,
+            )?;
             let q81 = crate::tensor::cuda::alloc_q81(ndev, cols)?;
             let mut b = stream.launch_builder(&qf);
             b.arg(&x_view);
@@ -1212,7 +1225,7 @@ pub fn fused_rmsnorm_then_add(
         let r_view = r_slice.slice(r_layout.start_offset()..);
 
         let cols_i32 = cols as i32;
-        if crate::tensor::cuda::wide_row_block(rows, cols) {
+        if crate::tensor::cuda::wide_row_block(cuda_dev.native(), rows, cols) {
             // Few rows: the row is staged in shared memory by the whole block.
             let ndev = cuda_dev.native();
             let stream = ndev.stream();
@@ -1224,9 +1237,10 @@ pub fn fused_rmsnorm_then_add(
             b.arg(o_slice);
             b.arg(&eps);
             b.arg(&cols_i32);
-            unsafe { b.launch(crate::tensor::cuda::row_norm_cfg(rows, cols, true)) }.map_err(
-                |e| crate::tensor::Error::msg(format!("fused_rmsnorm_then_add wide: {e}")),
-            )?;
+            let cfg = crate::tensor::cuda::wide_norm_cfg(ndev, &wf, rows, cols)?;
+            unsafe { b.launch(cfg) }.map_err(|e| {
+                crate::tensor::Error::msg(format!("fused_rmsnorm_then_add wide: {e}"))
+            })?;
         } else {
             let block = 256u32.min(cols as u32).next_power_of_two();
             let cfg = crate::tensor::cuda_ext::LaunchConfig {
@@ -1266,8 +1280,14 @@ pub fn fused_rmsnorm_f32(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor
 
     let cuda_dev = x.device().as_cuda_device()?;
     let ptx = get_ptx(&cuda_dev)?;
-    let (kname, cfg) = crate::tensor::cuda::rms_norm_launch(rows, cols);
+    let (kname, cfg) = crate::tensor::cuda::rms_norm_launch(cuda_dev.native(), rows, cols);
     let func = cuda_dev.get_or_load_custom_func(kname, "loken_fused", ptx)?;
+    crate::tensor::cuda::allow_dynamic_shared(
+        cuda_dev.native(),
+        &func.func,
+        cfg.shared_mem_bytes,
+        crate::tensor::cuda::WIDE_NORM_STATIC_SMEM,
+    )?;
 
     let (x_store, x_layout) = x.storage_and_layout();
     let (w_store, _) = weight.storage_and_layout();

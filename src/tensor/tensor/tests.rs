@@ -478,24 +478,25 @@ fn rms_norm_matches_oracle() {
 /// The oracle above runs 32 columns, below the 256 the wide kernel needs, so it judged the
 /// narrow kernel only - the whole suite did, and every decode takes the wide one.
 ///
-/// The dispatch picks by shape: one row takes the wide kernel, sixty-five the narrow one. So
-/// the same row is fed to both. They share an accumulation order and the claim is bit
-/// identity, so that is what is asserted - a tolerance here would pass a kernel that reduces
-/// in a different order. The reference check that follows keeps two kernels agreeing on a
-/// wrong answer from reading as a pass.
+/// The dispatch picks by shape: one row takes the wide kernel, one row past the card's wide
+/// rows the narrow one. So the same row is fed to both. They share an accumulation order and
+/// the claim is bit identity, so that is what is asserted - a tolerance here would pass a
+/// kernel that reduces in a different order. The reference check that follows keeps two
+/// kernels agreeing on a wrong answer from reading as a pass.
 #[cfg(feature = "gpu")]
 #[test]
 fn the_wide_rmsnorm_matches_the_narrow_one_bit_for_bit() {
     let Ok(dev) = crate::tensor::cuda::CudaDevice::get(0) else {
         return;
     };
-    let gpu = crate::tensor::Device::Cuda(dev);
     const COLS: usize = 5120;
-    const ROWS: usize = 65;
+    // The fewest rows the narrow kernel takes on this card.
+    let rows = crate::tensor::cuda::wide_norm_rows(&dev, COLS) + 1;
     // Without this the test would compare a kernel to itself the day the threshold moves,
     // and pass while judging nothing.
-    let (one, _) = crate::tensor::cuda::rms_norm_launch(1, COLS);
-    let (many_k, _) = crate::tensor::cuda::rms_norm_launch(ROWS, COLS);
+    let (one, _) = crate::tensor::cuda::rms_norm_launch(&dev, 1, COLS);
+    let (many_k, _) = crate::tensor::cuda::rms_norm_launch(&dev, rows, COLS);
+    let gpu = crate::tensor::Device::Cuda(dev);
     assert_eq!(one, "fused_rmsnorm_wide_f32");
     assert_ne!(
         one, many_k,
@@ -516,11 +517,11 @@ fn the_wide_rmsnorm_matches_the_narrow_one_bit_for_bit() {
         .rms_norm(&weight(&gpu), 1e-6)
         .unwrap()
         .to_vec_f32();
-    let mut many = Vec::with_capacity(ROWS * COLS);
-    for _ in 0..ROWS {
+    let mut many = Vec::with_capacity(rows * COLS);
+    for _ in 0..rows {
         many.extend_from_slice(&row);
     }
-    let narrow = Tensor::from_vec_f32(many, vec![ROWS, COLS])
+    let narrow = Tensor::from_vec_f32(many, vec![rows, COLS])
         .unwrap()
         .to_device(&gpu)
         .unwrap()
@@ -552,11 +553,12 @@ fn the_wide_add_rmsnorm_matches_the_narrow_one_bit_for_bit() {
     let Ok(dev) = crate::tensor::cuda::CudaDevice::get(0) else {
         return;
     };
-    let gpu = crate::tensor::Device::Cuda(dev);
     const COLS: usize = 5120;
-    const ROWS: usize = 65;
-    let (one, _) = crate::tensor::cuda::add_rms_norm_launch(1, COLS);
-    let (many_k, _) = crate::tensor::cuda::add_rms_norm_launch(ROWS, COLS);
+    // The fewest rows the narrow kernel takes on this card.
+    let rows = crate::tensor::cuda::wide_norm_rows(&dev, COLS) + 1;
+    let (one, _) = crate::tensor::cuda::add_rms_norm_launch(&dev, 1, COLS);
+    let (many_k, _) = crate::tensor::cuda::add_rms_norm_launch(&dev, rows, COLS);
+    let gpu = crate::tensor::Device::Cuda(dev);
     assert_eq!(one, "fused_add_rmsnorm_dual_wide_f32");
     assert_ne!(
         one, many_k,
@@ -582,7 +584,7 @@ fn the_wide_add_rmsnorm_matches_the_narrow_one_bit_for_bit() {
         .unwrap();
     let (ws, wn) = fused_add_rmsnorm_dual(&on_gpu(&row, 1), &on_gpu(&res, 1), &weight, 1e-6)
         .expect("wide launch");
-    let (ns, nn) = fused_add_rmsnorm_dual(&on_gpu(&row, ROWS), &on_gpu(&res, ROWS), &weight, 1e-6)
+    let (ns, nn) = fused_add_rmsnorm_dual(&on_gpu(&row, rows), &on_gpu(&res, rows), &weight, 1e-6)
         .expect("narrow launch");
     for (what, wide, narrow) in [
         ("sum", ws.to_vec_f32(), ns.to_vec_f32()),

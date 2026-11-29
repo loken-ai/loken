@@ -2159,10 +2159,38 @@ fn linear_tiled(
     Ok(out)
 }
 
-/// Queries a prompt's attention takes on a card at once. Fixed rather than sized from the memory
-/// free at the call: a product's bits follow how many rows it takes, so a chunk that followed the
-/// free memory would make a prompt's answer follow what else the card holds.
-pub const ATTENTION_QUERY_CHUNK: usize = 256;
+/// Queries a prompt's attention over `topk` selected keys of `d` values takes on `dev` at once.
+///
+/// A product's bits follow how many rows it takes, so the chunk never follows the memory free at
+/// the call: a prompt's answer would follow what else the card holds.
+/// At the `reference` level the chunk follows the model alone, so every card sums in one order:
+/// as many queries as each selects keys.
+/// At the other levels the chunk's gathered keys fill the card's second-level cache, where the
+/// products that read them back find them.
+pub fn attention_query_chunk(dev: &CudaDevice, topk: usize, d: usize) -> usize {
+    let l2 = dev
+        .mmq_device_info()
+        .map_or(0, |i| i.l2_bytes.max(0) as usize);
+    let per_query = (topk * d * std::mem::size_of::<f32>()).max(1);
+    let chunk = match l2 / per_query {
+        _ if crate::tensor::choice::fixed_order() => topk.max(1),
+        0 => topk.max(1),
+        fit => fit,
+    };
+    crate::tensor::choice::log_pick_once(&("query chunk", dev.ordinal(), topk, d, chunk), || {
+        [
+            "sparse attention query chunk".into(),
+            format!("{topk} keys of {d}"),
+            format!("card {}", dev.ordinal()),
+            chunk.to_string(),
+            match crate::tensor::choice::fixed_order() {
+                true => "the keys a query selects, at reference".into(),
+                false => format!("{l2} bytes of cache over {per_query} bytes a query"),
+            },
+        ]
+    });
+    chunk
+}
 
 /// A prompt's attention on the card from the shared query latent on, in chunks of queries: the
 /// queries from the latent, rotated, over the gathered keys with the sink, rotated back, and
@@ -2248,8 +2276,10 @@ pub fn gpu_prefill_attention_with(
         stream.clone_htod(a.sin).map_err(up)?,
         stream.clone_htod(&neg_sin).map_err(up)?,
     );
-    // Queries go through in chunks of a fixed count (see `ATTENTION_QUERY_CHUNK`).
-    let chunk = ATTENTION_QUERY_CHUNK.min(max_chunk).clamp(1, n.max(1));
+    // Queries go through in chunks (see `attention_query_chunk`).
+    let chunk = attention_query_chunk(dev, topk, hd)
+        .min(max_chunk)
+        .clamp(1, n.max(1));
     let launch1 = |name: &str, total: usize| -> Result<(CudaFunction, LaunchConfig)> {
         Ok((
             dev.quantized_fn(name)?,
@@ -2653,8 +2683,8 @@ pub fn gpu_sparse_attn(
         stream.clone_htod(sink).map_err(up)?,
         stream.clone_htod(idxs).map_err(up)?,
     );
-    // Queries go through in chunks of a fixed count (see `ATTENTION_QUERY_CHUNK`).
-    let chunk = ATTENTION_QUERY_CHUNK.clamp(1, s.max(1));
+    // Queries go through in chunks (see `attention_query_chunk`).
+    let chunk = attention_query_chunk(dev, topk, d).clamp(1, s.max(1));
     let (func_gather, func_softmax) = (
         dev.quantized_fn("gather_slots_f32")?,
         dev.quantized_fn("sink_softmax_f32")?,
@@ -3275,8 +3305,10 @@ pub(super) fn mmvq_t<
     b_size: usize,
     smallk: bool,
 ) -> Result<CudaSlice<T>> {
-    if b_size == 0 || b_size > 8 {
-        return Err(Error(format!("mmvq: b_size {b_size} not in 1..=8")));
+    if b_size == 0 || b_size > MMVQ_PLAIN_BATCH {
+        return Err(Error(format!(
+            "mmvq: b_size {b_size} not in 1..={MMVQ_PLAIN_BATCH}"
+        )));
     }
     let stream = dev.stream();
     let mut dst = with_oom_retry(dev, "gemv", || unsafe { stream.alloc::<T>(n * b_size) })?;
@@ -3464,6 +3496,11 @@ pub fn mmvq_f32_grouped(
     unsafe { b.launch(cfg) }.map_err(|e| Error(format!("{kernel} launch: {e}")))?;
     Ok(())
 }
+
+/// The most activation rows one plain mat-vec launch takes.
+/// The batch size is a template parameter of the kernels: `MMVQ_PLAIN_BATCHES` in
+/// `mmvq_gguf.cu` builds one kernel for each count up to it.
+pub const MMVQ_PLAIN_BATCH: usize = 8;
 
 /// The largest batch the plain mat-vec kernels run with the warp count of a single column
 /// (`mmvq_nwarps_for` in `mmvq_gguf.cu`). Up to it, every column's blocks meet in the order

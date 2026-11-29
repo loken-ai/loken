@@ -472,30 +472,243 @@ matmul_nt_impl!(
     }
 );
 
+/// Partial sums of the norm kernels' reduction tree: the `stree` arrays of the kernels hold
+/// this many.
+const NORM_TREE: u32 = 256;
+
+/// Static shared memory of a wide norm kernel: its reduction tree.
+pub const WIDE_NORM_STATIC_SMEM: u32 = NORM_TREE * 4;
+
 pub(super) fn row_block(cols: usize) -> u32 {
-    256u32.min(cols as u32).max(1).next_power_of_two()
+    NORM_TREE.min(cols as u32).max(1).next_power_of_two()
 }
 
-/// Which RMSNorm kernel a launch of this shape takes, and how it is configured.
+/// Threads of a wide norm block over a row of `cols` values on `dev`: the row's length rounded
+/// up to a power of two, within the reduction tree and the most threads a block holds.
+fn wide_block(dev: &CudaDevice, cols: usize) -> u32 {
+    let most = dev
+        .mmq_device_info()
+        .map_or(NORM_TREE, |i| i.max_threads_per_block.max(0) as u32)
+        .max(NORM_TREE);
+    (cols as u32).next_power_of_two().clamp(NORM_TREE, most)
+}
+
+/// The most rows of `cols` values a launch on `dev` gives the wide norm kernel, 0 for none.
+///
+/// The wide variant stages the row into shared memory with the full block and keeps the
+/// narrow kernel's exact accumulation order, so the two produce bit-identical output.
+/// It takes a row that the narrow block needs more than one pass over, and that fits the
+/// card's opt-in shared memory of a block.
+/// Each row width times both kernels once per card, at its first call outside a graph
+/// recording ([`timed_wide_rows`]).
+/// Until then it takes as many rows as one wave of its blocks holds ([`wave_rows`]).
+pub fn wide_norm_rows(dev: &CudaDevice, cols: usize) -> usize {
+    norm_switch(dev, cols).map_or(0, |s| s.prefix)
+}
+
+/// Where the wide norm kernel serves rows of one width on one card.
+#[derive(Clone, Debug)]
+struct NormSwitch {
+    /// The most rows up to which it serves every row count.
+    prefix: usize,
+    /// Past the prefix, the timed row counts with whether it is faster there, in rising order.
+    /// A row count takes the verdict of the largest timed count at or below it.
+    past: Vec<(usize, bool)>,
+}
+
+/// The switch of rows of `cols` values on `dev`: timed once per card and width at the first
+/// call outside a graph recording, one wave of wide blocks until then, `None` where the wide
+/// kernel does not take the row.
+fn norm_switch(dev: &CudaDevice, cols: usize) -> Option<NormSwitch> {
+    let wave = wave_rows(dev, cols)?;
+    static CHOSEN: std::sync::OnceLock<
+        crate::tensor::choice::Remembered<(usize, usize), NormSwitch>,
+    > = std::sync::OnceLock::new();
+    let untimed = NormSwitch {
+        prefix: wave,
+        past: Vec::new(),
+    };
+    let chosen = CHOSEN.get_or_init(Default::default);
+    if let Some(s) = chosen.get(&(dev.ordinal(), cols)) {
+        return Some(s);
+    }
+    if crate::tensor::cuda_ext::capture_active_on(dev.stream()) {
+        return Some(untimed);
+    }
+    let id = pick_identity(dev);
+    crate::tensor::choice::kept(
+        chosen,
+        &(dev.ordinal(), cols),
+        ("wide RMSNorm", &id, &format!("rows of {cols}")),
+        || Some(timed_wide_rows(dev, cols, wave).unwrap_or(untimed.clone())),
+    )
+}
+
+impl crate::tensor::choice::Kept for NormSwitch {
+    fn encode(&self) -> String {
+        let past: Vec<String> = self
+            .past
+            .iter()
+            .map(|(r, w)| format!("{r}:{}", u8::from(*w)))
+            .collect();
+        format!("{};{}", self.prefix, past.join(","))
+    }
+    fn decode(text: &str) -> Option<Self> {
+        let (prefix, past) = text.split_once(';')?;
+        let past = past
+            .split(',')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (r, w) = p.split_once(':')?;
+                Some((r.parse().ok()?, w == "1"))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            prefix: prefix.parse().ok()?,
+            past,
+        })
+    }
+}
+
+/// The rows of `cols` values one wave of wide norm blocks holds on `dev`: the multiprocessors
+/// times the blocks one of them holds, by threads and by shared memory.
+/// `None` where the wide kernel does not take the row.
+fn wave_rows(dev: &CudaDevice, cols: usize) -> Option<usize> {
+    let info = dev.mmq_device_info().ok()?;
+    let smem = cols as i64 * 4 + i64::from(WIDE_NORM_STATIC_SMEM);
+    if cols < NORM_TREE as usize || smem > info.smpbo {
+        return None;
+    }
+    let by_threads = i64::from(info.threads_per_sm) / i64::from(wide_block(dev, cols));
+    let by_smem = info.smem_per_sm / smem;
+    Some((i64::from(info.nsm) * by_threads.min(by_smem).max(1)) as usize)
+}
+
+/// The most rows the wide norm kernel is not slower than the narrow one at, timed.
+/// Both kernels run at each power of two of rows and halfway past it, up to 4 waves of wide
+/// blocks.
+/// The wide kernel keeps the row counts up to the first where its median passes the narrow one.
+/// The row counts between the last kept and that first one are then timed one by one.
+fn timed_wide_rows(dev: &CudaDevice, cols: usize, wave: usize) -> Result<NormSwitch> {
+    use crate::tensor::gpu_runtime::driver::PushKernelArg;
+    let started = std::time::Instant::now();
+    let most = 4 * wave;
+    let rows: Vec<usize> = std::iter::successors(Some(1usize), |r| Some(r * 2))
+        .take_while(|r| *r <= most)
+        .flat_map(|r| [r, r + r / 2])
+        .filter(|r| *r <= most)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let stream = dev.stream();
+    let alloc = |n: usize| {
+        stream
+            .alloc_zeros::<f32>(n)
+            .map_err(|e| Error(format!("norm timing buffer: {e:?}")))
+    };
+    let (x, w, y) = (alloc(most * cols)?, alloc(cols)?, alloc(most * cols)?);
+    let (wide_fn, narrow_fn) = (
+        dev.fused_fn("fused_rmsnorm_wide_f32")?,
+        dev.fused_fn("fused_rmsnorm_f32")?,
+    );
+    let (eps, cols_i) = (1e-6f32, cols as i32);
+    let (x, w, y) = (&x, &w, &y);
+    // The medians of the wide and the narrow kernel at each of `counts`, and the rounds taken.
+    let time = |counts: &[usize]| -> Result<(Vec<(f64, f64)>, usize)> {
+        let mut runs: Vec<Box<dyn Fn() -> Result<()> + '_>> = Vec::new();
+        for &r in counts {
+            for (func, wide) in [(&wide_fn, true), (&narrow_fn, false)] {
+                let cfg = row_norm_cfg(dev, r, cols, wide);
+                allow_dynamic_shared(dev, func, cfg.shared_mem_bytes, WIDE_NORM_STATIC_SMEM)?;
+                runs.push(Box::new(move || {
+                    let mut b = stream.launch_builder(func);
+                    b.arg(x).arg(w).arg(y).arg(&eps).arg(&cols_i);
+                    unsafe { b.launch(cfg) }
+                        .map(drop)
+                        .map_err(|e| Error(format!("norm timing launch: {e:?}")))
+                }));
+            }
+        }
+        let t = crate::tensor::choice::timings(
+            &runs,
+            1,
+            || Ok(()),
+            || dev.synchronize(),
+            |t| (0..counts.len()).all(|i| t.settled(2 * i, 2 * i + 1)),
+        )?;
+        let pairs = t.median.chunks(2).map(|p| (p[0], p[1])).collect();
+        Ok((pairs, t.rounds))
+    };
+    // The last of `counts` in the run from the first where the wide kernel is not slower.
+    let last_kept = |counts: &[usize], pairs: &[(f64, f64)]| {
+        counts
+            .iter()
+            .zip(pairs)
+            .take_while(|(_, (wide, narrow))| wide <= narrow)
+            .last()
+            .map(|(r, _)| *r)
+    };
+    let (coarse, rounds) = time(&rows)?;
+    let mut kept = last_kept(&rows, &coarse).unwrap_or(0);
+    // Every row count between the last kept and the first lost is timed apart.
+    let lost = rows.iter().copied().find(|r| *r > kept);
+    let gap: Vec<usize> = lost.map_or(Vec::new(), |l| (kept + 1..l).collect());
+    if !gap.is_empty() {
+        let (fine, _) = time(&gap)?;
+        if let Some(r) = last_kept(&gap, &fine) {
+            kept = r;
+        }
+    }
+    let past: Vec<(usize, bool)> = rows
+        .iter()
+        .zip(&coarse)
+        .filter(|(r, _)| **r > kept)
+        .map(|(r, (wide, narrow))| (*r, wide <= narrow))
+        .collect();
+    let t_rounds = rounds;
+    let medians: Vec<String> = coarse
+        .iter()
+        .map(|(a, b)| format!("{a:.1}/{b:.1}"))
+        .collect();
+    crate::tensor::choice::log_pick(
+        "wide RMSNorm",
+        &format!("rows of {cols}"),
+        &format!("card {}", dev.ordinal()),
+        &format!(
+            "up to {kept} rows, then at {:?}",
+            past.iter().filter(|p| p.1).map(|p| p.0).collect::<Vec<_>>()
+        ),
+        &format!(
+            "medians wide/narrow at rows {rows:?}: {medians:?} us, {t_rounds} rounds, gap {:?} \
+             timed apart, in {} ms",
+            gap,
+            started.elapsed().as_millis()
+        ),
+    );
+    Ok(NormSwitch { prefix: kept, past })
+}
+
+/// Which RMSNorm kernel a launch of this shape takes: the wide one for up to
+/// [`wide_norm_rows`] rows, and past them at the timed row counts where it was faster.
 ///
 /// Declared once. The decode path launches through `rms_norm_f32` below and the tensor path
-/// through the fused buffers; only the second knew the wide kernel existed, so every decode
-/// ran the narrow one and read its row from global memory twice.
-///
-/// Few rows means one block per row leaves the SM mostly idle. The wide variant stages the
-/// row into shared memory with the full block and keeps the narrow kernel's exact
-/// accumulation order, so the two produce bit-identical output.
-pub fn wide_row_block(rows: usize, cols: usize) -> bool {
-    rows <= 64 && cols >= 256 && cols * 4 + 1024 <= 48 * 1024
+/// through the fused buffers.
+pub fn wide_row_block(dev: &CudaDevice, rows: usize, cols: usize) -> bool {
+    let Some(s) = norm_switch(dev, cols) else {
+        return false;
+    };
+    rows <= s.prefix
+        || s.past
+            .iter()
+            .rev()
+            .find(|(r, _)| *r <= rows)
+            .is_some_and(|(_, wide)| *wide)
 }
 
 /// The launch geometry a row-per-block norm takes, wide or narrow.
-pub fn row_norm_cfg(rows: usize, cols: usize, wide: bool) -> LaunchConfig {
+pub fn row_norm_cfg(dev: &CudaDevice, rows: usize, cols: usize, wide: bool) -> LaunchConfig {
     let (block, smem) = if wide {
-        (
-            (cols as u32).next_power_of_two().clamp(256, 1024),
-            (cols as u32) * 4,
-        )
+        (wide_block(dev, cols), (cols as u32) * 4)
     } else {
         let b = row_block(cols);
         (b, b * 4)
@@ -507,26 +720,43 @@ pub fn row_norm_cfg(rows: usize, cols: usize, wide: bool) -> LaunchConfig {
     }
 }
 
-pub fn rms_norm_launch(rows: usize, cols: usize) -> (&'static str, LaunchConfig) {
-    let wide = wide_row_block(rows, cols);
+/// [`row_norm_cfg`] for a wide launch of `func` on `dev`, with the shared memory it takes
+/// allowed.
+pub fn wide_norm_cfg(
+    dev: &CudaDevice,
+    func: &crate::tensor::gpu_runtime::driver::CudaFunction,
+    rows: usize,
+    cols: usize,
+) -> Result<LaunchConfig> {
+    let cfg = row_norm_cfg(dev, rows, cols, true);
+    allow_dynamic_shared(dev, func, cfg.shared_mem_bytes, WIDE_NORM_STATIC_SMEM)?;
+    Ok(cfg)
+}
+
+pub fn rms_norm_launch(dev: &CudaDevice, rows: usize, cols: usize) -> (&'static str, LaunchConfig) {
+    let wide = wide_row_block(dev, rows, cols);
     let name = if wide {
         "fused_rmsnorm_wide_f32"
     } else {
         "fused_rmsnorm_f32"
     };
-    (name, row_norm_cfg(rows, cols, wide))
+    (name, row_norm_cfg(dev, rows, cols, wide))
 }
 
 /// The same choice for the add+norm kernel, which reads its summed row back from global
 /// memory in the narrow form.
-pub fn add_rms_norm_launch(rows: usize, cols: usize) -> (&'static str, LaunchConfig) {
-    let wide = wide_row_block(rows, cols);
+pub fn add_rms_norm_launch(
+    dev: &CudaDevice,
+    rows: usize,
+    cols: usize,
+) -> (&'static str, LaunchConfig) {
+    let wide = wide_row_block(dev, rows, cols);
     let name = if wide {
         "fused_add_rmsnorm_dual_wide_f32"
     } else {
         "fused_add_rmsnorm_dual_f32"
     };
-    (name, row_norm_cfg(rows, cols, wide))
+    (name, row_norm_cfg(dev, rows, cols, wide))
 }
 
 /// Whether a decode row of `cols` values may leave its kernel already quantised for the
@@ -567,7 +797,7 @@ pub fn rms_norm_f32(
     cols: usize,
     eps: f32,
 ) -> Result<CudaSlice<f32>> {
-    let (kname, cfg) = rms_norm_launch(rows, cols);
+    let (kname, cfg) = rms_norm_launch(dev, rows, cols);
     let stream = dev.stream();
     let out = with_oom_retry(dev, "rms_norm", || unsafe {
         stream.alloc::<f32>(rows * cols)
@@ -576,6 +806,7 @@ pub fn rms_norm_f32(
     if kname == "fused_rmsnorm_wide_f32" && prequant_row(dev, rows, cols) {
         // The row also leaves quantised, for the mat-vec that reads it.
         let func = dev.mmvq_fn("rmsnorm_wide_q8_1_f32")?;
+        allow_dynamic_shared(dev, &func, cfg.shared_mem_bytes, WIDE_NORM_STATIC_SMEM)?;
         let q81 = alloc_q81(dev, cols)?;
         let mut b = stream.launch_builder(&func);
         b.arg(x);
@@ -589,6 +820,7 @@ pub fn rms_norm_f32(
         return Ok(out);
     }
     let func = dev.fused_fn(kname)?;
+    allow_dynamic_shared(dev, &func, cfg.shared_mem_bytes, WIDE_NORM_STATIC_SMEM)?;
     let mut b = stream.launch_builder(&func);
     b.arg(x);
     b.arg(w);
@@ -697,7 +929,7 @@ mod prequant_tests {
         b.arg(&q81);
         b.arg(&eps);
         b.arg(&cols_i32);
-        unsafe { b.launch(row_norm_cfg(rows, cols, true)) }.unwrap();
+        unsafe { b.launch(wide_norm_cfg(&dev, &func, rows, cols).unwrap()) }.unwrap();
         let plain = crate::tensor::cuda::quantize_q8_1_rows(&dev, &out, cols, rows).unwrap();
         let (fused, plain) = (
             stream.clone_dtoh(&q81).unwrap(),

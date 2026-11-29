@@ -338,22 +338,19 @@ impl Config {
         Ok(config)
     }
 
-    /// Load from default location, searching multiple paths:
+    /// The configuration file the default load reads, searching multiple paths:
     /// 1. ./config.toml (current working directory)
-    /// 2. Next to the executable
+    /// 2. Next to the executable, then up to 4 directories above it
     /// 3. User config dir (~/.config/loken/config.toml, or %APPDATA%\loken on Windows)
-    pub fn load_default() -> Result<Self> {
-        // Try CWD first
+    pub fn default_path() -> Option<PathBuf> {
         let cwd = Path::new("config.toml");
         if cwd.exists() {
-            return Self::load(cwd);
+            return Some(cwd.to_path_buf());
         }
-
-        // Try next to the executable
         if let Ok(exe) = std::env::current_exe() {
             let exe_dir = exe.parent().unwrap_or(Path::new(".")).join("config.toml");
             if exe_dir.exists() {
-                return Self::load(&exe_dir);
+                return Some(exe_dir);
             }
             // A build tree puts the binary several levels below the directory that holds
             // the configuration, so walk up from it. Without this the file is found only
@@ -365,23 +362,23 @@ impl Config {
                 let Some(dir) = up else { break };
                 let candidate = dir.join("config.toml");
                 if candidate.exists() {
-                    return Self::load(&candidate);
+                    return Some(candidate);
                 }
                 up = dir.parent();
             }
         }
+        let user_config = dirs::config_dir()?.join("loken").join("config.toml");
+        user_config.exists().then_some(user_config)
+    }
 
-        // Try the user config directory.
-        if let Some(config_dir) = dirs::config_dir() {
-            let user_config = config_dir.join("loken").join("config.toml");
-            if user_config.exists() {
-                return Self::load(&user_config);
-            }
+    /// Load from the file [`Self::default_path`] finds.
+    pub fn load_default() -> Result<Self> {
+        match Self::default_path() {
+            Some(path) => Self::load(&path),
+            None => Err(anyhow!(
+                "config.toml not found in CWD, exe dir, or user config dir"
+            )),
         }
-
-        Err(anyhow!(
-            "config.toml not found in CWD, exe dir, or user config dir"
-        ))
     }
 
     /// Convert to InferenceConfig

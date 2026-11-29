@@ -102,7 +102,7 @@ mod tests {
         use crate::tensor::gpu_runtime::driver::PushKernelArg;
         let func = dev.fused_fn("fused_rmsnorm_wide_f32").unwrap();
         let reference = unsafe { stream.alloc::<f32>(cols) }.unwrap();
-        let cfg = crate::tensor::cuda::row_norm_cfg(1, cols, true);
+        let cfg = crate::tensor::cuda::wide_norm_cfg(&dev, &func, 1, cols).unwrap();
         let cols_i32 = cols as i32;
         let mut l = stream.launch_builder(&func);
         l.arg(&xg).arg(&wg).arg(&reference).arg(&eps).arg(&cols_i32);

@@ -32,6 +32,7 @@ pub mod expert_read;
 pub mod expert_upload;
 pub mod host_expert;
 pub mod host_prompt;
+pub mod kernel_picks;
 pub mod mamba2_prompt;
 pub mod marlin_rows;
 pub mod media_overlap;
@@ -237,6 +238,19 @@ pub struct Options {
     #[arg(long, default_value_t = 10000.0)]
     pub rope_base: f32,
 
+    /// Weight formats the kernel picks are swept for (`matvec-pick`), the first one for
+    /// `moe-warps-pick`
+    #[arg(long, value_delimiter = ',', default_values_t = vec!["q4_k".to_string(), "q4_0".to_string(), "q6_k".to_string(), "q8_0".to_string()])]
+    pub formats: Vec<String>,
+
+    /// Experts of the layer, without a file (`moe-warps-pick`)
+    #[arg(long, default_value_t = 128)]
+    pub experts: usize,
+
+    /// Experts a token uses (`moe-warps-pick`)
+    #[arg(long, default_value_t = 8)]
+    pub pairs: usize,
+
     /// Write the JSON record here
     #[arg(long)]
     pub json: Option<PathBuf>,
@@ -371,6 +385,30 @@ pub fn benches() -> Vec<Bench> {
             about: "a decode step and the rows of a verify through F32 and F16 projections and the F16 head on a card: the library's products against the float mat-vec kernel",
             needs_card: true,
             run: verify_float::run,
+        });
+        all.push(Bench {
+            name: "matvec-pick",
+            about: "a product of 2 to 8 rows over a quantised weight through each of its 3 kernels, against the kernel loken's timing picked",
+            needs_card: true,
+            run: kernel_picks::matvec,
+        });
+        all.push(Bench {
+            name: "split-pick",
+            about: "the paged and the split-K decode attention at each split count, against the count loken derives",
+            needs_card: true,
+            run: kernel_picks::splits,
+        });
+        all.push(Bench {
+            name: "norm-pick",
+            about: "the wide and the narrow RMSNorm around the most rows loken gives the wide one",
+            needs_card: true,
+            run: kernel_picks::norm,
+        });
+        all.push(Bench {
+            name: "moe-warps-pick",
+            about: "the expert mat-vec kernels at each warp count a block, against the count loken derives",
+            needs_card: true,
+            run: kernel_picks::moe_warps,
         });
         all.push(Bench {
             name: "prefill-layer",

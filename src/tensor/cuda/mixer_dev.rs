@@ -150,7 +150,7 @@ pub fn concat_f32(dev: &CudaDevice, parts: &[CudaView<'_, f32>]) -> Result<CudaS
 ///
 /// `q` is `[n, h, d]`, `kv` is `[rows, d]` and serves as key and value of the one shared head.
 /// `idxs` is `[n, topk]` row numbers into `kv`, negative for an empty slot.
-/// Queries go through in chunks of [`ATTENTION_QUERY_CHUNK`].
+/// Queries go through in chunks of [`attention_query_chunk`].
 /// Returns `[n, h, d]`.
 #[allow(clippy::too_many_arguments)]
 pub fn slots_attention(
@@ -172,7 +172,7 @@ pub fn slots_attention(
     }
     let stream = dev.stream();
     let mut out = alloc_f32(dev, "slots attention", n * h * d)?;
-    let chunk = ATTENTION_QUERY_CHUNK.clamp(1, n.max(1));
+    let chunk = attention_query_chunk(dev, topk, d).clamp(1, n.max(1));
     let (gather, softmax) = (
         dev.quantized_fn("gather_slots_f32")?,
         dev.quantized_fn("sink_softmax_f32")?,

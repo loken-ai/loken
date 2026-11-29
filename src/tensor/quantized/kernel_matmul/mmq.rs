@@ -5,6 +5,13 @@
 
 use super::*;
 
+#[cfg(feature = "gpu")]
+extern "C" {
+    /// The floats the stream-k fixup of one tiled matmul on a card of compute capability `cc`
+    /// with `nsm` multiprocessors holds.
+    fn loken_mmq_fixup_floats(cc: i32, nsm: i32) -> i64;
+}
+
 impl QKernelMatMul {
     /// Batched quantized matmul through the production MMQ launchers
     /// (the same compiled kernels the current serving path uses - FFI boundary,
@@ -39,7 +46,6 @@ impl QKernelMatMul {
         let k_padded = pad(pad(self.k, 512), 4 * QK8_1);
         let blocks_per_row = k_padded / (4 * QK8_1);
         let ws_bytes = rows * blocks_per_row * BLOCK_Q8_1_MMQ_SIZE + 128 * BLOCK_Q8_1_MMQ_SIZE;
-        const FIXUP_BYTES: usize = 256 * 128 * 128 * 4; // stream-k fixup
 
         let ws_map = MMQ_WORKSPACES.get_or_init(|| std::sync::Mutex::new(Default::default()));
         let mut ws_guard = ws_map.lock().unwrap_or_else(|e| e.into_inner());
@@ -64,10 +70,13 @@ impl QKernelMatMul {
             )?));
         }
         if slot.fixup.is_none() {
+            let info = dev.mmq_device_info()?;
+            let fixup_bytes =
+                unsafe { loken_mmq_fixup_floats(info.cc, info.nsm) }.max(1) as usize * 4;
             slot.fixup = Some(std::sync::Arc::new(crate::tensor::cuda::with_oom_retry(
                 dev,
                 "mmq fixup workspace",
-                || stream.alloc_zeros::<u8>(FIXUP_BYTES),
+                || stream.alloc_zeros::<u8>(fixup_bytes),
             )?));
         }
         // Queue behind whoever used these buffers last. Releasing the mutex when this

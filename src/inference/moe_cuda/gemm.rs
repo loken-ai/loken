@@ -63,6 +63,168 @@ fn gguf_quant_code(dtype: GgmlDType, entry: &str) -> Result<i32> {
     }
 }
 
+thread_local! {
+    /// The warps the expert mat-vecs of this thread take in place of the timed count, 0 for none.
+    static SWEEP_WARPS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// The warps the last expert mat-vec of this thread took, 0 for the launch's own count.
+    static LAST_WARPS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes the expert mat-vecs of this thread take `warps` warps, 0 for the timed count: the
+/// microbench sweeps the count with it.
+pub fn sweep_mat_vec_warps(warps: i32) {
+    SWEEP_WARPS.with(|w| w.set(warps));
+}
+
+/// The warps the last expert mat-vec of this thread took, 0 for the launch's own count.
+pub fn last_mat_vec_warps() -> i32 {
+    LAST_WARPS.with(std::cell::Cell::get)
+}
+
+/// What `launch` returns, run with the warps of an expert mat-vec block that the launch `entry`
+/// takes for the shape `ext` of format `dtype` on the card of `input`.
+///
+/// Each (card, launch, format, rows, row length, power of two of pairs) times every power of
+/// two of warps up to the most a block holds, once, at its first call outside a graph
+/// recording, and keeps the count of the lowest median.
+/// A call while a graph records takes the launch's own count until its shape is timed.
+/// The count moves no bits: a warp owns whole rows.
+///
+/// `keeps` is an output the launch adds into: the timing restores it before each run and after
+/// the last one.
+fn with_mat_vec_warps(
+    entry: &'static str,
+    input: &Tensor,
+    ext: &Extents,
+    dtype: i32,
+    keeps: Option<&crate::tensor::gpu_runtime::driver::CudaSlice<f32>>,
+    launch: impl Fn() -> Result<i32>,
+) -> Result<i32> {
+    type Key = (usize, &'static str, i32, i32, i32, usize);
+    static CHOSEN: std::sync::OnceLock<crate::tensor::choice::Remembered<Key, i32>> =
+        std::sync::OnceLock::new();
+    let device = input.device();
+    let card = device.as_cuda_device()?;
+    let ordinal = card.0.ordinal();
+    let pairs = (ext.m.max(1) as usize).next_power_of_two();
+    let key = (ordinal, entry, dtype, ext.n, ext.k, pairs);
+    let chosen = CHOSEN.get_or_init(Default::default);
+    let set = |w: i32| unsafe { super::loken_moe_force_mat_vec_warps(w) };
+    let sweep = SWEEP_WARPS.with(std::cell::Cell::get);
+    let warps = match chosen.get(&key) {
+        _ if sweep > 0 => sweep,
+        Some(w) => w,
+        None if crate::tensor::cuda_ext::capture_active(&device) => 0,
+        None => crate::tensor::choice::kept(
+            chosen,
+            &key,
+            (
+                "expert mat-vec warps",
+                &crate::tensor::cuda::pick_identity(&card.0),
+                &format!("{key:?}"),
+            ),
+            || {
+                let info = card.0.mmq_device_info().ok()?;
+                let most = (info.max_threads_per_block / info.warp_size.max(1)).max(1);
+                let counts: Vec<i32> = std::iter::successors(Some(1i32), |w| Some(w * 2))
+                    .take_while(|w| *w <= most)
+                    .collect();
+                let started = std::time::Instant::now();
+                let launch = &launch;
+                // A copy of the output the launch adds into, and its restore.
+                let stream = card.cuda_stream();
+                let snapshot = match keeps {
+                    Some(out) => Some(stream.clone_dtod(out).ok()?),
+                    None => None,
+                };
+                let restore = || -> Result<()> {
+                    let (Some(out), Some(snap)) = (keeps, snapshot.as_ref()) else {
+                        return Ok(());
+                    };
+                    let (dst, _g) = out.device_ptr(&stream);
+                    let (src, _h) = snap.device_ptr(&stream);
+                    let st = unsafe {
+                        crate::tensor::gpu_runtime::driver::sys::cuMemcpyDtoDAsync_v2(
+                            dst,
+                            src,
+                            out.len() * std::mem::size_of::<f32>(),
+                            stream.cu_stream(),
+                        )
+                    };
+                    match st {
+                        crate::tensor::gpu_runtime::driver::sys::CUresult::CUDA_SUCCESS => Ok(()),
+                        e => crate::tensor::bail!("{entry}: output restore failed: {e:?}"),
+                    }
+                };
+                let runs: Vec<Box<dyn Fn() -> Result<()> + '_>> = counts
+                    .iter()
+                    .map(|&w| {
+                        Box::new(move || {
+                            set(w);
+                            let status = launch();
+                            set(0);
+                            crate::inference::kernel::launch_status(status?, entry)
+                        }) as Box<dyn Fn() -> Result<()> + '_>
+                    })
+                    .collect();
+                // A count the card refuses is left out of the choice.
+                let refused: Vec<bool> = runs
+                    .iter()
+                    .map(|r| restore().and_then(|_| r()).is_err())
+                    .collect();
+                let t = crate::tensor::choice::timings(
+                    &runs
+                        .iter()
+                        .zip(&refused)
+                        .filter(|(_, no)| !**no)
+                        .map(|(r, _)| Box::new(r) as Box<dyn Fn() -> Result<()> + '_>)
+                        .collect::<Vec<_>>(),
+                    1,
+                    restore,
+                    || device.synchronize(),
+                    |t| (1..t.median.len()).all(|i| (0..i).all(|j| t.settled(i, j))),
+                )
+                .ok()?;
+                restore().ok()?;
+                let kept: Vec<i32> = counts
+                    .iter()
+                    .zip(&refused)
+                    .filter(|(_, no)| !**no)
+                    .map(|(w, _)| *w)
+                    .collect();
+                let best = (0..kept.len()).min_by(|a, b| t.median[*a].total_cmp(&t.median[*b]))?;
+                crate::tensor::choice::log_pick(
+                    "expert mat-vec warps",
+                    &format!(
+                        "{entry} format {dtype} {}x{}, up to {pairs} pairs",
+                        ext.n, ext.k
+                    ),
+                    &format!("card {ordinal}"),
+                    &kept[best].to_string(),
+                    &format!(
+                        "medians {:?} us for {:?} warps at {} pairs, {} rounds in {} ms",
+                        t.median
+                            .iter()
+                            .map(|v| (v * 10.0).round() / 10.0)
+                            .collect::<Vec<_>>(),
+                        kept,
+                        ext.m,
+                        t.rounds,
+                        started.elapsed().as_millis()
+                    ),
+                );
+                Some(kept[best])
+            },
+        )
+        .unwrap_or(0),
+    };
+    LAST_WARPS.with(|w| w.set(warps));
+    set(warps);
+    let status = launch();
+    set(0);
+    status
+}
+
 /// What one expert launch is described by, in the width the kernels read it at: `m` rows of
 /// activation against a stack of `experts` matrices of `n` rows by `k` columns, each token
 /// visiting `topk` of them.
@@ -260,21 +422,23 @@ pub fn moe_gemm_gguf(
             )?;
         } else {
             launch_status(
-                loken_moe_gemm_gguf(
-                    dev_addr::<f32>(input, "input")? as *const f32,
-                    weight_ptr as *const c_void,
-                    slots,
-                    experts,
-                    scale,
-                    out,
-                    ext.experts,
-                    ext.topk,
-                    ext.m,
-                    ext.n,
-                    ext.k,
-                    gguf_dtype,
-                    stream,
-                ),
+                with_mat_vec_warps("loken_moe_gemm_gguf", input, &ext, gguf_dtype, None, || {
+                    Ok(loken_moe_gemm_gguf(
+                        dev_addr::<f32>(input, "input")? as *const f32,
+                        weight_ptr as *const c_void,
+                        slots,
+                        experts,
+                        scale,
+                        out,
+                        ext.experts,
+                        ext.topk,
+                        ext.m,
+                        ext.n,
+                        ext.k,
+                        gguf_dtype,
+                        stream,
+                    ))
+                })?,
                 "loken_moe_gemm_gguf",
             )?;
         }
@@ -375,44 +539,62 @@ pub fn moe_gemm_gguf_gate_up_silu_mul_over(
                 ),
             };
             launch_status(
-                loken_moe_gemm_gguf_gate_up_silu_mul_two(
-                    dev_addr::<f32>(input, "input")? as *const f32,
-                    gate_weights.device_ptr()? as *const c_void,
-                    up_weights.device_ptr()? as *const c_void,
-                    alt_gate,
-                    alt_up,
-                    ext.experts,
-                    alt_at,
-                    slots,
-                    experts,
-                    output.device_ptr(output.stream()).0 as *mut f32,
-                    ext.experts + more_slots as i32,
-                    ext.topk,
-                    ext.m,
-                    ext.n,
-                    ext.k,
+                with_mat_vec_warps(
+                    "loken_moe_gemm_gguf_gate_up_silu_mul_two",
+                    input,
+                    &ext,
                     gguf_dtype,
-                    stream,
-                ),
+                    None,
+                    || {
+                        Ok(loken_moe_gemm_gguf_gate_up_silu_mul_two(
+                            dev_addr::<f32>(input, "input")? as *const f32,
+                            gate_weights.device_ptr()? as *const c_void,
+                            up_weights.device_ptr()? as *const c_void,
+                            alt_gate,
+                            alt_up,
+                            ext.experts,
+                            alt_at,
+                            slots,
+                            experts,
+                            output.device_ptr(output.stream()).0 as *mut f32,
+                            ext.experts + more_slots as i32,
+                            ext.topk,
+                            ext.m,
+                            ext.n,
+                            ext.k,
+                            gguf_dtype,
+                            stream,
+                        ))
+                    },
+                )?,
                 "loken_moe_gemm_gguf_gate_up_silu_mul_two",
             )?;
         } else {
             launch_status(
-                loken_moe_gemm_gguf_gate_up_silu_mul(
-                    dev_addr::<f32>(input, "input")? as *const f32,
-                    gate_weights.device_ptr()? as *const c_void,
-                    up_weights.device_ptr()? as *const c_void,
-                    slots,
-                    experts,
-                    output.device_ptr(output.stream()).0 as *mut f32,
-                    ext.experts,
-                    ext.topk,
-                    ext.m,
-                    ext.n,
-                    ext.k,
+                with_mat_vec_warps(
+                    "loken_moe_gemm_gguf_gate_up_silu_mul",
+                    input,
+                    &ext,
                     gguf_dtype,
-                    stream,
-                ),
+                    None,
+                    || {
+                        Ok(loken_moe_gemm_gguf_gate_up_silu_mul(
+                            dev_addr::<f32>(input, "input")? as *const f32,
+                            gate_weights.device_ptr()? as *const c_void,
+                            up_weights.device_ptr()? as *const c_void,
+                            slots,
+                            experts,
+                            output.device_ptr(output.stream()).0 as *mut f32,
+                            ext.experts,
+                            ext.topk,
+                            ext.m,
+                            ext.n,
+                            ext.k,
+                            gguf_dtype,
+                            stream,
+                        ))
+                    },
+                )?,
                 "loken_moe_gemm_gguf_gate_up_silu_mul",
             )?;
         }
@@ -454,22 +636,31 @@ pub fn moe_gemm_gguf_gate_up_silu_mul_live(
     let stream = dev.cuda_stream().cu_stream() as i64;
     unsafe {
         launch_status(
-            loken_moe_gemm_gguf_gate_up_silu_mul_live(
-                dev_addr::<f32>(input, "input")? as *const f32,
-                gate_weights.device_ptr()? as *const c_void,
-                up_weights.device_ptr()? as *const c_void,
-                sorted_token_ids as *const i32,
-                expert_ids as *const i32,
-                output.device_ptr(output.stream()).0 as *mut f32,
-                ext.experts,
-                ext.topk,
-                ext.m,
-                ext.n,
-                ext.k,
+            with_mat_vec_warps(
+                "loken_moe_gemm_gguf_gate_up_silu_mul_live",
+                input,
+                &ext,
                 gguf_dtype,
-                live as *const u32,
-                stream,
-            ),
+                None,
+                || {
+                    Ok(loken_moe_gemm_gguf_gate_up_silu_mul_live(
+                        dev_addr::<f32>(input, "input")? as *const f32,
+                        gate_weights.device_ptr()? as *const c_void,
+                        up_weights.device_ptr()? as *const c_void,
+                        sorted_token_ids as *const i32,
+                        expert_ids as *const i32,
+                        output.device_ptr(output.stream()).0 as *mut f32,
+                        ext.experts,
+                        ext.topk,
+                        ext.m,
+                        ext.n,
+                        ext.k,
+                        gguf_dtype,
+                        live as *const u32,
+                        stream,
+                    ))
+                },
+            )?,
             "loken_moe_gemm_gguf_gate_up_silu_mul_live",
         )?;
     }
@@ -523,24 +714,33 @@ pub fn moe_gemm_gguf_down_pairs_over(
     let experts_all = ext.experts + more_slots as i32;
     unsafe {
         launch_status(
-            loken_moe_gemm_gguf_down_pairs_two(
-                dev_addr::<f32>(input, "input")? as *const f32,
-                weights.device_ptr()? as *const c_void,
-                alt,
-                alt_from,
-                alt_at,
-                slots,
-                experts,
-                dev_addr::<f32>(topk_weights, "topk_weights")? as *const f32,
-                out.device_ptr(out.stream()).0 as *mut f32,
-                experts_all,
-                ext.topk,
-                ext.m,
-                ext.n,
-                ext.k,
+            with_mat_vec_warps(
+                "loken_moe_gemm_gguf_down_pairs_two",
+                input,
+                &ext,
                 gguf_dtype,
-                stream,
-            ),
+                None,
+                || {
+                    Ok(loken_moe_gemm_gguf_down_pairs_two(
+                        dev_addr::<f32>(input, "input")? as *const f32,
+                        weights.device_ptr()? as *const c_void,
+                        alt,
+                        alt_from,
+                        alt_at,
+                        slots,
+                        experts,
+                        dev_addr::<f32>(topk_weights, "topk_weights")? as *const f32,
+                        out.device_ptr(out.stream()).0 as *mut f32,
+                        experts_all,
+                        ext.topk,
+                        ext.m,
+                        ext.n,
+                        ext.k,
+                        gguf_dtype,
+                        stream,
+                    ))
+                },
+            )?,
             "loken_moe_gemm_gguf_down_pairs_two",
         )?;
     }
@@ -571,22 +771,31 @@ pub fn moe_gemm_gguf_down_pairs_live(
     let stream = dev.cuda_stream().cu_stream() as i64;
     unsafe {
         launch_status(
-            loken_moe_gemm_gguf_down_pairs_live(
-                dev_addr::<f32>(input, "input")? as *const f32,
-                weights.device_ptr()? as *const c_void,
-                sorted_token_ids as *const i32,
-                expert_ids as *const i32,
-                topk_weights as *const f32,
-                out.device_ptr(out.stream()).0 as *mut f32,
-                ext.experts,
-                ext.topk,
-                ext.m,
-                ext.n,
-                ext.k,
+            with_mat_vec_warps(
+                "loken_moe_gemm_gguf_down_pairs_live",
+                input,
+                &ext,
                 gguf_dtype,
-                live as *const u32,
-                stream,
-            ),
+                None,
+                || {
+                    Ok(loken_moe_gemm_gguf_down_pairs_live(
+                        dev_addr::<f32>(input, "input")? as *const f32,
+                        weights.device_ptr()? as *const c_void,
+                        sorted_token_ids as *const i32,
+                        expert_ids as *const i32,
+                        topk_weights as *const f32,
+                        out.device_ptr(out.stream()).0 as *mut f32,
+                        ext.experts,
+                        ext.topk,
+                        ext.m,
+                        ext.n,
+                        ext.k,
+                        gguf_dtype,
+                        live as *const u32,
+                        stream,
+                    ))
+                },
+            )?,
             "loken_moe_gemm_gguf_down_pairs_live",
         )?;
     }
@@ -626,25 +835,34 @@ pub fn moe_gemm_gguf_gate_up_swiglu_oai(
     let stream = dev.cuda_stream().cu_stream() as i64;
     unsafe {
         launch_status(
-            loken_moe_gemm_gguf_gate_up_swiglu_oai(
-                dev_addr::<f32>(input, "input")? as *const f32,
-                gate_weights.device_ptr()? as *const c_void,
-                up_weights.device_ptr()? as *const c_void,
-                slots,
-                experts,
-                gate_bias_ptr,
-                up_bias_ptr,
-                output.device_ptr(output.stream()).0 as *mut f32,
-                ext.experts,
-                ext.topk,
-                ext.m,
-                ext.n,
-                ext.k,
+            with_mat_vec_warps(
+                "loken_moe_gemm_gguf_gate_up_swiglu_oai",
+                input,
+                &ext,
                 gguf_dtype,
-                alpha as f32,
-                limit as f32,
-                stream,
-            ),
+                None,
+                || {
+                    Ok(loken_moe_gemm_gguf_gate_up_swiglu_oai(
+                        dev_addr::<f32>(input, "input")? as *const f32,
+                        gate_weights.device_ptr()? as *const c_void,
+                        up_weights.device_ptr()? as *const c_void,
+                        slots,
+                        experts,
+                        gate_bias_ptr,
+                        up_bias_ptr,
+                        output.device_ptr(output.stream()).0 as *mut f32,
+                        ext.experts,
+                        ext.topk,
+                        ext.m,
+                        ext.n,
+                        ext.k,
+                        gguf_dtype,
+                        alpha as f32,
+                        limit as f32,
+                        stream,
+                    ))
+                },
+            )?,
             "loken_moe_gemm_gguf_gate_up_swiglu_oai",
         )?;
     }
@@ -683,22 +901,31 @@ pub fn moe_gemm_gguf_gate_up_swiglu_limited(
     let stream = dev.cuda_stream().cu_stream() as i64;
     unsafe {
         launch_status(
-            loken_moe_gemm_gguf_gate_up_swiglu_limited(
-                dev_addr::<f32>(input, "input")? as *const f32,
-                gate_weights.device_ptr()? as *const c_void,
-                up_weights.device_ptr()? as *const c_void,
-                slots,
-                experts,
-                output.device_ptr(output.stream()).0 as *mut f32,
-                ext.experts,
-                ext.topk,
-                ext.m,
-                ext.n,
-                ext.k,
+            with_mat_vec_warps(
+                "loken_moe_gemm_gguf_gate_up_swiglu_limited",
+                input,
+                &ext,
                 gguf_dtype,
-                limit,
-                stream,
-            ),
+                None,
+                || {
+                    Ok(loken_moe_gemm_gguf_gate_up_swiglu_limited(
+                        dev_addr::<f32>(input, "input")? as *const f32,
+                        gate_weights.device_ptr()? as *const c_void,
+                        up_weights.device_ptr()? as *const c_void,
+                        slots,
+                        experts,
+                        output.device_ptr(output.stream()).0 as *mut f32,
+                        ext.experts,
+                        ext.topk,
+                        ext.m,
+                        ext.n,
+                        ext.k,
+                        gguf_dtype,
+                        limit,
+                        stream,
+                    ))
+                },
+            )?,
             "loken_moe_gemm_gguf_gate_up_swiglu_limited",
         )?;
     }
@@ -727,20 +954,29 @@ pub fn moe_gemm_gguf_gate_up_gelu_mul_concat(
     let stream = dev.cuda_stream().cu_stream() as i64;
     unsafe {
         launch_status(
-            loken_moe_gemm_gguf_gate_up_gelu_mul_concat(
-                dev_addr::<f32>(input, "input")? as *const f32,
-                gate_up_weights.device_ptr()? as *const c_void,
-                slots,
-                experts,
-                output.device_ptr(output.stream()).0 as *mut c_void,
-                ext.experts,
-                ext.topk,
-                ext.m,
-                ext.n,
-                ext.k,
+            with_mat_vec_warps(
+                "loken_moe_gemm_gguf_gate_up_gelu_mul_concat",
+                input,
+                &ext,
                 gguf_dtype,
-                stream,
-            ),
+                None,
+                || {
+                    Ok(loken_moe_gemm_gguf_gate_up_gelu_mul_concat(
+                        dev_addr::<f32>(input, "input")? as *const f32,
+                        gate_up_weights.device_ptr()? as *const c_void,
+                        slots,
+                        experts,
+                        output.device_ptr(output.stream()).0 as *mut c_void,
+                        ext.experts,
+                        ext.topk,
+                        ext.m,
+                        ext.n,
+                        ext.k,
+                        gguf_dtype,
+                        stream,
+                    ))
+                },
+            )?,
             "loken_moe_gemm_gguf_gate_up_gelu_mul_concat",
         )?;
     }
@@ -909,46 +1145,64 @@ pub fn moe_gemm_gguf_down_reduce_over(
                 crate::tensor::bail!("{ENTRY}: the second stack differs in format or shape");
             }
             launch_status(
-                loken_moe_gemm_gguf_down_reduce_two(
-                    dev_addr::<f32>(input, "input")? as *const f32,
-                    weights.device_ptr()? as *const c_void,
-                    more.device_ptr()? as *const c_void,
-                    ext.experts,
-                    slots,
-                    experts,
-                    dev_addr::<f32>(topk_weights, "topk_weights")? as *const f32,
-                    out_alloc.device_ptr(out_alloc.stream()).0 as *mut f32,
-                    ext.experts + more.shape().dims()[0] as i32,
-                    ext.topk,
-                    ext.m,
-                    ext.n,
-                    ext.k,
+                with_mat_vec_warps(
+                    "loken_moe_gemm_gguf_down_reduce_two",
+                    input,
+                    &ext,
                     gguf_dtype,
-                    down_bias_ptr,
-                    add_addr as *const f32,
-                    stream,
-                ),
+                    Some(&out_alloc),
+                    || {
+                        Ok(loken_moe_gemm_gguf_down_reduce_two(
+                            dev_addr::<f32>(input, "input")? as *const f32,
+                            weights.device_ptr()? as *const c_void,
+                            more.device_ptr()? as *const c_void,
+                            ext.experts,
+                            slots,
+                            experts,
+                            dev_addr::<f32>(topk_weights, "topk_weights")? as *const f32,
+                            out_alloc.device_ptr(out_alloc.stream()).0 as *mut f32,
+                            ext.experts + more.shape().dims()[0] as i32,
+                            ext.topk,
+                            ext.m,
+                            ext.n,
+                            ext.k,
+                            gguf_dtype,
+                            down_bias_ptr,
+                            add_addr as *const f32,
+                            stream,
+                        ))
+                    },
+                )?,
                 "loken_moe_gemm_gguf_down_reduce_two",
             )?;
         } else {
             launch_status(
-                loken_moe_gemm_gguf_down_reduce(
-                    dev_addr::<f32>(input, "input")? as *const f32,
-                    weights.device_ptr()? as *const c_void,
-                    slots,
-                    experts,
-                    dev_addr::<f32>(topk_weights, "topk_weights")? as *const f32,
-                    out_alloc.device_ptr(out_alloc.stream()).0 as *mut f32,
-                    ext.experts,
-                    ext.topk,
-                    ext.m,
-                    ext.n,
-                    ext.k,
+                with_mat_vec_warps(
+                    "loken_moe_gemm_gguf_down_reduce",
+                    input,
+                    &ext,
                     gguf_dtype,
-                    down_bias_ptr,
-                    add_addr as *const f32,
-                    stream,
-                ),
+                    Some(&out_alloc),
+                    || {
+                        Ok(loken_moe_gemm_gguf_down_reduce(
+                            dev_addr::<f32>(input, "input")? as *const f32,
+                            weights.device_ptr()? as *const c_void,
+                            slots,
+                            experts,
+                            dev_addr::<f32>(topk_weights, "topk_weights")? as *const f32,
+                            out_alloc.device_ptr(out_alloc.stream()).0 as *mut f32,
+                            ext.experts,
+                            ext.topk,
+                            ext.m,
+                            ext.n,
+                            ext.k,
+                            gguf_dtype,
+                            down_bias_ptr,
+                            add_addr as *const f32,
+                            stream,
+                        ))
+                    },
+                )?,
                 "loken_moe_gemm_gguf_down_reduce",
             )?;
         }

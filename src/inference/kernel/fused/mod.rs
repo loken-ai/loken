@@ -129,11 +129,11 @@ mod raw {
         pub(super) flash_dit_bf16_hd64(
             q: *const c_void, k: *const c_void, v: *const c_void,
             o: *mut c_void, batch: i32, n_head: i32, seq_q: i32, seq_kv: i32,
-            scale: f32, frame_tokens: i32, grid_w: i32);
+            scale: f32, frame_tokens: i32, grid_w: i32, native_tokens: i32);
         pub(super) flash_dit_bf16_hd128(
             q: *const c_void, k: *const c_void, v: *const c_void,
             o: *mut c_void, batch: i32, n_head: i32, seq_q: i32, seq_kv: i32,
-            scale: f32, frame_tokens: i32, grid_w: i32);
+            scale: f32, frame_tokens: i32, grid_w: i32, native_tokens: i32);
         pub(super) flash_prefill_f16(
             q: *const c_void, k: *const c_void, v: *const c_void,
             o: *mut c_void, batch: i32, n_head: i32, n_kv: i32, seq_q: i32, seq_kv: i32,

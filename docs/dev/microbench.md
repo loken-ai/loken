@@ -87,6 +87,9 @@ Arguments after `--`:
 | `--rows-list` | Row counts of the GEMM, 1 variant each (`marlin-rows`). | 1,8,16,32,33,64,65,130,260,512 |
 | `--compare-rows` | The row count whose layer time is set against the time at 1 tile of rows (`marlin-rows`). | 130 |
 | `--disk-gbs` | The disk read rate in GB/s, which turns misses into time (`cache-policy`). | 6.0 |
+| `--formats` | Weight formats swept, 1 table each in `matvec-pick`. `moe-warps-pick` takes the first one. | q4_k,q4_0,q6_k,q8_0 |
+| `--experts` | Experts of the layer, without a file (`moe-warps-pick`). | 128 |
+| `--pairs` | Experts a token uses (`moe-warps-pick`). | 8 |
 
 With `--shapes-from`, the row is the file's hidden size times its hyper-connection multiple.  
 The expert is the layer's 3 routed projections.
@@ -406,6 +409,20 @@ Each call waits for the card.
 Several copies of each weight, together larger than twice the card's second-level cache, are called in turn.
 The bandwidth is the weight bytes the call reads: once for all the rows, once per row for the rows apart.
 The table after each weight gives the time of the mat-vec over the time of the library's product.
+
+### Kernel picks
+
+`matvec-pick`, `split-pick`, `norm-pick` and `moe-warps-pick` sweep a parameter loken picks on a card, around the pick.
+Each line gives the median of every setting, the fastest one, the pick, the pick's time over the fastest one and the spread of the fastest one: its 90th percentile over its 10th.
+A pick within run-to-run noise of the fastest shows a ratio within that spread.
+The server logs each pick it makes once, as a `kernel pick:` line at `info`, with the times or the card properties it comes from.
+
+| Bench | What it sweeps | The pick |
+|---|---|---|
+| `matvec-pick` | 2 to 8 rows over a weight of each format of `--formats`, `--hidden` by `--hidden`, `--inter` by `--hidden` and `--hidden` by `--inter`, through the plain mat-vec, the decode-order mat-vec and the tiled kernel. Copies of the weight, together larger than twice the card's cache, are called in turn. | The kernel the shape's timing picked at its first call. |
+| `split-pick` | The paged decode attention and the split-K decode attention of `--block` rows over `--context` keys, `--heads`, `--kv-heads` and `--head-dim`, at each power of 2 of splits. The flash prefill of `--rows` queries over `--context` keys. | The split count loken's timing picks for each of the 3. |
+| `norm-pick` | The wide and the narrow RMSNorm over rows of `--hidden`, from 1 row to 4 times the pick. | The most rows the wide kernel takes. |
+| `moe-warps-pick` | The gate and up and the down expert mat-vecs of `--block` tokens, `--pairs` experts each among `--experts`, `--hidden` by `--inter`, at each power of 2 of warps a block. | The warps loken's timing picks for each launch. |
 
 ### prefill-layer
 

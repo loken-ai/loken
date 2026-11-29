@@ -8,6 +8,7 @@
 //! step and for the rows of a verify.
 
 use super::*;
+use crate::tensor::choice::{timings, Timings};
 use crate::tensor::kernel_ffi::CudaDType;
 use core::ffi::c_void;
 use std::cell::Cell;
@@ -446,7 +447,13 @@ fn measure_variants(card: &Card, x: &Tensor, w: &Tensor) -> Result<FloatVariants
             t.settled(at_verify(v), verify_library) && t.settled(at_verify(c), at_verify(v))
         })
     };
-    let t = timings(&runs, weights.len(), || card.device.synchronize(), decided)?;
+    let t = timings(
+        &runs,
+        weights.len(),
+        || Ok(()),
+        || card.device.synchronize(),
+        decided,
+    )?;
     let chosen_now = FloatVariants {
         one: fastest(&t, &at_one, &mut (0..variants)).unwrap_or(0) as i32,
         group: group_variant(&t) as i32,
@@ -474,111 +481,6 @@ fn measure_variants(card: &Card, x: &Tensor, w: &Tensor) -> Result<FloatVariants
         started.elapsed().as_millis()
     );
     Ok(chosen_now)
-}
-
-/// The median of `v` and the median of its distances to that median.
-fn median_and_spread(v: &[f64]) -> (f64, f64) {
-    let median = |v: &mut Vec<f64>| {
-        v.sort_by(f64::total_cmp);
-        let h = v.len() / 2;
-        if v.len() % 2 == 1 {
-            v[h]
-        } else {
-            (v[h - 1] + v[h]) / 2.0
-        }
-    };
-    let m = median(&mut v.to_vec());
-    let s = median(&mut v.iter().map(|x| (x - m).abs()).collect());
-    (m, s)
-}
-
-/// The median times of some runs, in microseconds, with their standard errors.
-struct Timings {
-    median: Vec<f64>,
-    /// The median distance of a run's times to its median: the spread of a single call.
-    spread: Vec<f64>,
-    error: Vec<f64>,
-    /// The spread of an empty wait on the card: what the host clock resolves.
-    floor: f64,
-    rounds: usize,
-}
-
-impl Timings {
-    /// The standard error of the difference between runs `a` and `b`.
-    fn gap_error(&self, a: usize, b: usize) -> f64 {
-        (self.error[a].powi(2) + self.error[b].powi(2)).sqrt()
-    }
-
-    /// Whether run `a` is slower than run `b` by twice the standard error of their difference.
-    fn slower(&self, a: usize, b: usize) -> bool {
-        self.median[a] - self.median[b] > 2.0 * self.gap_error(a, b)
-    }
-
-    /// Whether `a` and `b` are told apart, or tied: their difference is known to within the
-    /// spread of a single call of either, or to within what the host clock resolves.
-    fn settled(&self, a: usize, b: usize) -> bool {
-        let known = 2.0 * self.gap_error(a, b);
-        self.slower(a, b)
-            || self.slower(b, a)
-            || known <= self.spread[a].min(self.spread[b])
-            || self.gap_error(a, b) <= self.floor
-    }
-}
-
-/// The timings of `runs`, taken until `done` holds.
-///
-/// A round calls each run `2 * burst` times in a row and times the last `burst` calls, then
-/// times an empty wait on the card.
-/// The first calls leave the card as the run's own earlier calls do.
-/// A time spans a call and the wait for it.
-/// From the third round on, each median gets a standard error from its spread, and `done`
-/// decides whether the rounds stop.
-fn timings(
-    runs: &[Box<dyn Fn() -> Result<()> + '_>],
-    burst: usize,
-    sync: impl Fn() -> Result<()>,
-    done: impl Fn(&Timings) -> bool,
-) -> Result<Timings> {
-    // A median's standard error over its median distance, for normal draws, times the root of
-    // the sample count.
-    const MEDIAN_ERROR: f64 = 1.4826 * 1.2533;
-    let mut samples: Vec<Vec<f64>> = vec![Vec::new(); runs.len()];
-    let mut waits = Vec::new();
-    sync()?;
-    loop {
-        for (run, s) in runs.iter().zip(samples.iter_mut()) {
-            for call in 0..2 * burst {
-                let at = Instant::now();
-                run()?;
-                sync()?;
-                if call >= burst {
-                    s.push(at.elapsed().as_secs_f64() * 1e6);
-                }
-            }
-        }
-        let at = Instant::now();
-        sync()?;
-        waits.push(at.elapsed().as_secs_f64() * 1e6);
-        let rounds = waits.len();
-        if rounds < 3 {
-            continue;
-        }
-        let stats: Vec<(f64, f64)> = samples.iter().map(|s| median_and_spread(s)).collect();
-        let count = (rounds * burst) as f64;
-        let t = Timings {
-            median: stats.iter().map(|s| s.0).collect(),
-            spread: stats.iter().map(|s| s.1).collect(),
-            error: stats
-                .iter()
-                .map(|s| MEDIAN_ERROR * s.1 / count.sqrt())
-                .collect(),
-            floor: median_and_spread(&waits).1,
-            rounds,
-        };
-        if done(&t) {
-            return Ok(t);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -682,31 +584,6 @@ mod tests {
         )
         .unwrap();
         assert!(float_matvec(&over, &w_card).unwrap().is_none());
-    }
-
-    /// Spins for `us` microseconds.
-    fn spin(us: f64) -> Result<()> {
-        let at = Instant::now();
-        while at.elapsed().as_secs_f64() * 1e6 < us {}
-        Ok(())
-    }
-
-    #[test]
-    fn timings_tell_a_slower_run_apart() {
-        let runs: Vec<Box<dyn Fn() -> Result<()>>> =
-            vec![Box::new(|| spin(600.0)), Box::new(|| spin(200.0))];
-        let t = timings(&runs, 1, || Ok(()), |t| t.settled(0, 1)).unwrap();
-        assert!(t.slower(0, 1));
-        assert!(!t.slower(1, 0));
-        assert!(t.rounds >= 3);
-    }
-
-    #[test]
-    fn timings_of_equal_runs_end_tied() {
-        let runs: Vec<Box<dyn Fn() -> Result<()>>> =
-            vec![Box::new(|| spin(50.0)), Box::new(|| spin(50.0))];
-        let t = timings(&runs, 1, || Ok(()), |t| t.settled(0, 1)).unwrap();
-        assert!(t.rounds >= 3);
     }
 
     #[test]

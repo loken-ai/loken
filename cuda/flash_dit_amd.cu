@@ -31,7 +31,6 @@ namespace mma16 = loken_amd_mma16;
 #define WARP_M 32
 #define BLOCK_M 256
 #define WAVES 8
-#define NATIVE_FRAME_PATCHES 1560
 #define GLOBAL_TILE_STRIDE 8
 
 constexpr int PAD = 8;  // bf16 of padding per shared row
@@ -39,10 +38,10 @@ constexpr int PAD = 8;  // bf16 of padding per shared row
 // Whether a span of query rows `[q_lo, q_hi]` sees the key tile `[k_lo, k_hi]` under the radial
 // mask (arXiv 2506.19852): full attention between neighbouring frames, a window halving with
 // the temporal band beyond, measured in two dimensions over a frame `grid_w` patches wide and
-// bounded at band 0 by `NATIVE_FRAME_PATCHES`, one tile in `GLOBAL_TILE_STRIDE` always kept.
+// bounded at band 0 by `native_tokens`, one tile in `GLOBAL_TILE_STRIDE` always kept.
 // `frame_tokens == 0` keeps every tile.
 __device__ __forceinline__ bool radial_tile_kept(
-    int q_lo, int q_hi, int k_lo, int k_hi, int frame_tokens, int grid_w, int tile_index)
+    int q_lo, int q_hi, int k_lo, int k_hi, int frame_tokens, int grid_w, int native_tokens, int tile_index)
 {
     if (frame_tokens <= 0 || grid_w <= 0) return true;
     // A coarse view of the whole frame, whatever the distance.
@@ -61,9 +60,9 @@ __device__ __forceinline__ bool radial_tile_kept(
     const int grid_h = (frame_tokens + grid_w - 1) / grid_w;
     int r = (grid_w >> band) / 2;
     if (band == 0) {
-        // Largest odd box holding at most NATIVE_FRAME_PATCHES tokens.
+        // Largest odd box holding at most `native_tokens` tokens.
         int side = 1;
-        while ((side + 2) * (side + 2) <= NATIVE_FRAME_PATCHES) side += 2;
+        while ((side + 2) * (side + 2) <= native_tokens) side += 2;
         const int r_native = side / 2;
         if (r > r_native) r = r_native;
     }
@@ -96,7 +95,7 @@ __global__ void __launch_bounds__(WAVES * Core::wave)
     flash_dit_bf16_amd(const uint16_t* __restrict__ Q, const uint16_t* __restrict__ K,
                        const uint16_t* __restrict__ V, __hip_bfloat16* __restrict__ O,
                        int n_head, int seq_q, int seq_kv, float scale, int frame_tokens,
-                       int grid_w) {
+                       int grid_w, int native_tokens) {
     constexpr int KS = HD / 16;       // k steps of K Q^T, and d tiles of the output
     constexpr int SM = BLOCK_N / 16;  // key tiles of S^T
     constexpr int LD = HD + PAD;
@@ -145,7 +144,7 @@ __global__ void __launch_bounds__(WAVES * Core::wave)
         const int ntok = min(BLOCK_N, seq_kv - t0);
         const int tile_index = t0 / BLOCK_N;
         if (!radial_tile_kept(blk_lo, blk_hi, t0, t0 + ntok - 1, frame_tokens, grid_w,
-                              tile_index))
+                              native_tokens, tile_index))
             continue;
         // Every wave is done reading the previous tile.
         __syncthreads();
@@ -165,7 +164,7 @@ __global__ void __launch_bounds__(WAVES * Core::wave)
         }
         __syncthreads();
         if (!wave_live || !radial_tile_kept(warp_lo, warp_hi, t0, t0 + ntok - 1, frame_tokens,
-                                            grid_w, tile_index))
+                                            grid_w, native_tokens, tile_index))
             continue;
 
         Core::accum s[SM];
@@ -233,11 +232,12 @@ __global__ void __launch_bounds__(WAVES * Core::wave)
     extern "C" void flash_dit_bf16_hd##HD(const void* Q, const void* K, const void* V,      \
                                           void* O, int b, int n_head, int seq_q, int seq_kv, \
                                           float scale, int frame_tokens, int grid_w,         \
-                                          long long stream_i64) {                            \
+                                          int native_tokens, long long stream_i64) {         \
         const dim3 grid((seq_q + WAVES * 16 - 1) / (WAVES * 16), n_head, b);                \
         flash_dit_bf16_amd<HD><<<grid, WAVES * Core::wave, 0, (hipStream_t) stream_i64>>>(  \
             (const uint16_t*) Q, (const uint16_t*) K, (const uint16_t*) V,                  \
-            (__hip_bfloat16*) O, n_head, seq_q, seq_kv, scale, frame_tokens, grid_w);       \
+            (__hip_bfloat16*) O, n_head, seq_q, seq_kv, scale, frame_tokens, grid_w,        \
+            native_tokens);                                                                 \
     }
 
 LAUNCH(64)

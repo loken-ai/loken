@@ -15,13 +15,12 @@ use std::sync::Arc;
 
 /// Rows of the residual stream one step carries: the engine's prefill chunk.
 pub const MAX_TOKENS: usize = crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS;
-/// Rows a mat-vec dispatch carries; more rows go through the mat-mat kernels.
+/// Rows a mat-vec dispatch carries: the size of the mat-vec shader's per-token arrays.
+/// A product over more rows runs the mat-vec in several dispatches, or a mat-mat.
 pub const MV_TOKENS: usize = 8;
 /// Rows and tokens of a mat-mat workgroup's tile.
 const MM_ROWS: u32 = 64;
 use super::shaders::MM_TOKENS;
-/// Fewest tokens a step needs to take the cooperative-matrix kernels over the integer ones.
-const COOP_MIN_TOKENS: Option<usize> = Some(33);
 /// Rows of a mat-vec grid's x dimension; the rest go to y.
 const GRID_X: u32 = 32768;
 
@@ -41,14 +40,148 @@ fn matvec_groups(kernel: &str, rows: u32, workgroup: u32) -> [u32; 3] {
 /// The mat-mat kernel `w` runs on `tokens` tokens and the rows and tokens its workgroup covers;
 /// none where the mat-vec runs.
 fn mat_mat_for(w: &Matrix, tokens: usize) -> Option<(&'static str, (u32, u32))> {
-    if let (Some(k), Some(min)) = (w.coop_mat, COOP_MIN_TOKENS) {
-        if tokens >= min {
-            return Some((k, (super::coop::ROWS, super::coop::TOKENS)));
+    if tokens <= w.switch.matvec_most {
+        return None;
+    }
+    match w.switch.coop_from {
+        Some(from) if tokens >= from => mat_mat_of(w, Path::Coop),
+        _ => mat_mat_of(w, Path::MatMat),
+    }
+}
+
+/// Where the products of a matrix change kernel with the tokens of a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Switch {
+    /// Most tokens the mat-vec takes; more take a mat-mat where the format has one.
+    matvec_most: usize,
+    /// Fewest tokens the cooperative-matrix mat-mat takes over the integer one, none for never.
+    coop_from: Option<usize>,
+}
+
+impl Switch {
+    /// The switch of a matrix not timed, and of every matrix at the `reference` level: the
+    /// mat-vec up to the tokens one dispatch carries, the integer mat-mat past them.
+    const RULE: Switch = Switch {
+        matvec_most: MV_TOKENS,
+        coop_from: None,
+    };
+}
+
+impl crate::tensor::choice::Kept for Switch {
+    fn encode(&self) -> String {
+        match self.coop_from {
+            Some(c) => format!("{} {c}", self.matvec_most),
+            None => self.matvec_most.to_string(),
         }
     }
-    w.mat_mat
-        .filter(|_| tokens > MV_TOKENS)
-        .map(|k| (k, (MM_ROWS, MM_TOKENS)))
+    fn decode(text: &str) -> Option<Self> {
+        let mut parts = text.split(' ');
+        let matvec_most = parts.next()?.parse().ok()?;
+        let coop_from = match parts.next() {
+            Some(c) => Some(c.parse().ok()?),
+            None => None,
+        };
+        Some(Self {
+            matvec_most,
+            coop_from,
+        })
+    }
+}
+
+/// The switch of `m` on `ctx`, read back from the kept picks when they hold it, else timed by
+/// [`timed_switch`] and kept.
+/// A switch that cannot be timed is none: the caller keeps the rule.
+fn kept_switch(ctx: &Arc<Context>, m: &Matrix) -> Option<Switch> {
+    static CHOSEN: std::sync::OnceLock<
+        crate::tensor::choice::Remembered<(usize, &'static str, usize, usize), Switch>,
+    > = std::sync::OnceLock::new();
+    let device = crate::tensor::choice::PickDevice {
+        card: ctx.info.name.clone(),
+        driver: format!("vulkan driver {:#x}", ctx.info.driver_version),
+    };
+    let key = (ctx.info.index, m.kernel, m.rows, m.cols);
+    let shape = format!("{} {}x{}", m.kernel, m.rows, m.cols);
+    crate::tensor::choice::kept(
+        CHOSEN.get_or_init(Default::default),
+        &key,
+        ("vulkan product by rows", &device, &shape),
+        || match timed_switch(ctx, m) {
+            Ok(sw) => Some(sw),
+            Err(e) => {
+                tracing::debug!("vulkan {shape}: switch untimed, the rule kept: {e}");
+                None
+            }
+        },
+    )
+}
+
+/// The switch of `m` on `ctx`, timed: the mat-vec against the integer mat-mat at every token
+/// count up to twice what a mat-vec dispatch carries, and the 2 mat-mats against each other at
+/// every multiple of the integer tile up to twice the cooperative tile.
+/// The mat-vec keeps the token counts up to the first where it is slower.
+/// The cooperative mat-mat takes over from the first token count past them where the integer
+/// one is slower.
+fn timed_switch(ctx: &Arc<Context>, m: &Matrix) -> anyhow::Result<Switch> {
+    if m.mat_mat.is_none() {
+        return Ok(Switch::RULE);
+    }
+    let narrow: Vec<usize> = (2..=2 * MV_TOKENS).collect();
+    let wide: Vec<usize> = match m.coop_mat {
+        Some(_) => (MM_TOKENS as usize..=2 * super::coop::TOKENS as usize)
+            .step_by(MM_TOKENS as usize)
+            .collect(),
+        None => Vec::new(),
+    };
+    let most = narrow.iter().chain(&wide).copied().max().unwrap_or(1);
+    let x = vec![0.0f32; most * m.cols];
+    let run = |tokens: usize, path: Path| -> Box<dyn Fn() -> anyhow::Result<f64> + '_> {
+        let x = &x[..tokens * m.cols];
+        Box::new(move || product_with(ctx, m, x, tokens, Some(path), 1).map(|r| r.2))
+    };
+    let mut runs = Vec::new();
+    for &t in &narrow {
+        runs.push(run(t, Path::MatVec));
+        runs.push(run(t, Path::MatMat));
+    }
+    for &t in &wide {
+        runs.push(run(t, Path::MatMat));
+        runs.push(run(t, Path::Coop));
+    }
+    let pairs = runs.len() / 2;
+    let started = std::time::Instant::now();
+    let t = crate::tensor::choice::self_timed(&runs, |t| {
+        (0..pairs).all(|p| t.settled(2 * p, 2 * p + 1))
+    })?;
+    let matvec_most = narrow
+        .iter()
+        .enumerate()
+        .take_while(|(i, _)| !t.slower(2 * i, 2 * i + 1))
+        .last()
+        .map_or(1, |(_, n)| *n);
+    let coop_from = wide.iter().enumerate().find_map(|(i, &n)| {
+        let p = narrow.len() + i;
+        (n > matvec_most && t.slower(2 * p, 2 * p + 1)).then_some(n)
+    });
+    let switch = Switch {
+        matvec_most,
+        coop_from,
+    };
+    crate::tensor::choice::log_pick(
+        "vulkan product by rows",
+        &format!("{} {}x{}", m.kernel, m.rows, m.cols),
+        &format!("vulkan device {} {}", ctx.info.index, ctx.info.name),
+        &format!("{switch:?}"),
+        &format!(
+            "medians {:?} us in pairs from 2 rows, {} rounds in {} ms",
+            t.median
+                .iter()
+                .map(|v| (v * 10.0).round() / 10.0)
+                .collect::<Vec<_>>(),
+            t.rounds,
+            started.elapsed().as_millis()
+        ),
+    );
+    Ok(switch)
 }
 
 /// The quantiser's flags for activations the products of `ws` read on `tokens` rows.
@@ -78,7 +211,7 @@ fn reader_flags(ws: &[&Matrix], mat_mat: impl Fn(&Matrix) -> Option<&'static str
 /// The grouped kernel runs where the pairs an expert expects pass the rows a mat-vec takes.
 fn grouped_for(w: &Matrix, s: &DenseSpec, tokens: usize) -> Option<&'static str> {
     w.mat_mat
-        .filter(|_| tokens * s.used / s.experts.max(1) > MV_TOKENS)
+        .filter(|_| tokens * s.used / s.experts.max(1) > w.switch.matvec_most)
         .and_then(super::shaders::grouped_kernel)
 }
 
@@ -256,6 +389,8 @@ struct Matrix {
     coop_mat: Option<&'static str>,
     rows: usize,
     cols: usize,
+    /// Where its products change kernel with the tokens of a step.
+    switch: Switch,
 }
 
 impl Matrix {
@@ -301,7 +436,7 @@ impl Matrix {
                 GgmlDType::MxFp4 => ("mv_mxfp4", None, Cow::Owned(repack_mxfp4(&t.bytes))),
                 other => anyhow::bail!("vulkan: no mat-vec for {}", other.gguf_name()),
             };
-        let coop_mat = mat_mat.filter(|_| coop && COOP_MIN_TOKENS.is_some());
+        let coop_mat = mat_mat.filter(|_| coop);
         Ok(Self {
             coop_mat: coop_mat.map(super::coop::kernel_for),
             buf: ctx.upload(&bytes)?,
@@ -309,6 +444,7 @@ impl Matrix {
             mat_mat,
             rows: t.rows,
             cols: t.cols,
+            switch: Switch::RULE,
         })
     }
 }
@@ -419,6 +555,25 @@ struct Layer {
 }
 
 /// The final norm and the output projection, when the stack ends the model.
+impl Layer {
+    /// The matrices whose products run on the step's tokens: every one but the routed experts.
+    fn dense_matrices_mut(&mut self) -> Vec<&mut Matrix> {
+        let mut all = vec![&mut self.q, &mut self.k, &mut self.v, &mut self.o];
+        all.extend(self.q_gate.as_mut());
+        match &mut self.ffn {
+            Ffn::Dense { gate, up, down } => all.extend([gate, up, down]),
+            Ffn::Experts {
+                shared: Some(sh), ..
+            } => {
+                all.extend([&mut sh.gate, &mut sh.up, &mut sh.down]);
+                all.extend(sh.scalar_gate.as_mut());
+            }
+            Ffn::Experts { shared: None, .. } => {}
+        }
+        all
+    }
+}
+
 struct Head {
     norm: Buffer,
     proj: Matrix,
@@ -646,6 +801,25 @@ impl VulkanStack {
                 k_cache: ctx.buffer(cache_bytes, false)?,
                 v_cache: ctx.buffer(cache_bytes, false)?,
             });
+        }
+        // Each dense matrix shape times its switch once, and every matrix of that shape takes
+        // it. At the `reference` level every matrix keeps the rule, the same on every device.
+        if !crate::tensor::choice::fixed_order() {
+            let mut timed: HashMap<(&'static str, usize, usize), Switch> = HashMap::new();
+            for l in built.iter_mut() {
+                for m in l.dense_matrices_mut() {
+                    let key = (m.kernel, m.rows, m.cols);
+                    let switch = match timed.get(&key) {
+                        Some(sw) => *sw,
+                        None => {
+                            let sw = kept_switch(&ctx, m).unwrap_or(Switch::RULE);
+                            timed.insert(key, sw);
+                            sw
+                        }
+                    };
+                    m.switch = switch;
+                }
+            }
         }
         let card = |elems: usize| ctx.buffer((elems * 4) as u64, false);
         let t = MAX_TOKENS;
@@ -2078,6 +2252,45 @@ pub(super) fn product_run(
 ) -> anyhow::Result<(Vec<f32>, usize, f64)> {
     let ctx = super::context(device)?;
     let m = Matrix::upload(&ctx, w, coop && ctx.coop())?;
+    // A product asked for the cooperative kernels takes them wherever a mat-mat runs.
+    let path = (m.coop_mat.is_some() && tokens > m.switch.matvec_most).then_some(Path::Coop);
+    product_with(&ctx, &m, x, tokens, path, reps)
+}
+
+/// The kernels a product of a matrix runs on a step's tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Path {
+    MatVec,
+    MatMat,
+    Coop,
+}
+
+/// The mat-mat kernel `path` names for `m`, with the rows and tokens of its workgroup; none
+/// for the mat-vec, and none where `m` has no such kernel.
+fn mat_mat_of(m: &Matrix, path: Path) -> Option<(&'static str, (u32, u32))> {
+    match path {
+        Path::MatVec => None,
+        Path::MatMat => m.mat_mat.map(|k| (k, (MM_ROWS, MM_TOKENS))),
+        Path::Coop => m
+            .coop_mat
+            .map(|k| (k, (super::coop::ROWS, super::coop::TOKENS))),
+    }
+}
+
+/// [`product_run`] over the uploaded matrix `m` through the kernels of `path`, or through the
+/// kernels the stack gives `tokens` tokens without one.
+fn product_with(
+    ctx: &Arc<Context>,
+    m: &Matrix,
+    x: &[f32],
+    tokens: usize,
+    path: Option<Path>,
+    reps: u32,
+) -> anyhow::Result<(Vec<f32>, usize, f64)> {
+    let mat_mat = match path {
+        Some(p) => mat_mat_of(m, p),
+        None => mat_mat_for(m, tokens),
+    };
     let xb = ctx.upload(&f32_bytes(x))?;
     let yb = ctx.buffer((tokens * m.rows * 4) as u64, false)?;
     let out = ctx.buffer((tokens * m.rows * 4) as u64, true)?;
@@ -2135,7 +2348,7 @@ pub(super) fn product_run(
         all[..8].copy_from_slice(&a);
         all.iter().flat_map(|v| v.to_le_bytes()).collect()
     };
-    let flags = 1 | quant_flags(&[&m], tokens);
+    let flags = 1 | reader_flags(&[m], |_| mat_mat.map(|(k, _)| k));
     let quant = words([tokens as u32, m.cols as u32, 0, 0, flags, 0, 0, 0]);
     let mv = |count: usize, first: usize| {
         words([
@@ -2152,7 +2365,7 @@ pub(super) fn product_run(
     let quant_pipe = ctx.pipeline("quant")?;
     // The mat-mat takes every token in one dispatch; the mat-vec takes them in batches of
     // `MV_TOKENS`, as the stack dispatches it.
-    let dispatches: Vec<(vk::Pipeline, Vec<u8>, [u32; 3])> = match mat_mat_for(&m, tokens) {
+    let dispatches: Vec<(vk::Pipeline, Vec<u8>, [u32; 3])> = match mat_mat {
         Some((k, tile)) => vec![(
             ctx.pipeline(k)?,
             mv(tokens, 0),

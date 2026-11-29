@@ -398,6 +398,93 @@ pub struct MmqDeviceInfo {
     pub nsm: i32,
     pub smpbo: i64,
     pub warp_size: i32,
+    /// Threads one multiprocessor holds resident at once.
+    pub threads_per_sm: i32,
+    /// Threads one block holds.
+    pub max_threads_per_block: i32,
+    /// Bytes of shared memory a block takes without asking for more.
+    pub smem_per_block: i64,
+    /// Bytes of shared memory one multiprocessor holds.
+    pub smem_per_sm: i64,
+    /// Bytes of the card's second-level cache.
+    pub l2_bytes: i64,
+}
+
+/// Lets launches of `func` on `dev` take `bytes` of dynamic shared memory beside
+/// `static_bytes` of static shared memory, up to the card's opt-in limit.
+/// A total within what a block takes without asking changes nothing.
+/// An AMD card gives a block its whole local memory without asking.
+pub fn allow_dynamic_shared(
+    dev: &CudaDevice,
+    func: &crate::tensor::gpu_runtime::driver::CudaFunction,
+    bytes: u32,
+    static_bytes: u32,
+) -> Result<()> {
+    let info = dev.mmq_device_info()?;
+    if i64::from(bytes) + i64::from(static_bytes) <= info.smem_per_block || !dev.is_nvidia() {
+        return Ok(());
+    }
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    let set = func.set_attribute(
+        crate::tensor::gpu_runtime::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+        bytes as i32,
+    );
+    #[cfg(all(feature = "cuda", feature = "rocm"))]
+    let set = func.allow_dynamic_shared(bytes);
+    #[cfg(not(feature = "cuda"))]
+    let set: std::result::Result<(), crate::tensor::gpu_runtime::driver::DriverError> = {
+        let _ = func;
+        Ok(())
+    };
+    set.map_err(|e| Error(format!("dynamic shared memory of {bytes} bytes: {e:?}")))
+}
+
+/// The card's name and its driver's version: the device a kept kernel pick is keyed on.
+/// A NVIDIA card gives the CUDA version its driver supports, an AMD card the version of the
+/// kernel driver.
+pub fn pick_identity(dev: &CudaDevice) -> crate::tensor::choice::PickDevice {
+    static IDS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, crate::tensor::choice::PickDevice>>,
+    > = std::sync::OnceLock::new();
+    let mut ids = IDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ids.entry(dev.ordinal())
+        .or_insert_with(|| crate::tensor::choice::PickDevice {
+            card: dev
+                .context()
+                .name()
+                .unwrap_or_else(|_| "unnamed card".into()),
+            driver: match dev.is_nvidia() {
+                true => nvidia_driver(),
+                false => std::fs::read_to_string("/sys/module/amdgpu/version")
+                    .map(|v| format!("amdgpu {}", v.trim()))
+                    .unwrap_or_else(|_| "amdgpu".into()),
+            },
+        })
+        .clone()
+}
+
+/// The CUDA version the NVIDIA driver supports.
+fn nvidia_driver() -> String {
+    #[cfg(feature = "cuda")]
+    {
+        let mut version = 0;
+        if unsafe { cudarc::driver::sys::cuDriverGetVersion(&mut version) }
+            == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+        {
+            return format!("cuda driver {version}");
+        }
+    }
+    "cuda driver".into()
+}
+
+impl MmqDeviceInfo {
+    /// Warps the whole card holds resident at once.
+    pub fn resident_warps(&self) -> usize {
+        self.nsm.max(1) as usize * (self.threads_per_sm / self.warp_size.max(1)).max(1) as usize
+    }
 }
 
 impl std::fmt::Debug for CudaDevice {
@@ -867,6 +954,27 @@ impl CudaDevice {
                 49152,
             ) as i64,
             warp_size: attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_WARP_SIZE, 32),
+            threads_per_sm: attr(
+                sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR,
+                1024,
+            ),
+            max_threads_per_block: attr(
+                sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                1024,
+            ),
+            l2_bytes: attr(
+                sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
+                0,
+            )
+            .max(0) as i64,
+            smem_per_block: attr(
+                sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+                49152,
+            ) as i64,
+            smem_per_sm: attr(
+                sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+                49152,
+            ) as i64,
         };
         let _ = self.mmq_info.set(info);
         Ok(info)

@@ -658,6 +658,7 @@ impl Block {
                 scale,
                 0,
                 0,
+                0,
             );
             let heads = match flash {
                 Ok(Some(o)) => o.squeeze(0)?.to_dtype(crate::tensor::DType::F32)?,

@@ -30,6 +30,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 ### Changed
 
 - Generation: decode up to 4 times faster with layers on the host.
+- Kernels: time each kernel choice on the card and keep it for the next start.
 - Experts: read prompts faster when the card holds only part of the experts.
 - Serving: keep the embeddings of several images between requests.
 - Serving: look up the disk cache while a save cleans it.

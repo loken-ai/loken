@@ -60,6 +60,7 @@ pub fn flash_dit_bf16(
     _scale: f32,
     _frame_tokens: usize,
     _grid_w: usize,
+    _native_tokens: usize,
 ) -> Result<Option<Tensor>> {
     Ok(None)
 }

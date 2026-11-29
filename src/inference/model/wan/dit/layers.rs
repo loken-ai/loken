@@ -1188,6 +1188,7 @@ impl WanDit {
             scale,
             frame_tokens,
             grid_w,
+            TRAINED_FRAME_PATCHES,
         ) {
             Ok(Some(o)) => o,
             // Anything the kernel does not cover - a head dimension it has no instantiation

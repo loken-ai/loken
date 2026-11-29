@@ -106,6 +106,19 @@ What each level chooses:
 | Exactness the experts streamed from disk may give up | `exact` | `exact` | `fast` |
 | Where a cached layer without exact kernels runs a missing expert | The card, through the transit room | The card, through the transit room | The card or the host, by measured paces |
 | File each expert is read from, for a model served from several files | `largest` | `plan` | `smallest` |
+| Kernel of a product of 2 to 8 rows over a quantised weight on a card | The mat-vec that sums each row as its one-row call | The fastest of the 2 mat-vecs and the tiled product, timed for each weight shape at its first such call | The fastest of the 2 mat-vecs and the tiled product, timed for each weight shape at its first such call |
+| Queries a prompt's sparse attention takes at once on a card | As many as each query selects keys | As many as fill the card's second-level cache | As many as fill the card's second-level cache |
+| Kernel of a product on a Vulkan device, by the rows of a step | The mat-vec up to the rows one dispatch carries, the integer mat-mat past them | Timed for each matrix shape at load | Timed for each matrix shape at load |
+
+The kernel picks a card times are kept in `kernel-picks.json`, in the directory of the configuration file the server read.
+Without a configuration file it goes in the user's state directory: `$XDG_STATE_HOME/loken`, else `~/.local/state/loken`, and the local data directory on a platform without a state directory.
+The file holds a `format` number and an `entries` list.
+Each entry names the card, its driver's version, loken's version and commit, the kernel, the shape, the pick and the times it came from.
+A restart reads a pick back from the file instead of timing it again, so the same model gives the same text at `balanced` and `fast`.
+Another card, driver or loken version is another entry, timed at its first use.
+Deleting the file times every pick again.
+The `reference` level neither reads nor writes it.
+A file that cannot be read, or that holds another `format`, is ignored with one warning.
 
 The level decides these choices alone.
 The file names none of them.

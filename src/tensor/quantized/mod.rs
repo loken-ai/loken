@@ -58,9 +58,9 @@ mod cuda_storage;
 mod dtype;
 mod host;
 mod kernel_matmul;
-#[cfg(feature = "gpu")]
-pub use kernel_matmul::matvec_rows;
 pub use kernel_matmul::DecodeOrder;
+#[cfg(all(feature = "gpu", feature = "microbench"))]
+pub use kernel_matmul::MATVEC_KERNELS;
 mod matmul;
 mod mmq;
 mod out_scale;

@@ -56,13 +56,10 @@ using namespace nvcuda;
 // Decided per TILE, and kept if ANY pair inside it is kept: a tile is the unit this kernel
 // can skip, and being generous at the edges costs a tile, where being wrong costs the
 // picture. `frame_tokens == 0` disables the mask entirely (a non-video caller).
-// Tokens of ONE frame the model saw at its trained resolution: 832x480 over a 16-pixel
-// patch is 52x30. It is the bound on how much of its own frame a patch attends to, and it
-// is a property of the CHECKPOINT rather than of the request - which is the point. Below it
-// nothing is pruned and a 384 or 512-square render is untouched; above it the neighbourhood
-// stops growing, so a 1024-square frame costs what the model was trained to handle rather
-// than sixteen times it.
-#define NATIVE_FRAME_PATCHES 1560
+// `native_tokens` is the patch count of ONE frame at the resolution the model was trained at.
+// It bounds how much of its own frame a patch attends to, and it is a property of the
+// CHECKPOINT rather than of the request. Below it nothing is pruned; above it the
+// neighbourhood stops growing, so a large frame costs what the model was trained to handle.
 
 // One tile in this many is kept whatever the distance, so every patch keeps a coarse view of
 // the whole frame. A neighbourhood alone loses the composition - the thing that tells a
@@ -88,7 +85,7 @@ using namespace nvcuda;
 // can skip, and being generous at the edges costs a tile where being wrong costs the
 // picture. `frame_tokens == 0` disables the mask entirely (a non-video caller).
 __device__ __forceinline__ bool radial_tile_kept(
-    int q_lo, int q_hi, int k_lo, int k_hi, int frame_tokens, int grid_w, int tile_index)
+    int q_lo, int q_hi, int k_lo, int k_hi, int frame_tokens, int grid_w, int native_tokens, int tile_index)
 {
     if (frame_tokens <= 0 || grid_w <= 0) return true;
     // A coarse view of the whole frame, whatever the distance.
@@ -107,9 +104,9 @@ __device__ __forceinline__ bool radial_tile_kept(
     const int grid_h = (frame_tokens + grid_w - 1) / grid_w;
     int r = (grid_w >> band) / 2;
     if (band == 0) {
-        // Largest odd box holding at most NATIVE_FRAME_PATCHES tokens.
+        // Largest odd box holding at most `native_tokens` tokens.
         int side = 1;
-        while ((side + 2) * (side + 2) <= NATIVE_FRAME_PATCHES) side += 2;
+        while ((side + 2) * (side + 2) <= native_tokens) side += 2;
         const int r_native = side / 2;
         if (r > r_native) r = r_native;
     }
@@ -141,7 +138,8 @@ template <int HD>
 __global__ __launch_bounds__(WARPS * 32) void flash_dit_bf16_kernel(
     const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K,
     const __nv_bfloat16* __restrict__ V, __nv_bfloat16* __restrict__ O,
-    int n_head, int seq_q, int seq_kv, float scale, int frame_tokens, int grid_w)
+    int n_head, int seq_q, int seq_kv, float scale, int frame_tokens, int grid_w,
+    int native_tokens)
 {
     constexpr int KSTEPS = HD / 16;   // contraction chunks of Q.K^T
     constexpr int NFRAG  = HD / 16;   // output head-dim chunks of P.V
@@ -217,11 +215,12 @@ __global__ __launch_bounds__(WARPS * 32) void flash_dit_bf16_kernel(
         const int ntok = min(BLOCK_N, seq_kv - t0);
         const int tile_index = t0 / BLOCK_N;
         if (!radial_tile_kept(blk_q_lo, blk_q_hi, t0, t0 + ntok - 1,
-                              frame_tokens, grid_w, tile_index)) {
+                              frame_tokens, grid_w, native_tokens, tile_index)) {
             continue;
         }
         const bool warp_kept = radial_tile_kept(w_q_lo, w_q_hi, t0, t0 + ntok - 1,
-                                                frame_tokens, grid_w, tile_index);
+                                                frame_tokens, grid_w, native_tokens,
+                                                tile_index);
         // Stage K and V cooperatively: every warp in the block reads this tile once.
         // Staged EIGHT elements at a time. One bf16 per instruction meant thirty-two loads
         // and thirty-two shared stores per thread per tile, and there are hundreds of tiles:
@@ -370,13 +369,13 @@ __global__ __launch_bounds__(WARPS * 32) void flash_dit_bf16_kernel(
     extern "C" void flash_dit_bf16_hd##HD(                                             \
         const void* Q, const void* K, const void* V, void* O,                          \
         int b, int n_head, int seq_q, int seq_kv, float scale, int frame_tokens,        \
-        int grid_w, long long stream_i64)                                                          \
+        int grid_w, int native_tokens, long long stream_i64)                           \
     {                                                                                  \
         dim3 grid((seq_q + BLOCK_M - 1) / BLOCK_M, n_head, b);                         \
         flash_dit_bf16_kernel<HD><<<grid, WARPS * 32, 0, (cudaStream_t)stream_i64>>>(  \
             (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K,                          \
             (const __nv_bfloat16*)V, (__nv_bfloat16*)O,                                \
-            n_head, seq_q, seq_kv, scale, frame_tokens, grid_w);                       \
+            n_head, seq_q, seq_kv, scale, frame_tokens, grid_w, native_tokens);        \
     }
 
 LAUNCH(64)

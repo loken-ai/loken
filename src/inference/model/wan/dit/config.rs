@@ -332,6 +332,13 @@ pub(super) const I2V_IN_CH: usize = 36;
 pub(super) const TEXT_LEN: usize = 512; // umT5 context is zero-padded to this before text_embedding
 pub(super) const PATCH_H: usize = 2;
 pub(super) const PATCH_W: usize = 2;
+/// The frame the Wan checkpoints were trained at, in latent cells across and down: 832 by 480
+/// pixels over the VAE's cells of 8 pixels.
+/// No checkpoint file states it.
+pub(super) const TRAINED_FRAME_CELLS: (usize, usize) = (104, 60);
+/// Patches of one frame at the trained resolution.
+pub(super) const TRAINED_FRAME_PATCHES: usize =
+    (TRAINED_FRAME_CELLS.0 / PATCH_W) * (TRAINED_FRAME_CELLS.1 / PATCH_H);
 pub(super) const ROPE_THETA: f64 = 10000.0;
 
 // The shared projection, which holds the published orientation and multiplies with the N-T
