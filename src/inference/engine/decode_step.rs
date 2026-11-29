@@ -15,7 +15,6 @@
 //! - [`pld_verify_commit`]: the commit-delayed PLD/spec-draft verification
 //!   loop (sample every position of the multi-token verify forward, accept
 //!   the longest matching draft prefix).
-//! - [`pld_window_update`]: PLD acceptance-window cooldown bookkeeping.
 //! - [`spec_draft_lockstep`]: keep the external drafter's KV aligned with the
 //!   target after a PLD/spec commit.
 //!
@@ -738,31 +737,6 @@ impl PldCost {
         if !draft.is_empty() {
             self.shadow = Some((draft, 0));
         }
-    }
-}
-
-/// PLD acceptance-window cooldown: when recent acceptance drops SIGNIFICANTLY
-/// below break-even, skip PLD for 500 iters. Threshold 0.20 over a 24-draft
-/// window - Q4/Q8 main-path arches have lower natural acceptance (~25-35 %)
-/// than the F-dtype fallback path; an aggressive 0.35/6-draft cooldown caused
-/// ~10 pp regression on deepcoder+qwen3 at medium, and one short unlucky
-/// window must not disable PLD for 500 iters.
-pub(crate) fn pld_window_update(
-    window_drafted: &mut u32,
-    window_accepted: &mut u32,
-    cooldown: &mut u32,
-    k: usize,
-    accepted_drafts: usize,
-) {
-    *window_drafted += k as u32;
-    *window_accepted += accepted_drafts as u32;
-    if *window_drafted >= 24 {
-        let rate = *window_accepted as f32 / *window_drafted as f32;
-        if rate < 0.20 {
-            *cooldown = 500;
-        }
-        *window_drafted = 0;
-        *window_accepted = 0;
     }
 }
 

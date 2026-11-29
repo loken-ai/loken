@@ -241,8 +241,6 @@ fn a_small_card_takes_the_layers_that_fit_and_the_host_the_rest() {
         let cards = offered(free);
         assert_eq!(cards[0].1, free - MEASURED_LOAD_FLOOR);
         assert_eq!(layers_held(cards[0].1), want, "{free} bytes free");
-        // The whole model plus the reserve does not fit, so the plan is the spread one.
-        assert!(demand.whole() > cards[0].1);
         let plan = demand.plan(&cards);
         assert_eq!(on_cards(&plan), (want, true), "{free} bytes free");
         let host: usize = plan

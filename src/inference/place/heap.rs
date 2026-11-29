@@ -4,7 +4,7 @@
 //! asking the kernel for the same pages at every layer.
 //! A prompt that frees buffers of many layers leaves them all in the arenas, and the process
 //! keeps that memory until it is told to give it back.
-//! The arenas hold at most the memory the host keeps free for a burst: past that, the free
+//! The arenas hold at most the largest burst the process was seen to take: past that, the free
 //! memory goes back to the kernel at the next layer or the end of the request.
 
 /// Bytes the allocator holds free in its arenas. Zero where the allocator does not report them.
@@ -33,9 +33,35 @@ pub fn release_over(limit: u64) -> bool {
     true
 }
 
-/// [`release_over`] the memory the host keeps free for a burst.
+/// [`release_over`] the memory the host keeps free for a burst, at the end of a unit of work,
+/// whose burst is kept.
 pub fn release_retained() -> bool {
-    release_over(super::layer_executor::host_burst_headroom_bytes())
+    let released = release_over(super::layer_executor::host_burst_headroom_bytes());
+    super::layer_executor::note_burst();
+    released
+}
+
+/// Gives memory let go for good back to the kernel, and starts the peak of the process again on
+/// both sides of it, so the unload is not counted as a burst.
+/// The weights of the unloaded model no longer count as mapped pages in use.
+/// The bursts seen before the unload no longer count as room kept back.
+pub fn release_unloaded() -> bool {
+    super::layer_executor::forget_mapped_weights();
+    super::layer_executor::forget_bursts();
+    super::layer_executor::rebase_peak();
+    let released = release_over(super::layer_executor::host_burst_headroom_bytes());
+    super::layer_executor::rebase_peak();
+    released
+}
+
+/// Gives the memory of kept data let go for good, as conversation states, back to the kernel,
+/// and starts the peak of the process again on both sides of it.
+/// The room they left is free on the host at once, and is not counted as a burst.
+pub fn release_let_go() -> bool {
+    super::layer_executor::rebase_peak();
+    let released = release_over(0);
+    super::layer_executor::rebase_peak();
+    released
 }
 
 #[cfg(test)]

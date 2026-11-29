@@ -1803,11 +1803,8 @@ impl LlmEngine {
             let (mut spec_drafted, mut spec_accepted): (u64, u64) = (0, 0);
             let mut pld_stats_drafted: u64 = 0;
             let mut pld_stats_accepted: u64 = 0;
-            // Adaptive PLD gating: if recent accept rate is too low, disable
-            // PLD for a cooldown window to avoid wasting compute on rejected
-            // multi-position forwards.
-            let mut pld_window_drafted: u32 = 0;
-            let mut pld_window_accepted: u32 = 0;
+            // Set when prompt lookup is off for the rest of the request.
+            // Whether a lookup round pays is the measured cost's call, below.
             let mut pld_cooldown: u32 = 0;
             let mut pld_cost = spec_engine
                 .pld_cost
@@ -2803,17 +2800,6 @@ impl LlmEngine {
                                 let accepted_drafts = outcome.accepted_drafts;
 
                                 pld_stats_accepted += accepted_drafts as u64;
-                                // Window-rate cooldown synced with /api/generate
-                                // path (shared: decode_step::pld_window_update).
-                                if !native_round {
-                                    pld_window_update(
-                                        &mut pld_window_drafted,
-                                        &mut pld_window_accepted,
-                                        &mut pld_cooldown,
-                                        k,
-                                        accepted_drafts,
-                                    );
-                                }
                                 let n_committed = 1 + accepted_drafts;
                                 let new_pos = pos + n_committed;
                                 // A cycle whose window was recorded as it ran paid the recording:

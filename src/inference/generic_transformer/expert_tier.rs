@@ -93,6 +93,29 @@ pub(crate) use graph::mapped;
 pub use graph::TierWorker;
 pub use hot::{HotLocks, StepHold};
 
+/// The finest sleep a thread gets: the timer slack the kernel grants its timers, by which a
+/// shorter sleep ends late anyway.
+/// Where the platform does not say, a sleep is as fine as asked.
+pub(crate) fn finest_sleep() -> std::time::Duration {
+    static SLACK: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *SLACK.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: PR_GET_TIMERSLACK reads the calling thread's timer slack and takes no
+            // pointer.
+            let ns = unsafe { libc::prctl(libc::PR_GET_TIMERSLACK, 0, 0, 0, 0) };
+            if ns > 0 {
+                tracing::info!(
+                    "derived: finest sleep = {} us (from the thread's timer slack)",
+                    ns / 1000
+                );
+                return std::time::Duration::from_nanos(ns as u64);
+            }
+        }
+        std::time::Duration::ZERO
+    })
+}
+
 /// Set by the tests that run the kernels of a recorded decode without recording them.
 static GRAPH_WITHOUT_CAPTURE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -213,10 +236,9 @@ pub struct LayerTier {
     upload_us: [AtomicU64; 2],
     host_us: [AtomicU64; 2],
     /// Samples the two paces were measured over, and the share of the missing experts the
-    /// transit room takes once they are, in eighths, for each class of request: set once, so
-    /// that a request's split no longer follows the clock and a run gives the text it gave.
+    /// transit room takes once they are (an `f64`'s bits), for each class of request.
     paced: [AtomicU64; 2],
-    transit_eighths: [AtomicU64; 2],
+    transit_share: [AtomicU64; 2],
     /// Missing experts copied to the transit room for the token that wanted them.
     uploaded: AtomicU64,
     /// The history of this layer's one-row requests: what they shared, what a guess of the
@@ -1237,6 +1259,16 @@ impl super::GenericHeteroTransformer {
             .any(|t| t.has_extra() && t.stager().is_some_and(|s| s.on_planned_need()))
     }
 
+    /// A recorded decode ran out of card memory: the extra slots are lent back until a decode
+    /// that records its graphs is measured, so the next recording finds the room it takes.
+    pub fn graph_out_of_card_memory(&mut self) {
+        if self.lend_slots_until_measured() {
+            tracing::info!(
+                "expert tier: a recorded decode ran out of card memory; the extra slots stay lent until a recorded decode is measured"
+            );
+        }
+    }
+
     /// Lends every extra slot back to the cards, which keep them lent until a decode is
     /// measured. Whether any slot was lent.
     fn lend_slots_until_measured(&mut self) -> bool {
@@ -1855,7 +1887,7 @@ impl LayerTier {
             upload_us: [AtomicU64::new(0), AtomicU64::new(0)],
             host_us: [AtomicU64::new(0), AtomicU64::new(0)],
             paced: [AtomicU64::new(0), AtomicU64::new(0)],
-            transit_eighths: [AtomicU64::new(0), AtomicU64::new(0)],
+            transit_share: [AtomicU64::new(0), AtomicU64::new(0)],
             uploaded: AtomicU64::new(0),
             ahead: Default::default(),
             ahead_next: std::sync::OnceLock::new(),
@@ -2125,8 +2157,13 @@ impl LayerTier {
     pub fn settle(&self) {
         self.release_held_copy();
         while self.promoting.load(Ordering::Acquire) {
-            std::thread::sleep(std::time::Duration::from_micros(50));
+            self.wait_a_copy();
         }
+    }
+
+    /// Waits the finest sleep the thread gets before the copy in flight is checked again.
+    fn wait_a_copy(&self) {
+        std::thread::sleep(finest_sleep());
     }
 
     /// [`Self::settle`], then the copies into the cache are this caller's until it stores
@@ -2141,7 +2178,7 @@ impl LayerTier {
             {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_micros(50));
+            self.wait_a_copy();
         }
     }
 
@@ -3179,9 +3216,9 @@ impl LayerTier {
         // takes host / (host + copy) of the experts, from the paces as they stand now: they move
         // with the host's load and the bus.
         if self.paced[class].load(Ordering::Relaxed) >= TRANSIT_PACE_SAMPLES {
-            let share = (8.0 * host / (host + copy)).round().clamp(1.0, 7.0) as u64;
-            self.transit_eighths[class].store(share, Ordering::Relaxed);
-            return ((missing as u64 * share + 4) / 8).min(room as u64) as usize;
+            let share = host / (host + copy);
+            self.transit_share[class].store(share.to_bits(), Ordering::Relaxed);
+            return ((missing as f64 * share).round() as usize).min(room);
         }
         let finish = |n: usize| (n as f64 * copy).max((missing - n) as f64 * host);
         (0..=missing.min(room))

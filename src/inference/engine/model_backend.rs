@@ -1377,6 +1377,10 @@ pub(crate) trait ModelBackend: Send {
         )
     }
 
+    /// A recorded decode step ran out of card memory: what the model lends the cards for a
+    /// later recording goes back to them.
+    fn graph_out_of_card_memory(&mut self) {}
+
     /// Arch-level auto-enable gate for graph capture.
     fn graph_capture_auto_on(&self) -> bool {
         false
@@ -2999,6 +3003,10 @@ impl ModelBackend for GenericBackend {
             .step_within_card_room(|m| m.compute_all_from_kv_captured())
     }
 
+    fn graph_out_of_card_memory(&mut self) {
+        self.0.graph_out_of_card_memory()
+    }
+
     fn graph_capture_auto_on(&self) -> bool {
         self.0.graph_capture_auto_on()
     }
@@ -3282,6 +3290,10 @@ impl ModelBackend for GenericVisionBackend {
 
     fn compute_all_from_kv_captured(&mut self) -> crate::tensor::Result<Tensor> {
         self.text.compute_all_from_kv_captured()
+    }
+
+    fn graph_out_of_card_memory(&mut self) {
+        self.text.graph_out_of_card_memory()
     }
 
     fn graph_capture_auto_on(&self) -> bool {

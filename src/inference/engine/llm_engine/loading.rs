@@ -6,10 +6,6 @@
 
 use super::*;
 
-/// Largest window the runtime reserve prices the KV cache at: the caches start smaller and
-/// grow, and a longer window is admitted by the context planner, not by this reserve.
-const RESERVE_KV_WINDOW: u64 = 8192;
-
 /// Bytes a KV cache of `elems` elements occupies: a quantised cache by its block geometry
 /// (a block of values and its scale), an unquantised one at `native_bytes` per element.
 pub(crate) fn kv_cache_bytes(kv_quant: KvQuant, native_bytes: u64, elems: u64) -> u64 {
@@ -113,10 +109,11 @@ impl ModelDims {
     }
 
     /// Card memory a model needs at run time beyond its weights, on each card it uses: its
-    /// KV cache at the reserve window (one byte per element, the quantised cache), the cuBLAS
-    /// workspace and the chunked-prefill activation peak.
+    /// KV cache at the window the caches start at (one byte per element, the quantised cache),
+    /// the cuBLAS workspace and the chunked-prefill activation peak.
+    /// A longer window is admitted by the context planner, not by this reserve.
     pub(crate) fn runtime_reserve(&self, context_length: usize) -> u64 {
-        let kv_ctx = (context_length as u64).min(RESERVE_KV_WINDOW);
+        let kv_ctx = context_length.min(crate::inference::cache::KV_WORKING_WINDOW_TOKENS) as u64;
         let kv = kv_cache_bytes(
             KvQuant::Q8,
             0,

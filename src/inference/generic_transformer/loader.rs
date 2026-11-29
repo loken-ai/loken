@@ -1270,11 +1270,32 @@ pub(crate) fn tp_file_refusal(
             .map(|t| t.ggml_dtype.block_size())
     };
     let holds = |name: String| content.tensor_infos.contains_key(&name);
+    let rows = |name: String| {
+        content
+            .tensor_infos
+            .get(&name)
+            .and_then(|t| t.shape.dims().first().copied())
+    };
     let even = vec![1.0; ranks];
     (0..config.n_layers).find_map(|i| {
         let Some(o) = block(&format!("blk.{i}.attn_output.weight")) else {
             return Some(format!("layer {i}: no attention output"));
         };
+        // The shares are cut from the model's heads and widths: a layer of its own shape is not
+        // split.
+        let widths = [
+            ("attn_q", config.n_head * config.head_dim),
+            ("attn_k", config.n_kv_head * config.head_dim),
+            ("attn_v", config.n_kv_head * config.head_dim),
+            ("ffn_gate", config.ffn_dim),
+            ("ffn_up", config.ffn_dim),
+        ];
+        if let Some((part, want)) = widths
+            .iter()
+            .find(|(part, want)| rows(format!("blk.{i}.{part}.weight")).is_some_and(|r| r != *want))
+        {
+            return Some(format!("layer {i}: {part} is not {want} rows wide"));
+        }
         let routed = holds(format!("blk.{i}.ffn_gate_inp.weight"));
         let dense = block(&format!("blk.{i}.ffn_down.weight"));
         if routed {

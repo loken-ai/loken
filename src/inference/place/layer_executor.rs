@@ -25,8 +25,6 @@ fn room_under_cap(host: u64, room: Option<u64>) -> u64 {
 /// The memory limits on this process, read from the levels of its cgroups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MemoryCap {
-    /// The tightest limit of any level.
-    limit: u64,
     /// The least room any level leaves: its limit less what the level holds.
     room: u64,
 }
@@ -52,7 +50,7 @@ fn memory_cap() -> Option<MemoryCap> {
 ///
 /// Every level from the process's own cgroup up to the root is read.
 /// The unified hierarchy (v2) and the memory controller of v1 are both read.
-/// The tightest limit and the least room win.
+/// The least room wins.
 /// Swap is never counted as room.
 fn memory_cap_in(proc_cgroup: &str, root: &std::path::Path) -> Option<MemoryCap> {
     let mut levels = Vec::new();
@@ -62,12 +60,11 @@ fn memory_cap_in(proc_cgroup: &str, root: &std::path::Path) -> Option<MemoryCap>
     if let Some(path) = v1_memory_path(proc_cgroup) {
         levels.extend(cap_levels(&root.join("memory"), path, &V1));
     }
-    let limit = levels.iter().map(|l| l.limit).min()?;
     let room = levels
         .iter()
         .map(|l| l.limit.saturating_sub(l.held))
         .min()?;
-    Some(MemoryCap { limit, room })
+    Some(MemoryCap { room })
 }
 
 /// The file names of one cgroup hierarchy's memory controller.
@@ -133,11 +130,7 @@ pub(crate) fn process_anon_bytes() -> Option<u64> {
 /// The `RssAnon` line of a `/proc/<pid>/status`, in bytes.
 #[cfg(any(feature = "gpu", test))]
 fn rss_anon_bytes(status: &str) -> Option<u64> {
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("RssAnon:"))
-        .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
-        .map(|kb| kb * 1024)
+    status_bytes(status, "RssAnon:")
 }
 
 /// The cgroup path of a process in the unified hierarchy, from `/proc/<pid>/cgroup`.
@@ -167,34 +160,153 @@ fn stat_value(stat: &str, key: &str) -> Option<u64> {
     })
 }
 
-/// Safety headroom subtracted from `available_host_ram_bytes()` when budgeting the CPU spill.
+/// Host memory kept back from every CPU spill and every host fallback.
 ///
-/// It covers forward-pass activations, the page cache for mmap'd GGUF weights, one concurrent
-/// unload-and-load swap, and whatever else the machine is running. All of those scale with the
-/// machine, which is why this is a share of it rather than the flat 8 GB it was: on a 16 GB host
-/// that figure was half the RAM and the planner would place nothing on the CPU at all, while on
-/// a 256 GB one it left the page cache to be squeezed.
-///
-/// A quarter of the host, and nothing else. The floor and cap this carried were two more
-/// hand-written sizes, and the floor was the same defect in miniature: at 4 GiB it reserved half
-/// of an 8 GB machine, which is exactly what the flat figure did to a 16 GB one. Erring large is
-/// still right - a per-segment OOM in the loader is far cheaper than swapping the host - but a
-/// share errs large on its own, without a number chosen for a machine nobody measured.
+/// It is the page cache in active use, which `MemAvailable` counts as memory it may reclaim, and
+/// the largest burst the process was seen to take.
+/// The work a forward does on the host is priced by the planner beside the weights.
 pub(crate) fn host_ram_safety_headroom_bytes() -> u64 {
-    use sysinfo::System;
-    let mut sys = System::new();
-    sys.refresh_memory();
-    let total = match memory_cap() {
-        Some(cap) => sys.total_memory().min(cap.limit),
-        None => sys.total_memory(),
-    };
-    total / 4
+    let (active, burst) = host_headroom_terms();
+    active.saturating_add(burst)
 }
 
-/// The memory kept free for a burst: one eighth of the memory the process may take.
-/// The kept expert tier leaves the same share.
+/// The two terms of [`host_ram_safety_headroom_bytes`]: the page cache in active use, and the
+/// largest burst seen.
+fn host_headroom_terms() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    (
+        active_file_bytes().max(observed_mapped_active(&MAPPED_ACTIVE, &status, &meminfo)),
+        observed_burst(&BURST, &status),
+    )
+}
+
+/// The most file pages this process was seen to map while the host kept that many active,
+/// since the last unload.
+///
+/// A page stays charged to the cgroup that read it first.
+/// The weights a host layer reads at every token may have been read by another process, so its
+/// own cgroup does not count them.
+/// The most seen is kept: pages pushed out of the cache no longer count, and their room is still
+/// the weights'.
+static MAPPED_ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The file pages this process maps, at most the host's active ones, and the most `seen` holds.
+fn observed_mapped_active(seen: &std::sync::atomic::AtomicU64, status: &str, meminfo: &str) -> u64 {
+    let now = match (
+        status_bytes(status, "RssFile:"),
+        status_bytes(meminfo, "Active(file):"),
+    ) {
+        (Some(mapped), Some(active)) => mapped.min(active),
+        _ => 0,
+    };
+    seen.fetch_max(now, std::sync::atomic::Ordering::Relaxed)
+        .max(now)
+}
+
+/// The page cache in active use where this process is charged: the active file pages of its
+/// memory cgroup, else of the whole host.
+/// A page read once, as a weight uploaded to a card, stays on the inactive list.
+/// A page read again, as a weight a host layer reads at every token, moves to the active one.
+fn active_file_bytes() -> u64 {
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let read = |dir: std::path::PathBuf, key: &str| {
+        std::fs::read_to_string(dir.join("memory.stat"))
+            .ok()
+            .and_then(|stat| stat_value(&stat, key))
+    };
+    let v2 = cgroup_path(&own)
+        .filter(|p| *p != "/")
+        .and_then(|p| read(root.join(p.trim_start_matches('/')), "active_file"));
+    let v1 = || {
+        v1_memory_path(&own).filter(|p| *p != "/").and_then(|p| {
+            read(
+                root.join("memory").join(p.trim_start_matches('/')),
+                "total_active_file",
+            )
+        })
+    };
+    v2.or_else(v1).unwrap_or_else(|| {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|m| status_bytes(&m, "Active(file):"))
+            .unwrap_or(0)
+    })
+}
+
+/// Logs the host headroom and the terms it comes from, for a record to read.
+pub(crate) fn log_host_headroom() {
+    let (active, burst) = host_headroom_terms();
+    info!(
+        "derived: host headroom = {:.2} GB (from the page cache in active use {:.2} GB and the largest burst {:.2} GB)",
+        (active + burst) as f64 / 1e9,
+        active as f64 / 1e9,
+        burst as f64 / 1e9
+    );
+}
+
+/// The memory kept free for a burst: the largest burst the process was seen to take.
+/// The kept expert tier leaves the same.
 pub(crate) fn host_burst_headroom_bytes() -> u64 {
-    host_ram_safety_headroom_bytes() / 2
+    observed_burst(
+        &BURST,
+        &std::fs::read_to_string("/proc/self/status").unwrap_or_default(),
+    )
+}
+
+/// The largest burst seen since the last unload: the peak resident set above the resident set at
+/// the end of a unit of work, kept across units.
+static BURST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The largest burst `seen` holds, the peak since the last rebase above the set held now
+/// included.
+fn observed_burst(seen: &std::sync::atomic::AtomicU64, status: &str) -> u64 {
+    let now = match (
+        status_bytes(status, "VmHWM:"),
+        status_bytes(status, "VmRSS:"),
+    ) {
+        (Some(peak), Some(rss)) => peak.saturating_sub(rss),
+        _ => 0,
+    };
+    seen.fetch_max(now, std::sync::atomic::Ordering::Relaxed)
+        .max(now)
+}
+
+/// Ends a unit of work: its burst is kept.
+pub(crate) fn note_burst() {
+    observed_burst(
+        &BURST,
+        &std::fs::read_to_string("/proc/self/status").unwrap_or_default(),
+    );
+}
+
+/// Forgets the bursts seen, after a model was let go: the room kept for them is free again.
+/// The next unit of work measures the burst of the models still loaded.
+pub(crate) fn forget_bursts() {
+    BURST.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Starts the peak again from the set held now, after memory was let go for good: an unloaded
+/// model is no burst.
+pub(crate) fn rebase_peak() {
+    // Writing 5 to `clear_refs` resets the peak resident set of the process to its current one.
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+}
+
+/// The mapped pages in active use start again from the pages mapped now, after a model was let
+/// go: its weights no longer need their room.
+pub(crate) fn forget_mapped_weights() {
+    MAPPED_ACTIVE.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The value of line `key` of a `/proc/<pid>/status`, given in kB, in bytes.
+fn status_bytes(status: &str, key: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+        .map(|kb| kb * 1024)
 }
 
 /// What a component may take on the host right now without pushing the machine into
@@ -569,14 +681,13 @@ impl HeteroPlan {
                     let fastest = turn + 1 == order.len();
                     let start = next;
                     let mut used = 0u64;
-                    // A sixteenth of the card stays free beside the layers: their sizes are estimates,
-                    // and a card short of room for every expert of its layers falls back to a cache.
-                    let room = budget.saturating_sub(budget / 16);
+                    // The budget keeps the runtime reserve already, and a card short of room for
+                    // every expert of its layers falls back to a cache.
                     while next < total_layers
                         && if fastest {
                             used.saturating_add(dense(next)) <= budget
                         } else {
-                            used.saturating_add(whole(next)) <= room
+                            used.saturating_add(whole(next)) <= budget
                         }
                     {
                         used = used.saturating_add(if fastest { dense(next) } else { whole(next) });
@@ -745,8 +856,7 @@ impl HeteroPlan {
         } else {
             0
         };
-        // Per-layer cost on a GPU = weights + KV cache. CPU layers don't
-        // pay the KV cost here (their KV is system RAM, not budgeted).
+        // Per-layer cost on every device: weights and KV cache.
         let bytes_per_layer = weights_per_layer.saturating_add(kv_bytes_per_layer);
         info!(
             "  Model: {} GB total, ~{} MB/layer (weights {} MB + kv {} MB), {} layers",
@@ -1009,14 +1119,16 @@ impl HeteroPlan {
             layer_idx += counts[i];
         }
 
-        // Remaining layers -> CPU. Cap at available host RAM minus
-        // host_ram_safety_headroom_bytes() so the loader can't
-        // transparently OOM the host. Without this, a 70 B-class
-        // model spilling 30+ GB to CPU on a 64 GB box silently
-        // exhausts swap and freezes the machine.
+        // Remaining layers go to the host, capped at the available host memory less the
+        // safety headroom.
+        // The host layers cost their weights and their cache, and the host runs the work of a
+        // forward over them.
         if layer_idx < total_layers {
+            log_host_headroom();
             let cpu_layers = total_layers - layer_idx;
-            let cpu_bytes_needed = (cpu_layers as u64).saturating_mul(weights_per_layer);
+            let cpu_bytes_needed = (cpu_layers as u64)
+                .saturating_mul(bytes_per_layer)
+                .saturating_add(gpu_runtime_reserve_bytes);
             let mut host_available = available_host_ram_bytes();
             let mut cpu_budget = host_available.saturating_sub(host_ram_safety_headroom_bytes());
             if cpu_bytes_needed > cpu_budget {
@@ -1033,22 +1145,23 @@ impl HeteroPlan {
             if cpu_bytes_needed > cpu_budget {
                 warn!(
                     "  Host-RAM guard: planned {} CPU layers need {:.1} GB but only {:.1} GB available \
-                     (after {} GB safety headroom). The loader holds the bytes it owns to that \
+                     (after {:.1} GB safety headroom). The loader holds the bytes it owns to that \
                      budget and reads mapped weights from the file.",
                     cpu_layers,
                     cpu_bytes_needed as f64 / 1e9,
                     cpu_budget as f64 / 1e9,
-                    host_ram_safety_headroom_bytes() / (1024 * 1024 * 1024),
+                    host_ram_safety_headroom_bytes() as f64 / 1e9,
                 );
             }
+            // The budget the segment reports is what its weights may own: the host memory left
+            // once the cache and the work of its layers are counted.
+            let kept = cpu_bytes_needed
+                .saturating_sub((cpu_layers as u64).saturating_mul(weights_per_layer));
             segments.push(HeteroSegment {
                 kind: DeviceKind::Cpu,
                 layer_start: layer_idx,
                 layer_end: total_layers,
-                // Real CPU budget (not u64::MAX) so callers see the
-                // constraint. cpu_budget already subtracts the
-                // safety headroom.
-                free_memory_bytes: cpu_budget,
+                free_memory_bytes: cpu_budget.saturating_sub(kept),
             });
         }
 
@@ -2183,7 +2296,6 @@ mod memory_cap_tests {
             ],
         );
         let cap = memory_cap_in("0::/user.slice/run-x.scope\n", &tree.0).unwrap();
-        assert_eq!(cap.limit, 50 * GB);
         assert_eq!(cap.room, 3 * GB);
         // The host's 15 GB available are more than the scope allows.
         assert_eq!(room_under_cap(15 * GB, Some(cap.room)), 3 * GB);
@@ -2208,7 +2320,7 @@ mod memory_cap_tests {
             ],
         );
         let cap = memory_cap_in("0::/a/b\n", &tree.0).unwrap();
-        assert_eq!(cap, MemoryCap { limit: 40 * GB, room: 10 * GB });
+        assert_eq!(cap, MemoryCap { room: 10 * GB });
         // A level holding more than its limit leaves no room, and no underflow.
         tree.level("a", &[("memory.current", format!("{}\n", 41 * GB))]);
         let cap = memory_cap_in("0::/a/b\n", &tree.0).unwrap();
@@ -2245,7 +2357,7 @@ mod memory_cap_tests {
             &[("memory.limit_in_bytes", "9223372036854771712\n".to_string())],
         );
         let cap = memory_cap_in("4:memory:/docker/c1\n", &tree.0).unwrap();
-        assert_eq!(cap, MemoryCap { limit: 8 * GB, room: 4 * GB });
+        assert_eq!(cap, MemoryCap { room: 4 * GB });
     }
 
     /// The anonymous memory of a process is read from its status file, in bytes.
@@ -2254,6 +2366,40 @@ mod memory_cap_tests {
         let status = "Name:\tlokend\nRssAnon:\t   61536 kB\nRssFile:\t  1024 kB\n";
         assert_eq!(rss_anon_bytes(status), Some(61536 * 1024));
         assert_eq!(rss_anon_bytes("Name:\tx\n"), None);
+    }
+
+    /// The burst is the peak resident set above the one held now, and the largest one seen is
+    /// kept.
+    #[test]
+    fn the_largest_burst_seen_is_kept() {
+        let status = |peak: u64, rss: u64| format!("VmHWM:\t{peak} kB\nVmRSS:\t{rss} kB\n");
+        let seen = std::sync::atomic::AtomicU64::new(0);
+        let first = observed_burst(&seen, &status(3000, 1000));
+        assert_eq!(first, 2000 * 1024);
+        assert_eq!(observed_burst(&seen, &status(1000, 1000)), first);
+        assert_eq!(
+            status_bytes("Active(file):\t  8 kB\n", "Active(file):"),
+            Some(8 * 1024)
+        );
+    }
+
+    /// The file pages the process maps count at most as many as the host keeps active, and the
+    /// most seen is kept once pages leave the cache.
+    #[test]
+    fn the_most_mapped_active_file_seen_is_kept() {
+        let status = |mapped: u64| format!("RssFile:\t{mapped} kB\n");
+        let meminfo = |active: u64| format!("Active(file):\t{active} kB\n");
+        let seen = std::sync::atomic::AtomicU64::new(0);
+        let first = observed_mapped_active(&seen, &status(5000), &meminfo(3000));
+        assert_eq!(first, 3000 * 1024);
+        assert_eq!(
+            observed_mapped_active(&seen, &status(10), &meminfo(3000)),
+            first
+        );
+        assert_eq!(
+            observed_mapped_active(&seen, &status(5000), &meminfo(10)),
+            first
+        );
     }
 
     /// The host's figure and the cap's room: the smaller one wins.

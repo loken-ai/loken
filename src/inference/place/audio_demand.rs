@@ -208,18 +208,6 @@ pub const ACE_LM_CUBLAS_SEED: MeasuredReserve = MeasuredReserve {
     reference_tokens: ACE_LM_REFERENCE_BUCKET,
 };
 
-/// What one degradation notch adds to every card's reserve after an out-of-memory.
-///
-/// A retry that re-plans against unchanged numbers produces the same plan and fails the
-/// same way, so a notch has to be COARSE enough to actually move a chunk of layers to the
-/// next device rather than re-packing the card that just failed. It is deliberately not
-/// derived from the model: what has to move is a segment of the placement, and the
-/// escalation is the only lever the retry has.
-pub const DEGRADE_NOTCH_SEED: MeasuredReserve = MeasuredReserve {
-    bytes: 4 << 30,
-    reference_tokens: 1,
-};
-
 // -- what each placement site asks for ----------------------------------------
 
 /// Reserve for the ACE-Step denoiser rendering `frames` latent frames.
@@ -288,11 +276,6 @@ pub fn lm_cublas_workspace_bytes(bucket: usize) -> u64 {
     scale_measured(&ACE_LM_CUBLAS_SEED, bucket)
 }
 
-/// Extra reserve `level` degradation notches add to every placement probe.
-pub fn degrade_reserve_bytes(level: u64) -> u64 {
-    level.saturating_mul(DEGRADE_NOTCH_SEED.bytes)
-}
-
 /// Smallest useful share of the arena. The capture retries at half the arena when the
 /// allocation loses a race with a concurrent consumer; below this share the arena no
 /// longer holds a whole step and the eager path is the honest answer. A fraction rather
@@ -336,12 +319,6 @@ mod tests {
         assert_eq!(
             lm_cublas_workspace_bytes(ACE_LM_REFERENCE_BUCKET),
             ACE_LM_CUBLAS_SEED.bytes
-        );
-        assert_eq!(degrade_reserve_bytes(1), DEGRADE_NOTCH_SEED.bytes);
-        assert_eq!(
-            degrade_reserve_bytes(0),
-            0,
-            "an undegraded placement adds nothing"
         );
     }
 

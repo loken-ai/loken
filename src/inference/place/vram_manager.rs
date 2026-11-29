@@ -1523,6 +1523,8 @@ mod tiered_tests {
 #[derive(Debug, Default, Clone)]
 struct OwnerPressure {
     level: u64,
+    /// The bytes of the first notch, fixed at the first raise.
+    first: u64,
     cards: Vec<(usize, u64)>,
 }
 
@@ -1561,10 +1563,73 @@ fn pressure_of(owner: &str) -> OwnerPressure {
 /// the per-card reserve so the owner's next placement spills layers across GPU0->GPU1->CPU;
 /// only once the GPUs are exhausted (see [`force_cpu_for`]) does it fall back to all-CPU.
 pub fn degrade_for(owner: &str) -> u64 {
+    let first = (pressure_of(owner).level == 0).then(first_notch);
     with_pressure(owner, |p| {
+        if let (0, Some(first)) = (p.level, first) {
+            p.first = first;
+        }
         p.level += 1;
         p.level
     })
+}
+
+/// The bytes of the first notch: what the card that last ran out lacked, one block of the
+/// largest component placed on a card more.
+/// Without a block noted, it is the largest card's capacity, so the next placement leaves the
+/// cards.
+fn first_notch() -> u64 {
+    let lacked = last_oom_card().and_then(card_shortfall).unwrap_or(0);
+    let step = match largest_block() {
+        0 => largest_card(),
+        b => b,
+    };
+    let first = lacked.saturating_add(step).max(1);
+    tracing::info!(
+        "derived: first pressure notch = {} MB (from {} MB lacked and a step of {} MB)",
+        first >> 20,
+        lacked >> 20,
+        step >> 20
+    );
+    first
+}
+
+/// The capacity of card `card`, 0 when the probe does not see it.
+fn card_total(card: usize) -> u64 {
+    crate::inference::place::device_probe::probe_cuda_gpus()
+        .iter()
+        .find(|g| g.index == card)
+        .map_or(0, |g| g.total)
+}
+
+/// The capacity of the largest card, 0 without one.
+fn largest_card() -> u64 {
+    crate::inference::place::device_probe::probe_cuda_gpus()
+        .iter()
+        .map(|g| g.total)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The bytes of one block of the component last placed on each card.
+static CARD_BLOCK: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+
+/// Notes that the component placed on card `card` moves off it `bytes` at a time.
+pub fn note_card_block(card: usize, bytes: u64) {
+    let mut s = CARD_BLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    s.retain(|(c, _)| *c != card);
+    s.push((card, bytes));
+}
+
+/// The bytes one block of the component last placed on card `card` takes there.
+pub fn card_block(card: usize) -> Option<u64> {
+    let s = CARD_BLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    s.iter().find(|(c, _)| *c == card).map(|(_, bytes)| *bytes)
+}
+
+/// The largest block noted on any card, 0 for none.
+fn largest_block() -> u64 {
+    let s = CARD_BLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    s.iter().map(|(_, bytes)| *bytes).max().unwrap_or(0)
 }
 
 /// The degradation level of `owner` (0 = none).
@@ -1574,38 +1639,46 @@ pub fn degrade_level_for(owner: &str) -> u64 {
 
 /// Takes back `rungs` notches an escalation of `owner` raised, never below zero.
 pub fn degrade_lower_for(owner: &str, rungs: u64) {
-    with_pressure(owner, |p| p.level = p.level.saturating_sub(rungs));
+    with_pressure(owner, |p| {
+        p.level = p.level.saturating_sub(rungs);
+        if p.level == 0 {
+            p.first = 0;
+        }
+    });
 }
 
 /// Reset the degradation level of `owner` to 0.
 pub fn degrade_reset_for(owner: &str) {
-    with_pressure(owner, |p| p.level = 0);
+    with_pressure(owner, |p| {
+        p.level = 0;
+        p.first = 0;
+    });
 }
 
-/// Extra reserve bytes the degradation level of `owner` adds to its placement probes. Sized
-/// so each notch shrinks every card's usable budget enough to push a chunk of layers onto the
-/// next device rather than re-packing the starved card and running out again: the placement
-/// estimate omits the runtime peak (activations, cuBLAS workspace, graph arena), so a coarse
-/// reserve is what actually moves layers off a card.
+/// Extra reserve bytes the degradation level of `owner` adds to its placement probes.
+/// The first notch is what the card that ran out lacked and one block more, and each notch
+/// doubles the one before, so a shortfall of any size is reached in a count of notches
+/// logarithmic in it.
 pub fn reserve_boost_for(owner: &str) -> u64 {
-    let level = degrade_level_for(owner);
-    // The ladder of reserves an escalation walks. Its table lives with the audio
-    // demand model; without that family the escalation still has to move, so it falls
-    // back to doubling - coarse, and coarse is what makes layers leave a card.
-    #[cfg(feature = "audio")]
-    {
-        crate::inference::place::audio_demand::degrade_reserve_bytes(level)
-    }
-    #[cfg(not(feature = "audio"))]
-    {
-        (1u64 << 30) * level
-    }
+    let p = pressure_of(owner);
+    notches_bytes(p.first, p.level)
 }
 
-/// Whether the degradation of `owner` has escalated past the multi-GPU-split attempts to
-/// forcing all-CPU placement.
+/// The bytes `level` notches add when the first one adds `first`: `first` times `2^level - 1`.
+fn notches_bytes(first: u64, level: u64) -> u64 {
+    let factor = match level {
+        0 => 0,
+        l if l >= u64::BITS as u64 => u64::MAX,
+        l => (1u64 << l) - 1,
+    };
+    first.saturating_mul(factor)
+}
+
+/// Whether the degradation of `owner` keeps back as much as the largest card holds: its next
+/// placement leaves every card, and the host takes it.
 pub fn force_cpu_for(owner: &str) -> bool {
-    degrade_level_for(owner) >= crate::inference::place::ladder::PRESSURE_RUNGS
+    let p = pressure_of(owner);
+    p.level > 0 && notches_bytes(p.first, p.level) >= largest_card()
 }
 
 /// What card `card` keeps back for the out-of-memory errors `owner` has had there.
@@ -1618,7 +1691,8 @@ pub fn card_pressure_for(owner: &str, card: usize) -> u64 {
 }
 
 /// Raises what card `card` keeps back for `owner` by [`card_pressure_step`]: the bytes the last
-/// prefill that ran out there lacked. Returns the bytes added, 0 when the raise is refused.
+/// prefill that ran out there lacked and one block more. Returns the bytes added, 0 when the
+/// raise is refused.
 ///
 /// A raise that would make the card keep back as much as the model holds on it is refused: the
 /// card would be left without the model's layers while they go to the host.
@@ -1637,7 +1711,7 @@ pub fn raise_card_pressure_for(owner: &str, card: usize) -> u64 {
                 p.cards.last_mut().expect("pushed above")
             }
         };
-        let added = card_pressure_step(total, lacked);
+        let added = card_pressure_step(card, lacked);
         // A card the probe does not see has no measure to refuse by.
         if total > 0 && !raise_leaves_the_card_used(entry.1, added, held_there) {
             return 0;
@@ -1647,12 +1721,21 @@ pub fn raise_card_pressure_for(owner: &str, card: usize) -> u64 {
     })
 }
 
-/// What a card of `total` bytes that ran out of memory keeps back on top of what it keeps back
-/// already: the bytes the prefill that ran out there lacked, and at least a sixteenth of the card,
-/// so the next placement differs from the one that ran out.
+/// What card `card` that ran out of memory keeps back on top of what it keeps back already: the
+/// bytes the prefill that ran out there lacked, and one block of the component placed there, so
+/// the next placement moves at least one block off the card.
+/// Without a block noted, it is the card's capacity: the next placement leaves the card.
 /// Each raise adds its own step: raises add up, they do not compound.
-pub fn card_pressure_step(total: u64, lacked: Option<u64>) -> u64 {
-    lacked.unwrap_or(0).max(total / 16).max(1)
+pub fn card_pressure_step(card: usize, lacked: Option<u64>) -> u64 {
+    let block = card_block(card).unwrap_or_else(|| card_total(card));
+    let step = lacked.unwrap_or(0).saturating_add(block).max(1);
+    tracing::info!(
+        "derived: card {card} pressure step = {} MB (from {} MB lacked and a block of {} MB)",
+        step >> 20,
+        lacked.unwrap_or(0) >> 20,
+        block >> 20
+    );
+    step
 }
 
 /// Whether a card that keeps back `kept` and would keep back `added` more still holds some of the

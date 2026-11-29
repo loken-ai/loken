@@ -991,7 +991,8 @@ impl GenericHeteroTransformer {
                 }
                 // A cuBLAS workspace pinned on the card for as long as the model lives: an
                 // allocation of cuBLAS inside a capture invalidates it.
-                match crate::tensor::cuda_ext::pin_cublas_workspace(cuda_dev, 64 << 20) {
+                // It is the card's workspace, the size cuBLAS recommends for the card.
+                match crate::tensor::cuda_ext::pin_cublas_workspace(cuda_dev, 0) {
                     Ok(lease) => self.blas_leases.push(lease),
                     Err(e) => tracing::warn!(
                         "graph: cuBLAS workspace pin failed (capture may be invalidated): {e}"
@@ -1507,7 +1508,11 @@ impl GenericHeteroTransformer {
                     }
                     hidden = self.layers[li].forward_graph(&hidden)?;
                     // A host layer's freed buffers go back to the kernel past the burst headroom.
-                    if hidden.device().is_cpu() {
+                    // A forward of one row frees the buffers of one row.
+                    // The end of the request gives them back.
+                    if hidden.device().is_cpu()
+                        && hidden.dim(crate::tensor::D::Minus2).unwrap_or(1) > 1
+                    {
                         crate::inference::place::heap::release_retained();
                     }
                 }
@@ -2962,6 +2967,9 @@ impl GenericHeteroTransformer {
                  the room",
                 dropped.kv_len
             );
+            // The memory the state held is no burst: the next check reads the room it left.
+            drop(dropped);
+            crate::inference::place::heap::release_let_go();
         }
     }
 
@@ -3705,7 +3713,8 @@ impl GenericHeteroTransformer {
                 gone.kv_len
             );
             drop(gone);
-            crate::inference::place::heap::release_over(0);
+            // The memory the state held is no burst.
+            crate::inference::place::heap::release_let_go();
             dropped += 1;
         }
         dropped

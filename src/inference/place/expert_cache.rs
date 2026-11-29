@@ -16,13 +16,20 @@ pub fn free_now(dev: &Device) -> u64 {
     0
 }
 
-/// Bytes of host memory this process may page-lock for the copies of experts to the cards: three
-/// quarters of what the kernel still has to give, taking the cap of the process's control group
-/// into account. Locked pages cannot be reclaimed, so the quarter left is what everything else
-/// the process does draws on.
+/// Bytes of host memory this process may page-lock for the copies of experts to the cards: what
+/// the kernel still has to give, taking the cap of the process's control group into account,
+/// less the host headroom.
+/// Locked pages cannot be reclaimed, so the headroom is what everything else the process does
+/// draws on.
 /// The page cache the group holds counts as free: the kernel gives it back.
 pub fn host_pin_budget() -> u64 {
-    super::layer_executor::available_host_ram_bytes() / 4 * 3
+    let budget = super::layer_executor::host_spill_budget_bytes();
+    tracing::info!(
+        "derived: host pin budget = {:.2} GB (from the available host memory less the host headroom)",
+        budget as f64 / 1e9
+    );
+    super::layer_executor::log_host_headroom();
+    budget
 }
 
 /// Experts each of `layers` cached layers may hold: the budget the plan gave the card, less what

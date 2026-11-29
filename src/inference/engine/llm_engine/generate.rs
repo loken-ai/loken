@@ -205,6 +205,8 @@ impl LlmEngine {
             );
             return false;
         }
+        // What the unloaded placement held goes back past the burst headroom, and is no burst.
+        crate::inference::place::heap::release_unloaded();
         let loaded = self.load_model().await.map_err(|e| e.to_string());
         let kept = kept
             .and_then(|k| std::sync::Arc::try_unwrap(k).ok())
@@ -859,20 +861,14 @@ impl LlmEngine {
             let (mut spec_drafted, mut spec_accepted): (u64, u64) = (0, 0);
             let mut pld_stats_drafted: u64 = 0;
             let mut pld_stats_accepted: u64 = 0;
-            // PLD adaptive cooldown - mirrors the forward_padded path
-            // (line 3802). When acceptance in the recent window drops
-            // below break-even (~35%), skip PLD for next N iters so the
-            // multi-position-forward draft overhead doesn't dominate.
-            // Helps long-context regressions where the prompt's n-grams
-            // stop predicting the model's diverging completion.
+            // Set when prompt lookup is off for the rest of the request.
+            // Whether a lookup round pays is the measured cost's call, below.
             let mut pld_cooldown: u32 = 0;
             let mut pld_cost = spec_engine
                 .pld_cost
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .carried();
-            let mut pld_window_drafted: u32 = 0;
-            let mut pld_window_accepted: u32 = 0;
 
             // Stop sequence suffix buffer: only decode last few tokens instead of all (O(1) vs O(n))
             let mut stop_tracker = StopTracker::new(&params.stop_sequences);
@@ -1901,6 +1897,9 @@ impl LlmEngine {
                                         Err(e) => {
                                             warn!("Captured graph not run at pos={pos}: {e}; eager decode for rest of request");
                                             drop(g);
+                                            if crate::inference::place::ladder::is_out_of_memory(&e) {
+                                                state.model.graph_out_of_card_memory();
+                                            }
                                             graph_disabled_this_request = true;
                                             // A launch that failed part way goes back to the
                                             // recurrent states the step started from.
@@ -2161,13 +2160,6 @@ impl LlmEngine {
                         let accepted_drafts = outcome.accepted_drafts;
 
                         pld_stats_accepted += accepted_drafts as u64;
-                        // Window-rate cooldown (shared: decode_step::pld_window_update).
-                        if !native_round {
-                            pld_window_update(
-                                &mut pld_window_drafted, &mut pld_window_accepted,
-                                &mut pld_cooldown, k, accepted_drafts,
-                            );
-                        }
                         // Total committed this step = 1 (S_0) + accepted_drafts
                         let committed = 1 + accepted_drafts;
                         pos += committed;

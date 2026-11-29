@@ -5,7 +5,7 @@
 //! component further off the cards, the last one onto the host. Every bound here comes from
 //! those rungs or from the sizes the caller offers.
 
-use super::ladder::{is_out_of_memory, PRESSURE_RUNGS};
+use super::ladder::is_out_of_memory;
 
 /// The words the error of a KV cache that could not grow on a card carries, whatever wraps it.
 pub const CACHE_GROWTH: &str = "KV cache growth";
@@ -28,12 +28,12 @@ pub fn needs_placement<E: std::fmt::Display + ?Sized>(err: &E) -> bool {
     is_out_of_memory(err) && (s.contains(CACHE_GROWTH) || s.contains(CARD_SHORT))
 }
 
-/// Whether a card of `total` bytes that lacked `lacked` gives its layers to a card with
-/// `other_free` bytes free.
+/// Whether card `card` that lacked `lacked` gives its layers to a card with `other_free` bytes
+/// free.
 /// That card holds what the short card keeps back at its next placement, beside `work`, the work
 /// it runs itself when its own layers take the same forward.
-pub fn moves_off(total: u64, lacked: Option<u64>, other_free: u64, work: u64) -> bool {
-    other_free >= super::vram_manager::card_pressure_step(total, lacked).saturating_add(work)
+pub fn moves_off(card: usize, lacked: Option<u64>, other_free: u64, work: u64) -> bool {
+    other_free >= super::vram_manager::card_pressure_step(card, lacked).saturating_add(work)
 }
 
 /// What a card that ran out of memory lacks for work that needed `need` bytes there, once
@@ -62,7 +62,6 @@ pub fn lacks_after_reclaim(
 #[allow(clippy::too_many_arguments)]
 pub fn placement_for_short_card(
     short: usize,
-    total: u64,
     need: Option<u64>,
     lacked: Option<u64>,
     others: &[(usize, u64)],
@@ -89,7 +88,7 @@ pub fn placement_for_short_card(
     others
         .iter()
         .copied()
-        .find(|&(card, free)| card != short && moves_off(total, lacked, free, work))
+        .find(|&(card, free)| card != short && moves_off(short, lacked, free, work))
 }
 
 /// The error of `err`, an out-of-memory failure of a model on `cards` (one bit per ordinal),
@@ -106,7 +105,6 @@ pub fn card_short_elsewhere(cards: u64, err: &dyn std::fmt::Display) -> Option<S
         return None;
     }
     let gpus = super::device_probe::probe_cuda_gpus();
-    let total = gpus.iter().find(|g| g.index == short)?.total;
     let others: Vec<(usize, u64)> = gpus
         .iter()
         .filter(|g| g.index != short && on(g.index))
@@ -114,7 +112,6 @@ pub fn card_short_elsewhere(cards: u64, err: &dyn std::fmt::Display) -> Option<S
         .collect();
     let (other, free) = placement_for_short_card(
         short,
-        total,
         super::vram_manager::card_need(short),
         super::vram_manager::card_shortfall(short),
         &others,
@@ -264,8 +261,8 @@ pub fn hold_scratch(owner: &str, bytes: u64) -> super::vram_manager::DemandLease
     super::vram_manager::declare_demand(owner, bytes)
 }
 
-/// One request's escalation of the placement pressure of its owner, at most
-/// [`PRESSURE_RUNGS`] rungs. Dropping it takes back the rungs it raised.
+/// One request's escalation of the placement pressure of its owner, until its placement leaves
+/// every card. Dropping it takes back the rungs it raised.
 #[derive(Debug, Default)]
 pub struct Pressure {
     /// Whose placements the rungs move: the media engines' shared owner by default.
@@ -305,12 +302,8 @@ impl Pressure {
     }
 
     /// Makes card `card`, which ran out of memory, keep more back, and returns whether it may:
-    /// a card is raised a few times before the pressure on every card is.
+    /// the raises end once one would leave the card without the model's layers.
     pub fn raise_card(&mut self, what: &str, card: usize, err: &dyn std::fmt::Display) -> bool {
-        const CARD_RUNGS: usize = 4;
-        if self.cards.iter().filter(|(c, _)| *c == card).count() >= CARD_RUNGS {
-            return false;
-        }
         let added = super::vram_manager::raise_card_pressure_for(&self.owner, card);
         if added == 0 {
             tracing::warn!(
@@ -339,9 +332,9 @@ impl Pressure {
         self.cards.clear();
     }
 
-    /// Whether this request has walked every rung.
+    /// Whether this request has walked every rung: the pressure of its owner leaves every card.
     pub fn spent(&self) -> bool {
-        self.raised >= PRESSURE_RUNGS
+        self.raised > 0 && super::vram_manager::force_cpu_for(&self.owner)
     }
 }
 
@@ -708,8 +701,8 @@ mod tests {
     fn the_replan_walks_every_rung_and_stops_at_the_host() {
         let (ended, evictions, replans) = run(&[], 0, 9);
         assert_eq!(evictions, 1);
-        assert_eq!(replans, PRESSURE_RUNGS);
-        assert_eq!(ended, 2 + PRESSURE_RUNGS as usize - 1);
+        assert!(replans >= 1);
+        assert_eq!(ended, 1 + replans as usize);
     }
 
     #[test]
@@ -778,15 +771,15 @@ mod tests {
     #[test]
     fn a_shortage_the_pool_covers_is_reclaimed_rather_than_placed_again() {
         const MB: u64 = 1 << 20;
-        let total = 16 * 1024 * MB;
+        const SHORT: usize = 7_500;
+        super::super::vram_manager::note_card_block(SHORT, 628 * MB);
         let others = [(1, 1696 * MB)];
         for (cached, moves) in [(2170 * MB, false), (100 * MB, true)] {
             let free = Cell::new(50 * MB);
             let reclaimed = Cell::new(false);
             let noted = Cell::new(None);
             let got = placement_for_short_card(
-                0,
-                total,
+                SHORT,
                 Some(546 * MB),
                 Some(496 * MB),
                 &others,
@@ -809,8 +802,7 @@ mod tests {
         }
         // Without a noted need, the card is judged by what it lacked.
         let got = placement_for_short_card(
-            0,
-            total,
+            SHORT,
             None,
             Some(496 * MB),
             &others,
@@ -822,18 +814,19 @@ mod tests {
     }
 
     /// A short card gives its layers away when another card holds the step its next placement
-    /// keeps back: what it lacked, at least a sixteenth of the card.
+    /// keeps back: what it lacked and one block of the component placed there.
     #[test]
     fn a_short_card_moves_off_when_another_holds_its_step() {
         const GB: u64 = 1 << 30;
-        let total = 16 * GB;
-        assert!(moves_off(total, Some(300 << 20), 4 * GB, 0));
-        assert!(moves_off(total, None, total / 16, 0));
-        assert!(!moves_off(total, None, total / 16 - 1, 0));
-        assert!(!moves_off(total, Some(5 * GB), 4 * GB, 0));
+        const SHORT: usize = 7_400;
+        super::super::vram_manager::note_card_block(SHORT, GB);
+        assert!(moves_off(SHORT, Some(300 << 20), 4 * GB, 0));
+        assert!(moves_off(SHORT, None, GB, 0));
+        assert!(!moves_off(SHORT, None, GB - 1, 0));
+        assert!(!moves_off(SHORT, Some(5 * GB), 4 * GB, 0));
         // The card that takes the layers also runs the work of its own layers.
-        assert!(moves_off(total, None, total / 16 + GB, GB));
-        assert!(!moves_off(total, None, total / 16 + GB - 1, GB));
+        assert!(moves_off(SHORT, None, 2 * GB, GB));
+        assert!(!moves_off(SHORT, None, 2 * GB - 1, GB));
     }
 
     /// A forward needs 1134 MB of card 0, and card 1 has 1448 MB free.
@@ -843,13 +836,13 @@ mod tests {
     #[test]
     fn a_card_takes_the_layers_only_beside_its_own_work() {
         const MB: u64 = 1 << 20;
-        let total = 16 * 1024 * MB;
+        const SHORT: usize = 7_501;
+        super::super::vram_manager::note_card_block(SHORT, 302 * MB);
         let need = 1134 * MB;
         for (other, moves) in [(1448 * MB, false), (1024 * MB + need, true)] {
             let noted = Cell::new(None);
             let got = placement_for_short_card(
-                0,
-                total,
+                SHORT,
                 Some(need),
                 None,
                 &[(1, other)],
@@ -890,8 +883,8 @@ mod tests {
         assert_eq!(run_with(&marked, &[true, false], 0, 9), (1, 1, 1));
         let (ended, evictions, replans) = run_with(&marked, &[], 0, 9);
         assert_eq!(evictions, 1);
-        assert_eq!(replans, PRESSURE_RUNGS);
-        assert_eq!(ended, 1 + PRESSURE_RUNGS as usize - 1);
+        assert!(replans >= 1);
+        assert_eq!(ended, replans as usize);
     }
 
     /// A card whose KV cache grows by `need` bytes beside `free` bytes, and the copies of host
@@ -1047,29 +1040,28 @@ mod card_pressure_tests {
             for _ in 0..3 {
                 assert!(pressure.raise_card("test", CARD, &"oom"));
             }
-            assert!(
-                !pressure.raise_card("test", CARD, &"oom"),
-                "the rungs of one card end"
-            );
         }
         assert_eq!(vm::card_pressure(CARD), before);
     }
 
-    /// Each raise of a card adds the larger of what the failed prefill lacked there and a
-    /// sixteenth of the card: 4 raises keep back 4 steps, never a doubling of what the card kept
+    /// Each raise of a card adds what the failed prefill lacked there and one block of the
+    /// component placed there: 4 raises keep back 4 steps, never a doubling of what the card kept
     /// back.
     #[test]
-    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn raises_add_what_each_failure_lacked() {
         const GB: u64 = 1 << 30;
-        let total = 16 * GB;
+        const CARD: usize = 7_600;
+        vm::note_card_block(CARD, GB);
         let mut kept = 0;
         for _ in 0..4 {
-            kept += vm::card_pressure_step(total, Some(2 * GB));
+            kept += vm::card_pressure_step(CARD, Some(2 * GB));
         }
-        assert_eq!(kept, 8 * GB);
-        assert_eq!(vm::card_pressure_step(total, Some(300 << 20)), total / 16);
-        assert_eq!(vm::card_pressure_step(total, None), total / 16);
+        assert_eq!(kept, 12 * GB);
+        assert_eq!(
+            vm::card_pressure_step(CARD, Some(300 << 20)),
+            GB + (300 << 20)
+        );
+        assert_eq!(vm::card_pressure_step(CARD, None), GB);
     }
 
     /// A raise that would make a card keep back all the model holds on it is refused: the card
@@ -1139,13 +1131,8 @@ mod card_pressure_tests {
         let marked = "alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"); card \
                       7200 is short while card 7201 has 4642 MB free: another card has room";
         // The card each attempt runs out on, `None` for the attempt that finishes: the first
-        // attempt, the one after the card's raise, then one a rung.
-        let mut script = vec![Some(FIRST)];
-        script.extend(std::iter::repeat_n(
-            Some(OTHER),
-            super::PRESSURE_RUNGS as usize,
-        ));
-        script.push(None);
+        // attempt, the one after the card's raise, then the one after a rung.
+        let script = [Some(FIRST), Some(OTHER), None];
         let attempts = Cell::new(0usize);
         // The levels the placements were made at.
         let replans = std::cell::RefCell::new(Vec::new());

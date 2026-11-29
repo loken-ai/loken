@@ -2552,6 +2552,8 @@ impl APIServer {
         config.layer_share = Some(share);
         let measured = LlmEngine::with_config(config).measure_share().await;
         crate::inference::place::ladder::release_pools();
+        // What the measured share held goes back past the burst headroom, and is no burst.
+        crate::inference::place::heap::release_unloaded();
         let inputs = measured
             .map_err(|e| format!("layers [{}, {}) of {model_id}: {e}", share.0, share.1))?;
         info!(
@@ -2647,6 +2649,8 @@ impl APIServer {
             tracing::warn!("cluster auto-tune {model_id}: whole copy not unloaded: {e}");
         }
         drop(engine);
+        // What the whole copy held goes back past the burst headroom, and is no burst.
+        crate::inference::place::heap::release_unloaded();
         let mut share = config.clone();
         share.layer_share = Some((0, cut));
         let head = Arc::new(LlmEngine::with_config(share));

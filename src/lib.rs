@@ -122,8 +122,13 @@ pub fn compiled_features() -> Vec<&'static str> {
 /// The path is `target/test-tmp/<name>-<pid>`, fixed at compile time from the manifest directory.
 /// The first call of a process for `name` empties it.
 /// Later calls of the same process for `name` return the same directory untouched.
+///
+/// The tests of a binary share one process.
+/// Each call releases the memory earlier tests let go, as an unload does.
+/// The host room a test reads then holds no burst of an earlier test.
 #[cfg(test)]
 pub(crate) fn test_dir(name: &str) -> std::path::PathBuf {
+    crate::inference::place::heap::release_unloaded();
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target")

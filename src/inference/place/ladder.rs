@@ -5,7 +5,9 @@
 //!  1. the plan the demand asks for: whole on the fastest card that holds it, else the blocks
 //!     spread over the cards with the head on the last one, the rest on the host;
 //!  2. an even split over every card, when the first plan left one out or packed one too full;
-//!  3. the cards at a shrinking share of their free memory, the host taking the rest;
+//!  3. the cards offering less each rung, the host taking the rest: the card that ran out, or
+//!     every card when none is known, gives up one block more than it lacked, then twice the
+//!     step of the rung before;
 //!  4. the host alone.
 //!
 //! An out-of-memory failure moves to the next rung. Any other failure goes straight to the
@@ -18,8 +20,56 @@
 use super::layer_executor::{DeviceKind, HeteroPlan, HeteroSegment};
 use crate::tensor::Device;
 
-/// Shares of each card's free memory the host-assisted rung offers, largest first.
-const HOST_ASSISTED_SHARES_PCT: [u64; 4] = [70, 50, 35, 20];
+/// The offers of the host-assisted rungs: each card of `cards` that `shrinks` offers its free
+/// bytes less a step that starts at `step` and doubles at every rung, the others unchanged.
+/// Doubling reaches a shortfall of any size in a count of rungs logarithmic in it.
+/// The offers end once every shrinking card offers nothing.
+fn shrinking_offers(
+    cards: &[(usize, u64)],
+    shrinks: impl Fn(usize) -> bool,
+    step: u64,
+) -> Vec<Vec<(usize, u64)>> {
+    let mut offers = Vec::new();
+    let mut taken = 0u64;
+    let mut step = step.max(1);
+    loop {
+        taken = taken.saturating_add(step);
+        let offer: Vec<(usize, u64)> = cards
+            .iter()
+            .map(|&(idx, free)| match shrinks(idx) {
+                true => (idx, free.saturating_sub(taken)),
+                false => (idx, free),
+            })
+            .collect();
+        let spent = offer
+            .iter()
+            .filter(|(idx, _)| shrinks(*idx))
+            .all(|(_, free)| *free == 0);
+        offers.push(offer.into_iter().filter(|(_, free)| *free > 0).collect());
+        if spent || taken == u64::MAX {
+            return offers;
+        }
+        step = step.saturating_mul(2);
+    }
+}
+
+/// The card that ran out of memory among `cards`, and the first step its offer shrinks by: what
+/// it lacked when that was noted, one block of `block` bytes more.
+/// `None` for the card when the failure named none of them: every card then shrinks.
+fn short_card_step(cards: &[(usize, u64)], block: u64) -> (Option<usize>, u64) {
+    let short = super::vram_manager::last_oom_card().filter(|c| cards.iter().any(|(i, _)| i == c));
+    let lacked = short
+        .and_then(super::vram_manager::card_shortfall)
+        .unwrap_or(0);
+    tracing::info!(
+        "derived: ladder first step = {} MB on {} (from {} MB lacked and a block of {} MB)",
+        lacked.saturating_add(block) >> 20,
+        short.map_or("every card".to_string(), |c| format!("card {c}")),
+        lacked >> 20,
+        block >> 20
+    );
+    (short, lacked.saturating_add(block))
+}
 
 /// What a component asks of the cards.
 #[derive(Debug, Clone, Copy, Default)]
@@ -145,10 +195,10 @@ impl Demand {
 
     /// The plan for a component that runs one token through its blocks in order, so the cards
     /// take turns and a token costs the time each card needs for its own bytes, added up: the
-    /// fastest card holds as many blocks, and the output head, as it can beside its reserve, a
-    /// growing cache and some headroom, and the block sequence starts on the card that holds
-    /// the rest. `plan` comes back unchanged for anything but two cards of different speed, or
-    /// when this arrangement is not faster by its own estimate.
+    /// fastest card holds as many blocks, and the output head, as it can beside its reserve, and
+    /// the block sequence starts on the card that holds the rest.
+    /// `plan` comes back unchanged for anything but two cards of different speed, or when this
+    /// arrangement is not faster by its own estimate.
     pub fn for_one_stream(&self, plan: HeteroPlan, cards: &[(usize, u64)]) -> HeteroPlan {
         self.for_one_stream_by(plan, cards, card_bandwidth)
     }
@@ -211,7 +261,7 @@ impl Demand {
         } else {
             (used[1], used[0], bw_b, bw_a)
         };
-        if bw_fast < bw_slow * 1.1 || self.layers == 0 {
+        if self.layers == 0 {
             return plan;
         }
         let free_of = |idx: usize| cards.iter().find(|c| c.0 == idx).map(|c| c.1);
@@ -220,11 +270,11 @@ impl Demand {
         };
         let per_layer = self.block_bytes / self.layers as u64;
         let cost = per_layer.saturating_add(self.kv_bytes_per_layer).max(1);
-        // Headroom past the reserve: a cache grows past its planned window, and a peak is
-        // estimated, not measured. A sixteenth of the card.
-        let headroom = |free: u64| self.runtime_reserve.saturating_add(free / 16);
+        // The fast card keeps the runtime reserve free beside its blocks and the head.
+        // The reserve prices a forward's work and each block's cost prices its cache.
+        let headroom = self.runtime_reserve;
         let fits_fast = free_fast
-            .saturating_sub(headroom(free_fast))
+            .saturating_sub(headroom)
             .saturating_sub(self.head_bytes)
             / cost;
         let n_fast = (fits_fast as usize).min(self.layers);
@@ -232,7 +282,7 @@ impl Demand {
         if n_fast == 0 || n_slow == 0 {
             return plan;
         }
-        if (n_slow as u64).saturating_mul(cost) > free_slow.saturating_sub(headroom(free_slow)) {
+        if (n_slow as u64).saturating_mul(cost) > free_slow.saturating_sub(headroom) {
             return plan;
         }
         // Seconds per token, in units of bytes over GB/s: the head is read on the card of the
@@ -263,9 +313,16 @@ impl Demand {
             });
             time(on(slow), on(fast), last.unwrap_or(fast))
         };
-        if time(n_slow, n_fast, fast) >= now * 0.97 {
+        // Both arrangements use the same two cards and cross between them once: what the cost
+        // model leaves out is common to both, and any gain it finds stands.
+        if time(n_slow, n_fast, fast) >= now {
             return plan;
         }
+        tracing::info!(
+            "derived: single-stream fast card = {n_fast} blocks of {} MB (from its free memory less the runtime reserve {} MB and the head)",
+            cost >> 20,
+            headroom >> 20
+        );
         HeteroPlan {
             tp_cards: None,
             segments: vec![
@@ -712,10 +769,6 @@ pub fn open(kind: DeviceKind) -> anyhow::Result<Device> {
     }
 }
 
-/// Pressure rungs a request walks before its placement reaches the host: one per share of the
-/// cards the host-assisted rung offers.
-pub const PRESSURE_RUNGS: u64 = HOST_ASSISTED_SHARES_PCT.len() as u64;
-
 /// Whether an error is the card running out of memory, whatever layer raised it. The one
 /// classifier: every caller that branches on memory pressure asks this.
 pub fn is_out_of_memory<E: std::fmt::Display + ?Sized>(err: &E) -> bool {
@@ -737,6 +790,15 @@ fn cards_used(plan: &HeteroPlan) -> usize {
         .count()
 }
 
+/// The bytes one block of `demand` takes on a card: its weights and its cache.
+fn demand_block(demand: &Demand) -> u64 {
+    match demand.layers {
+        0 => demand.block_bytes,
+        n => demand.block_bytes / n as u64,
+    }
+    .saturating_add(demand.kv_bytes_per_layer)
+}
+
 /// Every rung after the first, in the order they are tried.
 fn later_rungs(
     demand: &Demand,
@@ -750,12 +812,8 @@ fn later_rungs(
             HeteroPlan::split_across_cuda(demand.layers, cards),
         ));
     }
-    for pct in HOST_ASSISTED_SHARES_PCT {
-        let offered: Vec<(usize, u64)> = cards
-            .iter()
-            .map(|&(idx, free)| (idx, free.saturating_mul(pct) / 100))
-            .filter(|(_, free)| *free > 0)
-            .collect();
+    let (short, step) = short_card_step(cards, demand_block(demand));
+    for offered in shrinking_offers(cards, |idx| short.is_none_or(|s| s == idx), step) {
         if offered.is_empty() {
             break;
         }
@@ -772,8 +830,16 @@ fn later_rungs(
             .segments
             .iter()
             .any(|s| matches!(s.kind, DeviceKind::Cpu));
-        if cards_used(&plan) > 0 && on_host {
-            rungs.push((format!("the cards at {pct}% with the host"), plan));
+        // A rung that moves the short card's blocks to the other cards counts as much as one
+        // that sends them to the host.
+        if cards_used(&plan) > 0 {
+            let offers = offered
+                .iter()
+                .map(|(idx, free)| format!("{idx}: {:.2} GB", *free as f64 / 1e9))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let with = if on_host { " with the host" } else { "" };
+            rungs.push((format!("the cards offering {offers}{with}"), plan));
         }
     }
     let host = HeteroPlan::calculate(demand.layers, demand.block_bytes, &[], &[], 1.0);
@@ -956,8 +1022,12 @@ pub fn load_planned<T, E: std::fmt::Display + Refusal>(
 ) -> Result<T, E> {
     // Each rung builds afresh: the formats a failed build noted are dropped.
     let start = crate::tensor::layer::held::mark();
+    let block = demand_block(demand);
     let mut build = |plan: &HeteroPlan| {
         crate::tensor::layer::held::rewind(start);
+        for card in cards_of(plan) {
+            super::vram_manager::note_card_block(card, block);
+        }
         build(plan)
     };
     let first_plan = first_rung(first_plan, demand, accelerators);
@@ -1125,9 +1195,9 @@ pub fn run_whole_on<T, E: std::fmt::Display>(
 /// Build a component of uneven stages, `weights` bytes each in forward order, packed onto the
 /// cards as they are now with `reserve` kept free on each for the work a request does there.
 /// `build` receives the device of every stage. A build that runs out of card memory is packed
-/// again at each shrinking share of the cards the host-assisted rung offers, the host taking
-/// what no card holds, and last on the host alone. Any other failure goes straight to the
-/// host, and if that fails too the first error is returned. A cancelled load stops.
+/// again on each shrinking offer of the host-assisted rungs, the host taking what no card
+/// holds, and last on the host alone. Any other failure goes straight to the host, and if that
+/// fails too the first error is returned. A cancelled load stops.
 pub fn load_stages<T, E: std::fmt::Display + Refusal>(
     what: &str,
     weights: &[u64],
@@ -1138,6 +1208,19 @@ pub fn load_stages<T, E: std::fmt::Display + Refusal>(
     let start = crate::tensor::layer::held::mark();
     let mut build = |devices: &[Device]| {
         crate::tensor::layer::held::rewind(start);
+        // Each card moves off the largest stage it holds at a time.
+        let mut largest: Vec<(usize, u64)> = Vec::new();
+        for (device, w) in devices.iter().zip(weights) {
+            if let crate::tensor::DeviceLocation::Cuda { gpu_id: card } = device.location() {
+                match largest.iter_mut().find(|(c, _)| *c == card) {
+                    Some(entry) => entry.1 = entry.1.max(*w),
+                    None => largest.push((card, *w)),
+                }
+            }
+        }
+        for (card, w) in largest {
+            super::vram_manager::note_card_block(card, w);
+        }
         build(devices)
     };
     let cards = cards(reserve);
@@ -1145,10 +1228,10 @@ pub fn load_stages<T, E: std::fmt::Display + Refusal>(
         .iter()
         .map(|(idx, _)| device_of(DeviceKind::Cuda(*idx)))
         .collect();
-    let pack = |pct: u64| -> Vec<Device> {
+    let pack = |offer: &[(usize, u64)]| -> Vec<Device> {
         let budgets: Vec<u64> = cards
             .iter()
-            .map(|(_, free)| free.saturating_mul(pct) / 100)
+            .map(|(idx, _)| offer.iter().find(|(i, _)| i == idx).map_or(0, |(_, f)| *f))
             .collect();
         super::plan::place(weights, &budgets)
             .into_iter()
@@ -1159,13 +1242,8 @@ pub fn load_stages<T, E: std::fmt::Display + Refusal>(
             .collect()
     };
     let host = vec![Device::Cpu; weights.len()];
-    let mut rungs: Vec<(String, Vec<Device>)> = HOST_ASSISTED_SHARES_PCT
-        .iter()
-        .map(|pct| (format!("the cards at {pct}% with the host"), pack(*pct)))
-        .collect();
-    rungs.push(("the host".to_string(), host));
     let locations = |d: &[Device]| d.iter().map(Device::location).collect::<Vec<_>>();
-    let first_plan = pack(100);
+    let first_plan = pack(&cards);
     let first = match build(&first_plan) {
         Ok(m) => return Ok(m),
         Err(e) => e,
@@ -1173,6 +1251,31 @@ pub fn load_stages<T, E: std::fmt::Display + Refusal>(
     if scoped_cancelled() {
         return Err(first);
     }
+    // The cards shrink from the largest stage placed on them: a smaller step moves no stage.
+    let largest = first_plan
+        .iter()
+        .zip(weights)
+        .filter(|(d, _)| !d.is_cpu())
+        .map(|(_, w)| *w)
+        .max()
+        .unwrap_or(0);
+    let (short, step) = short_card_step(&cards, largest);
+    let mut rungs: Vec<(String, Vec<Device>)> =
+        shrinking_offers(&cards, |idx| short.is_none_or(|s| s == idx), step)
+            .iter()
+            .map(|offer| {
+                let offers = offer
+                    .iter()
+                    .map(|(idx, free)| format!("{idx}: {:.2} GB", *free as f64 / 1e9))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    format!("the cards offering {offers} with the host"),
+                    pack(offer),
+                )
+            })
+            .collect();
+    rungs.push(("the host".to_string(), host));
     if !is_out_of_memory(&first) {
         tracing::warn!("{what}: placement failed ({first}); trying the host");
         rungs.retain(|(name, _)| name == "the host");
@@ -1507,7 +1610,7 @@ mod tests {
     }
 
     /// A token passes through the cards in turn, so the fastest card takes as many blocks and
-    /// the head as it can beside its headroom, and the sequence starts on the slower one.
+    /// the head as it can beside its reserve, and the sequence starts on the slower one.
     #[test]
     fn a_single_stream_fills_the_faster_card_and_starts_on_the_slower() {
         const GB: u64 = 1_000_000_000;
@@ -1556,7 +1659,7 @@ mod tests {
             "the faster card holds more than an even share: {on_fast}"
         );
         let held = on_fast as u64 * (250_000_000 + 8_000_000) + GB;
-        assert!(held < 16 * GB - GB / 2, "and keeps its headroom");
+        assert!(held < 16 * GB - GB / 2, "and keeps its reserve");
         // Two cards of one speed, or no bandwidth figure: nothing to gain, nothing changed.
         let same = demand.for_one_stream_by(even.clone(), &cards, |_| Some(500.0));
         assert!(crate::inference::place::dry_plan::same_plan(&same, &even));

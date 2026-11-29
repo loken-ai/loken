@@ -186,7 +186,8 @@ pub fn context_the_cards_hold(
     };
     let best = token(floor);
     let slower = |ctx: u64| match (best, token(ctx)) {
-        (Some(best), Some(now)) => now > best * 1.03,
+        // The context past what the prompts asked for is traded for any speed.
+        (Some(best), Some(now)) => now > best,
         _ => false,
     };
     let mut chosen = full;

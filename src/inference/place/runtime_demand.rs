@@ -213,28 +213,6 @@ pub fn tensor_load_staging(largest_tensor: u64) -> u64 {
 /// the checkpoint can see.
 pub const MEASURED_LOAD_FLOOR: u64 = 512 << 20;
 
-/// What fraction of a card's free VRAM the current pressure lets WEIGHTS occupy.
-///
-/// A retry that re-plans against unchanged numbers produces the same plan and fails
-/// the same way, so something has to change between attempts. The thing to change is
-/// how much of each card the WEIGHTS may take - not the demand, which is a fact about
-/// the request and stays true however many times it fails.
-///
-/// Inflating the demand instead was my first attempt and it has a cliff: two notches
-/// put the figure past what any card has free, every card became ineligible at once,
-/// the whole model landed on the host, and the render ran past the request timeout
-/// without producing anything. Backing off the weight budget degrades smoothly -
-/// each notch moves a few more blocks to the next card, and only a model that fits
-/// nowhere reaches the host.
-///
-/// Shared with the audio and video engines, so pressure raised by one is respected by
-/// all: they compete for the same cards.
-pub fn weight_budget_share() -> f64 {
-    const BACKOFF: [f64; 4] = [1.0, 0.7, 0.45, 0.25];
-    let level = crate::inference::place::vram_manager::vram_degrade_level() as usize;
-    BACKOFF[level.min(BACKOFF.len() - 1)]
-}
-
 /// The geometry a placement decision is made for.
 ///
 /// Passed explicitly rather than read from ambient state: placement happens inside a
@@ -1025,7 +1003,9 @@ pub fn transformer_work_reserve(
         .saturating_add(dit_activation_bytes(tokens, dim, heads, mlp_ratio))
 }
 
-/// A cuBLAS handle and its workspace, on each card a model runs on.
+/// The decode step's own card memory on each card a model runs on: its recorded graphs and the
+/// temporaries of its operations, beside the cuBLAS set the card makes when it is warmed.
+/// No measure prices them before a step records.
 pub const CUBLAS_WORKSPACE_BYTES: u64 = 512 << 20;
 
 /// Live f32 buffers a language model's widest projection keeps per token: its output and

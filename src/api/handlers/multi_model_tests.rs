@@ -590,7 +590,7 @@ async fn a_model_serving_a_request_is_never_unloaded_for_another() {
 /// T8: the pressure one model raised after running out of memory moves its own placements, not
 /// those of a model loaded meanwhile, and that load leaves the escalation as it was.
 async fn pressure_stays_with_its_model(raiser: &str, incoming: &str) {
-    use crate::inference::place::{ladder::PRESSURE_RUNGS, recover::Pressure, vram_manager};
+    use crate::inference::place::{recover::Pressure, vram_manager};
     let root = scratch("pressure");
     write_model(&root, raiser, Shape::tiny(2048), 41);
     write_model(
@@ -606,9 +606,7 @@ async fn pressure_stays_with_its_model(raiser: &str, incoming: &str) {
     state.ensure_loaded(raiser, 5).await.unwrap();
     // The raiser's request walked every rung and keeps card 0 back.
     let mut pressure = Pressure::of(raiser);
-    for _ in 0..PRESSURE_RUNGS {
-        pressure.raise(raiser, &"out of memory");
-    }
+    while pressure.raise(raiser, &"out of memory").is_some() {}
     assert!(pressure.raise_card(raiser, 0, &"out of memory"));
     let level = vram_manager::degrade_level_for(raiser);
     state.ensure_loaded(incoming, 5).await.unwrap();

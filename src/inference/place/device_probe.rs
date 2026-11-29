@@ -12,12 +12,48 @@
 
 use tracing::{info, warn};
 
-/// ~0.5 GB driver/display reserve per GPU. Using raw `mem.free` produces
-/// non-deterministic layer plans across reloads because driver caches from the
-/// previous model linger and shrink the observed free pool. Anchoring to
-/// `total - reservation` gives a stable high-watermark that matches the
-/// steady-state available VRAM after the driver releases its caches.
-const GPU_SYSTEM_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+/// The bytes the driver holds on each card by itself, by NVML index: the memory used at the
+/// first probe that saw no compute process on the card, less what the graphics processes held
+/// then.
+///
+/// Raw `mem.free` read after the process released a card is short of what the card gives
+/// once the driver lets its caches go, and a plan made from it moves from one reload to the
+/// next.
+/// The card's capacity less this and what the graphics processes hold now is the free memory
+/// of the card at rest.
+static DRIVER_HELD: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// The bytes the driver holds on card `nvml_index` by itself: `held_now`, the memory used beyond
+/// the graphics processes, when the card is read for the first time with no compute process on it.
+fn driver_held(nvml_index: u32, held_now: u64) -> u64 {
+    let mut known = DRIVER_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    match known.iter().find(|(i, _)| *i == nvml_index) {
+        Some(&(_, held)) => held,
+        None => {
+            info!(
+                "derived: driver memory on NVML card {nvml_index} = {} MB (from the memory used with no compute process, less the graphics processes)",
+                held_now >> 20
+            );
+            known.push((nvml_index, held_now));
+            held_now
+        }
+    }
+}
+
+/// The bytes the graphics processes hold on a card, 0 where the driver does not say.
+fn graphics_held(gpu: &nvml_wrapper::Device) -> u64 {
+    gpu.running_graphics_processes()
+        .map(|procs| {
+            procs
+                .iter()
+                .filter_map(|p| match p.used_gpu_memory {
+                    nvml_wrapper::enums::device::UsedGpuMemory::Used(m) => Some(m),
+                    _ => None,
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
 
 /// One probed CUDA GPU. `stable_free` is the process-aware free VRAM (see
 /// `probe_cuda_gpus`); `available` is what placement may plan into: that figure less
@@ -27,8 +63,8 @@ const GPU_SYSTEM_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 pub struct CudaGpuInfo {
     pub index: usize,
     /// Process-aware free VRAM (bytes): trusts NVML's `mem.free` when another
-    /// process - or our own loaded model - holds VRAM; otherwise floors at
-    /// `total - GPU_SYSTEM_RESERVE_BYTES` to recover the driver's lingering cache.
+    /// process - or our own loaded model - holds VRAM; otherwise floors at the card's free
+    /// memory at rest, to recover the driver's lingering cache.
     pub stable_free: u64,
     /// The usable budget for placement. Headroom for the load itself is the caller's
     /// runtime reserve and the out-of-memory ladder, both derived, not a share of the card.
@@ -605,8 +641,11 @@ pub fn probe_cuda_gpus() -> Vec<CudaGpuInfo> {
                         let stable_free = if other_compute || our_holding > 0 {
                             mem.free
                         } else {
+                            let graphics = graphics_held(&gpu);
+                            let used = mem.total.saturating_sub(mem.free);
+                            let driver = driver_held(nvml_index, used.saturating_sub(graphics));
                             mem.free
-                                .max(mem.total.saturating_sub(GPU_SYSTEM_RESERVE_BYTES))
+                                .max(mem.total.saturating_sub(driver).saturating_sub(graphics))
                         };
                         let available = stable_free;
                         let sm_clock = gpu.max_clock_info(Clock::SM).unwrap_or(0);

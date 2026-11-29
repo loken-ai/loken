@@ -1736,7 +1736,7 @@ impl LayerTier {
                 );
             }
             tracing::info!(
-                "expert tier worker: {} us a request, {:.0}% had a missing expert: {:.1} missing ({:.2} to transit), product {} us (ready {}, gate and up {}, down {}), {:.2} promotions a request; transit share {}/8 (one row) {}/8 (rows), host {:.0}/{:.0} us an expert, copy {:.0}/{:.0} us, {:.0} routes take a slot",
+                "expert tier worker: {} us a request, {:.0}% had a missing expert: {:.1} missing ({:.2} to transit), product {} us (ready {}, gate and up {}, down {}), {:.2} promotions a request; transit share {:.2} (one row) {:.2} (rows), host {:.0}/{:.0} us an expert, copy {:.0}/{:.0} us, {:.0} routes take a slot",
                 total / n / 1000,
                 100.0 * missed as f64 / n as f64,
                 WORKER.missing.load(Ordering::Relaxed) as f64 / missed as f64,
@@ -1746,8 +1746,8 @@ impl LayerTier {
                 WORKER.gate_up_ns.load(Ordering::Relaxed) / missed / 1000,
                 WORKER.down_ns.load(Ordering::Relaxed) / missed / 1000,
                 WORKER.promotions.load(Ordering::Relaxed) as f64 / n as f64,
-                self.transit_eighths[0].load(Ordering::Relaxed),
-                self.transit_eighths[1].load(Ordering::Relaxed),
+                f64::from_bits(self.transit_share[0].load(Ordering::Relaxed)),
+                f64::from_bits(self.transit_share[1].load(Ordering::Relaxed)),
                 f64::from_bits(self.host_us[0].load(Ordering::Relaxed)),
                 f64::from_bits(self.host_us[1].load(Ordering::Relaxed)),
                 f64::from_bits(self.upload_us[0].load(Ordering::Relaxed)),
@@ -1993,7 +1993,8 @@ fn serve_loop(tiers: &[Arc<LayerTier>], stop: &AtomicBool, health: &Health) {
             };
             last = now;
         } else if now.duration_since(last).as_secs_f64() > 8.0 * gap {
-            std::thread::sleep(std::time::Duration::from_micros(50));
+            // Past the window the requests come in, the worker polls at the finest sleep it gets.
+            std::thread::sleep(super::finest_sleep());
         } else {
             std::hint::spin_loop();
         }

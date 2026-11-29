@@ -1276,14 +1276,14 @@ impl ContinuousServer {
             prompt_chunk,
         } = pool;
         let cdev = model.compute_device();
-        // Pin a cuBLAS workspace so the batched-decode GEMMs stop allocating a
-        // workspace per call (per-call allocs are pure overhead in the hot loop,
-        // and are also required to be absent before any future graph capture).
+        // Pin the card's cuBLAS workspace, the size cuBLAS recommends for the card, so the
+        // batched-decode GEMMs allocate no workspace per call and a graph capture finds none
+        // to make.
         #[cfg(feature = "gpu")]
         let mut blas = None;
         #[cfg(feature = "gpu")]
         if !cdev.is_cpu() {
-            blas = crate::tensor::cuda_ext::pin_cublas_workspace(&cdev, 256 << 20).ok();
+            blas = crate::tensor::cuda_ext::pin_cublas_workspace(&cdev, 0).ok();
             // Disable event tracking: the CB worker is single-stream, so the
             // multi-stream sync events aren't needed - and creating CUDA events
             // during allocations INSIDE a graph capture invalidates the capture

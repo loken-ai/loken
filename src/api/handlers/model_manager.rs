@@ -460,6 +460,8 @@ impl LoadedModelEntry {
                 first_error.get_or_insert(e.to_string());
             }
         }
+        // What the unloaded copies held goes back past the burst headroom, and is no burst.
+        crate::inference::place::heap::release_unloaded();
         first_error.map_or(Ok(()), Err)
     }
 
@@ -1600,6 +1602,7 @@ impl APIServer {
             crate::inference::engine::llm_engine::release_cuda_pools();
         }
         crate::inference::engine::llm_engine::release_idle_cards();
+        crate::inference::place::heap::release_unloaded();
         freed
     }
 
@@ -2013,7 +2016,7 @@ impl APIServer {
                 return;
             }
             // What the unloaded model freed goes back to the kernel past the burst headroom.
-            crate::inference::place::heap::release_retained();
+            crate::inference::place::heap::release_unloaded();
         }
     }
 

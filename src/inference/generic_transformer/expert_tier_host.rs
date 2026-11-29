@@ -171,6 +171,9 @@ impl super::GenericHeteroTransformer {
     /// No card holds a cache of the experts: no copy into one is held.
     pub fn release_held_copies(&self) {}
 
+    /// No card holds a cache of the experts: no slot to lend back.
+    pub fn graph_out_of_card_memory(&mut self) {}
+
     /// No card holds a cache of the experts: the step runs as it is.
     pub fn step_within_card_room<T>(
         &mut self,

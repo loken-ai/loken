@@ -1,6 +1,6 @@
 use crate::inference::engine::decode_step::{
-    pld_verify_commit, pld_window_update, resolve_gen_params, sample_row_sync, spec_draft_lockstep,
-    ResolvedGenParams, StopTracker, StreamDetokenizer,
+    pld_verify_commit, resolve_gen_params, sample_row_sync, spec_draft_lockstep, ResolvedGenParams,
+    StopTracker, StreamDetokenizer,
 };
 use crate::inference::engine::model_backend::{
     BoxedModelBackend, ContinuousBackend, GenericBackend, GenericVisionBackend, MoondreamBackend,
@@ -1521,8 +1521,8 @@ pub(crate) fn placement_can_pay(target_on_host: bool, drafter_on_card: bool) -> 
     target_on_host || drafter_on_card
 }
 
-/// Warm one card, once per opening of its context: a tiny matmul allocates the cuBLAS handle
-/// and workspace, which latches the primary context until the card is released - the
+/// Warm one card, once per opening of its context: the cuBLAS handle and workspace are made and
+/// measured, and a tiny matmul latches the primary context until the card is released - the
 /// deliberate cost that makes every later budget probe of this card read the same world.
 #[cfg(feature = "gpu")]
 pub(crate) fn warm_card(ordinal: usize) {
@@ -1542,6 +1542,22 @@ pub(crate) fn warm_card(ordinal: usize) {
     let Ok(dev) = crate::tensor::Device::new_cuda(ordinal) else {
         return;
     };
+    // The card's cuBLAS workspace has the size cuBLAS recommends for the card: every pin asks
+    // for no more.
+    let _ = dev.synchronize();
+    let before = crate::inference::place::vram_manager::free_now(&dev);
+    if crate::tensor::cuda_ext::pin_cublas_workspace(&dev, 0).is_ok() {
+        let _ = dev.synchronize();
+        if let (Some(before), Some(after)) = (
+            before,
+            crate::inference::place::vram_manager::free_now(&dev),
+        ) {
+            tracing::info!(
+                "derived: cuBLAS handle and workspace on card {ordinal} = {} MB (from free memory before and after it was made)",
+                before.saturating_sub(after) >> 20
+            );
+        }
+    }
     let a = crate::tensor::Tensor::zeros_on((16usize, 16usize), crate::tensor::DType::F32, &dev);
     if let Ok(a) = a {
         let _ = a.matmul(&a);
