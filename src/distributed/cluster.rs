@@ -220,6 +220,10 @@ impl Cluster {
             if *node == self.config.node_id || !alive.contains(node) {
                 continue;
             }
+            // A peer that holds the model whole serves its own requests with it: it is no segment.
+            if state.models.iter().any(|m| m == model_id) {
+                continue;
+            }
             let Some((layer_ms, miss_ms)) = cost.get(node).and_then(|m| m.get(model_id)).copied()
             else {
                 continue;
@@ -479,15 +483,17 @@ impl Cluster {
         if req.yields {
             let alive_now: std::collections::HashSet<NodeId> =
                 members.alive(now_ms).into_iter().collect();
-            // The nearest peer that can serve it, by the same measurements the estimates
-            // use; slower than here is the point, not an objection.
+            // The nearest peer that holds the model loaded, by the same measurements the
+            // estimates use; slower than here is the point, not an objection.
+            // A peer that would load the model for it is no candidate: the load costs more
+            // than the turn it spares.
             let mut candidates: Vec<(&NodeId, f64)> = members
                 .known()
                 .filter(|(node, state)| {
                     **node != self.config.node_id
                         && !barred.contains(*node)
                         && alive_now.contains(*node)
-                        && super::routing::can_serve(state, &req.model)
+                        && state.models.iter().any(|m| m == &req.model)
                 })
                 .map(|(node, _)| (node, rtt.get(node).copied().unwrap_or(f64::MAX)))
                 .collect();
@@ -796,6 +802,39 @@ mod tests {
         );
     }
 
+    /// A peer that holds the model whole serves it there: the cut plans without it.
+    #[test]
+    fn placement_inputs_leaves_out_a_peer_holding_the_model() {
+        let c = Cluster::new(cfg(&["b"]));
+        let costs = {
+            let mut m = std::collections::HashMap::new();
+            m.insert("m".to_string(), (2.0, 1.0));
+            m
+        };
+        let holding = NodeState {
+            cards: vec![16 << 30],
+            models: vec!["m".into()],
+            ..Default::default()
+        };
+        c.observe_peer(
+            &"b".into(),
+            "http://b",
+            0,
+            holding,
+            NodeRates::default(),
+            std::collections::HashMap::new(),
+            costs,
+            0.3,
+        );
+        let local = super::super::cut_plan::NodeProfile {
+            vram: 0,
+            layer_ms: 1.75,
+            miss_ms: 1.1,
+        };
+        let (nodes, _) = c.placement_inputs("m", 0, local);
+        assert!(nodes.iter().all(|(n, _)| n != "b"), "{nodes:?}");
+    }
+
     #[test]
     fn placement_inputs_gathers_measured_peers() {
         let c = Cluster::new(cfg(&["b"]));
@@ -941,6 +980,37 @@ mod tests {
         // The same request that does not yield is priced as it always was.
         assert!(matches!(
             c.decide(&shape(), 0, false, &nothing_cached()),
+            Decision::Local { .. }
+        ));
+    }
+
+    /// Work that yields goes only to a peer that holds the model loaded.
+    /// A peer that would load it for that work is no candidate: the work runs here.
+    #[test]
+    fn work_that_yields_is_not_sent_to_a_peer_that_would_load_the_model() {
+        let c = Cluster::new(cfg(&["http://b:11435"]));
+        c.publish_local(free());
+        let on_disk = NodeState {
+            models: Vec::new(),
+            serves: Some(vec!["qwen3:8b".into()]),
+            ..Default::default()
+        };
+        c.observe_peer(
+            &"b".into(),
+            "http://b:11435",
+            0,
+            on_disk,
+            quick(),
+            HashMap::new(),
+            HashMap::new(),
+            1.0,
+        );
+        let yielding = RequestShape {
+            yields: true,
+            ..shape()
+        };
+        assert!(matches!(
+            c.decide(&yielding, 0, false, &nothing_cached()),
             Decision::Local { .. }
         ));
     }
