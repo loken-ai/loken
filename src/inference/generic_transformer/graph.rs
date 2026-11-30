@@ -2259,7 +2259,21 @@ impl GenericHeteroTransformer {
             .iter()
             .zip(&left)
             .all(|(l, &left)| !left || (l.tp_shards.is_empty() && l.context.is_none()));
-        let on_cards = self.room_for_rows_aside(tick, &need);
+        let mut on_cards = self.room_for_rows_aside(tick, &need);
+        if !on_cards {
+            // The extra expert slots give way to the rows set aside.
+            // A dropped state costs its conversation a read of all its tokens.
+            // A lent slot comes back after the prefill.
+            let short = slots_to_lend(&need, &self.card_rooms(false, self.leaves_for(true)));
+            let mut lent = false;
+            for (card, bytes) in short {
+                lent |= self.lend_extra_slots_on(card, bytes);
+            }
+            if lent {
+                crate::inference::place::vram_manager::residency_changed();
+                on_cards = self.room_for_rows_aside(tick, &need);
+            }
+        }
         if !on_cards && !(host_form && self.room_on_host(&tokens, logits, host_bytes, Some(tick))) {
             tracing::info!(
                 "conversation state at token {kv_len} dropped: neither the cards nor the host \
@@ -2950,7 +2964,7 @@ impl GenericHeteroTransformer {
 
     /// Whether `bytes` of host memory are free for a state of `tokens`: while they are not, the
     /// state held in host memory that `tokens` would replace is dropped, then the least recently
-    /// used.
+    /// used of those no longer than `tokens`.
     /// The state of tick `keep` is never dropped for it.
     fn room_on_host(
         &mut self,
@@ -2983,9 +2997,7 @@ impl GenericHeteroTransformer {
                 .filter(|&i| Some(self.kv_snapshots[i].tick) != keep)
                 .collect();
             let existing = self.slot_entries(&held);
-            let Some(victim) =
-                snapshot_slot(&existing, tokens, logits, existing.len()).map(|i| held[i])
-            else {
+            let Some(victim) = host_victim(&existing, tokens, logits).map(|i| held[i]) else {
                 return false;
             };
             let dropped = self.kv_snapshots.swap_remove(victim);
@@ -4614,6 +4626,32 @@ pub(crate) fn snapshot_slot(
         .map(|(i, _)| i)
 }
 
+/// The state held in host memory that a new state of `tokens` drops when the host has no room
+/// for it, among `existing`, or `None` when the new state is not kept.
+/// The state of the same conversation goes first.
+/// Then the least recently used of the states no longer than `tokens` goes.
+/// A longer state stays: reading its prompt again costs more than reading the new one.
+/// A state without logits that `tokens` goes on from stays: the next turn of its conversation
+/// starts there, and rewrites what follows it.
+pub(crate) fn host_victim(
+    existing: &[(&[u32], u64, bool)],
+    tokens: &[u32],
+    logits: bool,
+) -> Option<usize> {
+    existing
+        .iter()
+        .position(|(t, _, l)| replaces(t, *l, tokens, logits))
+        .or_else(|| {
+            existing
+                .iter()
+                .enumerate()
+                .filter(|(_, (t, _, _))| t.len() <= tokens.len())
+                .filter(|(_, (t, _, l))| *l || !tokens.starts_with(t))
+                .min_by_key(|(_, (_, tick, _))| *tick)
+                .map(|(i, _)| i)
+        })
+}
+
 /// Whether a state of `tokens` takes the place of the kept state of `kept`: one extends the
 /// other, as the same conversation one turn on.
 /// A state with the logits of its last token serves a repeat of its prompt.
@@ -4768,7 +4806,7 @@ mod head_major_tests {
 
 #[cfg(test)]
 mod kv_snapshot_tests {
-    use super::snapshot_slot;
+    use super::{host_victim, snapshot_slot};
 
     #[test]
     fn a_grown_conversation_replaces_its_own_snapshot() {
@@ -4794,6 +4832,25 @@ mod kv_snapshot_tests {
         assert_eq!(snapshot_slot(&existing, &[1, 2, 3], true, 2), Some(0));
         // At capacity it is the least recently used, as any other.
         assert_eq!(snapshot_slot(&existing, &[1, 2, 3, 4, 5], true, 1), Some(0));
+    }
+
+    /// A short state does not drop a longer one of another conversation from host memory.
+    /// It drops its own conversation's state, or the oldest state no longer than itself.
+    #[test]
+    fn a_short_state_leaves_a_longer_one_in_host_memory() {
+        let long: Vec<u32> = (0..64).collect();
+        let short: Vec<u32> = (100..104).collect();
+        let shorter: Vec<u32> = (200..202).collect();
+        let existing = [(long.as_slice(), 1, false), (shorter.as_slice(), 2, false)];
+        assert_eq!(host_victim(&existing, &short, false), Some(1));
+        assert_eq!(host_victim(&existing[..1], &short, false), None);
+        let next: Vec<u32> = (0..80).collect();
+        assert_eq!(host_victim(&existing, &next, false), Some(0));
+        let other_long: Vec<u32> = (300..400).collect();
+        assert_eq!(host_victim(&existing, &other_long, false), Some(0));
+        // The state after an answer, with its logits, leaves the prompt's state it goes on from.
+        let answered: Vec<u32> = (0..90).collect();
+        assert_eq!(host_victim(&existing[..1], &answered, true), None);
     }
 
     #[test]
