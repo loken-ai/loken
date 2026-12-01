@@ -916,6 +916,38 @@ impl CudaDevice {
         after.checked_sub(before).filter(|d| *d > 0)
     }
 
+    /// The unit a pool made as the default one is reserves in, measured on a pool of its own:
+    /// one byte allocated from it, what it then reserves, and the pool destroyed.
+    /// `None` when the card has no such pool or the measure fails.
+    fn fresh_pool_chunk_bytes(&self) -> Option<u64> {
+        use crate::tensor::gpu_runtime::driver::sys;
+        let mut props: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
+        props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+        props.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+        props.location.id = self.ordinal as i32;
+        self.stream.context().bind_to_thread().ok()?;
+        let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
+        if unsafe { sys::cuMemPoolCreate(&mut pool, &props) } != sys::CUresult::CUDA_SUCCESS {
+            return None;
+        }
+        let stream = self.stream.cu_stream();
+        let mut ptr: sys::CUdeviceptr = 0;
+        let mut reserved: u64 = 0;
+        unsafe {
+            if sys::cuMemAllocFromPoolAsync(&mut ptr, 1, pool, stream) == sys::CUresult::CUDA_SUCCESS {
+                let _ = sys::cuMemPoolGetAttribute(
+                    pool,
+                    sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
+                    &mut reserved as *mut u64 as *mut std::ffi::c_void,
+                );
+                let _ = sys::cuMemFreeAsync(ptr, stream);
+                let _ = sys::cuStreamSynchronize(stream);
+            }
+            let _ = sys::cuMemPoolDestroy(pool);
+        }
+        (reserved > 0).then_some(reserved)
+    }
+
     /// The pool's reservation chunk, remembered once it has been possible to measure it.
     ///
     /// [`Self::pool_chunk_bytes`] only answers against a pool with nothing spare, which
@@ -930,7 +962,9 @@ impl CudaDevice {
         if known > 0 {
             return Some(known);
         }
-        let measured = self.pool_chunk_bytes()?;
+        let measured = self
+            .pool_chunk_bytes()
+            .or_else(|| self.fresh_pool_chunk_bytes())?;
         self.pool_chunk.store(measured, Ordering::Relaxed);
         Some(measured)
     }
@@ -1555,6 +1589,17 @@ impl CudaStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pool made as the default one reserves a whole unit for one byte.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+    fn a_fresh_pool_tells_the_unit_it_reserves_in() {
+        let Ok(dev) = CudaDevice::new(0) else {
+            return;
+        };
+        let unit = dev.fresh_pool_chunk_bytes().expect("the card's pool answers");
+        assert!(unit > 1, "a pool reserves more than the byte it hands out");
+    }
 
     /// The callers of an allocation are the server's functions above the substrate, innermost
     /// first.
