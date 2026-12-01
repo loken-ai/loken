@@ -118,6 +118,9 @@ where
         let mut reasoning_acc = String::new();
         let mut holdback = vllm::StopHoldback::new(&stops, keep_stop);
         let mut echo_pending = echo_text;
+        // The tool region the scanner holds is read for loops as it is written.
+        let mut held_watch = crate::api::repeat_watch::RepeatWatch::default();
+        let mut looped = false;
 
         while let Some(result) = rx.recv().await {
             match result {
@@ -148,6 +151,19 @@ where
                                     Some(sc) => sc.push(&c),
                                     None => c,
                                 };
+                                // The text of a call the scanner holds goes out as a comment, so
+                                // a client sees it grow, and is read for loops here.
+                                let held = tool_scanner
+                                    .as_mut()
+                                    .map(|sc| sc.take_held())
+                                    .unwrap_or_default();
+                                if !held.is_empty() {
+                                    looped |= held_watch.push(&held);
+                                    yield Ok(Event::default().comment(format!(
+                                        "loken-held {}",
+                                        to_json_string!(&held)
+                                    )));
+                                }
                                 if emit.is_empty() {
                                     continue;
                                 }
@@ -167,6 +183,16 @@ where
                             attach_logprobs(&mut chunk, &drawn_logprobs, ids_as_tokens);
                         }
                         yield Ok(Event::default().data(to_json_string!(&chunk)));
+                    }
+                    // A call whose text repeats itself ends the generation: closing the channel
+                    // stops the engine at its next token.
+                    if looped {
+                        tracing::info!(
+                            "a tool call repeated its text after {token_count} tokens: the answer \
+                             ends there"
+                        );
+                        rx.close();
+                        break;
                     }
                 }
                 Err(e) => {
@@ -254,12 +280,16 @@ where
             Some(s) => s.finish_reason.openai() == "length",
             None => max_tokens_cap.is_some_and(|cap| (token_count as usize) >= cap),
         };
-        if cut {
+        if cut || looped {
             tool_calls.clear();
             prose = tool_scanner
                 .as_ref()
                 .map(|sc| sc.unstreamed().to_string())
                 .unwrap_or_default();
+        }
+        // A call that repeated its text is not an answer either.
+        if looped {
+            prose.clear();
         }
         if let Some(tail) = Some(prose.as_str()).filter(|t| !t.is_empty()) {
             // The withheld answer text that is not a call goes out as content before the
@@ -295,6 +325,8 @@ where
         }
         let finish_reason = if used_tools {
             "tool_calls"
+        } else if looped {
+            "length"
         } else if let Some(s) = stats.as_ref() {
             s.finish_reason.openai()
         } else {

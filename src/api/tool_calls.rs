@@ -1513,6 +1513,8 @@ pub struct StreamToolScanner {
     markers: Vec<&'static str>,
     /// The reasoning of the same reply, read for a call when the answer holds none.
     reasoning: String,
+    /// Bytes of `buf` already handed out by [`Self::take_held`].
+    held: usize,
 }
 
 /// What a finished stream ends with.
@@ -1545,7 +1547,19 @@ impl StreamToolScanner {
             in_tool_region: false,
             markers,
             reasoning: String::new(),
+            held: 0,
         }
+    }
+
+    /// The text of the tool region written since the last call, once the stream is in one.
+    /// Empty before the region opens and when nothing new was written.
+    pub fn take_held(&mut self) -> String {
+        if !self.in_tool_region {
+            return String::new();
+        }
+        let from = self.held.max(self.emitted);
+        self.held = self.buf.len();
+        self.buf[from..].to_string()
     }
 
     /// Append a delta of the reasoning. Nothing of it is streamed from here.
@@ -1652,6 +1666,19 @@ mod tests {
             Some("desc".into()),
             Some(serde_json::json!({"type":"object"})),
         )
+    }
+
+    /// The tool region comes out of `take_held` as it is written, each byte once.
+    #[test]
+    fn the_held_region_is_handed_out_as_it_grows() {
+        let mut sc = StreamToolScanner::new(ToolFormat::Hermes);
+        assert_eq!(sc.push("Reading it.\n"), "Reading it.\n");
+        assert_eq!(sc.take_held(), "");
+        assert_eq!(sc.push("<tool_call>\n{\"name\""), "");
+        assert_eq!(sc.take_held(), "<tool_call>\n{\"name\"");
+        sc.push(": \"read\"}");
+        assert_eq!(sc.take_held(), ": \"read\"}");
+        assert_eq!(sc.take_held(), "");
     }
 
     #[test]

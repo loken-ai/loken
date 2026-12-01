@@ -47,6 +47,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 ### Fixed
 
 - Cluster: send short side requests only to a peer that holds the model loaded.
+- Serving: end a streamed tool call that keeps repeating its text.
 - Generation: give a wide-residual model the same greedy text on every run.
 - Serving: grow a long conversation's cache during an answer without reloading the model.
 - Prefill: read a long prompt in chunks that fit beside the indexer's scores.

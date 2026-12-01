@@ -699,6 +699,16 @@ A peer of an earlier version reports nothing while it reads, and `done` stays at
 
 A prompt read in under 250 ms sends no comment line.
 
+A tool call is sent whole once it ends, as the `tool_calls` of a chunk.
+While the model writes it, the chat completions route sends its text as it grows in SSE comment lines, the text as a JSON string:
+
+```
+: loken-held "<tool_call>\n<function=read_file>\n"
+```
+
+A client may read that text for loops.
+A call whose text repeats itself ends the answer: the generation stops, no call is sent, and the reason is `length`.
+
 A client that follows the SSE specification ignores comment lines.
 
 ## Server, models and cluster
