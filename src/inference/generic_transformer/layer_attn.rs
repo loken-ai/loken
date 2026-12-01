@@ -2179,7 +2179,7 @@ impl GenericTransformerLayer {
                 // cache, which the shared layers downstream read.
                 let append_res = self.quant_kv.as_mut().unwrap().append(&k, &v);
                 if self.populate_dual_kv {
-                    let _ = self.kv_cache.append(&k, &v)?;
+                    self.kv_cache.append_in_place(&k, &v)?;
                 }
                 match append_res {
                     Ok(()) if self.populate_dual_kv => {

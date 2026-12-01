@@ -1383,7 +1383,9 @@ impl GenericHeteroTransformer {
                 "the draft head's indexer is not the one it was written with",
             ));
         }
-        if !restore_q8_rows(&mut d.layer, &h.rows.k, &h.rows.v)? {
+        if !restore_q8_rows(&mut d.layer, &h.rows.k, &h.rows.v)?
+            && !restore_history(&mut d.layer, &h.rows.k, &h.rows.v, h.rows.dtype)?
+        {
             let snap = rows_snapshot(&d.layer, &h.rows.k, &h.rows.v, h.rows.dtype)?;
             super::graph::restore_layers(std::slice::from_mut(&mut d.layer), &[snap])?;
         }
@@ -1524,7 +1526,7 @@ impl GenericHeteroTransformer {
                 Held::Global(tail) => {
                     let (k, v) = joined_rows(blocks, slot, (&tail.k, &tail.v));
                     slot += 1;
-                    if restore_q8_rows(l, &k, &v)? {
+                    if restore_q8_rows(l, &k, &v)? || restore_history(l, &k, &v, tail.dtype)? {
                         continue;
                     }
                     rows_snapshot(l, &k, &v, tail.dtype)?
@@ -2162,6 +2164,76 @@ pub(super) fn restore_q8_rows(
     #[cfg(not(feature = "gpu"))]
     {
         let _ = (l, k, v);
+        Ok(false)
+    }
+}
+
+/// Writes `rows` into the history cache of `l` on a card from position 0, a prefill chunk of
+/// positions at a time; see [`restore_history`].
+pub(super) fn restore_history_rows(l: &mut GenericTransformerLayer, rows: &Rows) -> Result<bool> {
+    restore_history(l, &rows.k, &rows.v, rows.dtype)
+}
+
+/// Writes host rows `k` and `v`, token-major `[n, n_kv, head_dim]` F32, into the history cache
+/// of `l` on a card from position 0, a prefill chunk of positions at a time, in the dtype of
+/// code `dtype`.
+/// The card holds 1 chunk of rows beside the cache, not a copy of every row.
+/// False for a layer whose history is not such a cache, which the caller restores whole.
+fn restore_history(
+    l: &mut GenericTransformerLayer,
+    k: &[f32],
+    v: &[f32],
+    dtype: u8,
+) -> Result<bool> {
+    #[cfg(feature = "gpu")]
+    {
+        let dev = l.cos.device();
+        let history = matches!(l.mixer, Mixer::Attention)
+            && l.quant_kv.is_none()
+            && l.context.is_none()
+            && l.kv_tier.is_none()
+            && l.cpu_f16_kv.is_none()
+            && !l.kv_cache.is_windowed()
+            && dev.is_cuda();
+        if !history || k.is_empty() {
+            return Ok(false);
+        }
+        let dt = dtype_of(dtype).map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
+        let empty = super::LayerKvSnapshot {
+            spec: None,
+            quant: None,
+            cpu_f16: None,
+            mixer: None,
+            shards: Vec::new(),
+        };
+        super::graph::restore_layer(l, &empty)?;
+        let (n_kv, hd) = (l.n_kv_head, l.head_dim);
+        let row = n_kv * hd;
+        let n = k.len() / row;
+        // The cache's buffers are head-major `[1, n_kv, positions, head_dim]` unless they hold
+        // flat rows.
+        let head_major = l.kv_cache.k_buffer().is_none_or(|b| b.dims().len() == 4);
+        let part = |x: &[f32], r: &std::ops::Range<usize>| -> Result<crate::tensor::Tensor> {
+            let t = crate::tensor::Tensor::from_slice(
+                &x[r.start * row..r.end * row],
+                (1, r.len(), n_kv, hd),
+                &crate::tensor::Device::Cpu,
+            )?;
+            let t = match head_major {
+                true => t.permute((0, 2, 1, 3))?.contiguous()?,
+                false => t.reshape((1, r.len(), row))?,
+            };
+            t.to_dtype(dt)?.to_device(&dev)
+        };
+        let chunk = crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS;
+        let tiles = position_tiles(n, chunk);
+        l.kv_cache
+            .restore_tiles(n, &tiles, |r| Ok((part(k, r)?, part(v, r)?)))?;
+        Ok(true)
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (l, k, v, dtype);
         Ok(false)
     }
 }

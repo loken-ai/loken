@@ -5294,7 +5294,9 @@ fn restore_layer_from_host(
 ) -> crate::tensor::Result<()> {
     if let Some(r) = rows.filter(|_| l.tp_shards.is_empty()) {
         let (k, v) = r.kv();
-        if super::state_cache::restore_q8_rows(l, k, v)? {
+        if super::state_cache::restore_q8_rows(l, k, v)?
+            || super::state_cache::restore_history_rows(l, r)?
+        {
             if let Some(m) = &s.mixer {
                 l.state_restore(&m.on_device(&l.cos.device())?)?;
             }

@@ -1100,7 +1100,7 @@ impl GenericTransformerLayer {
                 (1, nkv, 1, hd),
                 &crate::tensor::Device::Cpu,
             )?;
-            self.kv_cache.append(&kt, &vt)?;
+            self.kv_cache.append_in_place(&kt, &vt)?;
         } else {
             self.kv_cache.advance_seq_len(1);
         }

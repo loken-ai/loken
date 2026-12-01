@@ -19,6 +19,9 @@ pub struct SpecKvSnapshot {
     k: Tensor,
     v: Tensor,
     len: usize,
+    /// The device the rows were made for, when they wait on the host: a restore
+    /// moves them there a tile at a time. `None` when the rows already sit on a device.
+    rows_for: Option<Device>,
 }
 
 impl SpecKvSnapshot {
@@ -45,7 +48,7 @@ impl SpecKvSnapshot {
     /// A snapshot holding already-built device tensors `[1, n_kv, len, head_dim]`, as a
     /// quantised cache hands back when dequantised.
     pub fn from_kv_tensors(k: Tensor, v: Tensor, len: usize) -> Self {
-        Self { k, v, len }
+        Self { k, v, len, rows_for: None }
     }
 
     /// Tokens `[from, to)` as host f32 rows, token-major `[n, n_kv, head_dim]`, K then V.
@@ -78,7 +81,8 @@ impl SpecKvSnapshot {
         Ok((rows(&self.k)?, rows(&self.v)?))
     }
 
-    /// A snapshot built from host rows, shaped and placed like `like`'s buffers.
+    /// A snapshot whose rows wait on the host, shaped and typed like `like`'s buffers, made
+    /// for the device `like` sits on.
     pub fn from_host_rows(
         like: &Tensor,
         k: &[f32],
@@ -94,12 +98,13 @@ impl SpecKvSnapshot {
             } else {
                 t.reshape((1, n, n_kv * head_dim))?
             };
-            t.to_dtype(like.dtype())?.to_device(&like.device())
+            t.to_dtype(like.dtype())
         };
         Ok(Self {
             k: build(k)?,
             v: build(v)?,
             len: n,
+            rows_for: Some(like.device().clone()),
         })
     }
 }
@@ -433,7 +438,7 @@ impl SpecKvCache {
         let dim = self.dim;
         let k = k.narrow(dim, 0, len)?.contiguous()?.affine(1.0, 0.0)?;
         let v = v.narrow(dim, 0, len)?.contiguous()?.affine(1.0, 0.0)?;
-        Ok(Some(SpecKvSnapshot { k, v, len }))
+        Ok(Some(SpecKvSnapshot { k, v, len, rows_for: None }))
     }
 
     /// Device bytes `snapshot` would copy: K and V for the positions held.
@@ -451,10 +456,62 @@ impl SpecKvCache {
 
     /// Makes a snapshot the whole content of the cache, its rows starting at position 0.
     /// [`Self::end_at`] places rows that a slide had moved.
+    /// Rows already on a device are written in place; rows waiting on the host come back
+    /// a prefill chunk at a time, so the card holds 1 chunk beside the cache.
     pub fn restore(&mut self, snap: &SpecKvSnapshot) -> Result<()> {
+        if snap.rows_for.is_some() {
+            return self.restore_host_rows(snap);
+        }
         self.current_seq_len = 0;
         self.dropped = 0;
-        self.append(&snap.k, &snap.v).map(|_| ())
+        self.append_in_place(&snap.k, &snap.v)
+    }
+
+    /// Writes a snapshot whose rows wait on the host, a prefill chunk of positions at a
+    /// time: each tile is narrowed on the host, moved to the cache's device and written.
+    fn restore_host_rows(&mut self, snap: &SpecKvSnapshot) -> Result<()> {
+        let n = snap.len;
+        // The tiles are a prefill chunk's rows, the size a prefill writes the cache with.
+        let chunk = crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS;
+        let tiles = crate::inference::generic_transformer::state_cache::position_tiles(n, chunk);
+        // The tiles go where the cache lives; before its buffers, where the rows were made for.
+        let dev = match (self.k.as_ref(), &snap.rows_for) {
+            (Some(k), _) => k.device().clone(),
+            (None, Some(made_for)) => made_for.clone(),
+            (None, None) => Device::Cpu,
+        };
+        let part = |r: &std::ops::Range<usize>| -> Result<(Tensor, Tensor)> {
+            let tile = |t: &Tensor| -> Result<Tensor> {
+                // Rows sit where the cache keeps them: seq is axis 2 head-major, 1 flat.
+                let dim = if t.dims().len() == 4 { 2 } else { 1 };
+                t.narrow(dim, r.start, r.len())?.contiguous()?.to_device(&dev)
+            };
+            Ok((tile(&snap.k)?, tile(&snap.v)?))
+        };
+        self.restore_tiles(n, &tiles, part)
+    }
+
+    /// Makes rows given a tile of positions at a time the whole content of the cache, from
+    /// position 0: `part` gives the K and V of each of `tiles`, which cover `n` positions in
+    /// order, on the cache's device.
+    /// The buffers grow to hold the `n` positions once the first tile is written.
+    /// The card holds 1 tile beside the cache, not a copy of every row.
+    pub fn restore_tiles(
+        &mut self,
+        n: usize,
+        tiles: &[std::ops::Range<usize>],
+        mut part: impl FnMut(&std::ops::Range<usize>) -> Result<(Tensor, Tensor)>,
+    ) -> Result<()> {
+        self.current_seq_len = 0;
+        self.dropped = 0;
+        for (i, r) in tiles.iter().enumerate() {
+            let (k, v) = part(r)?;
+            self.append_in_place(&k, &v)?;
+            if i == 0 {
+                self.grow_exact_for(0, n)?;
+            }
+        }
+        Ok(())
     }
 
     /// Cuts the cache back to `position`: the rows of later positions are dropped.
@@ -942,6 +999,120 @@ mod tests {
             (0, 0),
             "a cache that holds them grows no more"
         );
+    }
+
+    /// A restore writes the snapshot's rows and reads back as the cache that was saved.
+    #[test]
+    fn a_restored_cache_reads_back_as_the_saved_one() {
+        let dev = Device::Cpu;
+        let mut c = SpecKvCache::new(4);
+        c.append(&make_4d_pos(&dev, 0, 6), &make_4d_pos(&dev, 0, 6))
+            .unwrap();
+        let snap = c.snapshot().unwrap().unwrap();
+        let mut r = SpecKvCache::new(4);
+        r.restore(&snap).unwrap();
+        let (k, _) = r.current_kv().unwrap();
+        let (saved, _) = c.current_kv().unwrap();
+        assert_eq!(
+            k.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            saved.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+        );
+    }
+
+    /// Rows of `n` positions, `n_kv` heads of `hd` dims, token-major `[n, n_kv, head_dim]`:
+    /// the element of token t, head h, dim d is `base + 100t + 10h + d`.
+    fn token_major_rows(n: usize, n_kv: usize, hd: usize, base: f32) -> Vec<f32> {
+        let row = n_kv * hd;
+        (0..(n * row))
+            .map(|i| {
+                let (t, rem) = (i / row, i % row);
+                base + (t * 100 + rem / hd * 10 + rem % hd) as f32
+            })
+            .collect()
+    }
+
+    /// The K and V of each of `n` positions, at head 0 and dim 0, of a 4D cache view.
+    fn kv_rows(k: &Tensor, v: &Tensor, n: usize) -> Vec<f32> {
+        let at = |x: &Tensor, t: usize| -> f32 {
+            x.narrow(2, t, 1)
+                .unwrap()
+                .narrow(1, 0, 1)
+                .unwrap()
+                .narrow(3, 0, 1)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()[0]
+        };
+        (0..n).flat_map(|t| [at(k, t), at(v, t)]).collect()
+    }
+
+    /// A snapshot whose rows wait on the host restores the same cache content, read back row
+    /// by row, as a snapshot whose rows are already on the device.
+    #[test]
+    fn a_snapshot_from_host_rows_restores_as_one_from_the_device() {
+        let dev = Device::Cpu;
+        let (n, n_kv, hd) = (5, 2, 4);
+        let (k, v) = (token_major_rows(n, n_kv, hd, 0.0), token_major_rows(n, n_kv, hd, 1000.0));
+        let like = Tensor::zeros_on(&[1, n_kv, 1, hd], DType::F32, &dev).unwrap();
+        let host = SpecKvSnapshot::from_host_rows(&like, &k, &v, n, n_kv, hd).unwrap();
+        // The same rows built on the device, as a live cache's snapshot holds them.
+        let on_device = |rows: &[f32]| -> Tensor {
+            Tensor::from_slice(rows, (1, n, n_kv, hd), &dev).unwrap()
+                .permute((0, 2, 1, 3))
+                .unwrap()
+                .contiguous()
+                .unwrap()
+        };
+        let built = SpecKvSnapshot::from_kv_tensors(on_device(&k), on_device(&v), n);
+        let mut from_rows = SpecKvCache::new(4);
+        from_rows.restore(&host).unwrap();
+        let mut whole = SpecKvCache::new(4);
+        whole.restore(&built).unwrap();
+        assert_eq!(from_rows.current_seq_len(), n);
+        assert_eq!(whole.current_seq_len(), n);
+        let (hk, hv) = from_rows.current_kv().unwrap();
+        let (bk, bv) = whole.current_kv().unwrap();
+        let want: Vec<f32> = (0..n)
+            .flat_map(|t| [(t * 100) as f32, (1000 + t * 100) as f32])
+            .collect();
+        assert_eq!(kv_rows(&hk, &hv, n), want, "host rows: the cache holds them");
+        assert_eq!(kv_rows(&bk, &bv, n), want, "device rows: the same cache content");
+    }
+
+    /// A restore by tiles of 1, 2 or the whole length writes the same rows into the cache.
+    #[test]
+    fn a_restore_by_tiles_of_1_2_or_the_whole_length_holds_the_same_rows() {
+        let dev = Device::Cpu;
+        let (n, n_kv, hd) = (6, 2, 4);
+        let (k, v) = (token_major_rows(n, n_kv, hd, 0.0), token_major_rows(n, n_kv, hd, 1000.0));
+        let like = Tensor::zeros_on(&[1, n_kv, 1, hd], DType::F32, &dev).unwrap();
+        let snap = SpecKvSnapshot::from_host_rows(&like, &k, &v, n, n_kv, hd).unwrap();
+        let (sk, sv) = snap.kv();
+        for tile in [1, 2, n] {
+            let tiles: Vec<std::ops::Range<usize>> = (0..n.div_ceil(tile))
+                .map(|i| {
+                    let at = i * tile;
+                    at..(at + tile).min(n)
+                })
+                .collect();
+            let mut c = SpecKvCache::new(4);
+            // Each tile comes from the host rows, narrowed and moved to the cache's device.
+            let part = |r: &std::ops::Range<usize>| -> Result<(Tensor, Tensor)> {
+                let of = |x: &Tensor| -> Result<Tensor> {
+                    x.narrow(2, r.start, r.len())?.to_device(&dev)
+                };
+                Ok((of(sk)?, of(sv)?))
+            };
+            c.restore_tiles(n, &tiles, part).unwrap();
+            assert_eq!(c.current_seq_len(), n);
+            let (ck, cv) = c.current_kv().unwrap();
+            let want: Vec<f32> = (0..n)
+                .flat_map(|t| [(t * 100) as f32, (1000 + t * 100) as f32])
+                .collect();
+            assert_eq!(kv_rows(&ck, &cv, n), want, "{tile} rows a tile: the same content");
+        }
     }
 
     /// A cache grown ahead of a write takes the sizes the write alone would grow it to, and the
