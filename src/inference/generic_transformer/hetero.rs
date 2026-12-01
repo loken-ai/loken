@@ -914,7 +914,22 @@ impl GenericHeteroTransformer {
             .unwrap_or_else(|e| e.into_inner()) = None;
         let out = self.read_layer_major(ids, index_pos, chunk);
         #[cfg(feature = "gpu")]
-        self.note_layer_major_pool(&marks);
+        {
+            // A pass that failed says what it held on each card at its most, beside what the
+            // card held when it started.
+            if out.is_err() {
+                for &(card, live) in &marks {
+                    let peak = crate::tensor::cuda::pool_peak(card);
+                    tracing::info!(
+                        "prefill: a layer-major pass that failed held up to {} MB on card {card} \
+                         beside the {} MB live there when it started",
+                        peak.saturating_sub(live) >> 20,
+                        live >> 20
+                    );
+                }
+            }
+            self.note_layer_major_pool(&marks);
+        }
         out
     }
 
@@ -941,7 +956,7 @@ impl GenericHeteroTransformer {
         if estimate == 0 || reserved == 0 {
             return;
         }
-        tracing::debug!(
+        tracing::info!(
             "prefill: a layer-major pass reserved {} MB of a card its sizing estimated at {} MB",
             reserved >> 20,
             estimate >> 20
@@ -1437,25 +1452,31 @@ impl GenericHeteroTransformer {
                 .unwrap_or_else(|e| e.into_inner()) =
                 Some(unscaled.saturating_add(residuals).saturating_add(growth));
         }
-        if k < left {
-            let tightest = rooms.iter().map(|&(_, free)| free).min().unwrap_or(0);
-            let growth = self
-                .history_growth_by_card(end_of(k))
-                .iter()
-                .map(|&(_, g)| g)
-                .max()
-                .unwrap_or(0);
-            tracing::info!(
-                "prefill from position {from} layer by layer in a span of {} rows: a row keeps \
-                 {row_bytes} B between layers on a card, the tightest card has {} MB beside a \
-                 chunk's {} MB of work and {} MB its caches grow by to position {}, spans bound \
-                 to {cap} rows",
-                k * chunk,
-                tightest >> 20,
-                work >> 20,
-                growth >> 20,
-                end_of(k)
-            );
+        let tightest = rooms.iter().map(|&(_, free)| free).min().unwrap_or(0);
+        let growth = self
+            .history_growth_by_card(end_of(k))
+            .iter()
+            .map(|&(_, g)| g)
+            .max()
+            .unwrap_or(0);
+        let line = format!(
+            "prefill from position {from} layer by layer in a span of {} of its {} rows: a row \
+             keeps {row_bytes} B between layers on a card, the tightest card has {} MB beside a \
+             chunk's {} MB of work ({} MB of history read back, in tiles: {}) and {} MB its \
+             caches grow by to position {}, spans bound to {cap} rows",
+            k * chunk,
+            left * chunk,
+            tightest >> 20,
+            work >> 20,
+            self.prefill_history_bytes(upto) >> 20,
+            self.history_read_in_tiles(),
+            growth >> 20,
+            end_of(k)
+        );
+        // A span shorter than the pass is told; one that holds it is only traced.
+        match k < left {
+            true => tracing::info!("{line}"),
+            false => tracing::debug!("{line}"),
         }
         k
     }
@@ -1546,15 +1567,13 @@ impl GenericHeteroTransformer {
         }
         #[cfg(feature = "gpu")]
         {
-            // The pools' free blocks the hand-back cannot return serve the pass's allocations.
             self.hand_back_pools();
             self.cuda_devices
                 .values()
                 .filter_map(|d| {
                     let free = crate::inference::place::room::free_now(d)?;
                     let card = d.as_cuda_device().ok()?.0.ordinal();
-                    let (reserved, used) = crate::tensor::cuda::pool_use(card);
-                    Some((card, free.saturating_add(reserved.saturating_sub(used))))
+                    Some((card, free))
                 })
                 .collect()
         }
