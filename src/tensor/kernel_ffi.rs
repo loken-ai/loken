@@ -355,23 +355,11 @@ impl CudaDevice {
         &self,
         len: usize,
     ) -> Result<crate::tensor::gpu_runtime::driver::CudaSlice<T>> {
-        self.0
-            .stream()
-            .alloc_zeros::<T>(len)
-            .map_err(|e| self.alloc_failed("alloc_zeros", e))
-    }
-
-    /// The error of an allocation `what` that failed with `e`.
-    /// A card that ran out of memory is noted for the recovery to take.
-    fn alloc_failed(
-        &self,
-        what: &str,
-        e: crate::tensor::gpu_runtime::driver::DriverError,
-    ) -> Error {
-        if e.0 == crate::tensor::gpu_runtime::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY {
-            crate::inference::place::vram_manager::note_card_oom(self.0.ordinal());
-        }
-        Error::msg(format!("{what}: {e}"))
+        // A card that runs out gets back what its pool and scratch keep free, and the allocation
+        // runs once more, as every storage-level allocation does.
+        crate::tensor::cuda::with_oom_retry(&self.0, "alloc_zeros", || {
+            self.0.stream().alloc_zeros::<T>(len)
+        })
     }
 
     pub fn memcpy_dtod<
@@ -416,7 +404,11 @@ impl CudaDevice {
         &self,
         len: usize,
     ) -> Result<crate::tensor::gpu_runtime::driver::CudaSlice<T>> {
-        unsafe { self.0.stream().alloc::<T>(len) }.map_err(|e| self.alloc_failed("alloc", e))
+        // A card that runs out gets back what its pool and scratch keep free, and the allocation
+        // runs once more, as every storage-level allocation does.
+        crate::tensor::cuda::with_oom_retry(&self.0, "alloc", || unsafe {
+            self.0.stream().alloc::<T>(len)
+        })
     }
 
     pub fn memcpy_htod<
