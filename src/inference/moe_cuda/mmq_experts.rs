@@ -15,14 +15,23 @@ use crate::tensor::quantized::{
     mmq_moe_launcher, mmq_moe_qk, mmq_moe_quantize_launcher, mmq_moe_supports, GgmlDType, QTensor,
 };
 
-/// `n` uninitialised elements on the device's stream. A card whose pool still holds what earlier
-/// chunks freed gets it back and the allocation runs once more, as every storage-level
-/// allocation does.
+/// `n` uninitialised elements on the device's stream.
+///
+/// A scratch the driver's free memory does not hold first gets back the card's workspaces and
+/// what its pool keeps free.
+/// A card that still runs out reclaims again and the allocation runs once more, as every
+/// storage-level allocation does.
 fn scratch<T: crate::tensor::gpu_runtime::driver::DeviceRepr>(
     dev: &crate::tensor::kernel_ffi::CudaDevice,
     n: usize,
 ) -> Result<CudaSlice<T>> {
     use crate::tensor::gpu_runtime::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY;
+    let bytes = (n * std::mem::size_of::<T>()) as u64;
+    // PLACEMENT-EXEMPT: a transient sized against the card's free memory; nothing is placed.
+    let free = dev.native().context().mem_get_info().map_or(u64::MAX, |(f, _)| f as u64);
+    if bytes > free {
+        crate::tensor::cuda::reclaim_pool(dev.native());
+    }
     let take = || unsafe { dev.native().stream().alloc::<T>(n) };
     match take() {
         Err(e) if e.0 == CUDA_ERROR_OUT_OF_MEMORY => {
