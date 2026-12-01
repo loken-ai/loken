@@ -724,17 +724,70 @@ impl SpecKvCache {
                 ));
             }
         }
+        // The grown buffers are made at their size and take the old rows in place.
         let mut shape = k_old.dims().to_vec();
-        shape[dim] = grow;
-        let k_ext = Tensor::zeros_on(&shape[..], k_old.dtype(), &k_old.device())?;
-        let v_ext = Tensor::zeros_on(&shape[..], v_old.dtype(), &v_old.device())?;
-        let k_new = Tensor::cat(&[k_old, &k_ext], dim)?;
-        let v_new = Tensor::cat(&[v_old, &v_ext], dim)?;
+        shape[dim] = self.max_seq_len + grow;
+        let k_new = Tensor::zeros_on(&shape[..], k_old.dtype(), &k_old.device())?;
+        k_new.slice_set(k_old, dim, 0)?;
+        let v_new = Tensor::zeros_on(&shape[..], v_old.dtype(), &v_old.device())?;
+        v_new.slice_set(v_old, dim, 0)?;
         self.k = Some(k_new);
         self.v = Some(v_new);
         self.max_seq_len += grow;
         self.moves += 1;
         Ok(())
+    }
+
+    /// What the buffers take more than now as an exact growth makes them hold `total`
+    /// positions, as `(held, peak)`: what they hold more once grown, and the most they hold more
+    /// at once while the growth copies the old buffers into the new.
+    /// A cache with no buffers yet, or a windowed one, grows as [`Self::growth_bytes`] says.
+    pub fn exact_growth_bytes(&self, total: usize, per_position: u64) -> (u64, u64) {
+        let (Some(k), Some(v)) = (self.k.as_ref(), self.v.as_ref()) else {
+            return self.growth_bytes(total, per_position);
+        };
+        if self.window.is_some() {
+            return self.growth_bytes(total, per_position);
+        }
+        let bytes = |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes()) as u64;
+        let per = (bytes(k) + bytes(v)) / self.max_seq_len.max(1) as u64;
+        let grow = total.saturating_sub(self.max_seq_len) as u64;
+        if grow == 0 {
+            return (0, 0);
+        }
+        // The grown buffers live beside the old ones.
+        (per * grow, per * (self.max_seq_len as u64 + grow))
+    }
+
+    /// What a card's pool takes more than [`Self::growth_bytes`], or
+    /// [`Self::exact_growth_bytes`] when `exact`, counts at the peak of a growth to `total`
+    /// positions.
+    /// The pool reserves each buffer the growth makes in whole units of `unit` bytes.
+    /// The peak is the last growth step: the grown buffers of K and V.
+    pub fn growth_rounding(&self, total: usize, exact: bool, unit: u64) -> u64 {
+        let (Some(k), Some(v)) = (self.k.as_ref(), self.v.as_ref()) else {
+            return 0;
+        };
+        let cap = self.max_seq_len;
+        if unit <= 1 || self.window.is_some() || total <= cap || cap == 0 {
+            return 0;
+        }
+        let (from, grow) = match exact {
+            true => (cap, total - cap),
+            false => {
+                let mut from = cap;
+                while 2 * from < total {
+                    from *= 2;
+                }
+                (from, from)
+            }
+        };
+        let over = |bytes: u64| bytes.div_ceil(unit) * unit - bytes;
+        [k, v]
+            .iter()
+            .map(|t| (t.elem_count() * t.dtype().size_in_bytes() / cap) as u64)
+            .map(|row| over(row * (from + grow) as u64))
+            .sum()
     }
 
     /// What the buffers take more than now as appends make them hold `total` positions, as
@@ -761,8 +814,8 @@ impl SpecKvCache {
             return (held, peak);
         }
         while (total as u64) > cap && cap > 0 {
-            // The grown buffers and the zeros they extend by live beside the old ones.
-            peak = peak.max(held + per * (2 * cap + cap));
+            // The grown buffers live beside the old ones.
+            peak = peak.max(held + per * 2 * cap);
             held += per * cap;
             cap *= 2;
         }
@@ -799,6 +852,31 @@ impl SpecKvCache {
             Some(total) => self.grow_to(total, rows),
             None => Ok(()),
         }
+    }
+
+    /// Card bytes [`Self::shrink_to`] makes beside the old buffers before they go: the K and V
+    /// buffers of `cap` positions, and the copy of V's kept rows with the zeros they extend by,
+    /// each in whole units of `unit` bytes.
+    /// 0 when the shrink keeps its buffers or lets them go first.
+    pub fn shrink_bytes(&self, cap: usize, keep: usize, unit: u64) -> u64 {
+        let (Some(k), Some(v)) = (self.k.as_ref(), self.v.as_ref()) else {
+            return 0;
+        };
+        let held = keep.max(self.current_seq_len).min(self.max_seq_len);
+        if self.window.is_some() || cap >= self.max_seq_len || cap <= held || held == 0 {
+            return 0;
+        }
+        let round = |bytes: u64| match unit > 1 {
+            true => bytes.div_ceil(unit) * unit,
+            false => bytes,
+        };
+        let row =
+            |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes() / self.max_seq_len) as u64;
+        // K's copy and zeros go once its new buffer is made, before V's are.
+        round(row(k) * cap as u64)
+            + round(row(v) * cap as u64)
+            + round(row(v) * held as u64)
+            + round(row(v) * (cap - held) as u64)
     }
 
     /// Makes the buffers hold `cap` positions when they hold more, keeping their first `keep`
@@ -982,13 +1060,13 @@ mod tests {
             (4 * per, 4 * per),
             "the first buffers"
         );
-        assert_eq!(c.growth_bytes(13, per), (16 * per, 32 * per));
+        assert_eq!(c.growth_bytes(13, per), (16 * per, 24 * per));
         c.append(&make_4d(&dev, 3), &make_4d(&dev, 3)).unwrap();
         // 4 -> 8 -> 16 positions: 12 more held.
-        // The second doubling holds the 4 the first added, then 8 zeros and 16 new at once.
+        // The second doubling holds the 4 the first added, then 16 new at once.
         let (held, peak) = c.growth_bytes(13, per);
         assert_eq!(held, 12 * per);
-        assert_eq!(peak, 4 * per + 3 * 8 * per);
+        assert_eq!(peak, 4 * per + 2 * 8 * per);
         let before = c.max_seq_len_padded();
         for _ in 0..5 {
             c.append(&make_4d(&dev, 2), &make_4d(&dev, 2)).unwrap();
@@ -999,6 +1077,54 @@ mod tests {
             (0, 0),
             "a cache that holds them grows no more"
         );
+    }
+
+    /// An exact growth holds the positions asked for more, and the grown buffers beside the
+    /// old ones while it copies them.
+    #[test]
+    fn a_cache_counts_the_exact_growth_it_takes() {
+        let dev = Device::Cpu;
+        // K and V of 2 heads of 4 floats: 64 bytes a position.
+        let per = 64u64;
+        let mut c = SpecKvCache::new(4);
+        c.append(&make_4d(&dev, 3), &make_4d(&dev, 3)).unwrap();
+        // 4 -> 13 positions: 9 more held, then 13 new at once.
+        assert_eq!(c.exact_growth_bytes(13, per), (9 * per, 13 * per));
+        let before = c.max_seq_len_padded();
+        c.grow_exact_for(0, 13).unwrap();
+        assert_eq!((c.max_seq_len_padded() - before) as u64 * per, 9 * per);
+        assert_eq!(c.exact_growth_bytes(13, per), (0, 0));
+    }
+
+    /// A growth counts what the pool's units add to each buffer it makes at its last step.
+    #[test]
+    fn a_growth_counts_the_units_its_buffers_take() {
+        let dev = Device::Cpu;
+        // K and V of 2 heads of 4 floats: 32 bytes a position each.
+        let mut c = SpecKvCache::new(4);
+        c.append(&make_4d(&dev, 3), &make_4d(&dev, 3)).unwrap();
+        // 4 -> 13 at once: 13 rows (416 B) each, in units of 100 B.
+        assert_eq!(c.growth_rounding(13, true, 100), 2 * 84);
+        // 4 -> 8 -> 16, the last step from 8: 16 rows (512 B) each.
+        assert_eq!(c.growth_rounding(13, false, 100), 2 * 88);
+        assert_eq!(c.growth_rounding(13, false, 32), 0, "whole units add nothing");
+        assert_eq!(c.growth_rounding(4, false, 100), 0, "a cache that holds them grows no more");
+    }
+
+    /// A shrink counts the buffers it makes beside the old ones, in the pool's units.
+    #[test]
+    fn a_shrink_counts_the_buffers_it_makes_beside_the_old() {
+        let dev = Device::Cpu;
+        // K and V of 2 heads of 4 floats: 32 bytes a position each.
+        let mut c = SpecKvCache::new(4);
+        c.append(&make_4d(&dev, 3), &make_4d(&dev, 3)).unwrap();
+        c.grow_exact_for(0, 16).unwrap();
+        // 16 -> 8 keeping 3 rows: K and V of 8 rows (256 B), V's 3 kept rows (96 B) and 5
+        // zeros (160 B).
+        assert_eq!(c.shrink_bytes(8, 0, 0), 256 + 256 + 96 + 160);
+        assert_eq!(c.shrink_bytes(8, 0, 100), 300 + 300 + 100 + 200);
+        assert_eq!(c.shrink_bytes(16, 0, 0), 0, "a cache at the size asked keeps its buffers");
+        assert_eq!(c.shrink_bytes(3, 0, 0), 0, "a cache keeping the size asked keeps its buffers");
     }
 
     /// A restore writes the snapshot's rows and reads back as the cache that was saved.

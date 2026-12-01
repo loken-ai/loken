@@ -364,19 +364,57 @@ impl GenericHeteroTransformer {
         size: GrowthSize,
     ) -> crate::tensor::Result<()> {
         let total = pos.saturating_add(rows);
+        let mut gave = false;
+        let mut pools_given = false;
         // A growth the driver's free memory does not hold, and the pools' free blocks would,
         // fails its allocation: the blocks go back to the card before the growth, not after a
         // failure.
-        if let LayerDevice::Cuda(card) = self.layer_devs[i] {
-            let need = self.layer_growth_peak(i, total);
-            let free = crate::inference::place::vram_manager::free_on(card).unwrap_or(0);
+        //
+        // A growth the driver's free memory still does not hold then takes its room before it
+        // allocates, as `room` names.
+        // A pool may keep blocks it cannot give back, so the free memory is read again.
+        // A card that still lacks the room ends the growth with its KV cache growth error, and
+        // nothing is allocated.
+        let free_on = crate::inference::place::vram_manager::free_on;
+        let mut size = size;
+        let card = match self.layer_devs[i] {
+            LayerDevice::Cuda(card) => Some(card),
+            _ => None,
+        };
+        if let Some((card, free)) = card.and_then(|c| Some((c, free_on(c)?))) {
+            // A doubling the card cannot hold falls back to the rows asked for.
+            let (_, least) = self.layer_growth_bytes(i, total, GrowthSize::Exact);
+            let (_, need) = self.layer_growth_bytes(i, total, size);
+            tracing::debug!(
+                "a cache of layer {i} on card {card} grows to {total} positions: {} MB at most \
+                 beside the old buffers, {} MB grown to the positions alone, {} MB free",
+                need >> 20,
+                least >> 20,
+                free >> 20
+            );
             let (reserved, used) = crate::tensor::cuda::pool_use(card);
-            if need > free && need <= free.saturating_add(reserved.saturating_sub(used)) {
+            let pooled = free.saturating_add(reserved.saturating_sub(used));
+            if need > free && need <= pooled {
                 self.hand_back_pools();
+                pools_given = true;
+            }
+            let free = free_on(card).unwrap_or(0);
+            if need > free {
+                gave = self.room_for_growth(card, need - free, !pools_given, room);
+                pools_given = true;
+                let free = free_on(card).unwrap_or(0);
+                if least > free {
+                    let short = "[oom] the card's free memory does not hold the growth";
+                    return Err(crate::tensor::Error::msg(
+                        crate::inference::place::recover::cache_growth_failed(card, least, &short),
+                    ));
+                }
+                // A doubling the room does not hold grows to the rows asked for at once.
+                if need > free {
+                    size = GrowthSize::Exact;
+                }
             }
         }
-        let mut gave = false;
-        let mut pools_given = false;
         let grown = crate::inference::place::recover::grow_with_room(
             self,
             |m| {
@@ -409,13 +447,14 @@ impl GenericHeteroTransformer {
         grown
     }
 
-    /// Card bytes the caches of layer `i` take at most while they grow to hold `total`
-    /// positions: the new buffers beside the old ones.
+    /// Card bytes the caches of layer `i` take more while they grow to hold `total` positions,
+    /// a history cache growing as `size` names, as `(held, peak)`: what they hold more once
+    /// grown, and the most they hold more at once, the new buffers beside the old ones.
     #[cfg(feature = "gpu")]
-    fn layer_growth_peak(&self, i: usize, total: usize) -> u64 {
+    fn layer_growth_bytes(&self, i: usize, total: usize, size: GrowthSize) -> (u64, u64) {
         let layer = &self.layers[i];
         let quant = layer.quant_kv.as_ref().map_or(0, |c| c.growth_bytes(total));
-        let history = match keeps_history(layer) {
+        let (held, peak) = match keeps_history(layer) {
             true => {
                 let dtype = match layer.kv_f16 {
                     true => crate::tensor::DType::F16,
@@ -423,11 +462,21 @@ impl GenericHeteroTransformer {
                 };
                 let per_position =
                     (2 * layer.n_kv_head * layer.head_dim * dtype.size_in_bytes()) as u64;
-                layer.kv_cache.growth_bytes(total, per_position).1
+                let exact = matches!(size, GrowthSize::Exact);
+                let (held, peak) = match exact {
+                    false => layer.kv_cache.growth_bytes(total, per_position),
+                    true => layer.kv_cache.exact_growth_bytes(total, per_position),
+                };
+                // The card's pool reserves each buffer the growth makes in whole units.
+                let unit = match self.layer_devs[i] {
+                    LayerDevice::Cuda(card) => self.pool_unit(card),
+                    LayerDevice::Cpu => 0,
+                };
+                (held, peak + layer.kv_cache.growth_rounding(total, exact, unit))
             }
-            false => 0,
+            false => (0, 0),
         };
-        quant + history
+        (quant + held, quant + peak)
     }
 
     /// Whether a cache of layer `i`, on a card, grows as a step writes `rows` rows from
@@ -693,13 +742,19 @@ impl GenericHeteroTransformer {
 
     /// Makes the buffers of every cache on a card hold `cap` positions when they hold more,
     /// keeping their first `keep` rows; returns the card bytes given back.
+    /// A history cache whose card does not hold its new buffers beside the old ones keeps them.
     #[cfg(feature = "gpu")]
     fn shrink_caches(&mut self, cap: usize, keep: usize) -> u64 {
         let mut freed = 0u64;
+        let units: std::collections::HashMap<usize, u64> = self
+            .cuda_devices
+            .keys()
+            .map(|&card| (card, self.pool_unit(card)))
+            .collect();
         for (layer, dev) in self.layers.iter_mut().zip(&self.layer_devs) {
-            if !matches!(dev, LayerDevice::Cuda(_)) {
+            let LayerDevice::Cuda(card) = *dev else {
                 continue;
-            }
+            };
             if let Some(q) = layer.quant_kv.as_mut() {
                 // What the cache still grows by to its ceiling rises by what it gave back.
                 let before = q.growth_bytes(usize::MAX);
@@ -707,6 +762,13 @@ impl GenericHeteroTransformer {
                     Ok(_) => freed += q.growth_bytes(usize::MAX).saturating_sub(before),
                     Err(e) => tracing::debug!("a quantised cache kept its buffers: {e}"),
                 }
+            }
+            let made = layer
+                .kv_cache
+                .shrink_bytes(cap, keep, units.get(&card).copied().unwrap_or(0));
+            if made > 0 && made > card_room(card) {
+                tracing::debug!("a history cache on card {card} kept its buffers: no room beside");
+                continue;
             }
             if keeps_history(layer) {
                 let before = layer.kv_cache.max_seq_len_padded();
@@ -726,6 +788,16 @@ impl GenericHeteroTransformer {
             }
         }
         freed
+    }
+
+    /// The unit the pool of card `card` reserves in; 0 when it is not known.
+    #[cfg(feature = "gpu")]
+    fn pool_unit(&self, card: usize) -> u64 {
+        self.cuda_devices
+            .get(&card)
+            .and_then(|d| d.as_cuda_device().ok())
+            .and_then(|d| d.0.pool_chunk())
+            .unwrap_or(0)
     }
 
     /// Gives back the room the caches hold past a request: none without a card runtime.
@@ -885,4 +957,11 @@ enum GrowthSize {
     Doubling,
     /// To the rows asked for.
     Exact,
+}
+
+/// What card `card` gives an allocation: the driver's free memory.
+/// A pool's free blocks are not counted: they may be pieces of blocks still in use.
+#[cfg(feature = "gpu")]
+fn card_room(card: usize) -> u64 {
+    crate::inference::place::vram_manager::free_on(card).unwrap_or(0)
 }
