@@ -567,6 +567,19 @@ struct Cards {
     releases: std::collections::HashMap<usize, u64>,
 }
 
+/// What the driver of card `ordinal` has free for an allocation, read through a context this
+/// process holds open on it; `None` when it holds none.
+pub fn driver_free(ordinal: usize) -> Option<u64> {
+    let ctx = cards()
+        .opened
+        .iter()
+        .filter(|(o, _, _)| *o == ordinal)
+        .find_map(|(_, _, c)| c.upgrade())?;
+    // PLACEMENT-EXEMPT: the substrate's reading itself; its callers read through `place/`.
+    let (free, _) = ctx.mem_get_info().ok()?;
+    Some(free as u64)
+}
+
 fn cards() -> std::sync::MutexGuard<'static, Cards> {
     static CARDS: OnceLock<std::sync::Mutex<Cards>> = OnceLock::new();
     CARDS

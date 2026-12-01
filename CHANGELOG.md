@@ -46,6 +46,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Placement: count as free only the card memory its driver can allocate.
 - Prefill: free the card's pooled blocks before an expert scratch instead of failing it.
 - Cluster: send short side requests only to a peer that holds the model loaded.
 - Serving: end a streamed tool call that keeps repeating its text.

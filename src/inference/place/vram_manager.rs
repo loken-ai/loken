@@ -728,13 +728,20 @@ pub fn watch_every_card() -> Vec<(usize, u64, VramWatch)> {
 /// Deliberately not [`probe`]: trimming returns freed blocks to the driver, so sampling
 /// through it during a render would hand memory back a hundred times a second for a
 /// number that is only being observed.
+///
+/// A card this process holds open counts no more than its driver gives an allocation: the
+/// management library counts the driver's reserved memory as free.
 pub fn free_on(gpu_index: usize) -> Option<u64> {
     #[cfg(feature = "gpu")]
     {
-        crate::inference::place::device_probe::probe_cuda_gpus()
+        let probed = crate::inference::place::device_probe::probe_cuda_gpus()
             .into_iter()
             .find(|g| g.index == gpu_index)
-            .map(|g| g.stable_free)
+            .map(|g| g.stable_free)?;
+        Some(match crate::tensor::cuda::driver_free(gpu_index) {
+            Some(driver) => probed.min(driver),
+            None => probed,
+        })
     }
     #[cfg(not(feature = "gpu"))]
     {
