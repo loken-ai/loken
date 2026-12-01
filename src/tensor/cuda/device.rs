@@ -255,6 +255,21 @@ pub(crate) fn stack_note() -> String {
     }
 }
 
+/// The callers a backtrace names above the tensor substrate: the server's own functions,
+/// innermost first.
+fn oom_callers(stack: &str) -> Vec<String> {
+    stack
+        .lines()
+        .filter_map(|l| {
+            let (index, name) = l.trim_start().split_once(": ")?;
+            index.parse::<usize>().ok()?;
+            Some(name.trim())
+        })
+        .filter(|name| name.contains("loken::") && !name.contains("loken::tensor::"))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Run a device allocation with one reclaim-and-retry on OOM. Every
 /// storage-level allocation funnels through this so a transient landing on
 /// a pool full of freed-but-retained memory degrades to a warn + retry
@@ -271,21 +286,17 @@ pub(crate) fn with_oom_retry<T>(
                 == crate::tensor::gpu_runtime::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY
                 && !stream_capturing(dev) =>
         {
-            // The call stack, when RUST_LIB_BACKTRACE asks for it, names the allocation
-            // that did not fit; without it the stack is not captured.
-            let stack = std::backtrace::Backtrace::capture();
+            // The callers name the allocation that did not fit.
+            let stack = std::backtrace::Backtrace::force_capture().to_string();
             // PLACEMENT-EXEMPT: read only to say in the warning below how full the card was.
             let free = dev.context().mem_get_info().map_or_else(
                 |_| String::new(),
                 |(free, total)| format!(" ({} of {} MB free)", free >> 20, total >> 20),
             );
             tracing::warn!(
-                "cuda OOM in {ctx} on GPU{}{free}; reclaiming pool and retrying once{}",
+                "cuda OOM in {ctx} on GPU{}{free}; reclaiming pool and retrying once; from {}",
                 dev.ordinal(),
-                match stack.status() {
-                    std::backtrace::BacktraceStatus::Captured => format!("\n{stack}"),
-                    _ => String::new(),
-                }
+                oom_callers(&stack).join(" < ")
             );
             emergency_reclaim(dev);
             f().map_err(|e2| {
@@ -1531,6 +1542,25 @@ impl CudaStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The callers of an allocation are the server's functions above the substrate, innermost
+    /// first.
+    #[test]
+    fn the_callers_of_an_allocation_skip_the_substrate() {
+        let stack = "   0: loken::tensor::cuda::index::narrow_storage
+             at ./src/tensor/cuda/index.rs:10:5
+   1: <loken::inference::serve::spec_kv_cache::SpecKvCache>::append
+   2: std::rt::lang_start
+   3: loken::inference::generic_transformer::graph::restore_layer
+";
+        assert_eq!(
+            oom_callers(stack),
+            [
+                "<loken::inference::serve::spec_kv_cache::SpecKvCache>::append",
+                "loken::inference::generic_transformer::graph::restore_layer",
+            ]
+        );
+    }
 
     #[test]
     fn an_amd_generation_is_read_from_the_architecture_name() {
