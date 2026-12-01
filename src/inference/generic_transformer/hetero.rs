@@ -1005,7 +1005,7 @@ impl GenericHeteroTransformer {
         let n_layers = self.layers.len();
         // The rows that go through a feed-forward together, in the work of one chunk.
         #[cfg(feature = "gpu")]
-        let group_rows = self.ffn_group_rows(chunk);
+        let group_rows = self.ffn_group_rows(chunk, index_pos + seq_len);
         // The layer each chunk goes through next.
         let mut next = vec![0usize; spans.len()];
         // Whether the span being read was sized, once its first chunk's residual was on a card.
@@ -1251,31 +1251,43 @@ impl GenericHeteroTransformer {
     }
 
     /// Rows of a prompt that go through a layer's feed-forward together in a layer-major pass in
-    /// chunks of `chunk` rows: as many as the work of one chunk holds at the bytes a row takes
-    /// in the routed experts, `chunk` without routed experts.
+    /// chunks of `chunk` rows reaching position `upto`: as many as the work of one chunk holds,
+    /// `chunk` without routed experts.
+    ///
+    /// A row of the group takes the bytes a row of a whole forward was measured to take, since
+    /// the feed-forward is part of that forward, and its waiting input beside them.
+    /// The group reads no history: it takes the history's share of the chunk's work.
     #[cfg(feature = "gpu")]
-    fn ffn_group_rows(&self, chunk: usize) -> usize {
+    fn ffn_group_rows(&self, chunk: usize, upto: usize) -> usize {
         #[cfg(test)]
         if let Some(rows) = FFN_GROUP_ROWS.with(|g| g.get()) {
             return rows;
         }
-        let per_row = self
-            .layers
-            .iter()
-            .filter_map(|l| l.moe.as_ref())
-            .map(|m| {
-                super::moe_weights::prefill_bytes_per_token(
-                    m.n_experts_used,
-                    self.config.embedding_length,
-                    m.expert_ffn_dim,
-                )
-            })
-            .max()
-            .unwrap_or(0);
-        match per_row {
-            0 => chunk,
-            per_row => (chunk * self.prefill_shape().bytes_per_token / per_row).max(chunk),
+        if !self.layers.iter().any(|l| l.moe.is_some()) {
+            return chunk;
         }
+        let per_row = self.prefill_shape().bytes_per_token as u64 + self.ffn_input_row_bytes();
+        let work = self.layer_major_work(chunk, upto);
+        usize::try_from(work / per_row.max(1)).map_or(chunk, |rows| rows.max(chunk))
+    }
+
+    /// Card bytes a row waiting at a feed-forward holds beside its residual: the feed-forward's
+    /// input and the mixer's write-back weights of its streams, F32 at most.
+    fn ffn_input_row_bytes(&self) -> u64 {
+        let streams = self.config.hyper.map_or(1, |h| h.streams);
+        ((self.config.embedding_length + streams) * std::mem::size_of::<f32>()) as u64
+    }
+
+    /// Card bytes a layer-major pass in chunks of `chunk` rows reaching position `upto` holds
+    /// beside the residuals of its span, as the pool reserves them: the work of one chunk, and
+    /// the rows waiting at a feed-forward beside it.
+    fn layer_major_chunk_bytes(&self, chunk: usize, upto: usize) -> u64 {
+        #[cfg(feature = "gpu")]
+        let waiting = (self.ffn_group_rows(chunk, upto) as u64)
+            .saturating_mul(self.ffn_input_row_bytes());
+        #[cfg(not(feature = "gpu"))]
+        let waiting = 0;
+        self.as_reserved(self.layer_major_work(chunk, upto).saturating_add(waiting))
     }
 
     /// The rows `h` of a prompt chunk of `n` rows at `index_pos` through layer `layer` up to its
@@ -1394,7 +1406,7 @@ impl GenericHeteroTransformer {
         let row_bytes = self.as_reserved(
             (residual.elem_count() * residual.dtype().size_in_bytes() / rows.max(1)) as u64,
         );
-        let work = self.as_reserved(self.layer_major_work(chunk, upto));
+        let work = self.layer_major_chunk_bytes(chunk, upto);
         let rooms = self.layer_major_rooms();
         if rooms.is_empty() {
             return span_within(left, chunk, cap);
@@ -2090,7 +2102,7 @@ impl GenericHeteroTransformer {
         let chunk = chunk.max(1);
         let chunks = (upto - from).div_ceil(chunk).max(1);
         let row_bytes = self.as_reserved(self.layer_major_row_bytes());
-        let work = self.as_reserved(self.layer_major_work(chunk, upto));
+        let work = self.layer_major_chunk_bytes(chunk, upto);
         let rooms = self.layer_major_rooms();
         let fits = |k: usize| {
             let growth = self.history_growth_by_card((from + k * chunk).min(upto));
@@ -2117,7 +2129,7 @@ impl GenericHeteroTransformer {
         if self.layer_major_row_bytes() == 0 {
             return true;
         }
-        let work = self.as_reserved(self.layer_major_work(chunk, upto));
+        let work = self.layer_major_chunk_bytes(chunk, upto);
         let growth = self.history_growth_by_card((from + chunk).min(upto));
         self.layer_major_rooms().iter().all(|&(card, free)| {
             let grows = self.as_reserved(
