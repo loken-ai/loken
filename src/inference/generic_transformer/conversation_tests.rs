@@ -758,6 +758,28 @@ fn an_abandoned_next_turn_ends_with_its_cancellation() {
     assert!(rows <= 40, "{rows} rows read, more than the turn added");
 }
 
+/// A prompt read layer by layer with a raised flag ends with its cancellation before its first
+/// chunk has gone through every layer.
+#[test]
+fn a_layer_report_stops_an_abandoned_prompt_mid_forward() {
+    let f = Fixture::new("conv-layer-cancel");
+    let mut m = f.model();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let _bound = crate::request_metrics::bind_prefill(None, Some(cancel));
+    let tokens = prompt(20);
+    let ids = Tensor::new(&tokens[..], &Device::Cpu)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap();
+    let Err(e) = m.forward(&ids, 0) else {
+        panic!("the abandoned prompt ends with its cancellation");
+    };
+    assert!(
+        e.to_string().contains(crate::request_metrics::PREFILL_CANCELLED),
+        "{e}"
+    );
+}
+
 /// Where a conversation's states are kept in [`answer_past_the_boundary`].
 #[derive(Clone, Copy, Debug)]
 enum Kept {

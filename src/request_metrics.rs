@@ -393,9 +393,14 @@ pub fn note_prefill(done: usize, total: usize) -> crate::tensor::Result<()> {
 /// its layers done stand for.
 /// A forward of 1 row reports nothing.
 /// Neither does a forward whose rows run past the prompt the thread last reported.
-pub fn note_layers(rows: usize, layers_done: usize, layers: usize) {
+/// The report fails with [`PREFILL_CANCELLED`] once the flag bound to the thread is raised.
+pub fn note_layers(rows: usize, layers_done: usize, layers: usize) -> crate::tensor::Result<()> {
+    if prefill_cancelled() {
+        tracing::info!("prompt reading stopped at a layer: the request was cancelled");
+        return Err(crate::tensor::Error::msg(PREFILL_CANCELLED.to_string()));
+    }
     if rows < 2 || layers_done == 0 || layers_done >= layers {
-        return;
+        return Ok(());
     }
     PREFILL_PROBE.with(|p| {
         let Some(probe) = p.borrow().as_ref().cloned() else {
@@ -412,6 +417,7 @@ pub fn note_layers(rows: usize, layers_done: usize, layers: usize) {
             LAYER_PAUSE_MS.load(Ordering::Relaxed),
         ));
     });
+    Ok(())
 }
 
 /// Reports `done` of `total` prompt tokens that another instance has read for the request to the
@@ -598,26 +604,26 @@ mod tests {
     #[test]
     fn the_layers_of_a_forward_report_their_share_of_its_rows() {
         let probe = Arc::new(RequestProbe::default());
-        note_layers(8, 1, 4);
+        note_layers(8, 1, 4).unwrap();
         {
             let _bound = bind_prefill(Some(probe.clone()), None);
-            note_layers(8, 1, 4);
+            note_layers(8, 1, 4).unwrap();
             assert_eq!(probe.prefill(), (0, 0));
             note_prefill(4, 20).unwrap();
-            note_layers(8, 1, 4);
+            note_layers(8, 1, 4).unwrap();
             assert_eq!(probe.prefill(), (6, 20));
-            note_layers(8, 3, 4);
+            note_layers(8, 3, 4).unwrap();
             assert_eq!(probe.prefill(), (10, 20));
-            note_layers(8, 4, 4);
+            note_layers(8, 4, 4).unwrap();
             assert_eq!(probe.prefill(), (10, 20));
-            note_layers(1, 1, 2);
-            note_layers(17, 1, 2);
+            note_layers(1, 1, 2).unwrap();
+            note_layers(17, 1, 2).unwrap();
             assert_eq!(probe.prefill(), (10, 20));
             note_prefill(20, 20).unwrap();
-            note_layers(3, 1, 2);
+            note_layers(3, 1, 2).unwrap();
             assert_eq!(probe.prefill(), (20, 20));
         }
-        note_layers(8, 2, 4);
+        note_layers(8, 2, 4).unwrap();
         assert_eq!(probe.prefill(), (20, 20));
     }
 

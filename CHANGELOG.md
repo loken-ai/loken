@@ -46,6 +46,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Serving: stop reading an abandoned prompt at the next layer.
 - Cluster: route a request by the answers measured, not by its token limit.
 - Prefill: let go of a long prompt's attention masks once it is read.
 - Serving: keep a conversation's caches apart so a card gives back a prompt's buffers.

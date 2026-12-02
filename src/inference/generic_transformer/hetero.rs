@@ -1286,7 +1286,7 @@ impl GenericHeteroTransformer {
                     seq_len,
                     rows_before * n_layers + span_rows * (layer + 1),
                     seq_len * n_layers,
-                );
+                )?;
             }
             // The draft head reads the prompt chunk by chunk, in order, from the last layer's
             // rows.
@@ -4706,7 +4706,7 @@ impl GenericHeteroTransformer {
                     crate::inference::place::heap::release_retained();
                 }
                 if reports {
-                    crate::request_metrics::note_layers(seq_len, layer_idx + 1, upto);
+                    crate::request_metrics::note_layers(seq_len, layer_idx + 1, upto)?;
                 }
             }
 

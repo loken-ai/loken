@@ -505,3 +505,78 @@ async fn a_prompt_the_peer_reads_is_reported_as_it_is_read() {
     );
     assert!(usage["loken"].is_object(), "no loken object in {usage}");
 }
+
+/// Milliseconds the layers of a forward pause while a prompt is read: a slow read the test
+/// drops partway through, so the client leaves while the reading is still running.
+const LAYER_PAUSE: u64 = 20;
+
+/// How long after the client drops the request its prompt reading must stop for: a couple of
+/// paused layers, far short of the whole slow read the pause would take.
+const STOPS_WITHIN_MS: u64 = 1_500;
+
+/// A client that drops a streamed chat request while its prompt is read stops the reading
+/// within a layer: the stream holds the request's CancelGuard, so dropping the response closes
+/// the connection and raises the request's flag, and the prefill's next layer report fails with
+/// it. The engine's running-request count drops back to none soon after the drop, not when the
+/// whole slow read would end, and the instance serves a new short request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_dropped_mid_prompt_stops_the_reading_within_a_layer() {
+    // The layers of the forward are slowed so the reading is still running when the client drops.
+    let _paused = crate::request_metrics::PREFILL_PAUSE_LOCK.lock().await;
+    crate::request_metrics::LAYER_PAUSE_MS.store(LAYER_PAUSE, Ordering::Relaxed);
+    let (root, vocab) = models_dir();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let state = instance(&root, None).await;
+    // The engine the server runs requests on, read for its running-request count.
+    let running = engine(&state).await;
+    let app = state.create_router();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // Send a streamed chat completion with a long prompt and read it until it reports the reading.
+    let request = serde_json::json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": prompt(LONG_PROMPT_WORDS, vocab, 7)}],
+        "max_tokens": MAX_TOKENS,
+        "temperature": 0,
+        "stream": true,
+    });
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{url}/v1/chat/completions"))
+        .json(&request)
+        .send()
+        .await
+        .expect("the server answers the streamed request");
+
+    // Read the stream until it reports the reading of the prompt, then drop the response: the
+    // connection closes and the handler's CancelGuard raises the request's flag.
+    let reported = {
+        let mut body = response.bytes_stream();
+        let mut seen = false;
+        while let Some(frame) = futures::StreamExt::next(&mut body).await {
+            if String::from_utf8_lossy(&frame.unwrap()).contains(PREFILL_COMMENT) {
+                seen = true;
+                break;
+            }
+        }
+        seen
+    };
+    assert!(reported, "the prompt reading was never reported to the client");
+
+    // The reading stops soon after: the request leaves the engine's running count within a few
+    // paused layers, not when the whole slow read would end.
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(STOPS_WITHIN_MS);
+    while running.in_flight() > 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    crate::request_metrics::LAYER_PAUSE_MS.store(0, Ordering::Relaxed);
+    assert_eq!(running.in_flight(), 0, "the prompt kept reading after the client dropped it");
+
+    // The instance serves a new short request once the abandoned reading stopped.
+    let (text, cached) = answer(&state, prompt(SHORT_PROMPT_WORDS, vocab, 1)).await;
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!text.is_empty(), "the instance did not answer a new request");
+    assert_eq!(cached, 0, "a short prompt was read from the cache");
+}
