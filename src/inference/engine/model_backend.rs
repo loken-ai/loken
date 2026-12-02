@@ -96,11 +96,12 @@ pub fn row_bytes_before_a_forward(row: &LayerRow) -> usize {
 }
 
 /// Rows one tile of the prefill's products takes.
+/// Without cards, the rows the host kernels take in one call.
 pub fn prefill_tile_rows() -> usize {
     #[cfg(feature = "gpu")]
     return crate::inference::moe_cuda::MMQ_X_MAX;
     #[cfg(not(feature = "gpu"))]
-    return 1;
+    return crate::tensor::quant_cpu::repack_q4k::PLAIN_ROWS_MAX;
 }
 
 /// Rows of the chunk a plan keeps room for at load: one tile of the products, and for routed

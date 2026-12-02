@@ -190,6 +190,11 @@ async fn answer(state: &APIServer, prompt: String) -> (String, u64) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_is_handed_over_between_2_instances_both_ways() {
+    // The load and the hand-over are logged with the result.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_test_writer()
+        .try_init();
     // A prefill slowed by another test would change the rates the hand-over is decided on.
     let _paused = crate::request_metrics::PREFILL_PAUSE_LOCK.lock().await;
     let (root, vocab) = models_dir();
