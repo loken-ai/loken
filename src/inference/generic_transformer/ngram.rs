@@ -493,26 +493,41 @@ impl PleBlock {
         let mag = ((abs.clone() - 1e-6)?.relu()? + 1e-6)?.sqrt()?;
         let sign = dot.broadcast_div(&(abs + 1e-30)?)?;
         let gate = crate::tensor::ops::sigmoid(&(sign * mag)?)?;
-        let gated = gate.broadcast_mul(&value)?.reshape((b, seq, wide))?;
-        let normed = grouped_rms(&gated, &self.norm_conv, s, d, self.eps)?.reshape((seq, wide))?;
+        // The gate times the value in two places: the convolution reads the normalised product,
+        // the caller adds the raw one. Each product is a temporary at the point it is read, so
+        // no gated tensor is alive while the convolution runs.
+        let normed = grouped_rms(
+            &(gate.broadcast_mul(&value)?.reshape((b, seq, wide))?),
+            &self.norm_conv,
+            s,
+            d,
+            self.eps,
+        )?.reshape((seq, wide))?;
         let hist = (self.taps - 1) * self.dilation;
         let past = match (index_pos, self.state.as_ref()) {
             (p, Some(st)) if p > 0 => st.clone(),
             _ => Tensor::zeros_on((hist, wide), DType::F32, &r.device())?,
         };
+        // The carried rows and the new ones in one buffer; every tap reads a window of it.
         let padded = Tensor::cat(&[&past, &normed], 0)?;
-        let mut acc: Option<Tensor> = None;
-        for k in 0..self.taps {
-            let rows = padded.narrow(0, k * self.dilation, seq)?;
+        // One accumulator, seeded by the first tap's window and added into by each later tap:
+        // the taps keep one running sum, in tap order, so each position's sum is the same
+        // additions in the same order as before.
+        let first = self.conv_w.narrow(1, 0, 1)?.reshape((1, wide))?;
+        let mut acc = padded.narrow(0, 0, seq)?.broadcast_mul(&first)?;
+        // A later tap's window starts k * dilation into the buffer; its product is read once,
+        // at the row, and the accumulator is the only sum that stays alive.
+        for k in 1..self.taps {
             let w = self.conv_w.narrow(1, k, 1)?.reshape((1, wide))?;
-            let term = rows.broadcast_mul(&w)?;
-            acc = Some(match acc {
-                Some(a) => (a + term)?,
-                None => term,
-            });
+            let term = padded.narrow(0, k * self.dilation, seq)?.broadcast_mul(&w)?;
+            acc = (acc + term)?;
         }
-        // The new rows go where the old ones lie: a recorded step keeps reading that address.
-        let fresh = padded.narrow(0, seq, hist)?.force_contiguous()?;
+        // The convolution's own rows are the accumulator's, passed through the activation.
+        let conv = crate::tensor::ops::silu(&acc)?.reshape((b, seq, wide))?;
+        // The rows the next call carries are the window's last `hist`, written where the old
+        // ones lie so a recorded step still reads them; the copy is made only when the buffer
+        // has to be owned anew.
+        let fresh = padded.narrow(0, seq, hist)?;
         match self.state.as_ref() {
             Some(held)
                 if held.dims() == fresh.dims() && held.device().same_device(&fresh.device()) =>
@@ -520,13 +535,13 @@ impl PleBlock {
                 held.slice_set(&fresh, 0, 0)?
             }
             _ => {
-                self.state = Some(fresh);
+                self.state = Some(fresh.force_contiguous()?);
                 self.moves += 1;
             }
         }
-        let conv = crate::tensor::ops::silu(&acc.expect("a convolution has taps"))?
-            .reshape((b, seq, wide))?;
-        gated + conv
+        // The features the caller adds: the gate times the value, made here so it is not
+        // alive while the convolution runs.
+        (gate.broadcast_mul(&value)?.reshape((b, seq, wide))?) + conv
     }
 }
 
@@ -690,5 +705,140 @@ mod tests {
         };
         assert_eq!(m.layer_ids, vec![1usize]);
         assert_eq!((m.n_cols(), m.pad_id), (4usize, 7u32));
+    }
+
+    /// `n` values of one seed: the same run every time, so two blocks read the same weights.
+    fn row_of(n: usize, salt: usize) -> Vec<f32> {
+        let mut s = salt as u64;
+        (0..n).map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 2.0
+        }).collect()
+    }
+
+    /// A block of `meta`'s shape, its weights from one seeded run.
+    fn block(meta: &NgramMeta, streams: usize, dim: usize) -> PleBlock {
+        use crate::tensor::quantized::GgmlDType;
+        let (wide, inp) = (streams * dim, meta.heads() * meta.row_dim);
+        let projection = |out: usize, salt: usize| -> QMatMul {
+            let w = Tensor::from_vec(row_of(out * inp, salt), (out, inp), &Device::Cpu).unwrap();
+            QMatMul::from_qtensor(
+                QTensor::quantize_onto(&w, GgmlDType::F32, &Device::Cpu).unwrap(),
+            )
+                .unwrap()
+        };
+        // The norms are flattened by the block, so any layout of the channel weights reads.
+        let norm = |salt: usize| -> Tensor {
+            Tensor::from_vec(row_of(wide, salt), (1, wide), &Device::Cpu).unwrap()
+        };
+        let conv_w = Tensor::from_vec(
+            row_of(wide * meta.conv_kernel, 23),
+            (wide, meta.conv_kernel),
+            &Device::Cpu,
+        ).unwrap();
+        // The key reads every channel of a stream, the value one value per stream slot.
+        PleBlock::new(
+            projection(wide, 1),
+            projection(dim, 2),
+            norm(3),
+            norm(4),
+            norm(5),
+            conv_w,
+            meta,
+            streams,
+            dim,
+            1e-6,
+            &Device::Cpu,
+        ).unwrap()
+    }
+
+    /// The body of `PleBlock::forward` as it stood before the temporaries were reworked,
+    /// kept so the two bodies can be read against each other.
+    fn forward_before(block: &mut PleBlock, r: &Tensor, emb: &Tensor, index_pos: usize) -> Result<Tensor> {
+        let (b, seq, wide) = r.dims3()?;
+        let (s, d) = (block.streams, block.dim);
+        let emb = emb.to_device(&r.device())?.to_dtype(DType::F32)?;
+        let key = grouped_rms(&block.key.forward(&emb)?, &block.norm_key, s, d, block.eps)?;
+        let value = block.value.forward(&emb)?.reshape((b, seq, 1, d))?;
+        let query = grouped_rms(r, &block.norm_query, s, d, block.eps)?;
+        let dot =
+            (key.reshape((b, seq, s, d))? * query.reshape((b, seq, s, d))?)?.sum(D::Minus1)?;
+        let dot = (dot / (d as f64).sqrt())?.unsqueeze(3)?;
+        // sign(x) * sqrt(max(|x|, tiny)), then the sigmoid
+        let abs = dot.abs()?;
+        // max(|x|, tiny) as relu(|x| - tiny) + tiny, and sign(x) as x / |x| (zero at zero)
+        let mag = ((abs.clone() - 1e-6)?.relu()? + 1e-6)?.sqrt()?;
+        let sign = dot.broadcast_div(&(abs + 1e-30)?)?;
+        let gate = crate::tensor::ops::sigmoid(&(sign * mag)?)?;
+        let gated = gate.broadcast_mul(&value)?.reshape((b, seq, wide))?;
+        let normed = grouped_rms(&gated, &block.norm_conv, s, d, block.eps)?.reshape((seq, wide))?;
+        let hist = (block.taps - 1) * block.dilation;
+        let past = match (index_pos, block.state.as_ref()) {
+            (p, Some(st)) if p > 0 => st.clone(),
+            _ => Tensor::zeros_on((hist, wide), DType::F32, &r.device())?,
+        };
+        let padded = Tensor::cat(&[&past, &normed], 0)?;
+        let mut acc: Option<Tensor> = None;
+        for k in 0..block.taps {
+            let rows = padded.narrow(0, k * block.dilation, seq)?;
+            let w = block.conv_w.narrow(1, k, 1)?.reshape((1, wide))?;
+            let term = rows.broadcast_mul(&w)?;
+            acc = Some(match acc {
+                Some(a) => (a + term)?,
+                None => term,
+            });
+        }
+        // The new rows go where the old ones lie: a recorded step keeps reading that address.
+        let fresh = padded.narrow(0, seq, hist)?.force_contiguous()?;
+        match block.state.as_ref() {
+            Some(held)
+                if held.dims() == fresh.dims() && held.device().same_device(&fresh.device()) =>
+            {
+                held.slice_set(&fresh, 0, 0)?
+            }
+            _ => {
+                block.state = Some(fresh);
+                block.moves += 1;
+            }
+        }
+        let conv = crate::tensor::ops::silu(&acc.expect("a convolution has taps"))?
+            .reshape((b, seq, wide))?;
+        gated + conv
+    }
+
+    /// The values of a tensor as their bits: two tensors that agree bit for bit agree, and a
+    /// NaN or a signed zero does not pass as equal to another.
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.to_vec_f32().iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// The reworked body and the one before give the same bits, and leave the same rows
+    /// behind, for several sequence lengths and positions and a carried state.
+    #[test]
+    fn the_reworked_forward_keeps_the_bits_and_the_rows() {
+        let meta = small_meta();
+        let (s, d) = (2, 3);
+        let (wide, inp) = (s * d, meta.heads() * meta.row_dim);
+        let hist = (meta.conv_kernel - 1) * meta.ngram_size;
+        for seq in [hist + 1, hist + 3] {
+            for pos in [0, 2] {
+                let r = Tensor::from_vec(row_of(seq * wide, 11), (1, seq, wide), &Device::Cpu).unwrap();
+                let emb = Tensor::from_vec(row_of(seq * inp, 13), (1, seq, inp), &Device::Cpu).unwrap();
+                // Both bodies start from the same carried rows.
+                let rows = Tensor::from_vec(row_of(hist * wide, 17), (hist, wide), &Device::Cpu).unwrap();
+                let mut after = block(&meta, s, d);
+                let mut before = block(&meta, s, d);
+                after.restore_rows_from(&rows).unwrap();
+                before.restore_rows_from(&rows).unwrap();
+                let got = after.forward(&r, &emb, pos).unwrap();
+                let want = forward_before(&mut before, &r, &emb, pos).unwrap();
+                // The bits, so a NaN or a signed zero cannot pass as equal to another.
+                assert_eq!(bits(&got), bits(&want));
+                // The rows the next call reads.
+                let (held, kept) = (after.carried(), before.carried());
+                assert_eq!(held.is_none(), kept.is_none());
+                assert_eq!(held.map(bits), kept.map(bits));
+            }
+        }
     }
 }
