@@ -843,10 +843,6 @@ pub struct GenericHeteroTransformer {
     /// The most rows a span of a layer-major prefill holds on the cards: half the span of the
     /// last pass that ran out of memory; 0 before any did.
     layer_major_rows: std::sync::atomic::AtomicUsize,
-    /// What the pool reserved on a card above where it stood over a layer-major pass read in
-    /// one span, and what the span's sizing estimated that card needs, for the pass with the
-    /// largest estimate: the work a pass asks room for is scaled by their ratio.
-    layer_major_pool: std::sync::Mutex<(u64, u64)>,
     /// What the sizing of the running layer-major pass estimated the card that needs the most
     /// takes, when one span holds the whole pass.
     layer_major_estimate: std::sync::Mutex<Option<u64>>,

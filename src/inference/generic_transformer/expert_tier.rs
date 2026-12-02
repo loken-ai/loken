@@ -1221,13 +1221,15 @@ impl super::GenericHeteroTransformer {
             .filter_map(|l| l.moe.as_ref())
             .any(|m| m.tier.is_some() && tokens * m.n_experts_used >= m.n_experts);
         // The rows of the whole prompt kept between layers join the chunk's work.
-        // The pool reserves more than the work holds live: the room is counted as it reserves.
+        // The room is counted as a pass holds it live, with the blocks the pool keeps beside it.
         let span = (tokens as u64).saturating_mul(self.layer_major_row_bytes());
-        let chunk = self.as_reserved(
-            crate::inference::engine::model_backend::chunk_bytes(&shape, rows, history)
-                .saturating_add(span)
-                .saturating_add(crate::inference::place::runtime_demand::CUBLAS_WORKSPACE_BYTES),
-        );
+        let chunk = self
+            .as_held(
+                crate::inference::engine::model_backend::chunk_bytes(&shape, rows, history)
+                    .saturating_add(span)
+                    .saturating_add(crate::inference::place::runtime_demand::CUBLAS_WORKSPACE_BYTES),
+            )
+            .saturating_add(self.pool_slack());
         let smallest_chunk = crate::inference::engine::model_backend::chunk_bytes(
             &shape,
             crate::inference::engine::model_backend::prefill_tile_rows(),

@@ -508,13 +508,32 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// `bytes` of estimated work as a pool that reserved `reserved` bytes for work estimated at
-/// `estimate` bytes reserves them; as estimated before any pass.
-pub(crate) fn as_reserved(bytes: u64, reserved: u64, estimate: u64) -> u64 {
-    if estimate == 0 || reserved == 0 {
+/// `bytes` of estimated work as a pass that held `held` bytes live for work estimated at
+/// `estimate` bytes holds them; as estimated before any pass.
+/// What the layer-major passes of a model measured, for the work a pass asks room for.
+#[derive(Debug, Clone, Copy, Default)]
+struct PassMeasures {
+    /// What the pass with the largest estimate held live on a card above where the card stood.
+    held: u64,
+    /// What that pass's sizing estimated the card needs: the work a pass asks for is scaled by
+    /// `held` over it.
+    estimate: u64,
+    /// The most a card's pool reserved above what a pass held live there at its most.
+    slack: u64,
+}
+
+/// The measures of the layer-major passes, by the rows of the model they ran.
+///
+/// A model placed again is built anew: it finds what its passes before measured here.
+static PASS_MEASURES: std::sync::Mutex<
+    Vec<(crate::inference::engine::model_backend::LayerRow, PassMeasures)>,
+> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn as_held(bytes: u64, held: u64, estimate: u64) -> u64 {
+    if estimate == 0 || held == 0 {
         return bytes;
     }
-    (u128::from(bytes) * u128::from(reserved) / u128::from(estimate)) as u64
+    (u128::from(bytes) * u128::from(held) / u128::from(estimate)) as u64
 }
 
 /// The most chunks, from 1 to `left`, a span holds when `fits(k)` says whether a span of `k`
@@ -897,14 +916,14 @@ impl GenericHeteroTransformer {
         // live bytes it held at the start is what the pass needed of the card, the free blocks
         // the hand-back could not return included.
         #[cfg(feature = "gpu")]
-        let marks: Vec<(usize, u64)> = {
+        let marks: Vec<(usize, u64, u64)> = {
             self.hand_back_pools();
             self.card_ordinals()
                 .into_iter()
                 .map(|card| {
                     let live = crate::tensor::cuda::pool_mark(card);
-                    crate::tensor::cuda::pool_reserved_mark(card);
-                    (card, live)
+                    let reserved = crate::tensor::cuda::pool_reserved_mark(card);
+                    (card, live, reserved.saturating_sub(live))
                 })
                 .collect()
         };
@@ -918,7 +937,7 @@ impl GenericHeteroTransformer {
             // A pass that failed says what it held on each card at its most, beside what the
             // card held when it started.
             if out.is_err() {
-                for &(card, live) in &marks {
+                for &(card, live, _) in &marks {
                     let peak = crate::tensor::cuda::pool_peak(card);
                     tracing::info!(
                         "prefill: a layer-major pass that failed held up to {} MB on card {card} \
@@ -929,15 +948,48 @@ impl GenericHeteroTransformer {
                 }
             }
             self.note_layer_major_pool(&marks);
+            // The pass's buffers go back to the card before the answer is generated.
+            // What the pool still keeps free then lies beside buffers the pass left behind.
+            self.hand_back_pools();
+            for &(card, live, _) in &marks {
+                let (reserved, used) = crate::tensor::cuda::pool_use(card);
+                tracing::info!(
+                    "prefill: card {card} after a layer-major pass: {} MB live, {} MB more than \
+                     at its start, {} MB free in the pool once handed back",
+                    used >> 20,
+                    (used as i64 - live as i64) >> 20,
+                    reserved.saturating_sub(used) >> 20
+                );
+            }
         }
         out
     }
 
-    /// Takes in what the pools reserved above the live bytes of `marks` over a layer-major pass
-    /// read in one span, on the card where they reserved the most, beside what the span's
-    /// sizing estimated.
+    /// Takes in, over a layer-major pass, what each card's pool reserved above what the pass
+    /// held live there at its most, and keeps the most of it.
+    /// A pass read in one span also gives what it held live above the live bytes of `marks`,
+    /// on the card where it held the most, beside what the span's sizing estimated.
     #[cfg(feature = "gpu")]
-    fn note_layer_major_pool(&self, marks: &[(usize, u64)]) {
+    fn note_layer_major_pool(&self, marks: &[(usize, u64, u64)]) {
+        let (slack, kept) = marks
+            .iter()
+            .map(|&(card, _, kept)| {
+                let slack = crate::tensor::cuda::pool_reserved_peak(card)
+                    .saturating_sub(crate::tensor::cuda::pool_peak(card));
+                (slack, kept)
+            })
+            .max()
+            .unwrap_or((0, 0));
+        let before = self.pass_measures().slack;
+        self.keep_pass_measures(|m| m.slack = m.slack.max(slack));
+        if slack > before {
+            tracing::info!(
+                "prefill: a card's pool reserved {} MB beside what a layer-major pass held live, \
+                 {} MB of it free in the pool once handed back before the pass",
+                slack >> 20,
+                kept >> 20
+            );
+        }
         let Some(estimate) = self
             .layer_major_estimate
             .lock()
@@ -946,40 +998,65 @@ impl GenericHeteroTransformer {
         else {
             return;
         };
-        let reserved = marks
+        let held = marks
             .iter()
-            .map(|&(card, live)| {
-                crate::tensor::cuda::pool_reserved_peak(card).saturating_sub(live)
-            })
+            .map(|&(card, live, _)| crate::tensor::cuda::pool_peak(card).saturating_sub(live))
             .max()
             .unwrap_or(0);
-        if estimate == 0 || reserved == 0 {
+        if estimate == 0 || held == 0 {
             return;
         }
         tracing::info!(
-            "prefill: a layer-major pass reserved {} MB of a card its sizing estimated at {} MB",
-            reserved >> 20,
+            "prefill: a layer-major pass held {} MB of a card its sizing estimated at {} MB",
+            held >> 20,
             estimate >> 20
         );
-        // The pass with the largest estimate measures the pool best: a small pass is rounded
+        // The pass with the largest estimate measures the work best: a small pass is rounded
         // to the pool's blocks.
-        let mut kept = self
-            .layer_major_pool
+        self.keep_pass_measures(|m| {
+            if estimate >= m.estimate {
+                (m.held, m.estimate) = (held, estimate);
+            }
+        });
+    }
+
+    /// What the layer-major passes of a model with this model's rows measured.
+    fn pass_measures(&self) -> PassMeasures {
+        let row = self.layer_row();
+        PASS_MEASURES
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if estimate >= kept.1 {
-            *kept = (reserved, estimate);
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(r, _)| *r == row)
+            .map_or_else(PassMeasures::default, |&(_, m)| m)
+    }
+
+    /// Changes what the layer-major passes of a model with this model's rows measured.
+    #[cfg(feature = "gpu")]
+    fn keep_pass_measures(&self, change: impl FnOnce(&mut PassMeasures)) {
+        let row = self.layer_row();
+        let mut kept = PASS_MEASURES.lock().unwrap_or_else(|e| e.into_inner());
+        match kept.iter_mut().find(|(r, _)| *r == row) {
+            Some((_, m)) => change(m),
+            None => {
+                let mut m = PassMeasures::default();
+                change(&mut m);
+                kept.push((row, m));
+            }
         }
     }
 
-    /// `bytes` of estimated work as the pool reserves them: scaled by what the layer-major pass
-    /// with the largest estimate reserved for its estimate.
-    pub(crate) fn as_reserved(&self, bytes: u64) -> u64 {
-        let (reserved, live) = *self
-            .layer_major_pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        as_reserved(bytes, reserved, live)
+    /// `bytes` of estimated work as a pass holds them live: scaled by what the layer-major pass
+    /// with the largest estimate held for its estimate.
+    pub(crate) fn as_held(&self, bytes: u64) -> u64 {
+        let m = self.pass_measures();
+        as_held(bytes, m.held, m.estimate)
+    }
+
+    /// Card bytes a card's pool keeps beside a prefill's live work: the most it reserved above
+    /// what a layer-major pass held live; 0 before a pass ran.
+    pub fn pool_slack(&self) -> u64 {
+        self.pass_measures().slack
     }
 
     /// [`Self::forward_prefill_layer_major`] without its measure.
@@ -1108,7 +1185,7 @@ impl GenericHeteroTransformer {
                                 }
                             }
                             if !sized && residual_on_card(cuda) {
-                                let k = self.layer_major_span(
+                                let (k, moves) = self.layer_major_span(
                                     &h,
                                     n,
                                     chunk,
@@ -1119,7 +1196,9 @@ impl GenericHeteroTransformer {
                                 sized = true;
                                 // A span past the first goes on in chunks of half the rows: the
                                 // spans read before it stay read.
-                                if k == 0 && first > 0 && self.halves_chunks_in_pass() {
+                                // A card whose layers another card takes stops the pass for the
+                                // new placement.
+                                if k == 0 && !moves && first > 0 && self.halves_chunks_in_pass() {
                                     chunk = chunk.div_ceil(2);
                                     let parts = split_chunks(
                                         c,
@@ -1278,16 +1357,17 @@ impl GenericHeteroTransformer {
         ((self.config.embedding_length + streams) * std::mem::size_of::<f32>()) as u64
     }
 
-    /// Card bytes a layer-major pass in chunks of `chunk` rows reaching position `upto` holds
-    /// beside the residuals of its span, as the pool reserves them: the work of one chunk, and
-    /// the rows waiting at a feed-forward beside it.
+    /// Card bytes a layer-major pass in chunks of `chunk` rows reaching position `upto` takes
+    /// beside the residuals of its span: the work of one chunk and the rows waiting at a
+    /// feed-forward beside it, as a pass holds them, and the blocks the pool keeps beside them.
     fn layer_major_chunk_bytes(&self, chunk: usize, upto: usize) -> u64 {
         #[cfg(feature = "gpu")]
         let waiting = (self.ffn_group_rows(chunk, upto) as u64)
             .saturating_mul(self.ffn_input_row_bytes());
         #[cfg(not(feature = "gpu"))]
         let waiting = 0;
-        self.as_reserved(self.layer_major_work(chunk, upto).saturating_add(waiting))
+        self.as_held(self.layer_major_work(chunk, upto).saturating_add(waiting))
+            .saturating_add(self.pool_slack())
     }
 
     /// The rows `h` of a prompt chunk of `n` rows at `index_pos` through layer `layer` up to its
@@ -1379,6 +1459,7 @@ impl GenericHeteroTransformer {
     /// used.
     /// A span holds no more rows than the bound an earlier pass that ran out of memory set (see
     /// [`Self::note_layer_major_short`]).
+    /// The flag says that a card does not hold one chunk and another card takes its layers.
     pub(crate) fn layer_major_span(
         &self,
         residual: &Tensor,
@@ -1387,7 +1468,7 @@ impl GenericHeteroTransformer {
         from: usize,
         upto: usize,
         left: usize,
-    ) -> usize {
+    ) -> (usize, bool) {
         let cap = self
             .layer_major_rows
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -1396,20 +1477,19 @@ impl GenericHeteroTransformer {
             let _ = (residual, rows, from, upto);
             let short = LAYER_MAJOR_SHORT_FROM.with(|s| s.get());
             if short.is_some_and(|(at, widest)| from >= at && chunk > widest) {
-                return 0;
+                return (0, false);
             }
             let k = (sized / chunk.max(1)).clamp(1, left.max(1));
-            return span_within(k, chunk, cap);
+            return (span_within(k, chunk, cap), false);
         }
-        // The pool reserves more than the pass holds live: the bytes are counted as it reserves
-        // them.
-        let row_bytes = self.as_reserved(
+        // The bytes are counted as a pass holds them live.
+        let row_bytes = self.as_held(
             (residual.elem_count() * residual.dtype().size_in_bytes() / rows.max(1)) as u64,
         );
         let work = self.layer_major_chunk_bytes(chunk, upto);
         let rooms = self.layer_major_rooms();
         if rooms.is_empty() {
-            return span_within(left, chunk, cap);
+            return (span_within(left, chunk, cap), false);
         }
         let end_of = |k: usize| (from + k * chunk).min(upto);
         // The cards that do not hold a span of `k` chunks, with their free bytes.
@@ -1419,7 +1499,7 @@ impl GenericHeteroTransformer {
                 .iter()
                 .copied()
                 .filter(|&(card, free)| {
-                    let grows = self.as_reserved(
+                    let grows = self.as_held(
                         growth
                             .iter()
                             .find(|(c, _)| *c == card)
@@ -1431,18 +1511,37 @@ impl GenericHeteroTransformer {
                 .collect()
         };
         // A card that does not hold one chunk's work stops the pass before it reads on.
-        // The caller then reads the prompt in smaller chunks, down to the smallest.
-        if chunk > 1 {
-            // PLACEMENT-EXEMPT: the tightest card only names the card that is short; no card is chosen.
-            if let Some(&(card, free)) = short_of(1).iter().min_by_key(|&&(_, free)| free) {
+        // The caller then places the model again when another card takes the short card's
+        // layers, and reads the prompt in smaller chunks otherwise.
+        // A chunk of 1 row stops the pass only when another card takes them.
+        // PLACEMENT-EXEMPT: the tightest card only names the card that is short; no card is chosen.
+        if let Some(&(card, free)) = short_of(1).iter().min_by_key(|&&(_, free)| free) {
+            // A model placed again sizes its chunks anew: the card that takes the layers needs
+            // room for them beside the work of the smallest chunk, one tile of rows.
+            let tile = crate::inference::engine::model_backend::prefill_tile_rows();
+            let least = self.layer_major_chunk_bytes(chunk.min(tile), upto);
+            let moves = rooms.iter().any(|&(other, other_free)| {
+                other != card
+                    && crate::inference::place::recover::moves_off(
+                        card,
+                        Some(work.saturating_sub(free)),
+                        other_free,
+                        least,
+                    )
+            });
+            if chunk > 1 || moves {
                 tracing::info!(
                     "prefill from position {from} layer by layer: card {card} has {} MB beside a \
-                     chunk's {} MB of work to position {upto}; the pass reads smaller chunks",
+                     chunk's {} MB of work to position {upto}; {}",
                     free >> 20,
-                    work >> 20
+                    work >> 20,
+                    match moves {
+                        true => "another card takes its layers",
+                        false => "the pass reads smaller chunks",
+                    }
                 );
                 crate::inference::place::vram_manager::note_card_oom(card);
-                return 0;
+                return (0, moves);
             }
         }
         let k = span_within(most_chunks(left, |k| short_of(k).is_empty()), chunk, cap);
@@ -1490,7 +1589,7 @@ impl GenericHeteroTransformer {
             true => tracing::info!("{line}"),
             false => tracing::debug!("{line}"),
         }
-        k
+        (k, false)
     }
 
     /// Whether a layer-major pass may cut its chunks in halves part way through: every row's
@@ -2124,7 +2223,7 @@ impl GenericHeteroTransformer {
     ) -> usize {
         let chunk = chunk.max(1);
         let chunks = (upto - from).div_ceil(chunk).max(1);
-        let row_bytes = self.as_reserved(self.layer_major_row_bytes());
+        let row_bytes = self.as_held(self.layer_major_row_bytes());
         let work = self.layer_major_chunk_bytes(chunk, upto);
         let rooms = self.layer_major_rooms();
         let fits = |k: usize| {
@@ -2135,7 +2234,7 @@ impl GenericHeteroTransformer {
                 card_holds_span(
                     free.saturating_add(more),
                     work,
-                    self.as_reserved(grows),
+                    self.as_held(grows),
                     (k * chunk) as u64,
                     row_bytes,
                 )
@@ -2155,7 +2254,7 @@ impl GenericHeteroTransformer {
         let work = self.layer_major_chunk_bytes(chunk, upto);
         let growth = self.history_growth_by_card((from + chunk).min(upto));
         self.layer_major_rooms().iter().all(|&(card, free)| {
-            let grows = self.as_reserved(
+            let grows = self.as_held(
                 growth
                     .iter()
                     .find(|(c, _)| *c == card)
@@ -2238,6 +2337,7 @@ impl GenericHeteroTransformer {
     /// Notes, on the card that ran out of memory, what a prefill forward of `rows` rows reaching
     /// position `upto` needed there, and what it lacked: its measured need less the room the
     /// card has.
+    /// The need holds the blocks the card's pool keeps beside the forward's work.
     /// The recovery judges the card by the need once the card's pool is handed back.
     /// The re-plan after it makes the card keep what it lacked more back.
     pub fn note_prefill_shortfall(&self, rows: usize, upto: usize) {
@@ -2246,7 +2346,8 @@ impl GenericHeteroTransformer {
         };
         let need = (self.prefill_shape().bytes_per_token as u64 + self.prefill_row_bytes_at(upto))
             .saturating_mul(rows as u64)
-            .saturating_add(self.prefill_history_bytes(upto));
+            .saturating_add(self.prefill_history_bytes(upto))
+            .saturating_add(self.pool_slack());
         // What the driver has free: a pool's unused blocks may not hold the allocation.
         let room = crate::inference::place::vram_manager::free_on(card).unwrap_or(0);
         let lacked = need.saturating_sub(room);
@@ -2293,14 +2394,19 @@ impl GenericHeteroTransformer {
     pub fn prefill_shape_before_a_forward(
         &self,
     ) -> crate::inference::engine::model_backend::PrefillShape {
-        use crate::inference::engine::model_backend::{LayerRow, PrefillShape};
+        crate::inference::engine::model_backend::PrefillShape::before_a_forward(&self.layer_row())
+    }
+
+    /// What one row of a prompt makes in this model's widest layer.
+    pub(crate) fn layer_row(&self) -> crate::inference::engine::model_backend::LayerRow {
+        use crate::inference::engine::model_backend::LayerRow;
         let experts = self
             .layers
             .iter()
             .filter_map(|l| l.moe.as_ref())
             .map(|m| (m.n_experts, m.n_experts_used, m.expert_ffn_dim))
             .max_by_key(|&(_, used, width)| used * width);
-        PrefillShape::before_a_forward(&LayerRow {
+        LayerRow {
             hidden: self.config.embedding_length,
             streams: self.config.hyper.map_or(1, |h| h.streams),
             attention: self
@@ -2316,7 +2422,7 @@ impl GenericHeteroTransformer {
                 .max()
                 .unwrap_or(0),
             experts,
-        })
+        }
     }
 
     /// Embed `tokens` -> `[b, hidden]` on the layer-compute device in F16 (the
@@ -5573,14 +5679,14 @@ impl GenericHeteroTransformer {
 
 #[cfg(test)]
 mod prefill_fit_tests {
-    use super::{as_reserved, PrefillFit, PrefillTerms};
+    use super::{as_held, PrefillFit, PrefillTerms};
 
-    /// Estimated work is counted as the pool reserved it against its estimate over a pass.
+    /// Estimated work is counted as a pass held it live against its estimate.
     #[test]
-    fn work_is_counted_as_the_pool_reserves_it() {
-        assert_eq!(as_reserved(1000, 0, 0), 1000);
-        assert_eq!(as_reserved(1000, 900, 1000), 900);
-        assert_eq!(as_reserved(1000, 2048, 1797), 1139);
+    fn work_is_counted_as_a_pass_holds_it() {
+        assert_eq!(as_held(1000, 0, 0), 1000);
+        assert_eq!(as_held(1000, 900, 1000), 900);
+        assert_eq!(as_held(1000, 2048, 1797), 1139);
     }
 
     /// Forwards of few rows far into a prompt keep most of their bytes for the history: the fit

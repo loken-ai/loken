@@ -2235,8 +2235,11 @@ impl GenericBackend {
         };
         // A chunk a layer-major pass would refuse is halved before it runs, as the refusal
         // would halve it, so the prompt is read in the same chunks without the refused tries.
+        // A card that does not hold a chunk of 1 row keeps the chunk: the pass's refusal then
+        // places the model again.
         let mut first = first;
-        while !self.0.layer_major_holds_chunk(first, from, to) {
+        let floor = self.0.layer_major_holds_chunk(1, from, to);
+        while floor && !self.0.layer_major_holds_chunk(first, from, to) {
             match halved_chunk(first) {
                 Some(half) => first = half,
                 None => break,
@@ -2301,14 +2304,17 @@ impl GenericBackend {
         let history = self.prefill_history_bytes(from + tokens);
         // A prompt read layer by layer keeps every row's residual between layers beside the
         // chunk's work: the whole prompt then crosses each layer's experts once.
-        // The pool reserves more than the work holds live: the need is counted as it reserves.
+        // The need is counted as a pass holds it live, with the blocks the pool keeps beside it.
         let span = (tokens as u64).saturating_mul(self.0.layer_major_row_bytes());
         let at_end = self.0.prefill_row_bytes_at(from + tokens);
-        let need = self.0.as_reserved(
-            self.chunk_need(rows, history)
-                .saturating_add(rows as u64 * at_end)
-                .saturating_add(span),
-        );
+        let need = self
+            .0
+            .as_held(
+                self.chunk_need(rows, history)
+                    .saturating_add(rows as u64 * at_end)
+                    .saturating_add(span),
+            )
+            .saturating_add(self.0.pool_slack());
         let least = self
             .chunk_need(rows.min(prefill_tile_rows()), history)
             .saturating_add(rows.min(prefill_tile_rows()) as u64 * at_end);
