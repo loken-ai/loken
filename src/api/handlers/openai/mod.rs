@@ -434,13 +434,12 @@ pub(crate) async fn chat_completion_at(
             .prepare_prompt(&model_name, None, &chat_prompt_spec(&request))
             .await
             .prompt;
-        let max_tokens = body["max_completion_tokens"]
-            .as_u64()
-            .or_else(|| body["max_tokens"].as_u64())
-            .map_or_else(
-                || crate::distributed::rate_meter::expected_output_tokens(&model_name),
-                |m| m as u32,
-            );
+        let max_tokens = crate::distributed::rate_meter::priced_output_tokens(
+            &model_name,
+            body["max_completion_tokens"]
+                .as_u64()
+                .or_else(|| body["max_tokens"].as_u64()),
+        );
         if let Some(relayed) = super::route_to_holder(
             &state,
             &headers,
@@ -1047,9 +1046,9 @@ pub(crate) async fn text_completions_at(
     {
         let model_name = state.served_model_id(&model).await;
         let prompt_text = fim_wrapped(&body, completion_prompt_text(&body).unwrap_or_default());
-        let max_tokens = body["max_tokens"].as_u64().map_or_else(
-            || crate::distributed::rate_meter::expected_output_tokens(&model_name),
-            |m| m as u32,
+        let max_tokens = crate::distributed::rate_meter::priced_output_tokens(
+            &model_name,
+            body["max_tokens"].as_u64(),
         );
         if let Some(relayed) = super::route_to_holder(
             &state,

@@ -244,6 +244,19 @@ pub fn expected_output_tokens(model: &str) -> u32 {
     snapshot(model).mean_output_tokens.round() as u32
 }
 
+/// The tokens a request with the cap `cap` is priced at on `model`: the measured mean, no more
+/// than the cap.
+/// A cap is a bound, not a prediction: a client may set it to the whole context left.
+/// Before anything has run, the cap prices the request, and without a cap its prompt alone.
+pub fn priced_output_tokens(model: &str, cap: Option<u64>) -> u32 {
+    let expected = expected_output_tokens(model);
+    match cap {
+        Some(cap) if expected > 0 => expected.min(u32::try_from(cap).unwrap_or(u32::MAX)),
+        Some(cap) => u32::try_from(cap).unwrap_or(u32::MAX),
+        None => expected,
+    }
+}
+
 pub fn snapshot(model: &str) -> Rates {
     with_rates(|all| all.get(model).copied().unwrap_or_default())
 }
@@ -257,6 +270,18 @@ pub fn all() -> HashMap<String, Rates> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cap set to the context left prices a request at the answers measured, not at the cap.
+    #[test]
+    fn a_request_is_priced_at_the_answers_measured_within_its_cap() {
+        let m = "priced:test";
+        assert_eq!(priced_output_tokens(m, Some(244_586)), 244_586);
+        assert_eq!(priced_output_tokens(m, None), 0);
+        record_generation(m, 100.0, 50.0, 120);
+        assert_eq!(priced_output_tokens(m, Some(244_586)), 120);
+        assert_eq!(priced_output_tokens(m, Some(16)), 16);
+        assert_eq!(priced_output_tokens(m, None), 120);
+    }
 
     /// The meter must not be moved by a generation that measured nothing: an infinite or zero
     /// rate is an artefact of a reply too short to time, not a property of the machine.

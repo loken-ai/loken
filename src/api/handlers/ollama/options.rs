@@ -108,11 +108,9 @@ pub(crate) async fn ollama_chat(
                 .options
                 .as_ref()
                 .and_then(|o| o.get("num_predict"))
-                .and_then(serde_json::Value::as_u64)
-                .map_or_else(
-                    || crate::distributed::rate_meter::expected_output_tokens(&model_name),
-                    |m| m as u32,
-                );
+                .and_then(serde_json::Value::as_u64);
+            let max_tokens =
+                crate::distributed::rate_meter::priced_output_tokens(&model_name, max_tokens);
             let body = serde_json::to_value(&request)
                 .map_err(|e| ApiError::Internal(format!("forward: {e}")))?;
             if let Some(relayed) = crate::api::handlers::route_to_holder(
@@ -1001,11 +999,9 @@ pub(crate) async fn ollama_generate(
                 .options
                 .as_ref()
                 .and_then(|o| o.get("num_predict"))
-                .and_then(serde_json::Value::as_u64)
-                .map_or_else(
-                    || crate::distributed::rate_meter::expected_output_tokens(&model_name),
-                    |m| m as u32,
-                );
+                .and_then(serde_json::Value::as_u64);
+            let max_tokens =
+                crate::distributed::rate_meter::priced_output_tokens(&model_name, max_tokens);
             // The request is re-serialised from the parsed form rather than relayed as raw
             // bytes. Both nodes run the same build, so a field one understands the other
             // does too.
