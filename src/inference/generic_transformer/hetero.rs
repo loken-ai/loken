@@ -1474,14 +1474,14 @@ impl GenericHeteroTransformer {
         let line = format!(
             "prefill from position {from} layer by layer in a span of {} of its {} rows: a row \
              keeps {row_bytes} B between layers on a card, the tightest card has {} MB beside a \
-             chunk's {} MB of work ({} MB of history read back, in tiles: {}) and {} MB its \
+             chunk's {} MB of work ({} MB of history read back whole: {}) and {} MB its \
              caches grow by to position {}, spans bound to {cap} rows",
             k * chunk,
             left * chunk,
             tightest >> 20,
             work >> 20,
             self.prefill_history_bytes(upto) >> 20,
-            self.history_read_in_tiles(),
+            self.reads_history_whole(),
             growth >> 20,
             end_of(k)
         );
@@ -2064,11 +2064,17 @@ impl GenericHeteroTransformer {
 
     /// Card bytes a layer of a prefill reaching position `upto` reads its cache history into:
     /// the K and V rows of every position before it, in F16.
+    /// A model whose layers read their history where it lies, or a tile at a time, reads none
+    /// whole: a tile follows the rows of the chunk, which their own bytes count.
     /// The prefill forwards' measured share per position, when it is more, stands for it.
     pub fn prefill_history_bytes(&self, upto: usize) -> u64 {
         let (_, n_kv, head_dim) = self.kv_layout();
-        let read_back =
-            (2 * upto * n_kv * head_dim * crate::tensor::DType::F16.size_in_bytes()) as u64;
+        let read_back = match self.reads_history_whole() {
+            false => 0,
+            true => {
+                (2 * upto * n_kv * head_dim * crate::tensor::DType::F16.size_in_bytes()) as u64
+            }
+        };
         let measured = self
             .prefill_fit
             .lock()
@@ -2076,6 +2082,23 @@ impl GenericHeteroTransformer {
             .terms()
             .map_or(0, |t| t.per_position * upto as u64);
         read_back.max(measured)
+    }
+
+    /// Whether a layer on a card reads its whole history back before it attends: a quantised
+    /// cache the card has no kernel to walk in tiles.
+    /// A cache in the model's own width is read where it lies.
+    pub(super) fn reads_history_whole(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.layers
+                .iter()
+                .zip(&self.layer_devs)
+                .filter(|(_, d)| matches!(d, LayerDevice::Cuda(_)))
+                .filter_map(|(l, _)| l.quant_kv.as_ref().map(|q| (l, q)))
+                .any(|(l, q)| q.q8().is_none_or(|q| q.history_tile(1, l.n_head) == 0))
+        }
+        #[cfg(not(feature = "gpu"))]
+        true
     }
 
     /// Card bytes each row of a prefill forward reaching position `upto` makes against the
