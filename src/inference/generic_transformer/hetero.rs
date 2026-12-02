@@ -915,6 +915,8 @@ impl GenericHeteroTransformer {
         // The pass is measured from pools handed back: what the pool then reserves above the
         // live bytes it held at the start is what the pass needed of the card, the free blocks
         // the hand-back could not return included.
+        // The masks of the forward before go first: the pool hands back what they held.
+        self.mask_cache.clear();
         #[cfg(feature = "gpu")]
         let marks: Vec<(usize, u64, u64)> = {
             self.hand_back_pools();
@@ -932,6 +934,8 @@ impl GenericHeteroTransformer {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         let out = self.read_layer_major(ids, index_pos, chunk);
+        // A chunk's masks serve no step after the pass.
+        self.mask_cache.clear();
         #[cfg(feature = "gpu")]
         {
             // A pass that failed says what it held on each card at its most, beside what the
