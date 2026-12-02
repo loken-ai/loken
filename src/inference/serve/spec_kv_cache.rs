@@ -109,6 +109,21 @@ impl SpecKvSnapshot {
     }
 }
 
+/// Takes the card buffers made while it lives from the pool of kept data of their card.
+#[cfg(feature = "gpu")]
+fn keeping() -> crate::tensor::cuda::Keeping {
+    crate::tensor::cuda::Keeping::on()
+}
+
+/// Without cards, buffers have no pool to come from.
+#[cfg(not(feature = "gpu"))]
+struct Keeping;
+
+#[cfg(not(feature = "gpu"))]
+fn keeping() -> Keeping {
+    Keeping
+}
+
 #[cfg(test)]
 thread_local! {
     /// The bytes a cache growing on a card finds there, for a test standing for a card short of
@@ -228,6 +243,7 @@ impl SpecKvCache {
         device: &Device,
     ) -> Result<()> {
         let shape = [1, n_kv, self.max_seq_len, head_dim];
+        let _kept = keeping();
         self.k = Some(Tensor::zeros_on(&shape[..], dtype, device)?);
         self.v = Some(Tensor::zeros_on(&shape[..], dtype, device)?);
         self.dim = 2;
@@ -623,6 +639,7 @@ impl SpecKvCache {
         if self.k.is_none() {
             let mut shape = dims.to_vec();
             shape[dim] = self.max_seq_len;
+            let _kept = keeping();
             let k_buf = Tensor::zeros_on(&shape[..], k_new.dtype(), &k_new.device())?;
             let v_buf = Tensor::zeros_on(&shape[..], v_new.dtype(), &v_new.device())?;
             self.k = Some(k_buf);
@@ -725,6 +742,7 @@ impl SpecKvCache {
             }
         }
         // The grown buffers are made at their size and take the old rows in place.
+        let _kept = keeping();
         let mut shape = k_old.dims().to_vec();
         shape[dim] = self.max_seq_len + grow;
         let k_new = Tensor::zeros_on(&shape[..], k_old.dtype(), &k_old.device())?;
@@ -899,6 +917,7 @@ impl SpecKvCache {
         let dim = self.dim;
         let mut shape = k.dims().to_vec();
         let (dtype, device) = (k.dtype(), k.device().clone());
+        let _kept = keeping();
         if held == 0 {
             self.k = None;
             self.v = None;
@@ -993,6 +1012,7 @@ impl SpecKvCache {
         if self.k.is_none() {
             let mut shape = dims.to_vec();
             shape[dim] = self.max_seq_len;
+            let _kept = keeping();
             self.k = Some(Tensor::zeros_on(
                 &shape[..],
                 k_new.dtype(),

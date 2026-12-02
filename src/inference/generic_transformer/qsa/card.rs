@@ -178,6 +178,7 @@ impl SparseAttention {
         let m = self.meta;
         let hd = m.head_dim;
         let blocks = tokens / m.block + 2;
+        let _kept = crate::tensor::cuda::Keeping::on();
         let on_card = |v: &[f32]| Tensor::from_slice(v, (hd,), &Device::Cpu)?.to_device(dev);
         self.card_births += 1;
         self.card = Some(CardIndexer {
@@ -251,6 +252,7 @@ impl SparseAttention {
         if groups <= have {
             return Ok(());
         }
+        let _kept = crate::tensor::cuda::Keeping::on();
         let grown = Tensor::zeros_on((groups, m.head_dim, 32), DType::F32, &card.dev)?;
         grown.slice_set(&card.pooled, 0, 0)?;
         card.pooled = grown;

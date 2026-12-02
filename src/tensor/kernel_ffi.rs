@@ -358,7 +358,7 @@ impl CudaDevice {
         // A card that runs out gets back what its pool and scratch keep free, and the allocation
         // runs once more, as every storage-level allocation does.
         crate::tensor::cuda::with_oom_retry(&self.0, "alloc_zeros", || {
-            self.0.stream().alloc_zeros::<T>(len)
+            crate::tensor::cuda::card_zeros::<T>(&self.0, len)
         })
     }
 
@@ -407,7 +407,7 @@ impl CudaDevice {
         // A card that runs out gets back what its pool and scratch keep free, and the allocation
         // runs once more, as every storage-level allocation does.
         crate::tensor::cuda::with_oom_retry(&self.0, "alloc", || unsafe {
-            self.0.stream().alloc::<T>(len)
+            crate::tensor::cuda::card_uninit::<T>(&self.0, len)
         })
     }
 

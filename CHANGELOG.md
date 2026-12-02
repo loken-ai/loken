@@ -46,6 +46,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Serving: keep a conversation's caches apart so a card gives back a prompt's buffers.
 - Prefill: read a long prompt in full chunks when the history is read in place.
 - Placement: count as free only the card memory its driver can allocate.
 - Prefill: free the card's pooled blocks before an expert scratch instead of failing it.

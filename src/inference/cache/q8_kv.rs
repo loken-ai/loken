@@ -244,6 +244,7 @@ impl Q8KvCache {
         let cuda_device = device
             .as_cuda_device()
             .map_err(|_| anyhow!("Q8KvCache: CUDA device required"))?;
+        let _kept = crate::tensor::cuda::Keeping::on();
         let initial_capacity = INITIAL_CAPACITY_TOKENS.min(max_seq_len).max(1);
         let kv_bytes =
             initial_capacity * n_kv_heads * (head_dim / Q8_0_BLOCK_SIZE) * Q8_0_TYPE_SIZE;
@@ -381,6 +382,7 @@ impl Q8KvCache {
         else {
             return Ok(());
         };
+        let _kept = crate::tensor::cuda::Keeping::on();
         let token_bytes = self.n_kv_heads * (self.head_dim / Q8_0_BLOCK_SIZE) * Q8_0_TYPE_SIZE;
         // The amortized geometric target first (doubling keeps appends O(1)), then the
         // minimal capacity that holds `new_cap`.
@@ -1136,6 +1138,7 @@ impl Q8KvCache {
         let Some(target) = self.core.shrink_target(cap, keep) else {
             return Ok(false);
         };
+        let _kept = crate::tensor::cuda::Keeping::on();
         let token_bytes = self.token_bytes();
         let bytes = target * token_bytes;
         let used = keep.max(self.core.len()).min(self.core.cap()) * token_bytes;
@@ -1204,6 +1207,7 @@ impl Q8KvCache {
         if len == 0 {
             return Ok(None);
         }
+        let _kept = crate::tensor::cuda::Keeping::on();
         let bytes = len * self.token_bytes();
         let copy = |src: &CudaSlice<u8>| -> Result<CudaSlice<u8>> {
             let mut dst = self.cuda_device.alloc_zeros::<u8>(bytes)?;

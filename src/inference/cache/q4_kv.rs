@@ -340,6 +340,7 @@ impl Q4KvCache {
         let cuda_device = device
             .as_cuda_device()
             .map_err(|_| anyhow!("Q4KvCache: CUDA device required"))?;
+        let _kept = crate::tensor::cuda::Keeping::on();
 
         // Round up to a multiple of 32 so every slot has a home in
         // k_q4_blocks. Initial capacity is INITIAL_CAPACITY_TOKENS
@@ -405,6 +406,7 @@ impl Q4KvCache {
         else {
             return Ok(());
         };
+        let _kept = crate::tensor::cuda::Keeping::on();
         // The amortized geometric target first, then the minimal capacity that holds
         // `new_cap_tokens`.
         // The minimal size runs once more after the card's free pool blocks go back.
@@ -989,6 +991,7 @@ impl Q4KvCache {
         if len == 0 {
             return Ok(None);
         }
+        let _kept = crate::tensor::cuda::Keeping::on();
         let (k_bytes, residual_elems, v_bytes) = self.raw_extent(len);
         let copy = |src: &CudaSlice<u8>, n: usize| -> Result<Option<CudaSlice<u8>>> {
             if n == 0 {

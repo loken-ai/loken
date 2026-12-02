@@ -40,6 +40,7 @@ pub(super) fn emergency_reclaim(dev: &CudaDevice) {
 /// cached for transients is available to a graph's allocations and to other allocators.
 pub fn trim_pool(ordinal: usize) {
     trim_pool_to(ordinal, 0);
+    trim_kept_pool(ordinal);
 }
 
 /// Gives the device's default memory pool back the blocks it holds free until it reserves `keep`
@@ -75,6 +76,172 @@ pub fn trim_pool_to(ordinal: usize, keep: u64) {
             CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
             &threshold as *const u64 as *mut std::ffi::c_void,
         );
+    }
+}
+
+thread_local! {
+    static KEEPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the card buffers this thread makes come from the pool of kept data of their
+/// card.
+///
+/// The pool of kept data holds the buffers that outlive a pass: the caches of a conversation.
+/// The default pool then holds a pass's transients alone, and a trim gives back all it keeps.
+pub struct Keeping(bool);
+
+impl Keeping {
+    /// Starts taking this thread's card buffers from the pools of kept data.
+    pub fn on() -> Self {
+        Self(KEEPING.with(|k| k.replace(true)))
+    }
+}
+
+impl Drop for Keeping {
+    fn drop(&mut self) {
+        KEEPING.with(|k| k.set(self.0));
+    }
+}
+
+/// The pools of kept data made so far, by card ordinal.
+fn kept_pools() -> std::sync::MutexGuard<'static, std::collections::HashMap<usize, usize>> {
+    static POOLS: OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        OnceLock::new();
+    POOLS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The pool of kept data of card `ordinal`, made on first use.
+fn kept_pool(
+    ordinal: usize,
+) -> std::result::Result<
+    crate::tensor::gpu_runtime::driver::sys::CUmemoryPool,
+    crate::tensor::gpu_runtime::driver::DriverError,
+> {
+    use crate::tensor::gpu_runtime::driver::{sys, DriverError};
+    let mut pools = kept_pools();
+    if let Some(&p) = pools.get(&ordinal) {
+        return Ok(p as sys::CUmemoryPool);
+    }
+    let mut props: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
+    props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+    props.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+    props.location.id = ordinal as i32;
+    let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
+    let r = unsafe { sys::cuMemPoolCreate(&mut pool, &props) };
+    if r != sys::CUresult::CUDA_SUCCESS {
+        return Err(DriverError(r));
+    }
+    pools.insert(ordinal, pool as usize);
+    Ok(pool)
+}
+
+/// Destroys the pool of kept data of card `ordinal`; the next kept buffer makes a new one.
+pub fn release_kept_pool(ordinal: usize) {
+    if let Some(p) = kept_pools().remove(&ordinal) {
+        let _ = unsafe {
+            crate::tensor::gpu_runtime::driver::sys::cuMemPoolDestroy(
+                p as crate::tensor::gpu_runtime::driver::sys::CUmemoryPool,
+            )
+        };
+    }
+}
+
+/// Gives card `ordinal` the free blocks its pool of kept data holds.
+fn trim_kept_pool(ordinal: usize) {
+    if let Some(&p) = kept_pools().get(&ordinal) {
+        let _ = unsafe {
+            crate::tensor::gpu_runtime::driver::sys::cuMemPoolTrimTo(
+                p as crate::tensor::gpu_runtime::driver::sys::CUmemoryPool,
+                0,
+            )
+        };
+    }
+}
+
+/// `bytes` bytes from the pool of kept data of `dev`, zeroed when `zeroed` is set.
+/// `None` outside a [`Keeping`], for no bytes, and on a card without a stream-ordered allocator.
+fn kept_bytes(
+    dev: &CudaDevice,
+    bytes: usize,
+    zeroed: bool,
+) -> Option<
+    std::result::Result<
+        crate::tensor::gpu_runtime::driver::sys::CUdeviceptr,
+        crate::tensor::gpu_runtime::driver::DriverError,
+    >,
+> {
+    use crate::tensor::gpu_runtime::driver::{sys, DriverError};
+    if !KEEPING.with(|k| k.get()) || bytes == 0 || !dev.context().has_async_alloc() {
+        return None;
+    }
+    // The pools of kept data run on the cards NVIDIA's runtime drives; another card's buffers
+    // come from its stream as before.
+    if !crate::tensor::gpu_runtime::is_nvidia_ordinal(dev.ordinal()) {
+        return None;
+    }
+    let made = || {
+        let pool = kept_pool(dev.ordinal())?;
+        dev.context().bind_to_thread()?;
+        let stream = dev.stream().cu_stream();
+        let mut ptr: sys::CUdeviceptr = 0;
+        let mut r = unsafe { sys::cuMemAllocFromPoolAsync(&mut ptr, bytes, pool, stream) };
+        // The default pool's free blocks serve no other pool: once the queued work freed them,
+        // they go back to the card first.
+        if r == sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY && !stream_capturing(dev) {
+            let _ = dev.stream().synchronize();
+            trim_pool_to(dev.ordinal(), 0);
+            r = unsafe { sys::cuMemAllocFromPoolAsync(&mut ptr, bytes, pool, stream) };
+        }
+        if r != sys::CUresult::CUDA_SUCCESS {
+            return Err(DriverError(r));
+        }
+        if zeroed {
+            let r = unsafe { sys::cuMemsetD8Async(ptr, 0, bytes, stream) };
+            if r != sys::CUresult::CUDA_SUCCESS {
+                let _ = unsafe { sys::cuMemFreeAsync(ptr, stream) };
+                return Err(DriverError(r));
+            }
+        }
+        Ok(ptr)
+    };
+    Some(made())
+}
+
+/// A zeroed array of `len` elements on `dev`, from its pool of kept data inside a [`Keeping`].
+pub(crate) fn card_zeros<
+    T: crate::tensor::gpu_runtime::driver::DeviceRepr
+        + crate::tensor::gpu_runtime::driver::ValidAsZeroBits,
+>(
+    dev: &CudaDevice,
+    len: usize,
+) -> std::result::Result<
+    crate::tensor::gpu_runtime::driver::CudaSlice<T>,
+    crate::tensor::gpu_runtime::driver::DriverError,
+> {
+    match kept_bytes(dev, len * std::mem::size_of::<T>(), true) {
+        Some(ptr) => Ok(unsafe { dev.stream().upgrade_device_ptr::<T>(ptr?, len) }),
+        None => dev.stream().alloc_zeros(len),
+    }
+}
+
+/// An array of `len` elements on `dev` left as the card holds it, from its pool of kept data
+/// inside a [`Keeping`].
+///
+/// # Safety
+/// Every element must be written before it is read.
+pub(crate) unsafe fn card_uninit<T: crate::tensor::gpu_runtime::driver::DeviceRepr>(
+    dev: &CudaDevice,
+    len: usize,
+) -> std::result::Result<
+    crate::tensor::gpu_runtime::driver::CudaSlice<T>,
+    crate::tensor::gpu_runtime::driver::DriverError,
+> {
+    match kept_bytes(dev, len * std::mem::size_of::<T>(), false) {
+        Some(ptr) => Ok(unsafe { dev.stream().upgrade_device_ptr::<T>(ptr?, len) }),
+        None => unsafe { dev.stream().alloc(len) },
     }
 }
 
@@ -716,6 +883,7 @@ fn reset_card(ordinal: usize) -> bool {
     }
     let freed = super::quant::release_host_buffers(ordinal, ctx as usize);
     crate::tensor::quantized::release_lent_pool(ordinal);
+    release_kept_pool(ordinal);
     unsafe {
         let mut popped: sys::CUcontext = std::ptr::null_mut();
         let _ = sys::cuCtxPopCurrent_v2(&mut popped);

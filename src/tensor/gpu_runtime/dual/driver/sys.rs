@@ -385,6 +385,16 @@ pub unsafe fn cuStreamQuery(stream: CUstream) -> CUresult {
         hip => unsafe { hs::cuStreamQuery(stream) })
 }
 
+pub unsafe fn cuStreamSynchronize(stream: CUstream) -> CUresult {
+    on_stream!(stream, cuda => unsafe { cu::cuStreamSynchronize(cuh(stream)) },
+        hip => unsafe { hs::cuStreamSynchronize(stream) })
+}
+
+pub unsafe fn cuMemFreeAsync(dptr: CUdeviceptr, stream: CUstream) -> CUresult {
+    on_stream!(stream, cuda => unsafe { cu::cuMemFreeAsync(dptr, cuh(stream)) },
+        hip => unsafe { hs::cuMemFreeAsync(dptr, stream) })
+}
+
 pub unsafe fn cuStreamIsCapturing(
     stream: CUstream,
     status: *mut CUstreamCaptureStatus,

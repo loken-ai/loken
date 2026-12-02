@@ -57,10 +57,9 @@ macro_rules! device_dtypes {
             /// layer/token; the previous CPU-vec + upload route cost a synchronous
             /// `cuMemcpyHtoDAsync` per call.
             pub fn zeros(dev: &CudaDevice, dtype: DType, n: usize) -> Result<Self> {
-                let stream = dev.stream();
                 Ok(match dtype {
                     $(DType::$variant => Self::$variant(with_oom_retry(dev, "alloc_zeros", || {
-                        stream.alloc_zeros(n)
+                        card_zeros(dev, n)
                     })?),)+
                     DType::F64 => {
                         return Err(Error("cuda alloc_zeros: f64 not device-supported".into()))
@@ -71,12 +70,11 @@ macro_rules! device_dtypes {
             /// Uninitialized typed device buffer (callers must overwrite every
             /// element - the cat/assembly outputs do).
             pub fn alloc_uninit(dev: &CudaDevice, dtype: DType, n: usize) -> Result<Self> {
-                let stream = dev.stream();
                 // SAFETY: documented contract - every element is written by the
                 // caller's follow-up kernels before any read.
                 Ok(match dtype {
                     $(DType::$variant => Self::$variant(with_oom_retry(dev, "alloc", || unsafe {
-                        stream.alloc(n)
+                        card_uninit(dev, n)
                     })?),)+
                     DType::F64 => return Err(Error("cuda alloc: f64 not device-supported".into())),
                 })

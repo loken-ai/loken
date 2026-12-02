@@ -1090,6 +1090,14 @@ pub unsafe fn cuStreamQuery(stream: CUstream) -> CUresult {
     unsafe { hip!(hipStreamQuery(stream)) }
 }
 
+pub unsafe fn cuStreamSynchronize(stream: CUstream) -> CUresult {
+    unsafe { hip!(hipStreamSynchronize(stream)) }
+}
+
+pub unsafe fn cuMemFreeAsync(dptr: CUdeviceptr, stream: CUstream) -> CUresult {
+    unsafe { hip!(hipFreeAsync(dptr as usize as *mut c_void, stream)) }
+}
+
 pub unsafe fn cuStreamIsCapturing(
     stream: CUstream,
     status: *mut CUstreamCaptureStatus,

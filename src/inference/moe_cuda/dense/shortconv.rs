@@ -155,9 +155,11 @@ pub(crate) fn delta_net_launch(
     let o_slice = unsafe { dev.alloc::<f32>(n_tokens * h * s_v) }?;
     // In place, the state is written where it was read: each warp owns a column of it, reads
     // the column into registers first and writes it back last.
+    // A new state outlives the forward: it comes from the pool of kept data.
     let ns_slice = if in_place {
         None
     } else {
+        let _kept = crate::tensor::cuda::Keeping::on();
         Some(unsafe { dev.alloc::<f32>(h * s_v * s_v) }?)
     };
     let stream = dev.cuda_stream().cu_stream() as i64;
@@ -266,9 +268,11 @@ pub fn fused_conv_silu(
     }
     let out_slice = unsafe { dev.alloc::<f32>(seq * c) }?;
     // In place, each channel reads its whole row of state before it writes it back.
+    // A new state outlives the forward: it comes from the pool of kept data.
     let ncs_slice = if in_place {
         None
     } else {
+        let _kept = crate::tensor::cuda::Keeping::on();
         Some(unsafe { dev.alloc::<f32>(c * (k - 1)) }?)
     };
     let stream = dev.cuda_stream().cu_stream() as i64;
