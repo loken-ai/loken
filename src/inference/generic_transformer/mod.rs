@@ -135,6 +135,8 @@ mod loader;
 #[cfg(test)]
 mod loading_tests;
 #[cfg(test)]
+mod loader_expert_copies_tests;
+#[cfg(test)]
 pub(crate) mod mimi_class_tests;
 pub mod mixer;
 pub mod mla;

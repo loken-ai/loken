@@ -598,6 +598,7 @@ impl<'a> TensorSource<'a> {
                 &Device::Cpu,
                 part.owner.as_ref(),
             )?;
+            // MEMORY: bounded by 1 norm vector.
             // CONVERSION: widened to F32 on the host, one added (declared above).
             let read = (stored.dequantize(&Device::Cpu)?.to_dtype(DType::F32)? + 1.0)?;
             // CONVERSION: held F32 on the reader's device (declared above).
@@ -631,6 +632,7 @@ impl<'a> TensorSource<'a> {
                 &Device::Cpu,
                 part.owner.as_ref(),
             )?;
+            // MEMORY: bounded by 1 norm scale or bias vector.
             // CONVERSION: widened to F32 on the host first (declared below).
             let wide = stored.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?;
             let n = wide.elem_count() as u64;
@@ -660,6 +662,7 @@ impl<'a> TensorSource<'a> {
                 &Device::Cpu,
                 part.owner.as_ref(),
             )?;
+            // MEMORY: bounded by 1 weight of 1 layer, planned at F32 for this class.
             // CONVERSION: widened to F32 on the host first (declared below).
             let wide = stored.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?;
             let n = wide.elem_count() as u64;
@@ -718,6 +721,7 @@ impl<'a> TensorSource<'a> {
             &Device::Cpu,
             None,
         )?;
+        // MEMORY: bounded by 1 vector of output scales.
         // CONVERSION: the scales are a small vector, read once as F32 values.
         let values = stored
             .dequantize(&Device::Cpu)?
@@ -820,11 +824,59 @@ fn scaled_onto(
         return Ok(qt);
     }
     // CONVERSION: decoded on the host, the output scales folded in, held in `to` on the card.
-    let mut values = qt.dequantize(&Device::Cpu)?;
-    if let Some(s) = &scale {
-        values = s.fold(&values)?;
-    }
-    QTensor::quantize_onto(&values, to, device)
+    let host = rebuilt_by_rows(&qt, scale.as_ref(), to)?;
+    drop(qt);
+    QTensor::from_native(std::sync::Arc::new(host), device)
+}
+
+/// The blocks of `qt` in `to` on the host, each row times its factor in `scale`.
+///
+/// A row is decoded to F32 and encoded in `to` by the worker that takes it.
+/// The host holds the blocks of `to` and 1 row of F32 per worker, whatever the size of `qt`.
+/// A stack of experts is rebuilt row by row like a matrix: no expert is decoded whole.
+fn rebuilt_by_rows(
+    qt: &QTensor,
+    scale: Option<&crate::tensor::quantized::OutScale>,
+    to: crate::tensor::quantized::GgmlDType,
+) -> crate::tensor::Result<crate::tensor::quantized::QHostTensor> {
+    use rayon::prelude::*;
+    let dims = qt.shape().dims().to_vec();
+    let from = qt.dtype();
+    let last = dims.last().copied().unwrap_or(1).max(1);
+    // A row that is not whole blocks of both formats is read as 1 row of all the values.
+    let by_rows = last.is_multiple_of(from.block_size()) && last.is_multiple_of(to.block_size());
+    let cols = match by_rows {
+        true => last,
+        false => qt.shape().elem_count().max(1),
+    };
+    // The rows of 1 expert of a stack, or of the whole matrix.
+    let rows = match dims.len() {
+        n if n >= 2 => dims[n - 2].max(1),
+        _ => 1,
+    };
+    let stored = qt.data()?;
+    let from_row = cols / from.block_size() * from.type_size();
+    let to_row = cols / to.block_size() * to.type_size();
+    crate::tensor::quantized::QHostTensor::filled(to, dims.clone(), |out| {
+        out.par_chunks_mut(to_row)
+            .zip(stored.par_chunks(from_row))
+            .enumerate()
+            .try_for_each(|(i, (dst, src))| {
+                // MEMORY: bounded by 1 row of F32 on each worker.
+                let mut values = vec![0f32; cols];
+                crate::tensor::quant_cpu::to_float_bytes(from, src, &mut values)?;
+                match (scale, by_rows) {
+                    (Some(s), true) => {
+                        let f = s.at(i / rows, i % rows);
+                        values.iter_mut().for_each(|v| *v *= f);
+                    }
+                    (Some(s), false) => s.apply_decoded(&mut values, &dims),
+                    (None, _) => {}
+                }
+                dst.copy_from_slice(&crate::tensor::quant_cpu::from_float_bytes(to, &values)?);
+                Ok(())
+            })
+    })
 }
 
 /// Whether `dtype` is one of the formats read from a codebook or of the ternary formats, which
@@ -861,13 +913,12 @@ pub(super) fn card_requantised(qt: &QTensor) -> crate::tensor::Result<Option<QTe
         return Ok(None);
     }
     // CONVERSION: no card kernel reads the format: dequantised, then held Q8_0.
-    let values = qt.dequantize(&Device::Cpu)?;
-    QTensor::quantize_onto(
-        &values,
+    let host = rebuilt_by_rows(
+        qt,
+        qt.out_scale(),
         crate::tensor::quantized::GgmlDType::Q8_0,
-        qt.device(),
-    )
-    .map(Some)
+    )?;
+    QTensor::from_native(std::sync::Arc::new(host), qt.device()).map(Some)
 }
 
 /// `qt` in a format a card reads, on the device it sits on: [`card_requantised`], or `qt` as
@@ -906,6 +957,7 @@ fn split_fused_bias(
     q_rows: usize,
 ) -> crate::tensor::Result<(Option<QTensor>, Option<QTensor>, Option<QTensor>)> {
     // CONVERSION: a bias is a small vector, widened to F32 on the host to be split.
+    // MEMORY: bounded by 1 bias vector.
     let all = fused.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?;
     let total = all.elem_count();
     let kv_rows = total.saturating_sub(q_rows) / 2;
@@ -1101,9 +1153,9 @@ pub(super) fn requant_float_weight(
     let elems = qt.shape().elem_count() as u64;
     let before = elems * qt.dtype().type_size() as u64 / qt.dtype().block_size() as u64;
     // CONVERSION: the block-quant kernels need a block format; the float weight is rebuilt.
-    let dequantized = qt.dequantize(&Device::Cpu)?;
-    // CONVERSION: the block-quant kernels need a block format; the float weight is rebuilt.
-    let out = QTensor::quantize_onto(&dequantized, target, device)?;
+    let host = rebuilt_by_rows(&qt, qt.out_scale(), target)?;
+    drop(qt);
+    let out = QTensor::from_native(std::sync::Arc::new(host), device)?;
     crate::tensor::conversion::record_kept(
         class,
         from.gguf_name(),
@@ -1182,8 +1234,8 @@ fn opencl_float_format(stored: QTensor) -> Result<QTensor> {
         )
     });
     // CONVERSION: widened to F32 for the OpenCL mat-vec, declared above.
-    let wide = stored.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?;
-    QTensor::quantize_onto(&wide, GgmlDType::F32, &Device::Cpu)
+    let wide = rebuilt_by_rows(&stored, stored.out_scale(), GgmlDType::F32)?;
+    QTensor::from_native(std::sync::Arc::new(wide), &Device::Cpu)
 }
 
 /// Whether the expert kernels of a device read a stack of `dtype` as the file stores it: the
@@ -1200,6 +1252,44 @@ pub(crate) fn moe_stack_served_as_stored(
         dtype == crate::tensor::quantized::GgmlDType::F32
             || crate::inference::moe_cpu::cpu_qmatmul_supported(dtype)
     }
+}
+
+/// The fused Q8_0 stack `[E, 2 * ffn, hidden]` of a gate stack and an up stack `[E, ffn, hidden]`:
+/// per expert, its gate rows then its up rows.
+///
+/// It is built 1 expert at a time: the host holds 1 expert of F32 beside the fused blocks.
+pub(super) fn fused_gate_up_q8(
+    gate: &std::sync::Arc<crate::tensor::quantized::QTensor>,
+    up: &std::sync::Arc<crate::tensor::quantized::QTensor>,
+) -> Result<crate::tensor::quantized::QHostTensor> {
+    let q8 = crate::tensor::quantized::GgmlDType::Q8_0;
+    let dims = gate.shape().dims().to_vec();
+    if dims.len() != 3 || up.shape().dims() != dims.as_slice() {
+        return Err(crate::tensor::Error::msg(format!(
+            "a fused gate and up stack of a gate {:?} and an up {:?}",
+            gate.shape().dims(),
+            up.shape().dims()
+        )));
+    }
+    let experts = dims[0];
+    crate::tensor::quantized::QHostTensor::filled(q8, vec![experts, 2 * dims[1], dims[2]], |out| {
+        let per = out.len() / experts;
+        let half = per / 2;
+        // MEMORY: bounded by 1 expert of the stack.
+        // CONVERSION: no expert kernel reads a fused stack in the stored format.
+        let blocks = |stack: &std::sync::Arc<crate::tensor::quantized::QTensor>, e: usize| {
+            let values = crate::tensor::quant_view::expert_view(stack, e)?
+                .dequantize(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            crate::tensor::quant_cpu::from_float_bytes(q8, &values)
+        };
+        for e in 0..experts {
+            out[e * per..e * per + half].copy_from_slice(&blocks(gate, e)?);
+            out[e * per + half..(e + 1) * per].copy_from_slice(&blocks(up, e)?);
+        }
+        Ok(())
+    })
 }
 
 /// Why the file `content` of architecture `arch` cannot run tensor-parallel over `ranks` cards,
@@ -1516,6 +1606,7 @@ fn tp_share(
         qt.as_ref()
             .map(|q| {
                 // CONVERSION: a bias is a small vector, read as F32 to take a share's slice of it.
+                // MEMORY: bounded by 1 bias vector.
                 let v = q.dequantize(&Device::Cpu)?.narrow(0, from, per)?;
                 QTensor::quantize_onto(&v, crate::tensor::quantized::GgmlDType::F32, &Device::Cpu)
             })
@@ -1551,6 +1642,7 @@ fn tp_share(
     let expert_rows = |qt: &Option<QTensor>| -> Result<Option<QTensor>> {
         qt.as_ref()
             .map(|q| {
+                // MEMORY: bounded by 1 bias row per expert of 1 layer.
                 // CONVERSION: an expert bias is a small matrix, read as F32 to take a range of its rows.
                 let v = q
                     .dequantize(&Device::Cpu)?
@@ -1789,6 +1881,7 @@ fn stored_float_head(
         GgmlDType::BF16 => QMatMul::bf16_onto(qt, dev),
         GgmlDType::F16 => QMatMul::f16_onto(qt, dev),
         // CONVERSION: none of value: the decode of F32 blocks is the F32 tensor itself.
+        // MEMORY: bounded by the head held as stored: the decode of F32 blocks is the F32 tensor.
         GgmlDType::F32 => Ok(QMatMul::Tensor(qt.dequantize(dev)?)),
         other => crate::tensor::bail!("a float head stored as {other:?}"),
     }
@@ -1946,6 +2039,7 @@ fn build_generic_layer(
     // Helper: build RmsNorm, placing weights on the layer's device
     let build_norm = |qt: QTensor| -> Result<RmsNorm> {
         if on_gpu {
+            // MEMORY: bounded by 1 norm vector.
             // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
             let w = qt.dequantize(&Device::Cpu)?.to_device(device)?;
             Ok(RmsNorm::from_tensor(w, eps))
@@ -1959,6 +2053,7 @@ fn build_generic_layer(
     // A norm's scale as an F32 tensor on the layer's device.
     let norm_scale = |qt: QTensor| -> Result<Tensor> {
         match on_gpu {
+            // MEMORY: bounded by 1 norm vector.
             // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
             true => qt.dequantize(&Device::Cpu)?.to_device(device),
             false => qt.dequantize(device),
@@ -2170,6 +2265,7 @@ fn build_generic_layer(
     // Biases: dequantize to F32 Tensor on the layer device
     let load_bias = |qt: Option<QTensor>| -> Result<Option<Tensor>> {
         qt.map(|q| {
+            // MEMORY: bounded by 1 bias vector.
             // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
             let t = q.dequantize(&Device::Cpu)?;
             if on_gpu {
@@ -2200,6 +2296,7 @@ fn build_generic_layer(
                 && bq.dtype() == bk.dtype()
                 && bk.dtype() == bv.dtype() =>
         {
+            // MEMORY: bounded by the 3 bias vectors of 1 layer.
             Tensor::cat(&[bq, bk, bv], 0).ok()
         }
         _ => None,
@@ -2351,11 +2448,14 @@ fn build_generic_layer(
         Some(qt) => {
             if let Some(bias_qt) = raw.attn_norm_bias_qt {
                 let weight_t = if on_gpu {
+                    // MEMORY: bounded by 1 norm vector.
                     // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
                     qt.dequantize(&Device::Cpu)?.to_device(device)?
                 } else {
                     qt.dequantize(device)?
                 };
+                // MEMORY: bounded by 1 norm bias vector.
+                // CONVERSION: a norm bias is a small vector, held F32 whatever the file stores.
                 let bias_t = if on_gpu {
                     bias_qt.dequantize(&Device::Cpu)?.to_device(device)?
                 } else {
@@ -2390,6 +2490,7 @@ fn build_generic_layer(
     let bias_to_device = |qt: Option<QTensor>| -> Result<Option<Tensor>> {
         match qt {
             Some(b) => Ok(Some(if on_gpu {
+                // MEMORY: bounded by 1 bias or scale vector.
                 // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
                 b.dequantize(&Device::Cpu)?.to_device(device)?
             } else {
@@ -2402,6 +2503,7 @@ fn build_generic_layer(
     let attn_sinks_host = raw
         .attn_sinks_qt
         .as_ref()
+        // MEMORY: bounded by 1 vector of attention sinks.
         // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
         .map(|qt| qt.dequantize(&Device::Cpu)?.to_vec1::<f32>())
         .transpose()?;
@@ -2413,6 +2515,7 @@ fn build_generic_layer(
     // Extract raw weight for fused add+rmsnorm kernel before build_norm consumes QTensor
     // The fused add+norm kernels normalise by RMS; a LayerNorm takes the unfused path.
     let ffn_norm_weight_for_fused = match &raw.ffn_norm_qt {
+        // MEMORY: bounded by 1 norm vector.
         // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
         Some(qt) if on_gpu && raw.ffn_norm_bias_qt.is_none() && !flags.layer_norm => {
             Some(qt.dequantize(&Device::Cpu)?.to_device(device)?)
@@ -2422,6 +2525,7 @@ fn build_generic_layer(
     let ffn_norm = match (raw.ffn_norm_qt, raw.ffn_norm_bias_qt) {
         (Some(qt), Some(bias_qt)) => {
             let place = |t: QTensor| match on_gpu {
+                // MEMORY: bounded by 1 norm or bias vector.
                 // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
                 true => t.dequantize(&Device::Cpu)?.to_device(device),
                 false => t.dequantize(device),
@@ -2551,33 +2655,54 @@ fn build_generic_layer(
     // dequantize to F32 there too.
     //
     // An expert stack is used in the format the file stores it in whenever a kernel on the
-    // device it lives on reads that format. Only a format no kernel there reads is rebuilt,
-    // as Q8_0.
+    // device it lives on reads that format.
+    // A stack the plan keeps in host memory always stays as stored: the host reads any format,
+    // 1 expert at a time.
+    // A card stack in a format no card kernel reads is rebuilt as Q8_0, 1 expert at a time,
+    // so the host holds 1 expert of F32 beside the rebuilt blocks.
     fn coerce_moe_weight(
         qt: crate::tensor::quantized::QTensor,
         device: &Device,
     ) -> Result<crate::tensor::quantized::QTensor> {
         use crate::tensor::quantized::GgmlDType;
-        // A stack the plan keeps in host memory stays there whatever device its layer runs on.
-        let home = qt.device().clone();
-        let device = if home.runs_as_card() { device } else { &home };
-        if moe_stack_served_as_stored(qt.dtype(), device.runs_as_card()) {
+        if !qt.device().runs_as_card()
+            || moe_stack_served_as_stored(qt.dtype(), device.runs_as_card())
+        {
             return Ok(qt);
         }
-        let before = qt.shape().elem_count() as u64 * qt.dtype().type_size() as u64
-            / qt.dtype().block_size() as u64;
+        let q8 = GgmlDType::Q8_0;
         let from = qt.dtype();
-        // CONVERSION: no expert kernel on this device reads the stored format.
-        let dequant = qt.dequantize(&Device::Cpu)?;
-        // CONVERSION: no expert kernel on this device reads the stored format.
+        let dims = qt.shape().dims().to_vec();
+        let before =
+            qt.shape().elem_count() as u64 * from.type_size() as u64 / from.block_size() as u64;
+        let parent = std::sync::Arc::new(qt);
+        let experts = match dims.len() {
+            3 => dims[0],
+            _ => 1,
+        };
+        let host = crate::tensor::quantized::QHostTensor::filled(q8, dims.clone(), |out| {
+            let per = out.len() / experts;
+            for e in 0..experts {
+                // MEMORY: bounded by 1 expert of the stack, or by 1 weight when it is a matrix.
+                // CONVERSION: no expert kernel on this device reads the stored format.
+                let one = match dims.len() {
+                    3 => crate::tensor::quant_view::expert_view(&parent, e)?
+                        .dequantize(&Device::Cpu)?,
+                    _ => parent.dequantize(&Device::Cpu)?,
+                };
+                let values = one.flatten_all()?.to_vec1::<f32>()?;
+                let blocks = crate::tensor::quant_cpu::from_float_bytes(q8, &values)?;
+                out[e * per..(e + 1) * per].copy_from_slice(&blocks);
+            }
+            Ok(())
+        })?;
+        let after = host.data().len() as u64;
         let out =
-            crate::tensor::quantized::QTensor::quantize_onto(&dequant, GgmlDType::Q8_0, device)?;
-        let after = out.shape().elem_count() as u64 * GgmlDType::Q8_0.type_size() as u64
-            / GgmlDType::Q8_0.block_size() as u64;
+            crate::tensor::quantized::QTensor::from_native(std::sync::Arc::new(host), device)?;
         crate::tensor::conversion::record_kept(
             "experts",
             from.gguf_name(),
-            GgmlDType::Q8_0.gguf_name(),
+            q8.gguf_name(),
             before,
             after,
             "no expert kernel reads the stored format on this device",
@@ -2590,12 +2715,11 @@ fn build_generic_layer(
         // gate/up (standard MoE like granitemoe). For separate, concat the
         // dequantized gate then up experts along the output (ffn) dim into the
         // fused [n_exp, 2*ffn, hidden] layout, then requantize to Q8.
-        let (gus, fused_f32, router_prenormed, use_silu, gate_sep, up_sep) =
+        let (gus, router_prenormed, use_silu, gate_sep, up_sep) =
             match (raw.moe_gate_up_exps, raw.moe_gate_exps, raw.moe_up_exps) {
                 // Clamped-SwiGLU experts read gate and up apart on every device, so no
                 // fused stack or host cache is built for them.
                 (None, Some(ge), Some(ue)) if config.expert_swiglu_clamp.is_some() => (
-                    None,
                     None,
                     true,
                     true,
@@ -2605,7 +2729,6 @@ fn build_generic_layer(
                 // Gateless experts: the up stack alone, squared ReLU after it.
                 (None, None, Some(ue)) => (
                     None,
-                    None,
                     true,
                     false,
                     None,
@@ -2613,7 +2736,6 @@ fn build_generic_layer(
                 ),
                 (Some(gus_fused), _, _) => (
                     Some(coerce_moe_weight(gus_fused, device)?),
-                    None,
                     false,
                     false,
                     None,
@@ -2623,45 +2745,31 @@ fn build_generic_layer(
                 // their stored format: nothing else is built for it.
                 (None, Some(ge), Some(ue)) if !flags.use_gelu => (
                     None,
-                    None,
                     true,
                     true,
                     Some(std::sync::Arc::new(coerce_moe_weight(ge, device)?)),
                     Some(std::sync::Arc::new(coerce_moe_weight(ue, device)?)),
                 ),
+                // The GELU expert kernels read a fused gate and up stack beside the stored ones.
                 (None, Some(ge), Some(ue)) => {
-                    let ge_f = ge.dequantize(&Device::Cpu)?;
-                    let ue_f = ue.dequantize(&Device::Cpu)?;
-                    let fused = Tensor::cat(&[&ge_f, &ue_f], 1)?; // [n_exp, 2*ffn, hidden] (gate;up)
-                    let gus = crate::tensor::quantized::QTensor::quantize_onto(
-                        &fused,
-                        crate::tensor::quantized::GgmlDType::Q8_0,
-                        device,
-                    )?;
-                    // Both fused stacks are built beside the stored gate and up stacks.
-                    let elems = fused.elem_count() as u64;
-                    let q8 = crate::tensor::quantized::GgmlDType::Q8_0;
-                    crate::tensor::conversion::record_kept(
-                        "experts",
-                        ge.dtype().gguf_name(),
-                        q8.gguf_name(),
-                        0,
-                        elems * q8.type_size() as u64 / q8.block_size() as u64,
-                        "the GELU expert kernels read a fused gate and up stack",
-                    );
-                    crate::tensor::conversion::record_kept(
-                        "experts",
-                        ge.dtype().gguf_name(),
-                        crate::tensor::DType::F32.as_str(),
-                        0,
-                        elems * crate::tensor::DType::F32.size_in_bytes() as u64,
-                        "the host expert loop reads a fused gate and up stack in f32",
-                    );
-                    // Keep the separate gate/up experts quantized on-device for the
-                    // GPU SiLU kernel; the exact F32 fused feeds the CPU cache.
+                    let from = ge.dtype().gguf_name();
                     let gate_q = std::sync::Arc::new(coerce_moe_weight(ge, device)?);
                     let up_q = std::sync::Arc::new(coerce_moe_weight(ue, device)?);
-                    (Some(gus), Some(fused), true, true, Some(gate_q), Some(up_q))
+                    let host = fused_gate_up_q8(&gate_q, &up_q)?;
+                    let after = host.data().len() as u64;
+                    let gus = crate::tensor::quantized::QTensor::from_native(
+                        std::sync::Arc::new(host),
+                        device,
+                    )?;
+                    crate::tensor::conversion::record_kept(
+                        "experts",
+                        from,
+                        crate::tensor::quantized::GgmlDType::Q8_0.gguf_name(),
+                        0,
+                        after,
+                        "the GELU expert kernels read a fused gate and up stack",
+                    );
+                    (Some(gus), true, true, Some(gate_q), Some(up_q))
                 }
                 _ => {
                     return Err(crate::tensor::Error::msg(
@@ -2671,6 +2779,7 @@ fn build_generic_layer(
             };
         let gate_inp_scale = match raw.moe_gate_inp_scale_qt {
             Some(qt) => {
+                // MEMORY: bounded by 1 scale vector.
                 // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
                 let t = qt.dequantize(&Device::Cpu)?;
                 if on_gpu {
@@ -2691,6 +2800,7 @@ fn build_generic_layer(
         let gate_inp_scale = (gate_inp_scale * inv_sqrt_n_embd)?;
         let down_exps_scale = match raw.moe_down_exps_scale_qt {
             Some(qt) => {
+                // MEMORY: bounded by 1 scale vector.
                 // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
                 let t = qt.dequantize(&Device::Cpu)?;
                 Some(if on_gpu { t.to_device(device)? } else { t })
@@ -2718,28 +2828,35 @@ fn build_generic_layer(
         let stacks_on_card =
             gus.as_ref().is_some_and(|g| g.device().runs_as_card()) || des.device().runs_as_card();
         let (gus_f32, des_f32) = if stacks_on_card && use_silu && gus.is_some() {
-            // CONVERSION: a card layer's host prefill reads its experts dense; no host blocks exist to slice.
-            let g = match (&fused_f32, &gus) {
-                (Some(f), _) => f.to_dtype(crate::tensor::DType::BF16)?,
-                (None, Some(gus)) => gus
+            // The BF16 cache is built only when the host's room holds it beside the F32 copy of
+            // its largest stack.
+            let elems = |n: usize| n as u64;
+            let gate_up = gus.as_ref().map_or(0, |g| g.shape().elem_count());
+            let needed = elems(gate_up + des.shape().elem_count()) * 2
+                + elems(gate_up.max(des.shape().elem_count())) * 4;
+            if needed > crate::inference::place::layer_executor::host_spill_budget_bytes() {
+                (None, None)
+            } else {
+                // MEMORY: budget `host_spill_budget_bytes`: no cache when the room is short.
+                // CONVERSION: a card layer's host prefill reads its experts dense; no host blocks exist to slice.
+                let g = gus.as_ref().unwrap()
                     .dequantize(&Device::Cpu)?
-                    .to_dtype(crate::tensor::DType::BF16)?,
-                (None, None) => unreachable!("guarded by gus.is_some()"),
-            };
-            // CONVERSION: a card layer's host prefill reads its experts dense; no host blocks exist to slice.
-            let d = des
-                .dequantize(&Device::Cpu)?
-                .to_dtype(crate::tensor::DType::BF16)?;
-            crate::tensor::conversion::record_kept(
-                "experts",
-                des.dtype().gguf_name(),
-                "bf16",
-                (des.shape().elem_count() as u64 * des.dtype().type_size() as u64)
-                    / des.dtype().block_size() as u64,
-                (g.elem_count() + d.elem_count()) as u64 * 2,
-                "host prefill of a card layer reads a dense expert cache",
-            );
-            (Some(std::sync::Arc::new(g)), Some(std::sync::Arc::new(d)))
+                    .to_dtype(crate::tensor::DType::BF16)?;
+                // CONVERSION: a card layer's host prefill reads its experts dense; no host blocks exist to slice.
+                let d = des
+                    .dequantize(&Device::Cpu)?
+                    .to_dtype(crate::tensor::DType::BF16)?;
+                crate::tensor::conversion::record_kept(
+                    "experts",
+                    des.dtype().gguf_name(),
+                    "bf16",
+                    (des.shape().elem_count() as u64 * des.dtype().type_size() as u64)
+                        / des.dtype().block_size() as u64,
+                    (g.elem_count() + d.elem_count()) as u64 * 2,
+                    "host prefill of a card layer reads a dense expert cache",
+                );
+                (Some(std::sync::Arc::new(g)), Some(std::sync::Arc::new(d)))
+            }
         } else {
             (None, None)
         };
@@ -2847,6 +2964,7 @@ fn build_generic_layer(
         RawMixer::ShortConv { in_proj, conv } => {
             super::mixer::Mixer::ShortConv(super::mixer::ShortConv::new(
                 to_qmatmul(Some(in_proj))?.unwrap(),
+                // MEMORY: bounded by 1 convolution kernel of 1 layer.
                 // CONVERSION: a recurrent mixer holds its small convolution kernel F32 for the host recurrence.
                 conv.dequantize(&Device::Cpu)?,
                 device,
@@ -2864,6 +2982,7 @@ fn build_generic_layer(
             let meta = config.ssm.ok_or_else(|| {
                 crate::tensor::Error::msg("ssm layer in a file without ssm.inner_size")
             })?;
+            // MEMORY: bounded by the small vectors and kernel of 1 layer's mixer.
             // CONVERSION: a recurrent mixer holds its small weights F32 for the host recurrence.
             let host = |qt: QTensor| qt.dequantize(&Device::Cpu);
             let a = host(a)?;
@@ -2876,6 +2995,7 @@ fn build_generic_layer(
             };
             let conv_b = match conv_b {
                 Some(b) => host(b)?,
+                // MEMORY: bounded by 1 bias vector.
                 None => Tensor::zeros(dims.d_xbc(), crate::tensor::DType::F32)?,
             };
             super::mixer::Mixer::Ssm(super::mixer::Mamba2::new(
@@ -2942,6 +3062,7 @@ fn build_generic_layer(
                     }
                 }
             };
+            // MEMORY: bounded by the small vectors and kernel of 1 layer's mixer.
             // CONVERSION: a recurrent mixer holds its small weights F32 for the host recurrence.
             let host = |qt: QTensor| qt.dequantize(&Device::Cpu);
             super::mixer::Mixer::DeltaNet(super::mixer::GatedDeltaNet::new(
@@ -2977,6 +3098,7 @@ fn build_generic_layer(
                 };
                 QMatMul::from_qtensor(qt)
             };
+            // MEMORY: bounded by the small matrices and norms of 1 layer's mixer.
             // CONVERSION: a latent attention reads its small matrices and norms F32 on the host.
             let floats = |qt: QTensor| -> Result<Vec<f32>> {
                 qt.dequantize(&Device::Cpu)?
@@ -3026,6 +3148,7 @@ fn build_generic_layer(
             let mut inv_freq =
                 super::rope::yarn_frequencies(meta.rope_dim, config.rope_freq_base, config.yarn);
             if let (Some(factors), false) = (rope_freq_factors, inv_freq.is_empty()) {
+                // MEMORY: bounded by 1 vector of frequency divisors.
                 // CONVERSION: the frequency divisors are a small vector read as F32 values.
                 let factors = factors
                     .to_dtype(DType::F32)?
@@ -3114,6 +3237,7 @@ fn build_generic_layer(
         let dim = config.embedding_length;
         let build_mixer =
             |w: RawMixerWeights, streams: usize| -> Result<super::hyper::HyperMixer> {
+                // MEMORY: bounded by 1 norm vector.
                 // CONVERSION: a mixer's norm scale is a small vector held dense on the layer's device, whatever the file stores.
                 let gamma = w.norm.dequantize(&Device::Cpu)?.to_device(device)?;
                 super::hyper::HyperMixer::new(gamma, w.down, w.up, w.inject, streams, dim, eps)
@@ -3125,6 +3249,7 @@ fn build_generic_layer(
             }),
             _ => None,
         };
+        // MEMORY: bounded by 1 norm vector.
         // CONVERSION: the indexer's norm vectors are read to host F32, whatever the file stores.
         let host = |qt: QTensor| -> Result<Vec<f32>> {
             qt.dequantize(&Device::Cpu)?
@@ -3147,6 +3272,7 @@ fn build_generic_layer(
         };
         let ngram = match (&config.ngram, config.hyper, wide.ngram) {
             (Some(meta), Some(h), Some(n)) => {
+                // MEMORY: bounded by the norm vectors and kernel of 1 layer's block.
                 // CONVERSION: the n-gram block's norm vectors are small and held dense, whatever the file stores.
                 let dense = |qt: QTensor| -> Result<Tensor> { qt.dequantize(&Device::Cpu) };
                 Some(super::ngram::PleBlock::new(
@@ -3219,6 +3345,7 @@ fn build_generic_layer(
         ple_output_scale: raw
             .ple_output_scale_qt
             .map(|qt| {
+                // MEMORY: bounded by 1 gate vector.
                 // CONVERSION: a per-layer gate vector is held F32.
                 let t = qt.dequantize(&Device::Cpu)?;
                 if on_gpu {
@@ -3823,6 +3950,7 @@ fn build_awq_layer(
             qzs.push(z);
             scs.push(s);
         }
+        // MEMORY: bounded by the fused projection of 1 layer.
         let qweight = Tensor::cat(&qws.iter().collect::<Vec<_>>(), 1)?
             .contiguous()?
             .to_device(device)?;
@@ -3907,6 +4035,7 @@ fn build_awq_layer(
             load_bias("self_attn.k_proj", kv_range)?,
             load_bias("self_attn.v_proj", kv_range)?,
         ) {
+            // MEMORY: bounded by the 3 bias vectors of 1 layer.
             (Some(q), Some(k), Some(v)) => Some(Tensor::cat(&[q, &k, &v], 0)?.contiguous()?),
             _ => None,
         };
@@ -4235,6 +4364,7 @@ impl GenericHeteroTransformer {
             LayerDevice::Cuda(i) => cuda_devices.get(i).cloned().unwrap_or(Device::Cpu),
             LayerDevice::Cpu => Device::Cpu,
         };
+        // MEMORY: bounded by 1 norm vector.
         // CONVERSION: norm scales are small vectors held F32 on the head's device.
         let dense = |name: &str| -> Result<Tensor> {
             source
@@ -4251,6 +4381,7 @@ impl GenericHeteroTransformer {
         // side, cut here into its two halves.
         let nextn = format!("blk.{}.nextn", config.n_layers);
         if source.info(&format!("{nextn}.eh_proj.weight")).is_some() {
+            // MEMORY: bounded by 1 weight of the draft layer.
             // CONVERSION: the joint projection is read F32 on the host and cut by columns.
             let joint = source
                 .read(&format!("{nextn}.eh_proj.weight"), &Device::Cpu)?
@@ -4501,6 +4632,7 @@ impl GenericHeteroTransformer {
             true => Some(
                 source
                     .read("position_embd.weight", &Device::Cpu)?
+                    // MEMORY: bounded by 1 weight, the table of positions.
                     // CONVERSION: the table is added to the F32 residual stream.
                     .dequantize(&Device::Cpu)?
                     .to_dtype(DType::F32)?,
@@ -4544,6 +4676,7 @@ impl GenericHeteroTransformer {
                     false => return Err(e),
                 },
             };
+            // MEMORY: bounded by 1 norm vector.
             // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
             norm_qt.dequantize(&Device::Cpu)?
         };
@@ -4552,6 +4685,8 @@ impl GenericHeteroTransformer {
             .read_opt("output_norm.bias", &Device::Cpu)
             .ok()
             .flatten()
+            // MEMORY: bounded by 1 norm bias vector.
+            // CONVERSION: a norm bias is a small vector, held F32 whatever the file stores.
             .and_then(|qt| qt.dequantize(&Device::Cpu).ok());
         let output_norm = match &output_norm_bias_cpu {
             None if no_final_norm => WeightedNorm::Identity(norm_weight_cpu.clone()),
@@ -4578,6 +4713,7 @@ impl GenericHeteroTransformer {
             .read_opt("output.bias", &Device::Cpu)
             .ok()
             .flatten()
+            // MEMORY: bounded by 1 bias vector of the vocabulary.
             // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
             .and_then(|qt| qt.dequantize(&Device::Cpu).ok());
         // A checkpoint whose layout reads no head gives the model none.
@@ -4671,6 +4807,7 @@ impl GenericHeteroTransformer {
             .read_opt("rope_freqs.weight", &Device::Cpu)
             .ok()
             .flatten()
+            // MEMORY: bounded by 1 vector of frequency factors.
             // CONVERSION: norm scales, biases and gates are small vectors, held F32 whatever the file stores.
             .and_then(|qt| qt.dequantize(&Device::Cpu).ok());
         if rope_freq_factors.is_some() {
@@ -4927,6 +5064,7 @@ impl GenericHeteroTransformer {
             }
             // A tiny Q8 weight for a projection field the layer never runs.
             let placeholder = || -> crate::tensor::Result<QTensor> {
+                // MEMORY: bounded by 1 placeholder of 32 by 32 values.
                 let z =
                     Tensor::zeros_on((32usize, 32usize), crate::tensor::DType::F32, weight_dev)?;
                 // CONVERSION: a 32 by 32 placeholder for a projection field the layer never runs.
@@ -5438,6 +5576,7 @@ impl GenericHeteroTransformer {
             let expert_stack = |name: &str| -> crate::tensor::Result<Option<QTensor>> {
                 use crate::tensor::quantized::GgmlDType;
                 match &mapped.experts {
+                    // MEMORY: bounded by 1 block per expert.
                     Some(experts) => {
                         let z = Tensor::zeros_on(
                             (experts.len(), 1usize, GgmlDType::Q8_0.block_size()),
@@ -6087,6 +6226,7 @@ impl GenericHeteroTransformer {
             // `qmm.forward(normed)` produce in both forward_from_hidden
             // and compute_all_from_kv. Wrong shape would silently fall
             // through to the lazy alloc path at warmup.
+            // MEMORY: bounded by 1 vector of logits.
             match Tensor::zeros_on((1, vocab), crate::tensor::DType::F32, cuda_dev) {
                 Ok(t) => Some(t),
                 Err(e) => {
@@ -6213,6 +6353,7 @@ impl GenericHeteroTransformer {
         let output_hyper = match config.hyper {
             Some(h) => {
                 let dev = output_proj_dev.clone().unwrap_or(Device::Cpu);
+                // MEMORY: bounded by 1 norm vector.
                 // CONVERSION: the output mixer's norm scale is a small vector held dense on the head's device.
                 let gamma = source
                     .read("output_hc_norm.weight", &Device::Cpu)?
@@ -7712,5 +7853,33 @@ mod card_format_tests {
         assert!(card_requantises(GgmlDType::Tq1_0, true));
         assert!(card_requantises(GgmlDType::NvFp4, true));
         assert!(!card_requantises(GgmlDType::Q8_0, false));
+    }
+
+    /// A stack rebuilt row by row, its factors folded in, holds the blocks the whole decode
+    /// of the stack gives.
+    #[test]
+    fn a_stack_rebuilt_by_rows_equals_its_whole_decode() {
+        let (experts, rows, cols) = (3usize, 4usize, 256usize);
+        let v: Vec<f32> = (0..experts * rows * cols)
+            .map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0)
+            .collect();
+        let t = Tensor::from_vec(v, (experts, rows, cols), &Device::Cpu).unwrap();
+        let stack = QTensor::quantize(&t, GgmlDType::Q4K).unwrap();
+        let factors: Vec<f32> = (0..experts * rows).map(|i| 0.5 + i as f32 / 8.0).collect();
+        let scale = crate::tensor::quantized::OutScale::new(factors, &[experts, rows, cols])
+            .unwrap();
+        let scaled = QTensor::quantize(&t, GgmlDType::Q4K)
+            .unwrap()
+            .with_out_scale(Some(scale.clone()))
+            .unwrap();
+        let whole = QTensor::quantize(&scaled.dequantize(&Device::Cpu).unwrap(), GgmlDType::Q8_0)
+            .unwrap();
+        let by_rows = rebuilt_by_rows(&stack, Some(&scale), GgmlDType::Q8_0).unwrap();
+        assert_eq!(by_rows.dims, vec![experts, rows, cols]);
+        assert_eq!(by_rows.data(), &whole.data().unwrap()[..]);
+        let unscaled = QTensor::quantize(&stack.dequantize(&Device::Cpu).unwrap(), GgmlDType::F32)
+            .unwrap();
+        let wide = rebuilt_by_rows(&stack, None, GgmlDType::F32).unwrap();
+        assert_eq!(wide.data(), &unscaled.data().unwrap()[..]);
     }
 }

@@ -59,6 +59,7 @@ pub(crate) fn cpu_qmatmul_supported(dtype: GgmlDType) -> bool {
             | Iq3Xxs
             | Iq3S
             | Iq2S
+            | Iq2Xxs
             | Q2_0
             | Iq1S
             | Iq1M
@@ -66,6 +67,14 @@ pub(crate) fn cpu_qmatmul_supported(dtype: GgmlDType) -> bool {
             | Tq2_0
             | NvFp4
     )
+}
+
+/// Expert `e` of a stack `[E, R, C]` as an F32 `[R, C]` matrix, the other experts untouched.
+///
+/// A stack no host kernel reads in place costs 1 expert of F32 at a time, never the stack.
+// CONVERSION: a stack no host kernel reads in place runs as F32 matrices, 1 expert at a time.
+fn expert_f32(weights: &Arc<QTensor>, e: usize, dev: &crate::tensor::Device) -> Result<Tensor> {
+    crate::tensor::quant_view::expert_view(weights, e)?.dequantize(dev)
 }
 
 /// Slice a 3-D expert stack `[E, R, C]` into `E` per-expert `[R, C]` `QMatMul`s.
@@ -539,7 +548,7 @@ fn fused_gate_up_silu_cpu(
               Q2K => BlockQ2K, Q3K => BlockQ3K, Q4K => BlockQ4K,
               Q5K => BlockQ5K, Q6K => BlockQ6K, MxFp4 => BlockMxFp4,
               Q5_1 => BlockQ5_1, Iq4Nl => BlockIq4Nl, Iq4Xs => BlockIq4Xs, Iq3Xxs => BlockIq3Xxs,
-              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Q2_0 => BlockQ2_0,
+              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Q2_0 => BlockQ2_0,
               Iq1S => BlockIq1S, Iq1M => BlockIq1M, Tq1_0 => BlockTq1_0, Tq2_0 => BlockTq2_0,
               NvFp4 => BlockNvFp4)
 }
@@ -932,7 +941,7 @@ fn fused_gate_up_silu_fused_cpu(
               Q2K => BlockQ2K, Q3K => BlockQ3K, Q4K => BlockQ4K,
               Q5K => BlockQ5K, Q6K => BlockQ6K, MxFp4 => BlockMxFp4,
               Q5_1 => BlockQ5_1, Iq4Nl => BlockIq4Nl, Iq4Xs => BlockIq4Xs, Iq3Xxs => BlockIq3Xxs,
-              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Q2_0 => BlockQ2_0,
+              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Q2_0 => BlockQ2_0,
               Iq1S => BlockIq1S, Iq1M => BlockIq1M, Tq1_0 => BlockTq1_0, Tq2_0 => BlockTq2_0,
               NvFp4 => BlockNvFp4)
 }
@@ -1006,10 +1015,8 @@ pub fn moe_gemm_gguf_gate_up_silu_mul_fused(
     if let Some(h) = fused_gate_up_silu_fused_cpu(input, gate_up_weights, &sti, &eid, topk)? {
         return Ok(h);
     }
-    // Fallback: dequantize the fused stack and run per-expert F32 matmul.
-    // CONVERSION: a stack no host kernel reads in place runs as F32 matrices.
-    let gu = gate_up_weights.dequantize(&dev)?; // [E, 2N, K]
-    let two_n = gu.dim(1)?;
+    // Fallback: each routed expert of the fused stack runs as an F32 matrix.
+    let two_n = gate_up_weights.shape().dims()[1];
     let n = two_n / 2;
     let m = sorted_token_ids.dim(0)?;
     let xs = input.to_dtype(DType::F32)?.contiguous()?;
@@ -1018,7 +1025,7 @@ pub fn moe_gemm_gguf_gate_up_silu_mul_fused(
         let toks: Vec<u32> = (j0..j1).map(|s| sti[s] / topk as u32).collect();
         let sel = Tensor::from_vec(toks, (j1 - j0,), &dev)?;
         let x_e = xs.index_select(&sel, 0)?.contiguous()?;
-        let gu_e = gu.i(e)?; // [2N, K]
+        let gu_e = expert_f32(gate_up_weights, e, &dev)?; // [2N, K]
         let ge = gu_e.narrow(0, 0, n)?; // [N, K]
         let ue = gu_e.narrow(0, n, n)?; // [N, K]
         let g = x_e.matmul_t(&ge)?;
@@ -1105,15 +1112,6 @@ pub fn moe_gemm_gguf_gate_up_silu_mul(
     }
     let qg = expert_qmms(gate_weights);
     let qu = expert_qmms(up_weights);
-    let (gate_all, up_all) = if qg.is_none() || qu.is_none() {
-        // CONVERSION: a stack no host kernel reads in place runs as F32 matrices.
-        (
-            Some(gate_weights.dequantize(&dev)?),
-            Some(up_weights.dequantize(&dev)?),
-        )
-    } else {
-        (None, None)
-    };
     let n = gate_weights.shape().dims()[1];
     let m = sorted_token_ids.dim(0)?;
     let xs = input.to_dtype(DType::F32)?.contiguous()?;
@@ -1124,11 +1122,11 @@ pub fn moe_gemm_gguf_gate_up_silu_mul(
         let x_e = xs.index_select(&sel, 0)?.contiguous()?; // [te, K]
         let g = match &qg {
             Some(q) => q[e].forward(&x_e)?,
-            None => x_e.matmul(&gate_all.as_ref().unwrap().i(e)?.t()?)?,
+            None => x_e.matmul(&expert_f32(gate_weights, e, &dev)?.t()?)?,
         };
         let u = match &qu {
             Some(q) => q[e].forward(&x_e)?,
-            None => x_e.matmul(&up_all.as_ref().unwrap().i(e)?.t()?)?,
+            None => x_e.matmul(&expert_f32(up_weights, e, &dev)?.t()?)?,
         };
         let he = (u * crate::tensor::ops::silu(&g)?)?; // [te, N]
         h.slice_set(&he, 0, j0)?;
@@ -1166,7 +1164,7 @@ pub fn moe_gemm_gguf_gate_up_swiglu_oai(
                 Q2K => BlockQ2K, Q3K => BlockQ3K, Q4K => BlockQ4K,
                 Q5K => BlockQ5K, Q6K => BlockQ6K, MxFp4 => BlockMxFp4,
               Q5_1 => BlockQ5_1, Iq4Nl => BlockIq4Nl, Iq4Xs => BlockIq4Xs, Iq3Xxs => BlockIq3Xxs,
-              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Q2_0 => BlockQ2_0,
+              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Q2_0 => BlockQ2_0,
               Iq1S => BlockIq1S, Iq1M => BlockIq1M, Tq1_0 => BlockTq1_0, Tq2_0 => BlockTq2_0,
               NvFp4 => BlockNvFp4)
             {
@@ -1176,15 +1174,6 @@ pub fn moe_gemm_gguf_gate_up_swiglu_oai(
     }
     let qg = expert_qmms(gate_weights);
     let qu = expert_qmms(up_weights);
-    let (gate_all, up_all) = if qg.is_none() || qu.is_none() {
-        // CONVERSION: a stack no host kernel reads in place runs as F32 matrices.
-        (
-            Some(gate_weights.dequantize(&dev)?),
-            Some(up_weights.dequantize(&dev)?),
-        )
-    } else {
-        (None, None)
-    };
     let m = sorted_token_ids.dim(0)?;
     let xs = input.to_dtype(DType::F32)?.contiguous()?;
     let h = Tensor::zeros_on((m, n), DType::F32, &dev)?;
@@ -1194,11 +1183,11 @@ pub fn moe_gemm_gguf_gate_up_swiglu_oai(
         let x_e = xs.index_select(&sel, 0)?.contiguous()?;
         let mut g = match &qg {
             Some(q) => q[e].forward(&x_e)?,
-            None => x_e.matmul(&gate_all.as_ref().unwrap().i(e)?.t()?)?,
+            None => x_e.matmul(&expert_f32(gate_weights, e, &dev)?.t()?)?,
         };
         let mut u = match &qu {
             Some(q) => q[e].forward(&x_e)?,
-            None => x_e.matmul(&up_all.as_ref().unwrap().i(e)?.t()?)?,
+            None => x_e.matmul(&expert_f32(up_weights, e, &dev)?.t()?)?,
         };
         if let Some(gb) = gate_bias {
             g = g.broadcast_add(&gb.i(e)?.to_dtype(DType::F32)?)?;
@@ -1298,7 +1287,7 @@ pub fn moe_gemm_gguf_gate_up_swiglu_limited(
             Q2K => BlockQ2K, Q3K => BlockQ3K, Q4K => BlockQ4K,
             Q5K => BlockQ5K, Q6K => BlockQ6K, MxFp4 => BlockMxFp4,
             Q5_1 => BlockQ5_1, Iq4Nl => BlockIq4Nl, Iq4Xs => BlockIq4Xs, Iq3Xxs => BlockIq3Xxs,
-            Iq3S => BlockIq3S, Iq2S => BlockIq2S, Q2_0 => BlockQ2_0,
+            Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Q2_0 => BlockQ2_0,
               Iq1S => BlockIq1S, Iq1M => BlockIq1M, Tq1_0 => BlockTq1_0, Tq2_0 => BlockTq2_0,
               NvFp4 => BlockNvFp4)
         {
@@ -1307,15 +1296,6 @@ pub fn moe_gemm_gguf_gate_up_swiglu_limited(
     }
     let qg = expert_qmms(gate_weights);
     let qu = expert_qmms(up_weights);
-    let (gate_all, up_all) = if qg.is_none() || qu.is_none() {
-        // CONVERSION: a stack no host kernel reads in place runs as F32 matrices.
-        (
-            Some(gate_weights.dequantize(&dev)?),
-            Some(up_weights.dequantize(&dev)?),
-        )
-    } else {
-        (None, None)
-    };
     let m = sorted_token_ids.dim(0)?;
     let xs = input.to_dtype(DType::F32)?.contiguous()?;
     let mut h = vec![0f32; m * n];
@@ -1325,11 +1305,11 @@ pub fn moe_gemm_gguf_gate_up_swiglu_limited(
         let x_e = xs.index_select(&sel, 0)?.contiguous()?;
         let g = match &qg {
             Some(q) => q[e].forward(&x_e)?,
-            None => x_e.matmul(&gate_all.as_ref().unwrap().i(e)?.t()?)?,
+            None => x_e.matmul(&expert_f32(gate_weights, e, &dev)?.t()?)?,
         };
         let u = match &qu {
             Some(q) => q[e].forward(&x_e)?,
-            None => x_e.matmul(&up_all.as_ref().unwrap().i(e)?.t()?)?,
+            None => x_e.matmul(&expert_f32(up_weights, e, &dev)?.t()?)?,
         };
         let g: Vec<f32> = g.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
         let u: Vec<f32> = u.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
@@ -1374,7 +1354,7 @@ fn fused_up_relu2_cpu(
               Q2K => BlockQ2K, Q3K => BlockQ3K, Q4K => BlockQ4K,
               Q5K => BlockQ5K, Q6K => BlockQ6K, MxFp4 => BlockMxFp4,
               Q5_1 => BlockQ5_1, Iq4Nl => BlockIq4Nl, Iq4Xs => BlockIq4Xs, Iq3Xxs => BlockIq3Xxs,
-              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Q2_0 => BlockQ2_0,
+              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Q2_0 => BlockQ2_0,
               Iq1S => BlockIq1S, Iq1M => BlockIq1M, Tq1_0 => BlockTq1_0, Tq2_0 => BlockTq2_0,
               NvFp4 => BlockNvFp4)
 }
@@ -1468,12 +1448,6 @@ pub fn moe_gemm_gguf(
 ) -> Result<Tensor> {
     let dev = input.device();
     let qw = expert_qmms(weights);
-    let w_all = if qw.is_none() {
-        // CONVERSION: a stack no host kernel reads in place runs as F32 matrices.
-        Some(weights.dequantize(&dev)?)
-    } else {
-        None
-    }; // [E, N, K]
     let n = weights.shape().dims()[1];
     let m = sorted_token_ids.dim(0)?;
     let sti: Vec<u32> = sorted_token_ids.to_vec1()?;
@@ -1490,7 +1464,7 @@ pub fn moe_gemm_gguf(
         let x_e = xs.index_select(&sel, 0)?.contiguous()?;
         let mut y = match &qw {
             Some(q) => q[e].forward(&x_e)?,
-            None => x_e.matmul(&w_all.as_ref().unwrap().i(e)?.t()?)?,
+            None => x_e.matmul(&expert_f32(weights, e, &dev)?.t()?)?,
         }; // [te, N]
         if let Some(w) = &tw {
             let wv: Vec<f32> = (j0..j1).map(|s| w[sti[s] as usize]).collect();
@@ -1609,7 +1583,7 @@ fn fused_down_reduce_cpu(
               Q2K => BlockQ2K, Q3K => BlockQ3K, Q4K => BlockQ4K,
               Q5K => BlockQ5K, Q6K => BlockQ6K, MxFp4 => BlockMxFp4,
               Q5_1 => BlockQ5_1, Iq4Nl => BlockIq4Nl, Iq4Xs => BlockIq4Xs, Iq3Xxs => BlockIq3Xxs,
-              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Q2_0 => BlockQ2_0,
+              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Q2_0 => BlockQ2_0,
               Iq1S => BlockIq1S, Iq1M => BlockIq1M, Tq1_0 => BlockTq1_0, Tq2_0 => BlockTq2_0,
               NvFp4 => BlockNvFp4)
 }
@@ -2103,12 +2077,6 @@ pub fn moe_gemm_gguf_down_reduce(
         }
     }
     let qd = expert_qmms(weights);
-    let down_all = if qd.is_none() {
-        // CONVERSION: a stack no host kernel reads in place runs as F32 matrices.
-        Some(weights.dequantize(&dev)?)
-    } else {
-        None
-    }; // [E, hidden, N]
     let mut out = match residual {
         Some(r) => r.reshape((n_real_tokens, hidden))?.to_dtype(DType::F32)?,
         None => Tensor::zeros_on((n_real_tokens, hidden), DType::F32, &dev)?,
@@ -2117,7 +2085,7 @@ pub fn moe_gemm_gguf_down_reduce(
         let h_e = input.narrow(0, j0, j1 - j0)?.contiguous()?; // [te, N]
         let mut d = match &qd {
             Some(q) => q[e].forward(&h_e)?,
-            None => h_e.matmul(&down_all.as_ref().unwrap().i(e)?.t()?)?,
+            None => h_e.matmul(&expert_f32(weights, e, &dev)?.t()?)?,
         }; // [te, hidden]
         if let Some(db) = down_bias {
             d = d.broadcast_add(&db.i(e)?.to_dtype(DType::F32)?)?;
