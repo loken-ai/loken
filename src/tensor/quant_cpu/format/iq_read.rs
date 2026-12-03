@@ -238,6 +238,7 @@ mod tests {
             ("IQ3_XXS", GgmlDType::Iq3Xxs),
             ("IQ3_S", GgmlDType::Iq3S),
             ("IQ2_S", GgmlDType::Iq2S),
+            ("IQ2_XS", GgmlDType::Iq2Xs),
             ("Q2_0", GgmlDType::Q2_0),
         ] {
             let e = &v[name];
@@ -267,6 +268,7 @@ mod tests {
             ("IQ3_XXS", GgmlDType::Iq3Xxs),
             ("IQ3_S", GgmlDType::Iq3S),
             ("IQ2_S", GgmlDType::Iq2S),
+            ("IQ2_XS", GgmlDType::Iq2Xs),
             ("Q2_0", GgmlDType::Q2_0),
         ] {
             let e = &v[name];

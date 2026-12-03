@@ -34,7 +34,7 @@ fn fields(dtype: GgmlDType) -> Option<Fields> {
         F32 => Fields::DenseF32,
         F16 => Fields::DenseF16,
         BF16 => Fields::DenseBf16,
-        Q4_0 | Q5_0 | Q8_0 | Q2_0 | Iq4Nl | Iq4Xs | Iq2Xxs | Iq2S | Iq3Xxs | Iq3S | Iq1S => {
+        Q4_0 | Q5_0 | Q8_0 | Q2_0 | Iq4Nl | Iq4Xs | Iq2Xxs | Iq2Xs | Iq2S | Iq3Xxs | Iq3S | Iq1S => {
             Fields::Half(&[0])
         }
         Tq1_0 => Fields::Half(&[52]),
@@ -202,7 +202,7 @@ mod tests {
         use GgmlDType::*;
         let formats = [
             F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, Q8K, Iq4Nl,
-            Iq4Xs, Iq2Xxs, Iq2S, Iq3Xxs, Iq3S, Q2_0, MxFp4, Iq1S, Tq1_0, Tq2_0,
+            Iq4Xs, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S, Q2_0, MxFp4, Iq1S, Tq1_0, Tq2_0,
         ];
         let (rows, row_len) = (6usize, 512usize);
         let exponents = [-3, -1, 0, 1, 2, 4];

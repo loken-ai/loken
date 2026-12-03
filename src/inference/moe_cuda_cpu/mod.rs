@@ -60,6 +60,7 @@ pub(crate) fn cpu_qmatmul_supported(dtype: GgmlDType) -> bool {
             | Iq3S
             | Iq2S
             | Iq2Xxs
+            | Iq2Xs
             | Q2_0
             | Iq1S
             | Iq1M
@@ -548,7 +549,7 @@ fn fused_gate_up_silu_cpu(
               Q2K => BlockQ2K, Q3K => BlockQ3K, Q4K => BlockQ4K,
               Q5K => BlockQ5K, Q6K => BlockQ6K, MxFp4 => BlockMxFp4,
               Q5_1 => BlockQ5_1, Iq4Nl => BlockIq4Nl, Iq4Xs => BlockIq4Xs, Iq3Xxs => BlockIq3Xxs,
-              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Q2_0 => BlockQ2_0,
+              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Iq2Xs => BlockIq2Xs, Q2_0 => BlockQ2_0,
               Iq1S => BlockIq1S, Iq1M => BlockIq1M, Tq1_0 => BlockTq1_0, Tq2_0 => BlockTq2_0,
               NvFp4 => BlockNvFp4)
 }
@@ -941,7 +942,7 @@ fn fused_gate_up_silu_fused_cpu(
               Q2K => BlockQ2K, Q3K => BlockQ3K, Q4K => BlockQ4K,
               Q5K => BlockQ5K, Q6K => BlockQ6K, MxFp4 => BlockMxFp4,
               Q5_1 => BlockQ5_1, Iq4Nl => BlockIq4Nl, Iq4Xs => BlockIq4Xs, Iq3Xxs => BlockIq3Xxs,
-              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Q2_0 => BlockQ2_0,
+              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Iq2Xs => BlockIq2Xs, Q2_0 => BlockQ2_0,
               Iq1S => BlockIq1S, Iq1M => BlockIq1M, Tq1_0 => BlockTq1_0, Tq2_0 => BlockTq2_0,
               NvFp4 => BlockNvFp4)
 }
@@ -1164,7 +1165,7 @@ pub fn moe_gemm_gguf_gate_up_swiglu_oai(
                 Q2K => BlockQ2K, Q3K => BlockQ3K, Q4K => BlockQ4K,
                 Q5K => BlockQ5K, Q6K => BlockQ6K, MxFp4 => BlockMxFp4,
               Q5_1 => BlockQ5_1, Iq4Nl => BlockIq4Nl, Iq4Xs => BlockIq4Xs, Iq3Xxs => BlockIq3Xxs,
-              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Q2_0 => BlockQ2_0,
+              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Iq2Xs => BlockIq2Xs, Q2_0 => BlockQ2_0,
               Iq1S => BlockIq1S, Iq1M => BlockIq1M, Tq1_0 => BlockTq1_0, Tq2_0 => BlockTq2_0,
               NvFp4 => BlockNvFp4)
             {
@@ -1287,7 +1288,7 @@ pub fn moe_gemm_gguf_gate_up_swiglu_limited(
             Q2K => BlockQ2K, Q3K => BlockQ3K, Q4K => BlockQ4K,
             Q5K => BlockQ5K, Q6K => BlockQ6K, MxFp4 => BlockMxFp4,
             Q5_1 => BlockQ5_1, Iq4Nl => BlockIq4Nl, Iq4Xs => BlockIq4Xs, Iq3Xxs => BlockIq3Xxs,
-            Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Q2_0 => BlockQ2_0,
+            Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Iq2Xs => BlockIq2Xs, Q2_0 => BlockQ2_0,
               Iq1S => BlockIq1S, Iq1M => BlockIq1M, Tq1_0 => BlockTq1_0, Tq2_0 => BlockTq2_0,
               NvFp4 => BlockNvFp4)
         {
@@ -1354,7 +1355,7 @@ fn fused_up_relu2_cpu(
               Q2K => BlockQ2K, Q3K => BlockQ3K, Q4K => BlockQ4K,
               Q5K => BlockQ5K, Q6K => BlockQ6K, MxFp4 => BlockMxFp4,
               Q5_1 => BlockQ5_1, Iq4Nl => BlockIq4Nl, Iq4Xs => BlockIq4Xs, Iq3Xxs => BlockIq3Xxs,
-              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Q2_0 => BlockQ2_0,
+              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Iq2Xs => BlockIq2Xs, Q2_0 => BlockQ2_0,
               Iq1S => BlockIq1S, Iq1M => BlockIq1M, Tq1_0 => BlockTq1_0, Tq2_0 => BlockTq2_0,
               NvFp4 => BlockNvFp4)
 }
@@ -1583,7 +1584,7 @@ fn fused_down_reduce_cpu(
               Q2K => BlockQ2K, Q3K => BlockQ3K, Q4K => BlockQ4K,
               Q5K => BlockQ5K, Q6K => BlockQ6K, MxFp4 => BlockMxFp4,
               Q5_1 => BlockQ5_1, Iq4Nl => BlockIq4Nl, Iq4Xs => BlockIq4Xs, Iq3Xxs => BlockIq3Xxs,
-              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Q2_0 => BlockQ2_0,
+              Iq3S => BlockIq3S, Iq2S => BlockIq2S, Iq2Xxs => BlockIq2Xxs, Iq2Xs => BlockIq2Xs, Q2_0 => BlockQ2_0,
               Iq1S => BlockIq1S, Iq1M => BlockIq1M, Tq1_0 => BlockTq1_0, Tq2_0 => BlockTq2_0,
               NvFp4 => BlockNvFp4)
 }

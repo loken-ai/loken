@@ -81,6 +81,7 @@ ggml_dtypes! {
     Q6K                  = 14, 256, 210, "q6_K";
     Q8K                  = 15, 256, 292, "q8_K";
     Iq2Xxs               = 16, 256, 66, "iq2_xxs";
+    Iq2Xs                = 17, 256, 74, "iq2_xs";
     /// IQ1_S: 1.5625 bits a weight, codebook points under a 3-bit scale per 32 values.
     Iq1S                 = 19, 256, 50, "iq1_s";
     Iq4Nl                = 20, 32, 18, "iq4_nl";

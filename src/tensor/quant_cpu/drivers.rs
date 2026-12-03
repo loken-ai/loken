@@ -1647,6 +1647,10 @@ macro_rules! with_blocks {
                 type $T = BlockIq2Xxs;
                 $body
             }
+            GgmlDType::Iq2Xs => {
+                type $T = BlockIq2Xs;
+                $body
+            }
             GgmlDType::Iq4Nl => {
                 type $T = BlockIq4Nl;
                 $body
