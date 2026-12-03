@@ -2117,8 +2117,47 @@ impl GenericHeteroTransformer {
             layer,
             k,
             v,
+            print: None,
             aside: None,
         })
+    }
+
+    /// [`Self::resident_mark`] with the hash of every row the marked layer holds for `len`
+    /// tokens.
+    fn resident_mark_printed(&self, len: usize) -> Option<super::ResidentRows> {
+        let mut mark = self.resident_mark(len)?;
+        mark.print = self.rows_print(mark.layer, len);
+        Some(mark)
+    }
+
+    /// A hash of the K and V rows `[0, len)` of layer `layer`, read a prefill chunk at a time;
+    /// `None` when a row cannot be read.
+    fn rows_print(&self, layer: usize, len: usize) -> Option<u64> {
+        let l = &self.layers[layer];
+        let tile = crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS;
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let mut from = 0;
+        while from < len {
+            let to = (from + tile).min(len);
+            let (k, v) = super::state_cache::live_rows(l, from, to).ok()?.into_kv();
+            for x in k.iter().chain(&v) {
+                std::hash::Hasher::write_u32(&mut hash, x.to_bits());
+            }
+            from = to;
+        }
+        Some(std::hash::Hasher::finish(&hash))
+    }
+
+    /// Whether every row `snap` left in the cache is the one it left there: its hash, when it
+    /// was taken, is the hash of the rows the cache holds now.
+    fn rows_intact(&self, snap: &super::KvSnapshot) -> bool {
+        let Some(mark) = snap.resident.as_ref() else {
+            return true;
+        };
+        match mark.print {
+            Some(print) => self.rows_print(mark.layer, snap.kv_len) == Some(print),
+            None => true,
+        }
     }
 
     /// Whether the resident cache still holds the rows `snap` left in it: every layer that left
@@ -2829,7 +2868,7 @@ impl GenericHeteroTransformer {
             }
         }
         let resident = match self.leaves_rows() && !self.snapshot_fits_now(&need, false) {
-            true => self.resident_mark(prompt.len()),
+            true => self.resident_mark_printed(prompt.len()),
             false => None,
         };
         if !self.room_for_snapshot(prompt, logits.is_some(), resident.is_some()) {
@@ -2904,7 +2943,7 @@ impl GenericHeteroTransformer {
         if split {
             return Ok(Some("a layer split over cards holds rows"));
         }
-        let Some(resident) = self.resident_mark(prefix.len()) else {
+        let Some(resident) = self.resident_mark_printed(prefix.len()) else {
             return Ok(Some("the cache does not hold its rows"));
         };
         let need = self
@@ -3656,7 +3695,17 @@ impl GenericHeteroTransformer {
                 continue;
             }
             if self.holds_resident(&self.kv_snapshots[index]) {
-                break index;
+                if self.rows_intact(&self.kv_snapshots[index]) {
+                    break index;
+                }
+                // Rows below its last one were written over: the state is not resumed.
+                let dropped = self.kv_snapshots.swap_remove(index);
+                tracing::warn!(
+                    "conversation state at token {} dropped: rows below its last one were \
+                     written over",
+                    dropped.kv_len
+                );
+                continue;
             }
             // The rows of a state that set its rows aside begin with this state's rows.
             if let Some(tick) = aside_covering(&self.kv_snapshots, &self.kv_snapshots[index]) {

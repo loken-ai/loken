@@ -584,18 +584,27 @@ fn the_next_turn_resumes_from_the_quantised_rows_in_place_on_a_card() {
     resume_from_rows_in_place(Some(0), KvQuant::Q8);
 }
 
-/// [`resume_from_rows_in_place`] with a short request that shares nothing with the conversation
-/// read and answered between its 2 turns.
-/// The short request reads as it would read cold.
+/// [`resume_from_rows_in_place`] with `sides` short requests that share nothing with the
+/// conversation read and answered between its 2 turns.
+/// The conversation's state is kept in host memory when `on_host`, on the cards otherwise.
+/// With `cut_first`, the cache is cut back to the conversation's kept rows before them.
+/// The short requests read as they would read cold.
 /// The second turn still reads only its new tokens, and its logits are those of a cold read.
-fn side_request_between_turns(ordinal: Option<usize>, kv: KvQuant) {
+fn side_request_between_turns(
+    ordinal: Option<usize>,
+    kv: KvQuant,
+    on_host: bool,
+    sides: usize,
+    cut_first: bool,
+) {
     use crate::inference::engine::model_backend::{
-        GenericBackend, ModelBackend, SNAPSHOT_ROOM_FOR_STATES_ONLY,
+        GenericBackend, ModelBackend, SNAPSHOT_ROOM_FOR_STATES_ONLY, SNAPSHOT_ROOM_HELD_BY_PREFILL,
     };
     struct Held;
     impl Drop for Held {
         fn drop(&mut self) {
             SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(false));
+            SNAPSHOT_ROOM_HELD_BY_PREFILL.with(|c| c.set(false));
         }
     }
     let bytes = vectors();
@@ -615,7 +624,10 @@ fn side_request_between_turns(ordinal: Option<usize>, kv: KvQuant) {
 
     let mut b = GenericBackend(toy_with(ordinal, kv));
     let dev = b.0.layers[0].cos.device();
-    SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(true));
+    match on_host {
+        true => SNAPSHOT_ROOM_HELD_BY_PREFILL.with(|c| c.set(true)),
+        false => SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(true)),
+    }
     let _held = Held;
     let turn = |b: &mut GenericBackend, t: &[u32], boundary: usize| {
         crate::inference::engine::llm_engine::honest_reuse_start(b, 0, t);
@@ -644,9 +656,19 @@ fn side_request_between_turns(ordinal: Option<usize>, kv: KvQuant) {
     assert_eq!(covered, 0, "a first turn is read whole");
     decode(&mut b, &first, &logits, answer);
     b.set_answer_tokens(answer);
-    let (warm_side, covered) = turn(&mut b, &side, side.len() - 1);
-    assert_eq!(covered, 0, "the short request is read whole");
-    decode(&mut b, &side, &warm_side, answer);
+    // A cache cut back to nothing but the conversation's kept rows, as a new placement leaves it.
+    if cut_first {
+        b.0.trim_kv_keeping_state_for(&second);
+    }
+    // `sides` different short requests, each read whole and answered, the last one `side`.
+    let other: Vec<u32> = tokens[2..9].iter().map(|t| t ^ 1).collect();
+    let mut warm_side = Vec::new();
+    for t in [&other, &side].into_iter().skip(2 - sides) {
+        let (logits, covered) = turn(&mut b, t, t.len() - 1);
+        assert_eq!(covered, 0, "the short request is read whole");
+        decode(&mut b, t, &logits, answer);
+        warm_side = logits;
+    }
     b.set_answer_tokens(0);
     let (warm2, covered) = turn(&mut b, &second, second.len() - 1);
     assert_eq!(covered, b1, "the second turn reads only its new tokens");
@@ -677,7 +699,21 @@ fn side_request_between_turns(ordinal: Option<usize>, kv: KvQuant) {
 
 #[test]
 fn a_short_request_between_turns_keeps_the_rows_in_place() {
-    side_request_between_turns(None, KvQuant::Off);
+    side_request_between_turns(None, KvQuant::Off, false, 1, false);
+}
+
+/// [`a_short_request_between_turns_keeps_the_rows_in_place`] after the cache was cut back to the
+/// conversation's kept rows: the short request writes over none of them.
+#[test]
+fn a_short_request_after_a_cut_writes_over_no_kept_row() {
+    side_request_between_turns(None, KvQuant::Off, false, 1, true);
+}
+
+/// [`a_short_request_between_turns_keeps_the_rows_in_place`] with the conversation's state kept
+/// in host memory and 2 different short requests between its turns.
+#[test]
+fn a_short_request_between_turns_keeps_a_state_kept_on_the_host() {
+    side_request_between_turns(None, KvQuant::Off, true, 2, false);
 }
 
 /// [`a_short_request_between_turns_keeps_the_rows_in_place`] on a card with the quantised cache
@@ -686,7 +722,7 @@ fn a_short_request_between_turns_keeps_the_rows_in_place() {
 #[test]
 #[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
 fn a_short_request_between_turns_keeps_the_quantised_rows_in_place_on_a_card() {
-    side_request_between_turns(Some(0), KvQuant::Q8);
+    side_request_between_turns(Some(0), KvQuant::Q8, false, 1, false);
 }
 
 /// Where a conversation's state stands when its model is placed again.
@@ -2920,4 +2956,56 @@ fn steps_after_the_caches_shrink_for_a_conversation_that_went_back_keep_their_bi
         parted.is_empty(),
         "the shrink changed the conversation: {parted:?}"
     );
+}
+
+/// A conversation kept with its rows left in the cache, then a shorter conversation that shares
+/// its first tokens and is read and answered over the same cache, then the first conversation's
+/// next turn: that turn's logits are those of a cold read.
+#[test]
+fn a_shorter_conversation_read_over_a_kept_one_leaves_it_no_row_of_its_own() {
+    use crate::inference::engine::model_backend::{
+        GenericBackend, ModelBackend, SNAPSHOT_ROOM_FOR_STATES_ONLY,
+    };
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(false));
+        }
+    }
+    let bytes = vectors();
+    let v = SafeTensors::deserialize(&bytes).unwrap();
+    let tokens = ids(&v, "b.ids");
+    let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    let shared = tokens.len() / 4;
+    let long = tokens.clone();
+    let mut next = long.clone();
+    next.extend(tokens[..4].iter().rev());
+    // The shorter conversation shares the first tokens, then says something else.
+    let mut short = tokens[..shared].to_vec();
+    short.extend(tokens[shared..tokens.len() / 2].iter().rev());
+    assert_ne!(short[shared], long[shared]);
+
+    let mut b = GenericBackend(toy_on(None));
+    SNAPSHOT_ROOM_FOR_STATES_ONLY.with(|c| c.set(true));
+    let _held = Held;
+    let turn = |b: &mut GenericBackend, t: &[u32], boundary: usize| {
+        crate::inference::engine::llm_engine::honest_reuse_start(b, 0, t);
+        b.set_prefix_boundary(Some(boundary));
+        let logits = b.try_restore_prefix(t).unwrap().expect("the turn is read");
+        flat(&logits)
+    };
+    turn(&mut b, &long, long.len() - 1);
+    turn(&mut b, &short, short.len() - 1);
+    let warm = turn(&mut b, &next, next.len() - 1);
+
+    let mut cold = toy_on(None);
+    let mut out = Vec::new();
+    let mut at = 0;
+    for end in [next.len() - 1, next.len()] {
+        let x = Tensor::from_vec(next[at..end].to_vec(), (1, end - at), &Device::Cpu).unwrap();
+        out = flat(&cold.forward(&x, at).unwrap());
+        at = end;
+    }
+    let worst = max_diff(&warm, &out);
+    assert!(worst < 1e-3, "the next turn's logits differ from a cold read by {worst}");
 }

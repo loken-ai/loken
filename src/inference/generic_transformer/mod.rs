@@ -990,6 +990,10 @@ pub(crate) struct ResidentRows {
     /// A row of a deep layer depends on every token before it.
     pub(crate) k: Vec<f32>,
     pub(crate) v: Vec<f32>,
+    /// A hash of every K and V row that layer held for the snapshot, `None` when they could not
+    /// be read.
+    /// A later read that wrote over any of them changes it.
+    pub(crate) print: Option<u64>,
     /// The first rows of the layers that left theirs, copied aside while another prompt is read
     /// over the cache; `None` while the cache holds the state's rows.
     pub(crate) aside: Option<RowsAside>,
