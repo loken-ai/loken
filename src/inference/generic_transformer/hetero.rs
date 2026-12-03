@@ -913,8 +913,8 @@ impl GenericHeteroTransformer {
         chunk: usize,
     ) -> Result<Tensor> {
         // The pass is measured from pools handed back: what the pool then reserves above the
-        // live bytes it held at the start is what the pass needed of the card, the free blocks
-        // the hand-back could not return included.
+        // live bytes and the free blocks it held at the start is what the pass needed of the
+        // card.
         // The masks of the forward before go first: the pool hands back what they held.
         self.mask_cache.clear();
         #[cfg(feature = "gpu")]
@@ -970,7 +970,10 @@ impl GenericHeteroTransformer {
     }
 
     /// Takes in, over a layer-major pass, what each card's pool reserved above what the pass
-    /// held live there at its most, and keeps the most of it.
+    /// held live there at its most and above the free blocks it held at the start, and keeps
+    /// the most of it.
+    /// The free blocks held at the start are outside the driver's free bytes a pass is sized
+    /// against.
     /// A pass read in one span also gives what it held live above the live bytes of `marks`,
     /// on the card where it held the most, beside what the span's sizing estimated.
     #[cfg(feature = "gpu")]
@@ -979,7 +982,8 @@ impl GenericHeteroTransformer {
             .iter()
             .map(|&(card, _, kept)| {
                 let slack = crate::tensor::cuda::pool_reserved_peak(card)
-                    .saturating_sub(crate::tensor::cuda::pool_peak(card));
+                    .saturating_sub(crate::tensor::cuda::pool_peak(card))
+                    .saturating_sub(kept);
                 (slack, kept)
             })
             .max()
@@ -988,8 +992,8 @@ impl GenericHeteroTransformer {
         self.keep_pass_measures(|m| m.slack = m.slack.max(slack));
         if slack > before {
             tracing::info!(
-                "prefill: a card's pool reserved {} MB beside what a layer-major pass held live, \
-                 {} MB of it free in the pool once handed back before the pass",
+                "prefill: a card's pool reserved {} MB beside what a layer-major pass held live \
+                 and the {} MB free in the pool once handed back before the pass",
                 slack >> 20,
                 kept >> 20
             );
@@ -1058,7 +1062,8 @@ impl GenericHeteroTransformer {
     }
 
     /// Card bytes a card's pool keeps beside a prefill's live work: the most it reserved above
-    /// what a layer-major pass held live; 0 before a pass ran.
+    /// what a layer-major pass held live and the free blocks it held at the start; 0 before a
+    /// pass ran.
     pub fn pool_slack(&self) -> u64 {
         self.pass_measures().slack
     }
