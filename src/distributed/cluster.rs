@@ -531,6 +531,48 @@ impl Cluster {
             .state_of(&self.config.node_id)
             .cloned()
             .unwrap_or_default();
+        // While every lane here is busy, a live peer that can serve the model and has never
+        // measured it takes the request.
+        // It measures itself serving it, and the estimates compare measures from then on.
+        if here.lanes > 0 && here.busy >= here.lanes {
+            let alive_now: std::collections::HashSet<NodeId> =
+                members.alive(now_ms).into_iter().collect();
+            let mut unmeasured: Vec<NodeId> = {
+                let measured = self
+                    .rates_by_model
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                members
+                    .known()
+                    .filter(|(node, state)| {
+                        **node != self.config.node_id
+                            && !barred.contains(*node)
+                            && alive_now.contains(*node)
+                            && super::routing::can_serve(state, &req.model)
+                            && !measured
+                                .get(*node)
+                                .is_some_and(|m| m.contains_key(&req.model))
+                    })
+                    .map(|(node, _)| node.clone())
+                    .collect()
+            };
+            unmeasured.sort();
+            let addressed = {
+                let urls = self.urls.lock().unwrap_or_else(|e| e.into_inner());
+                unmeasured
+                    .into_iter()
+                    .find_map(|node| urls.get(&node).cloned().map(|u| (node, u)))
+            };
+            if let Some((peer, url)) = addressed {
+                return Decision::Forward {
+                    peer,
+                    url,
+                    reason: "a peer never measured on this model takes a request while every \
+                             lane here is busy"
+                        .into(),
+                };
+            }
+        }
         let mut rates = rates;
         if !rates.contains_key(&self.config.node_id) {
             let own = super::rate_meter::snapshot(&req.model);
@@ -1013,6 +1055,63 @@ mod tests {
             c.decide(&yielding, 0, false, &nothing_cached()),
             Decision::Local { .. }
         ));
+    }
+
+    /// This node with every lane busy, beside a peer `b` that can serve the model, measured on it
+    /// when `measured` is set.
+    fn busy_here_beside(lanes_busy: u32, measured: bool) -> Arc<Cluster> {
+        let c = Cluster::new(cfg(&["http://b:11435"]));
+        c.publish_local(NodeState {
+            busy: lanes_busy,
+            lanes: 2,
+            ..free()
+        });
+        let per_model = match measured {
+            true => HashMap::from([("qwen3:8b".to_string(), quick())]),
+            false => HashMap::new(),
+        };
+        c.observe_peer(
+            &"b".into(),
+            "http://b:11435",
+            0,
+            free(),
+            NodeRates {
+                prefill_tok_per_s: 50.0,
+                decode_tok_per_s: 2.0,
+                model_load_s: 20.0,
+                agg_tok_per_s: 0.0,
+            },
+            per_model,
+            HashMap::new(),
+            1.0,
+        );
+        c
+    }
+
+    /// The unmeasured-peer forward, by its reason.
+    fn to_unmeasured(d: &Decision) -> bool {
+        matches!(d, Decision::Forward { peer, reason, .. } if peer == "b" && reason.contains("never measured"))
+    }
+
+    /// Every lane busy here: a peer never measured on the model takes the request.
+    #[test]
+    fn a_busy_node_sends_a_request_to_a_peer_never_measured_on_the_model() {
+        let c = busy_here_beside(2, false);
+        assert!(to_unmeasured(&c.decide(&shape(), 0, false, &nothing_cached())));
+    }
+
+    /// A free lane here keeps the request off that route.
+    #[test]
+    fn a_node_with_a_free_lane_does_not_send_to_an_unmeasured_peer() {
+        let c = busy_here_beside(1, false);
+        assert!(!to_unmeasured(&c.decide(&shape(), 0, false, &nothing_cached())));
+    }
+
+    /// A peer measured on the model is priced by its measures, not sent the request blind.
+    #[test]
+    fn a_busy_node_does_not_send_blind_to_a_measured_peer() {
+        let c = busy_here_beside(2, true);
+        assert!(!to_unmeasured(&c.decide(&shape(), 0, false, &nothing_cached())));
     }
 
     /// With nowhere to send it, work that yields is still work: it runs here.

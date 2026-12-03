@@ -50,6 +50,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Cluster: let a peer never measured on a model serve it while every lane here is busy.
 - API: format chats with the template of a hub GGUF named with its quantisation.
 - Experts: load host experts in their stored format, never copied whole.
 - Cluster: serve a model whole on a faster node rather than cut it from a slower one.
