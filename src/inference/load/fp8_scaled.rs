@@ -537,6 +537,7 @@ fn quantized_entries(
             }
             let t = load_folded(loader, raw)?;
             let dims = t.dims().to_vec();
+            // MEMORY: bounded by 1 tensor a worker: each thread converts 1 tensor at a time.
             let f32s = t.flatten_all()?.to_vec1::<f32>()?;
             let dtype = if requantised(&dims, weight_dtype) {
                 weight_dtype

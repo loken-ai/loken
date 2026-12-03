@@ -17,6 +17,7 @@ pub fn fused_layernorm_f32(
     let bias_t = match bias {
         Some(b) => b.contiguous()?,
         // dummy 1-elem buffer; kernel ignores it when has_bias = 0
+        // MEMORY: bounded by 1 element.
         None => Tensor::zeros_on(1, DType::F32, &x.device())?,
     };
     let cols = *x.dims().last().unwrap_or(&1);
@@ -254,6 +255,7 @@ pub(super) fn cpu_softmax_sinks_fused(
 ) -> Result<Option<Tensor>> {
     use rayon::prelude::*;
     let dims = scores.dims().to_vec();
+    // MEMORY: bounded by its inputs: host copies of `scores`, the sinks and the mask.
     let sc = scores.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
     let sk = sinks.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
     // Additive causal/window mask `[1,1,q,kv]` folded in per row (index qi*kv+j),

@@ -352,6 +352,7 @@ impl EngramTable {
                 let group = BLOCK_ALIGN / gcd(row_bytes, BLOCK_ALIGN);
                 let start = r - r % group;
                 let count = group.min(rows - start);
+                // MEMORY: bounded by 1 row of the table, read in its shortest aligned run of rows.
                 rows_view(t, start, count)?
                     // CONVERSION: one table row is decoded from the mapped blocks per lookup.
                     .dequantize(&Device::Cpu)?
@@ -377,6 +378,7 @@ impl EngramTable {
                     .map(|(j, &b)| e4m3_to_f32(b) * e8m0_to_f32(sc[j / block]))
                     .collect())
             }
+            // MEMORY: bounded by 1 row of the table.
             Self::Resident(t) => t
                 .narrow(0, r, 1)?
                 .flatten_all()?
@@ -459,6 +461,7 @@ impl EngramBlock {
         dim: usize,
         eps: f32,
     ) -> Result<Self> {
+        // MEMORY: bounded by 1 weight: the gate of the mix.
         let gate = gate
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
@@ -545,6 +548,7 @@ impl EngramBlock {
         prof("engram: rows", (gathered_at - started).as_nanos() as u64);
         // [s, dim * (streams + 1)]
         // A card that keeps the projection runs it, else the host.
+        // MEMORY: bounded by 1 forward's rows: 1 projected row a position.
         let kv = match self.card_wkv.apply(&e) {
             Some(kv) => kv,
             None => self.wkv.apply_here(&e)?,
@@ -555,6 +559,7 @@ impl EngramBlock {
             gathered_at.elapsed().as_nanos() as u64,
         );
         // [s * streams * dim]
+        // MEMORY: bounded by 1 forward's rows: the residual streams of each.
         let mut h = r.flatten_all()?.to_vec1::<f32>()?;
         if h.len() != s * hc * dim {
             return Err(Error::msg(format!(

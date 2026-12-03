@@ -1169,6 +1169,7 @@ impl CudaStream {
         self: &Arc<Self>,
         len: usize,
     ) -> Result<CudaSlice<T>, DriverError> {
+        // MEMORY: bounded by its caller: the `len` elements it asks for.
         let mut dst = unsafe { self.alloc(len) }?;
         self.memset_zeros(&mut dst)?;
         Ok(dst)
@@ -1193,6 +1194,7 @@ impl CudaStream {
         self: &Arc<Self>,
         src: &Src,
     ) -> Result<CudaSlice<T>, DriverError> {
+        // MEMORY: bounded by its input: a copy of `src`.
         let mut dst = unsafe { self.alloc(src.len()) }?;
         self.memcpy_htod(src, &mut dst)?;
         Ok(dst)
@@ -1302,6 +1304,7 @@ impl CudaStream {
         self: &Arc<Self>,
         src: &Src,
     ) -> Result<CudaSlice<T>, DriverError> {
+        // MEMORY: bounded by its input: a copy of `src`.
         let mut dst = unsafe { self.alloc(src.len()) }?;
         self.memcpy_dtod(src, &mut dst)?;
         Ok(dst)

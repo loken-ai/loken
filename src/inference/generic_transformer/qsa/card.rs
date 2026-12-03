@@ -191,6 +191,7 @@ impl SparseAttention {
                 half: self.rope.half(),
                 eps: self.eps,
             },
+            // MEMORY: bounded by a fixed count of rows per block of the context window.
             pooled: Tensor::zeros_on((blocks.div_ceil(32), hd, 32), DType::F32, dev)?,
             tail: Tensor::zeros_on((m.block, hd), DType::F32, dev)?,
             scores: Tensor::zeros_on((blocks.div_ceil(32) * 32,), DType::F32, dev)?,
@@ -199,6 +200,7 @@ impl SparseAttention {
             scores_rows: Tensor::zeros_on((ROT_ROWS * blocks.div_ceil(32) * 32,), DType::F32, dev)?,
             sel_rows: Tensor::zeros_on((ROT_ROWS, m.top_k + m.block), DType::U32, dev)?,
             count_rows: Tensor::zeros_on((ROT_ROWS,), DType::U32, dev)?,
+            // MEMORY: bounded by the rotation of a fixed count of rows.
             rot: Tensor::zeros_on((4 * self.rope.half(),), DType::F32, dev)?,
             rot_rows: Tensor::zeros_on((ROT_ROWS, 4 * self.rope.half()), DType::F32, dev)?,
             q_gamma: on_card(&self.q_gamma)?,
@@ -253,6 +255,7 @@ impl SparseAttention {
             return Ok(());
         }
         let _kept = crate::tensor::cuda::Keeping::on();
+        // MEMORY: bounded by a fixed count of rows per block of the context window.
         let grown = Tensor::zeros_on((groups, m.head_dim, 32), DType::F32, &card.dev)?;
         grown.slice_set(&card.pooled, 0, 0)?;
         card.pooled = grown;
@@ -513,6 +516,7 @@ impl SparseAttention {
                 self.cache.len()
             )));
         }
+        // MEMORY: bounded by the keys of 1 chunk of rows.
         let keys: Vec<f32> = self
             .k_proj
             .forward(x)?
@@ -545,6 +549,7 @@ impl SparseAttention {
             crate::tensor::bail!("the indexer has no cache on a card");
         };
         let max_blocks = card.pooled.dim(0)? * 32;
+        // MEMORY: bounded by the rows of 1 chunk times the pooled blocks of the context window.
         let scores = Tensor::zeros_on((seq * max_blocks,), DType::F32, &dev)?;
         let sel = Tensor::zeros_on((seq, m.top_k + m.block), DType::U32, &dev)?;
         let count = Tensor::zeros_on((seq,), DType::U32, &dev)?;
@@ -675,6 +680,7 @@ impl SparseAttention {
 impl CardIndexer {
     /// The pooled keys of the blocks `cache` lacks and the raw rows of the block being filled.
     fn beyond(&self, cache: &IndexerCache, meta: &IndexerMeta) -> Result<(Vec<f32>, Vec<f32>)> {
+        // MEMORY: bounded by the pooled keys of 1 layer's context window.
         let host = |t: Tensor| -> Result<Vec<f32>> {
             t.contiguous()?
                 .to_device(&Device::Cpu)?

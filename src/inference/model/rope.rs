@@ -327,6 +327,7 @@ impl RopeTable {
         let out = if rot < d {
             let x_rot = x.narrow(D::Minus1, 0, rot)?.contiguous()?;
             let x_pass = x.narrow(D::Minus1, rot, d - rot)?;
+            // MEMORY: bounded by its input: the output has the shape of `x`.
             Tensor::cat(&[&apply(&x_rot, &cos, &sin)?, &x_pass], D::Minus1)?.contiguous()?
         } else {
             apply(&x, &cos, &sin)?
@@ -343,6 +344,7 @@ impl RopeTable {
         let Some((cos, sin)) = self.delta_rows(delta, &crate::tensor::Device::Cpu)? else {
             return Ok(None);
         };
+        // MEMORY: bounded by 1 rotary row.
         Ok(Some(RopeDelta {
             cos: cos.flatten_all()?.to_vec1_f32()?,
             sin: sin.flatten_all()?.to_vec1_f32()?,

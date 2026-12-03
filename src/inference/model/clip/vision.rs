@@ -433,6 +433,7 @@ impl VisionTower {
             .contiguous()?;
         // Class token first when there is one, then the patches, then positions.
         let x = match &self.class_embedding {
+            // MEMORY: bounded by 1 image: 1 row a patch of the tower's grid, and 1 class row.
             Some(cls) => Tensor::cat(&[&cls.reshape(vec![1, width])?, &p], 0)?,
             None => p,
         };

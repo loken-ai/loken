@@ -557,6 +557,7 @@ impl HeteroZImage {
         // per-attention mask broadcast becomes a no-op - we can pass
         // None to skip it without losing correctness.
         let mask_has_padding = {
+            // MEMORY: bounded by the request's caption tokens: 1 byte a token.
             let v: Vec<u8> = cap_attn_mask.flatten_all()?.to_vec1::<u8>()?;
             v.contains(&0)
         };
@@ -578,6 +579,8 @@ impl HeteroZImage {
         // the joined sequence are the two halves' tables joined in the same order the streams
         // are. Taking them that way costs one concatenation instead of a second lookup over the
         // whole sequence, and the id vectors never have to be joined at all.
+        // MEMORY: bounded by the image's tokens and the caption's: the rotary rows of each
+        // position.
         let unified_cos = Tensor::cat(&[&x_cos, &cap_cos], 0)?;
         let unified_sin = Tensor::cat(&[&x_sin, &cap_sin], 0)?;
         let unified_attn_mask = Tensor::cat(&[&x_attn_mask, &cap_attn_mask], 1)?;
@@ -779,6 +782,8 @@ impl HeteroZImage {
         // 8. (cached) Context refiner output already in `cap`.
 
         // 9. Concatenate image and text
+        // MEMORY: bounded by the image's tokens, which `runtime_demand::dit_activation_bytes`
+        // sizes the placement for.
         let mut unified = Tensor::cat(&[&x_emb, &cap], 1)?;
         drop(x_emb);
         drop(cap);
@@ -978,11 +983,15 @@ impl HeteroZImage {
 
         // Convert tensor to contiguous F32 on CPU
         let unified_f32 = unified.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+        // MEMORY: bounded by the image's tokens: the host copy of the activation the OpenCL
+        // buffers hold.
         let mut unified_data = unified_f32.flatten_all()?.to_vec1::<f32>()?;
 
         let cos_f32 = unified_cos.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
         let sin_f32 = unified_sin.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
         let adaln_f32 = adaln_input.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+        // MEMORY: bounded by the image's tokens: the host copies of the rotary tables and 1
+        // conditioning row.
         let cos_data = cos_f32.flatten_all()?.to_vec1::<f32>()?;
         let sin_data = sin_f32.flatten_all()?.to_vec1::<f32>()?;
         let adaln_data = adaln_f32.flatten_all()?.to_vec1::<f32>()?;

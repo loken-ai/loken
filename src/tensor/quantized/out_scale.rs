@@ -136,6 +136,7 @@ impl OutScale {
     /// by the factor of its row: the weight a product through it then gives without the factors.
     pub fn fold(&self, t: &Tensor) -> Result<Tensor> {
         let dims = t.dims().to_vec();
+        // MEMORY: bounded by its input: 1 weight the loader decodes.
         let mut values = t
             .to_dtype(crate::tensor::DType::F32)?
             .flatten_all()?

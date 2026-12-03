@@ -14,5 +14,6 @@ use super::{DType, Result, Tensor};
 /// is rank- and layout-blind, and answers an empty vector when a download fails where this
 /// answers an error.
 pub fn host_f32(t: &Tensor) -> Result<Vec<f32>> {
+    // MEMORY: bounded by its input: a host copy of `t`.
     t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
 }

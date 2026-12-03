@@ -70,6 +70,7 @@ impl Tensors<'_, '_> {
     fn dense(&self, name: &str) -> Result<Tensor> {
         match self {
             Self::File { source, .. } => {
+                // MEMORY: bounded by 1 small weight of 1 layer.
                 // CONVERSION: norms, mixing weights, the router and the pooling and index weights
                 // are held dense F32, the form the layer's host arithmetic reads.
                 source
@@ -89,6 +90,7 @@ impl Tensors<'_, '_> {
                 if crate::tensor::quant_view::native_view_supported(qt.dtype()) {
                     return Ok(Projection::Quant(Arc::new(qt)));
                 }
+                // MEMORY: bounded by 1 weight of 1 layer.
                 // CONVERSION: a format no host kernel reads in place is held dense F32.
                 Ok(Projection::Dense(
                     qt.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?,
@@ -155,6 +157,7 @@ fn engram_table(source: &TensorSource<'_>, name: &str) -> Result<EngramTable> {
         table.advise_random();
         return Ok(table);
     }
+    // MEMORY: bounded by 1 table, held dense only in a format no host kernel reads in place.
     // CONVERSION: a table no host kernel reads in place is held dense F32.
     Ok(EngramTable::Resident(
         qt.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?,
@@ -644,6 +647,7 @@ impl GenericHeteroTransformer {
         let projection = |name: &str| tensors.projection(name);
         // A projection field of the layer that its forward never reads.
         let placeholder = || -> Result<QMatMul> {
+            // MEMORY: bounded by 1 placeholder of 1 block by 1 block.
             let side = GgmlDType::Q8_0.block_size();
             let zeros = Tensor::zeros((side, side), DType::F32)?;
             // CONVERSION: a placeholder for a projection field the layer never runs.
@@ -697,6 +701,7 @@ impl GenericHeteroTransformer {
                     wq_b: projection(&name(&["attn_q_b"])?)?,
                     wkv: projection(&name(&["attn_kv"])?)?,
                     kv_norm: dense(&name(&["attn_kv_a_norm", "attn_kv_norm"])?)?,
+                    // MEMORY: bounded by 1 vector of attention sinks.
                     sink: dense(&name(&["attn_sinks", "attn_sink"])?)?
                         .flatten_all()?
                         .to_vec1::<f32>()?,
@@ -762,6 +767,7 @@ impl GenericHeteroTransformer {
             };
             let ffn = RoutedFfn {
                 router: Projection::Dense(dense(&name(&["ffn_gate_inp"])?)?),
+                // MEMORY: bounded by 1 bias vector of the experts.
                 bias: dense(&name(&[
                     "exp_probs_b",
                     "exp_probs_b.bias",
@@ -798,6 +804,7 @@ impl GenericHeteroTransformer {
                     let gate = match present(&spellings(il, &["engram_gate"])) {
                         Some(n) => dense(&n)?,
                         None => {
+                            // MEMORY: bounded by 2 small weights of 1 layer.
                             let q = dense(&name(&["engram_q"])?)?.to_vec2::<f32>()?;
                             let k = dense(&name(&["engram_k"])?)?.to_vec2::<f32>()?;
                             let width = q.first().map_or(0, Vec::len);
@@ -843,6 +850,7 @@ impl GenericHeteroTransformer {
             };
 
             // The forward reads no rotation table of the layer: its token mixer turns its own.
+            // MEMORY: bounded by 1 value.
             let unused_table = Tensor::zeros((1usize, 1usize), DType::F32)?;
             layers.push(GenericTransformerLayer {
                 tp_shards: Vec::new(),
@@ -1147,6 +1155,7 @@ fn build_block_draft(tensors: &Tensors<'_, '_>, meta: BlockDraftMeta) -> Result<
                 wq_b: projection(&name("attn.wq_b.weight"))?,
                 wkv: projection(&name("attn.wkv.weight"))?,
                 kv_norm: dense(&name("attn.kv_norm.weight"))?,
+                // MEMORY: bounded by 1 vector of attention sinks.
                 sink: dense(&name("attn.attn_sink"))?
                     .flatten_all()?
                     .to_vec1::<f32>()?,
@@ -1177,6 +1186,7 @@ fn build_block_draft(tensors: &Tensors<'_, '_>, meta: BlockDraftMeta) -> Result<
             .all(|w| tensors.has(&name(&format!("ffn.shared_experts.{w}.weight"))));
         let ffn = RoutedFfn {
             router: Projection::Dense(dense(&name("ffn.gate.weight"))?),
+            // MEMORY: bounded by 1 bias vector of the experts.
             bias: dense(&name("ffn.gate.bias"))?
                 .flatten_all()?
                 .to_vec1::<f32>()?,

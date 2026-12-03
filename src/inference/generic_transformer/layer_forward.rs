@@ -144,6 +144,7 @@ impl GenericTransformerLayer {
                 Some(Tensor::new(&mask_data[..], &q.device())?.reshape((1, 1, 1, max_kv))?);
         } else {
             let mask = self.padded_mask.as_ref().unwrap();
+            // MEMORY: bounded by 1 value.
             let zero = Tensor::zeros_on((1, 1, 1, 1), crate::tensor::DType::F32, &mask.device())?;
             mask.slice_set(&zero, 3, valid_len - 1)?;
         }
@@ -1152,6 +1153,7 @@ impl GenericTransformerLayer {
                 .as_ref()
                 .unwrap()
                 .forward(&x_norm_t, &x_t, emb, ffn_eps, false)?;
+            // MEMORY: bounded by 1 row.
             let mv: Vec<f32> = m
                 .flatten_all()?
                 .to_dtype(crate::tensor::DType::F32)?
@@ -1334,6 +1336,7 @@ impl GenericTransformerLayer {
                 }
             }
         }
+        // MEMORY: bounded by the rows of 1 verify window.
         Ok(Some(Tensor::cat(&ys.iter().collect::<Vec<_>>(), 1)?))
     }
 
@@ -1379,12 +1382,14 @@ impl GenericTransformerLayer {
         } else {
             self.flags.intermediate_size
         };
+        // MEMORY: bounded by 1 row and its rotation of 1 position.
         let mut xs = x.flatten_all()?.to_vec1::<f32>()?;
         let cos = self
             .cos
             .narrow(0, index_pos, 1)?
             .flatten_all()?
             .to_vec1::<f32>()?;
+        // MEMORY: bounded by the rotation of 1 position.
         let sin = self
             .sin
             .narrow(0, index_pos, 1)?
@@ -1400,6 +1405,7 @@ impl GenericTransformerLayer {
             )
         });
         // gemma4 PLE: this layer's per-layer-embedding slice [ple_dim] as f32.
+        // MEMORY: bounded by 1 layer's slice of 1 row's per-layer embedding.
         let ple_vec: Option<Vec<f32>> = match ple_layer_input {
             Some(t) => Some(
                 t.contiguous()?
@@ -2268,21 +2274,25 @@ impl GenericTransformerLayer {
         // then reuse every token - removes ~5 `to_vec1` allocs/layer/token of
         // pure repeated conversion of weights that never change.
         if self.cpu_norm_cache.is_none() {
+            // MEMORY: bounded by 1 bias vector.
             let q_bias = self
                 .attn_q_bias
                 .as_ref()
                 .map(|b| b.to_vec1::<f32>())
                 .transpose()?;
+            // MEMORY: bounded by 1 bias vector.
             let k_bias = self
                 .attn_k_bias
                 .as_ref()
                 .map(|b| b.to_vec1::<f32>())
                 .transpose()?;
+            // MEMORY: bounded by 1 bias vector.
             let v_bias = self
                 .attn_v_bias
                 .as_ref()
                 .map(|b| b.to_vec1::<f32>())
                 .transpose()?;
+            // MEMORY: bounded by 1 norm vector each.
             let q_norm_w = match &self.attn_q_norm {
                 Some(qn) => Some((qn.weight().to_vec1::<f32>()?, qn.eps() as f32)),
                 None => None,
@@ -2291,6 +2301,7 @@ impl GenericTransformerLayer {
                 Some(kn) => Some((kn.weight().to_vec1::<f32>()?, kn.eps() as f32)),
                 None => None,
             };
+            // MEMORY: bounded by 1 norm vector each.
             let post_attn_norm_w = match &self.post_attn_norm {
                 Some(n) => Some((n.weight().to_vec1::<f32>()?, n.eps() as f32)),
                 None => None,
@@ -2299,10 +2310,12 @@ impl GenericTransformerLayer {
                 Some(n) => Some((n.weight().to_vec1::<f32>()?, n.eps() as f32)),
                 None => None,
             };
+            // MEMORY: bounded by 1 norm vector and 1 scale vector.
             let ple_post_norm_w = match &self.ple_post_norm {
                 Some(n) => Some((n.weight().to_vec1::<f32>()?, n.eps() as f32)),
                 None => None,
             };
+            // MEMORY: bounded by 1 scale vector.
             let ple_output_scale = self
                 .ple_output_scale
                 .as_ref()
@@ -2311,6 +2324,7 @@ impl GenericTransformerLayer {
                         .flatten_all()?
                         .to_vec1::<f32>()
                 })
+                // MEMORY: bounded by the norm and bias vectors of 1 layer.
                 .transpose()?;
             self.cpu_norm_cache =
                 Some(crate::inference::kernel::cpu_decode_exec::DecodeNormCache {
@@ -2327,6 +2341,7 @@ impl GenericTransformerLayer {
                     post_ffn_norm_w,
                     ple_post_norm_w,
                     ple_output_scale,
+                    // MEMORY: bounded by 1 bias vector.
                     o_bias: self
                         .attn_output_bias
                         .as_ref()

@@ -34,11 +34,14 @@ impl TensorMessage {
         // Flatten and convert to bytes
         let data = match tensor.dtype() {
             crate::tensor::DType::F32 => {
+                // MEMORY: bounded by its input: the bytes of `tensor`, the activations of 1
+                // forward between 2 segments.
                 let flat = tensor.flatten_all()?;
                 let data: Vec<f32> = flat.to_vec1()?;
                 data.iter().flat_map(|f| f.to_le_bytes()).collect()
             }
             crate::tensor::DType::F16 => {
+                // MEMORY: bounded by its input, as above.
                 let flat = tensor.flatten_all()?;
                 let data: Vec<half::f16> = flat.to_vec1()?;
                 data.iter()
@@ -46,6 +49,7 @@ impl TensorMessage {
                     .collect()
             }
             crate::tensor::DType::BF16 => {
+                // MEMORY: bounded by its input, as above.
                 let flat = tensor.flatten_all()?;
                 let data: Vec<half::bf16> = flat.to_vec1()?;
                 data.iter()
@@ -53,31 +57,37 @@ impl TensorMessage {
                     .collect()
             }
             crate::tensor::DType::U8 => {
+                // MEMORY: bounded by its input, as above.
                 let flat = tensor.flatten_all()?;
                 let data: Vec<u8> = flat.to_vec1()?;
                 data
             }
             crate::tensor::DType::U32 => {
+                // MEMORY: bounded by its input, as above.
                 let flat = tensor.flatten_all()?;
                 let data: Vec<u32> = flat.to_vec1()?;
                 data.iter().flat_map(|f| f.to_le_bytes()).collect()
             }
             crate::tensor::DType::I32 => {
+                // MEMORY: bounded by its input, as above.
                 let flat = tensor.flatten_all()?;
                 let data: Vec<i32> = flat.to_vec1()?;
                 data.iter().flat_map(|f| f.to_le_bytes()).collect()
             }
             crate::tensor::DType::I64 => {
+                // MEMORY: bounded by its input, as above.
                 let flat = tensor.flatten_all()?;
                 let data: Vec<i64> = flat.to_vec1()?;
                 data.iter().flat_map(|f| f.to_le_bytes()).collect()
             }
             crate::tensor::DType::I16 => {
+                // MEMORY: bounded by its input, as above.
                 let flat = tensor.flatten_all()?;
                 let data: Vec<i16> = flat.to_vec1()?;
                 data.iter().flat_map(|f| f.to_le_bytes()).collect()
             }
             crate::tensor::DType::F64 => {
+                // MEMORY: bounded by its input, as above.
                 let flat = tensor.flatten_all()?;
                 let data: Vec<f64> = flat.to_vec1()?;
                 data.iter().flat_map(|f| f.to_le_bytes()).collect()

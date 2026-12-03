@@ -193,6 +193,7 @@ pub fn batched_argmax(logits: &Tensor) -> Result<Vec<u32>> {
     }
     let out_storage = CudaStorage::wrap_cuda_slice(out, dev.clone());
     let t = tensor_from_cuda_storage(out_storage, (n_rows,))?;
+    // MEMORY: bounded by 1 id a row.
     t.to_vec1::<u32>()
 }
 
@@ -358,16 +359,19 @@ pub fn batched_topk_denom(
         }
         d => crate::tensor::bail!("batched_topk_denom: unsupported dtype {d:?}"),
     }
+    // MEMORY: bounded by `k` picks a row and 2 values a row.
     let tl = tensor_from_cuda_storage(
         CudaStorage::wrap_cuda_slice(out_logit, dev.clone()),
         (n_rows * k,),
     )?
     .to_vec1::<f32>()?;
+    // MEMORY: bounded by `k` picks a row.
     let ti = tensor_from_cuda_storage(
         CudaStorage::wrap_cuda_slice(out_idx, dev.clone()),
         (n_rows * k,),
     )?
     .to_vec1::<u32>()?;
+    // MEMORY: bounded by 2 values a row.
     let ts = tensor_from_cuda_storage(
         CudaStorage::wrap_cuda_slice(out_stats, dev.clone()),
         (n_rows * 2,),

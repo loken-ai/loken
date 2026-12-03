@@ -148,6 +148,7 @@ fn rows_as_steps(
     let lo = first(0);
     let width = base + rows - lo;
     let m = rows * n_rep;
+    // MEMORY: bounded by the verify window: `rows` query rows.
     let queries = q.flatten_all()?.to_vec1::<f32>()?;
     let starts: Vec<usize> = (0..rows).map(|r| first(r) - lo).collect();
     if kind.window.is_some() {
@@ -303,6 +304,7 @@ fn windowed_rows(
 fn largest_gap(a: &Tensor, b: &Tensor) -> Result<f32, String> {
     let flat = |t: &Tensor| {
         t.flatten_all()
+            // MEMORY: bounded by its inputs: 1 output of the verify window.
             .and_then(|t| t.to_vec1::<f32>())
             .map_err(|e| e.to_string())
     };

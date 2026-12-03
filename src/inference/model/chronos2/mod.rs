@@ -388,6 +388,7 @@ impl Forecaster {
         parts.push(self.input_embed.forward(&future)?);
         observed.extend(std::iter::repeat_n(true, n_out));
         let refs: Vec<&Tensor> = parts.iter().collect();
+        // MEMORY: bounded by the request's series: 1 row a patch of the context and of the horizon.
         let mut x = Tensor::cat(&refs, 1)?;
 
         let rows = observed.len();
@@ -406,6 +407,7 @@ impl Forecaster {
             x = self.block(block, &x, mask.as_ref(), &cos, &sin)?;
         }
         let x = self.final_norm.forward(&x)?;
+        // MEMORY: bounded by the request's horizon: the quantiles of its patches.
         let head = self
             .output_embed
             .forward(&x.narrow(1, rows - n_out, n_out)?.contiguous()?)?;

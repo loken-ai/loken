@@ -432,6 +432,7 @@ pub fn fused_lfm2_shortconv(
     let cx = bcx.narrow(D::Minus1, d_model, d_model)?; // C  [b,d]
     let xx = bcx.narrow(D::Minus1, 2 * d_model, d_model)?; // x  [b,d]
     let bx_x = (&bx * &xx)?.reshape((b, d_model, 1))?; // B.x  [b,d,1]
+    // MEMORY: bounded by the convolution's state: `l_cache` columns a channel of each row.
     let window = Tensor::cat(&[&state_in.to_dtype(bx_x.dtype())?, &bx_x], 2)?; // [b,d,l_cache]
     let w = conv_w
         .reshape((1, d_model, l_cache))?
@@ -458,6 +459,7 @@ pub fn fused_causal_conv1d_silu(
     let b = x.dim(0)?;
     let x3 = x.reshape((b, d, 1))?;
     let state = state_in.to_dtype(x3.dtype())?;
+    // MEMORY: bounded by the convolution's state: `l` columns a channel of each row.
     let window = Tensor::cat(&[&state.narrow(2, 1, l - 1)?, &x3], 2)?; // [b,d,l]
     let w = conv_w.reshape((1, d, l))?.to_dtype(window.dtype())?;
     let acc = window
@@ -568,6 +570,7 @@ pub fn fused_penalty_argmax(
     penalty_token_ids: &[u32],
     repeat_penalty: f32,
 ) -> Result<u32> {
+    // MEMORY: bounded by 1 row of logits.
     let mut v: Vec<f32> = logits.flatten_all()?.to_dtype(DType::F32)?.to_vec1()?;
     if repeat_penalty != 1.0 {
         for &t in penalty_token_ids {

@@ -440,6 +440,8 @@ pub(crate) fn sdpa_tiled_dt(
         off += t;
     }
     let refs: Vec<&Tensor> = outs.iter().collect();
+    // MEMORY: bounded by its input: the output has the size of `q`, the scores live 1 tile at a
+    // time.
     Tensor::cat(&refs, D::Minus2)
 }
 

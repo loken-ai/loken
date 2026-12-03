@@ -83,6 +83,7 @@ type Predictions = (Vec<f32>, Option<Vec<f32>>);
 fn stack_rows(rows: &[Tensor]) -> Result<Tensor> {
     match rows {
         [one] => Ok(one.clone()),
+        // MEMORY: bounded by the batch's rows: 1 latent of 1 image a row.
         _ => Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0),
     }
 }
@@ -808,6 +809,7 @@ impl SdxlPipeline {
             // beside others.
             crate::tensor::rng::set_global_seed(row.seed);
             let noise = {
+                // MEMORY: bounded by 1 latent of 1 image.
                 let z =
                     Tensor::zeros_on(vec![1, LATENT_CHANNELS, lh, lw], DType::F32, &Device::Cpu)?;
                 z.randn_like()?

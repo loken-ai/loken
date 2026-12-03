@@ -90,6 +90,7 @@ impl CodePredictor {
     ) -> Result<Vec<u32>> {
         let device = self.input.device();
         let width = self.tables.first().map_or(0, |t| t.width());
+        // MEMORY: bounded by 2 rows of `width`.
         let rows = Tensor::cat(
             &[
                 &past.to_device(&device)?.reshape((1, width))?,

@@ -113,6 +113,7 @@ pub fn batched_decode_layer(
         store.write(&[seqs[bi].slot], &kt, &vt)?;
         // gather this seq's whole KV and run paged GQA attention
         let (kg, vg) = store.gather_seq(&seqs[bi].block_table, seqs[bi].context_len)?;
+        // MEMORY: bounded by 1 sequence's blocks of the pool `paged::plan_for` sized.
         let kgv = kg.to_vec2::<f32>()?.concat();
         let vgv = vg.to_vec2::<f32>()?.concat();
         let mut attn = vec![0f32; nh * hd];

@@ -119,6 +119,7 @@ pub fn run(nodes: &[OnnxNode], w: &Weights, inputs: Vec<(String, Tensor)>) -> Re
                 if e.elem_count() != 1 {
                     return Err(Error("onnx: Pow with a non-scalar exponent".into()));
                 }
+                // MEMORY: bounded by 1 value: the exponent.
                 let p = e.flatten_all()?.to_vec1::<f32>()?[0];
                 vals.insert(out0, a.powf(p)?);
             }
@@ -235,6 +236,7 @@ pub fn run(nodes: &[OnnxNode], w: &Weights, inputs: Vec<(String, Tensor)>) -> Re
                         .map(|n| get(n, &vals))
                         .collect::<Result<_>>()?;
                     let refs: Vec<&Tensor> = parts.iter().collect();
+                    // MEMORY: bounded by its inputs: the output has the size of the parts.
                     vals.insert(out0, Tensor::cat(&refs, axis)?);
                 }
             }

@@ -157,6 +157,7 @@ fn rope(pos: &Tensor, dim: usize, theta: usize) -> Result<Tensor> {
     // The angle is stored already turned into the plane rotation it stands for, as the two rows
     // of [[cos, -sin], [sin, cos]] on the last two axes: the attention then reads a position's
     // rotation without a trigonometric call of its own.
+    // MEMORY: bounded by the image's tokens: 4 values a position and a pair of channels.
     let upper = Tensor::stack(&[&cos, &sin.neg()?], 3)?;
     let lower = Tensor::stack(&[&sin, &cos], 3)?;
     Tensor::stack(&[&upper, &lower], 3)
@@ -232,6 +233,7 @@ pub(crate) fn timestep_embedding(t: &Tensor, dim: usize, dtype: DType) -> Result
     // to rebuild the same slim `[1, half]` row.
     let freqs = timestep_freqs_cached(&dev, half)?;
     let args = t.unsqueeze(1)?.broadcast_mul(&freqs)?;
+    // MEMORY: bounded by 1 row of `dim` values a timestep.
     Tensor::cat(&[&args.cos()?, &args.sin()?], D::Minus1)?.to_dtype(dtype)
 }
 
@@ -312,6 +314,8 @@ impl crate::tensor::Module for EmbedNd {
                 rope(&pos, self.axes_dim[axis], self.theta)
             })
             .collect::<Result<Vec<_>>>()?;
+        // MEMORY: bounded by the image's tokens: the rotations of each position, axes laid end to
+        // end.
         Tensor::cat(&per_axis.iter().collect::<Vec<_>>(), 2)?.unsqueeze(1)
     }
 }

@@ -23,6 +23,7 @@ pub fn softmax_last_dim(x: &Tensor) -> Result<Tensor> {
     if matches!(x.device(), Device::Cpu) && x.dtype() == DType::F32 {
         let cols = x.dim(D::Minus1)?;
         if cols > 0 {
+            // MEMORY: bounded by its input: the output has the size of `x`.
             let mut out = x.flatten_all()?.to_vec1::<f32>()?;
             let rows = out.len() / cols;
             let sm_row = softmax_row_in_place;
@@ -85,6 +86,7 @@ pub fn softmax_scaled_masked(att: &Tensor, scale: f64, mask: &Tensor) -> Result<
     {
         let cols = att.dim(D::Minus1)?;
         let pq = att.dim(D::Minus2).unwrap_or(0);
+        // MEMORY: bounded by its input: a host copy of `mask`.
         let mvec = mask.flatten_all()?.to_vec1::<f32>()?;
         // Only the [Pq,Pk] broadcast layout is safe to index as r%Pq; any other
         // mask shape falls back, as in the unfused pair.
@@ -142,6 +144,7 @@ pub fn softmax_last_dim_masked(att: &Tensor, mask: &Tensor) -> Result<Tensor> {
     {
         let cols = att.dim(D::Minus1)?;
         let pq = att.dim(D::Minus2).unwrap_or(0);
+        // MEMORY: bounded by its inputs: the output has the size of `att`, the mask is copied once.
         let mvec = mask.flatten_all()?.to_vec1::<f32>()?;
         // only the [Pq,Pk] broadcast layout is safe to index as r%Pq (att row r =
         // ..*Pq + i is row-major, so i = r % Pq). Any other mask shape -> fallback.

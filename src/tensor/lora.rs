@@ -41,6 +41,7 @@ pub fn fuse_loras(loras: &[LoraDelta], in_dim: usize, out_dim: usize) -> Option<
     let ups = ups.ok()?;
     let dref: Vec<&Tensor> = downs.iter().collect();
     let uref: Vec<&Tensor> = ups.iter().collect();
+    // MEMORY: bounded by the adapters of 1 projection: their summed rank of rows each.
     Tensor::cat(&dref, 1)
         .and_then(|d| {
             let r = d.dims()[1];

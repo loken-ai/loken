@@ -149,6 +149,7 @@ fn rotate_rows_by_table(
         cos.push(c);
         sin.push(s);
     }
+    // MEMORY: bounded by the rows of 1 chunk.
     let cos = Tensor::cat(&cos.iter().collect::<Vec<_>>(), 0)?;
     let sin = Tensor::cat(&sin.iter().collect::<Vec<_>>(), 0)?;
     let heads_first = x.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
@@ -204,6 +205,7 @@ fn card_scores_attention(layer: &GenericTransformerLayer) -> bool {
 
 /// The rows of `t` as host F32.
 fn host_f32(t: &Tensor) -> Result<Vec<f32>> {
+    // MEMORY: bounded by the rows of 1 chunk, or the keys of 1 sequence in 1 layer.
     t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
 }
 
@@ -230,6 +232,7 @@ fn moe_rows_per_prompt(
             )
         })
         .collect::<Result<Vec<_>>>()?;
+    // MEMORY: bounded by the rows of 1 chunk.
     Tensor::cat(&parts.iter().collect::<Vec<_>>(), 1)?.squeeze(0)
 }
 
@@ -1301,6 +1304,7 @@ impl GenericHeteroTransformer {
                 let span = PROMPT_FIT_SPAN;
                 for c in first..end {
                     let (off, n) = spans[c];
+                    // MEMORY: bounded by the ids of 1 chunk.
                     let chunk_ids = ids
                         .narrow(1, off, n)?
                         .flatten_all()?
@@ -1323,6 +1327,7 @@ impl GenericHeteroTransformer {
             first = end;
         }
         if index_pos == 0 && !probe_rows.is_empty() {
+            // MEMORY: bounded by the rows of the fit probe's span.
             let rows = Tensor::cat(&probe_rows.iter().collect::<Vec<_>>(), 1)?;
             let n = probe_ids.len().min(PROMPT_FIT_SPAN);
             self.prompt_fit_probe(
@@ -1441,6 +1446,7 @@ impl GenericHeteroTransformer {
         }
         let mixed = match waiting.as_slice() {
             [(_, one)] => one.mixed.clone(),
+            // MEMORY: bounded by 1 feed-forward group of rows, which `ffn_group_rows` sizes.
             many => Tensor::cat(&many.iter().map(|(_, w)| &w.mixed).collect::<Vec<_>>(), 1)?,
         };
         let dev = mixed.device();
@@ -1736,6 +1742,7 @@ impl GenericHeteroTransformer {
             Ok(n) => n,
             Err(_) => feat_cpu,
         };
+        // MEMORY: bounded by 1 hidden row.
         normed
             .flatten_all()?
             .to_dtype(crate::tensor::DType::F32)?
@@ -1770,6 +1777,7 @@ impl GenericHeteroTransformer {
                 Ok(n) => n,
                 Err(_) => row,
             };
+            // MEMORY: bounded by 1 hidden row.
             let vec = normed
                 .to_dtype(crate::tensor::DType::F32)?
                 .to_vec1::<f32>()?;
@@ -2777,12 +2785,15 @@ impl GenericHeteroTransformer {
                     )?;
                     rows.push(o.reshape(&[1, nh * hd][..])?);
                 }
+                // MEMORY: bounded by the rows of 1 batch step.
                 Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0)?
             } else if dev.is_cpu() {
+                // MEMORY: bounded by the rows of 1 batch step.
                 let qv = q_rot.to_vec2::<f32>()?;
                 let mut rows: Vec<f32> = Vec::with_capacity(b * nh * hd);
                 for bi in 0..b {
                     let (kg, vg) = stores[li].gather_seq(&block_tables[bi], context_lens[bi])?;
+                    // MEMORY: bounded by the keys and values of 1 sequence in 1 layer.
                     let kgv = kg.to_vec2::<f32>()?.concat();
                     let vgv = vg.to_vec2::<f32>()?.concat();
                     let mut out = vec![0f32; nh * hd];
@@ -3715,6 +3726,7 @@ impl GenericHeteroTransformer {
                         None => (0, fresh_k, fresh_v),
                         Some(ci) => {
                             let cp = &cached[ci];
+                            // MEMORY: bounded by the keys and values of 1 sequence in 1 layer.
                             let (pk, pv) = stores[li].gather_seq(cp.block_table, cp.cached_len)?;
                             let held = |t: Tensor| -> Result<Tensor> {
                                 t.reshape(&[cp.cached_len, nkv, hd][..])?.to_dtype(cdt)
@@ -3795,6 +3807,7 @@ impl GenericHeteroTransformer {
                 false => cached,
             };
             for (cp, &n) in suffixes.iter().zip(&lens[plain.len()..]) {
+                // MEMORY: bounded by the keys and values of 1 sequence in 1 layer.
                 let (pk, pv) = stores[li].gather_seq(cp.block_table, cp.cached_len)?;
                 let pk = pk.reshape(&[cp.cached_len, nkv, hd][..])?.to_dtype(cdt)?;
                 let pv = pv.reshape(&[cp.cached_len, nkv, hd][..])?.to_dtype(cdt)?;
@@ -3818,6 +3831,7 @@ impl GenericHeteroTransformer {
             let attn = if parts.len() == 1 {
                 parts.remove(0)
             } else {
+                // MEMORY: bounded by the rows of 1 batch step.
                 Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0)?
             };
             let o = attn
@@ -3905,6 +3919,7 @@ impl GenericHeteroTransformer {
             note_if_non_finite(&format!("layer {li}"), &x);
         }
         // logits for the last position of each sequence only
+        // MEMORY: bounded by 1 row per sequence.
         let last = starts
             .iter()
             .zip(&lens)
@@ -4032,6 +4047,7 @@ impl GenericHeteroTransformer {
             let (full_k, full_v) = if cached_len == 0 {
                 (k_rot.clone(), v_f.clone())
             } else {
+                // MEMORY: bounded by the keys and values of 1 sequence in 1 layer.
                 let (pk, pv) = stores[li].gather_seq(block_table, cached_len)?; // [cached, feat]
                 let pk = pk.reshape(&[cached_len, nkv, hd][..])?.to_dtype(cdt)?;
                 let pv = pv.reshape(&[cached_len, nkv, hd][..])?.to_dtype(cdt)?;
@@ -4151,6 +4167,7 @@ impl GenericHeteroTransformer {
         // A prompt chunk also goes through the draft head, so the head's cache holds the prompt
         // by the time the first token is drafted.
         if self.capture_feature && self.draft.is_some() && seq_len > 1 && !all_positions {
+            // MEMORY: bounded by the ids of 1 forward.
             let ids = input_ids
                 .flatten_all()?
                 .to_dtype(crate::tensor::DType::U32)?
@@ -4198,6 +4215,7 @@ impl GenericHeteroTransformer {
                 ple.history.seen
             );
         }
+        // MEMORY: bounded by the ids of 1 forward.
         let ids = input_ids
             .flatten_all()?
             .to_dtype(crate::tensor::DType::U32)?
@@ -5041,6 +5059,7 @@ impl GenericHeteroTransformer {
                 img_d, self.config.embedding_length,
             )));
         }
+        // MEMORY: bounded by 1 prompt within the context window the placement sized.
         let hidden = Tensor::cat(&[&bos_emb, &img, &text_emb], 1)?;
         // Vision arches don't use Gemma's PLE per-layer inputs.
         self.forward_spliced_prefill_chunked(hidden)
@@ -5092,6 +5111,7 @@ impl GenericHeteroTransformer {
             last = Some(out);
             off += n;
         }
+        // MEMORY: bounded by 1 prompt within the context window the placement sized.
         if outputs == Outputs::NormedRows {
             return Ok((
                 None,
@@ -5163,6 +5183,7 @@ impl GenericHeteroTransformer {
                 aud_d, self.config.embedding_length,
             )));
         }
+        // MEMORY: bounded by 1 prompt within the context window the placement sized.
         let parts: Vec<&Tensor> = prefix_emb
             .iter()
             .chain(std::iter::once(&aud))

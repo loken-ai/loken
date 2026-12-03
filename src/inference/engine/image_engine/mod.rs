@@ -994,6 +994,7 @@ fn tensor_to_png_base64(img: &Tensor) -> AnyResult<String> {
             "tensor_to_png_base64: expected 3-channel CHW tensor, got C={c}"
         ));
     }
+    // MEMORY: bounded by 1 image: 3 bytes a pixel.
     let img_data = img.permute((1, 2, 0))?.flatten_all()?.to_vec1::<u8>()?;
     crate::inference::media::image_processor::rgb8_to_png_base64(img_data, w, h)
 }

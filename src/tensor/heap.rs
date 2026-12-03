@@ -132,6 +132,8 @@ pub fn replay_with(trace: &[AllocEvent], page: u64, align: u64, fit: Fit) -> Hea
                 out.allocations += 1;
                 let rounded = round_up(bytes, align);
                 out.alignment_waste += rounded - bytes;
+                // MEMORY: bounded by 1 event of the trace: the simulated heap books it, no memory
+                // is taken.
                 heap.alloc(id, rounded);
                 raw.insert(id, bytes);
                 live += bytes;

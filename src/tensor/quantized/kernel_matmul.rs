@@ -79,6 +79,7 @@ impl DecodeOrder {
             parts.push(f(&x2.narrow(0, at, m)?)?);
             at += m;
         }
+        // MEMORY: bounded by its input: the output rows of `x`, computed `per_call` rows at a time.
         let y = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0)?;
         let mut odims = dims;
         *odims.last_mut().expect("checked above") = y.dims()[1];
@@ -368,6 +369,7 @@ impl QKernelMatMul {
             crate::tensor::quant_cpu::to_float_bytes(self.dtype, &bytes, &mut out)?;
             return Ok(out);
         }
+        // MEMORY: bounded by 1 weight.
         // CONVERSION: an exact F32 matmul was asked for; the weight is decoded for the call.
         self.host.dequantize_f32()
     }
@@ -1166,6 +1168,7 @@ impl QKernelMatMul {
             let ys = (0..rows)
                 .map(|r| self.forward_base(&flat.narrow(0, r, 1)?))
                 .collect::<Result<Vec<_>>>()?;
+            // MEMORY: bounded by its input: the output rows of `x`, computed 1 row at a time.
             return crate::tensor::Tensor::cat(&ys.iter().collect::<Vec<_>>(), 0)?.reshape(odims);
         }
 

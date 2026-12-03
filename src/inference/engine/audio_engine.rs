@@ -755,6 +755,7 @@ fn window_at(
             vec![fill; n_mels * (window - size)],
             vec![1, n_mels, window - size],
         )?;
+        // MEMORY: bounded by 1 window of mel frames.
         Tensor::cat(&[&segment, &pad], 2)?
     } else {
         segment.contiguous()?
@@ -914,6 +915,7 @@ fn apply_timestamp_rules(logits: &mut [f32], sampled: &[u32], timestamp_begin: u
 fn encode_pass(s: &mut WhisperModelState, pass: &[&Tensor]) -> AnyResult<Vec<Tensor>> {
     let mel = match pass {
         [one] => (*one).clone(),
+        // MEMORY: bounded by 1 encoder pass: the `pass` windows stacked.
         _ => Tensor::cat(pass, 0)?,
     }
     .to_device(&s.device)?;
@@ -1537,6 +1539,7 @@ fn aligned_words(
         let Some(Some(scored)) = scores.get(layer) else {
             continue;
         };
+        // MEMORY: bounded by 1 window: the scores of 1 head over its frames.
         let rows = scored
             .narrow(1, head, 1)?
             .to_device(&Device::Cpu)?

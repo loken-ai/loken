@@ -204,6 +204,7 @@ pub fn read_where(
             return Err(Error(format!("{name}: a calibration record is float")));
         }
         let t = g.tensor(name, &crate::tensor::Device::Cpu)?;
+        // MEMORY: bounded by 1 record: the reader decodes 1 tensor at a time.
         let values = t
             // CONVERSION: the calibration reader decodes one record to F32 offline.
             .dequantize(&crate::tensor::Device::Cpu)?

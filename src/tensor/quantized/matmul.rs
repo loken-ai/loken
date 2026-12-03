@@ -61,6 +61,7 @@ impl QMatMul {
         match qt.dtype() {
             GgmlDType::BF16 => Self::bf16_onto(&qt, &dev),
             GgmlDType::F16 => Self::f16_onto(&qt, &dev),
+            // MEMORY: bounded by 1 weight held as stored.
             // CONVERSION: none of value: the decode of F32 blocks is the F32 tensor itself.
             GgmlDType::F32 => Ok(Self::Tensor(qt.dequantize(&dev)?)),
             _ => Ok(Self::QTensor(qt)),
@@ -108,6 +109,7 @@ impl QMatMul {
                 qt.shape().clone(),
             )?));
         }
+        // MEMORY: bounded by 1 weight held as stored.
         // CONVERSION: none of value: the host decode of BF16 blocks is the BF16 tensor itself.
         Ok(Self::Bf16(qt.dequantize(&Device::Cpu)?.to_device(dev)?))
     }
@@ -121,6 +123,7 @@ impl QMatMul {
                 qt.shape().clone(),
             )?));
         }
+        // MEMORY: bounded by 1 weight held as stored.
         // CONVERSION: none of value: the host decode of F16 blocks is the F16 tensor itself.
         Ok(Self::TensorF16(
             qt.dequantize(&Device::Cpu)?.to_device(dev)?,
@@ -149,6 +152,7 @@ impl QMatMul {
     /// fork-compat: dequantize to F16 on the weight's device.
     pub fn dequantize_f16(&self) -> Result<Tensor> {
         match self {
+            // MEMORY: bounded by 1 weight of 1 layer.
             // CONVERSION: the F16 dequantisation is what the caller asked for.
             Self::QTensor(t) => t.dequantize_f16(t.device()),
             Self::Tensor(t) => t.to_dtype(crate::tensor::DType::F16),
@@ -198,6 +202,7 @@ impl QMatMul {
             parts.push(x.matmul_t(&wide)?);
             at += m;
         }
+        // MEMORY: bounded by the output rows of 1 product.
         match parts.len() {
             1 => Ok(parts.remove(0)),
             _ => Tensor::cat(&parts.iter().collect::<Vec<_>>(), 1),
@@ -236,6 +241,7 @@ impl QMatMul {
         let bytes = qt.native_qtensor().data();
         let y = match x2.matmul_t_half_bytes_f32(bytes, half_dtype(qt.dtype()), n)? {
             Some(y) => y,
+            // MEMORY: bounded by 1 weight of 1 layer, widened for 1 product.
             // CONVERSION: none of value: a half matrix widens to F32 exactly.
             None => x2.matmul_t(
                 &qt.dequantize(&Device::Cpu)?

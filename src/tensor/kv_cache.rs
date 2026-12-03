@@ -96,6 +96,7 @@ impl Cache {
             let grown = have + self.chunk * short_by.div_ceil(self.chunk);
             let mut shape = src.dims().to_vec();
             shape[self.axis] = grown - have;
+            // MEMORY: bounded by the sequence the caller appends, which its placement sizes.
             let tail = Tensor::zeros_on(shape, src.dtype(), &src.device())?;
             self.reserved = Some(match self.reserved.take() {
                 Some(head) => Tensor::cat(&[&head, &tail], self.axis)?,
@@ -250,6 +251,7 @@ impl ConcatKvCache {
     /// concatenation is detached again: it is what the next step will be placed after, and an
     /// attached one would hold every step before it alive.
     fn grow(held: &mut Option<Tensor>, step: Tensor, axis: usize) -> Result<Tensor> {
+        // MEMORY: bounded by the sequence the caller appends, which its placement sizes.
         let whole = match held.as_ref() {
             Some(before) => Tensor::cat(&[before, &step], axis)?.detach(),
             None => step,

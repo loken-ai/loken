@@ -172,6 +172,7 @@ impl Tensor {
         }
         for (ax, &r) in reps.dims().iter().enumerate() {
             if r > 1 {
+                // MEMORY: bounded by its caller: the repeated shape it asks for.
                 let copies: Vec<Tensor> = std::iter::repeat_n(t.clone(), r).collect();
                 let refs: Vec<&Tensor> = copies.iter().collect();
                 t = Tensor::cat(&refs, ax)?;
@@ -200,6 +201,7 @@ impl Tensor {
             .iter()
             .map(|t| t.as_ref().unsqueeze(d))
             .collect::<Result<_>>()?;
+        // MEMORY: bounded by its inputs: the output has the size of the tensors stacked.
         let refs: Vec<&Tensor> = unsq.iter().collect();
         Tensor::cat(&refs, d)
     }
@@ -281,6 +283,7 @@ impl Tensor {
         if d != 0 {
             return Err(Error::msg("index_add: only dim 0 supported"));
         }
+        // MEMORY: bounded by its inputs: host copies of `indexes`, `self` and `source`.
         let idx: Vec<u32> = indexes
             .to_dtype(DType::U32)?
             .flatten_all()?
@@ -288,11 +291,13 @@ impl Tensor {
         let dt = self.dtype();
         let dims = self.dims().to_vec();
         let row: usize = dims[1..].iter().product();
+        // MEMORY: bounded by its inputs, as above.
         let mut acc = self
             .to_dtype(DType::F32)?
             .to_device(&Device::Cpu)?
             .flatten_all()?
             .to_vec1::<f32>()?;
+        // MEMORY: bounded by its inputs, as above.
         let src = source
             .to_dtype(DType::F32)?
             .to_device(&Device::Cpu)?

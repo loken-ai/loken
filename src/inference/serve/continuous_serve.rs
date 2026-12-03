@@ -207,6 +207,7 @@ fn sample_row(
         return argmax_row(logits, row);
     }
     use crate::inference::sample::token_sampling::{LogitsProcessor, Sampling};
+    // MEMORY: bounded by 1 row of logits.
     let mut v: Vec<f32> = logits
         .narrow(0, row, 1)?
         .flatten_all()?
@@ -527,6 +528,8 @@ impl BatchedModel for GhBatched {
                     }
                 } else {
                     use rayon::prelude::*;
+                    // MEMORY: bounded by the decode lanes `paged::plan_for` planned: 1 row of
+                    // logits a lane.
                     let host = logits.to_dtype(DType::F32)?.to_vec2::<f32>()?;
                     let ids: crate::tensor::Result<Vec<u32>> = dec
                         .par_iter()
@@ -1076,6 +1079,7 @@ impl GhBatched {
         // Re-home the stable per-step INPUT buffers just before the capture: the graph reads
         // them at fixed addresses and each replay refreshes them in place, so they are
         // allocated outside the capture and live as long as the graph.
+        // MEMORY: bounded by 1 decode step of the planned lanes: the step's inputs.
         let stable_copy = |t: &Tensor| -> crate::tensor::Result<Tensor> {
             let a = Tensor::zeros_on(t.dims(), t.dtype(), &dev)?;
             a.slice_set(t, 0, 0)?;
@@ -1091,6 +1095,7 @@ impl GhBatched {
         // it: the graph then allocates nothing it keeps, and the buffer holds the hidden
         // state after each replay.
         let _ = hidden_sz;
+        // MEMORY: bounded by 1 decode step of the planned lanes: 1 hidden row a lane.
         let hidden_buf = Tensor::zeros_on(eager_hidden.dims(), eager_hidden.dtype(), &dev)?;
         let cap_res: crate::tensor::Result<cuda_ext::CapturedGraph> = (|| {
             cuda_ext::begin_capture(&stream)?;

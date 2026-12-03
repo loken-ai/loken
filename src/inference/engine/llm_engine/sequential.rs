@@ -325,6 +325,7 @@ fn decode_on_selection(
             finish = FinishReason::Disconnect;
             break;
         }
+        // MEMORY: bounded by 1 row of logits.
         let row = logits.to_device(&Device::Cpu)?.squeeze(0)?;
         let mut row = apply_repeat_penalty(&row, &recent_tokens, repeat_penalty, repeat_last_n)?
             .to_dtype(crate::tensor::DType::F32)?

@@ -850,9 +850,11 @@ impl LayerTier {
         g.mail.abort();
         let run = (|| -> Result<()> {
             for rows in 1..=self.graph_rows() {
+                // MEMORY: bounded by the mailbox: `rows` stays within its `rows_max` rows.
                 let x = Tensor::zeros_on((rows, hidden), crate::tensor::DType::F32, dev)?;
                 let ids: Vec<u32> = (0..rows * k).map(|i| ((i % k) % experts) as u32).collect();
                 let ids = Tensor::from_vec(ids, (rows, k), dev)?;
+                // MEMORY: bounded by the mailbox: `rows` stays within its `rows_max` rows.
                 let weights = Tensor::zeros_on((rows, k), crate::tensor::DType::F32, dev)?;
                 let pending = self.graph_begin(moe, &x, &ids, &weights)?;
                 self.graph_end(pending)?;
@@ -1249,6 +1251,7 @@ impl LayerTier {
             .gate_up_ns
             .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let t = std::time::Instant::now();
+        // MEMORY: bounded by the mailbox: the pairs of 1 request of at most `rows_max` rows.
         let out = routing
             .host_down_reduce(&h, &self.host[2], &w, m, None)?
             .flatten_all()?

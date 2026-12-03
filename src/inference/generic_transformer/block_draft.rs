@@ -489,12 +489,14 @@ impl BlockDraftHead {
             .last()
             .ok_or_else(|| Error::msg("block draft: no stage"))?;
         let h = rms_norm(&last.ffn_mix.pre(&x, &pre)?, &self.final_norm, eps)?;
+        // MEMORY: bounded by the draft block: 1 row of logits a guess.
         let mut logits = head.apply_here(&h.reshape((bs, dim))?)?.to_vec2::<f32>()?;
         // Each row adds the Markov bias of the guess before it, the first the bias of `token`.
         let mut guesses = Vec::with_capacity(bs);
         let mut prev = token;
         for row in logits.iter_mut() {
             let e = self.markov_embed.narrow(0, prev as usize, 1)?;
+            // MEMORY: bounded by 1 row of logits.
             let bias = self
                 .markov_head
                 .apply_here(&e)?
@@ -651,6 +653,7 @@ impl HiddenCapture {
         if skip == rows {
             return Ok(());
         }
+        // MEMORY: bounded by the step's rows: 1 residual row of `wide` a position.
         let values = r
             .narrow(1, skip, rows - skip)?
             .contiguous()?

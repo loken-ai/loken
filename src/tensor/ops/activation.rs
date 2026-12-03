@@ -326,6 +326,7 @@ pub fn swiglu_oai(
 ) -> Result<Tensor> {
     let dims = gate.dims().to_vec();
     let n = *dims.last().expect("swiglu_oai: gate must be at least 1-D");
+    // MEMORY: bounded by its inputs: the output has the size of `gate`.
     let g = gate.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
     let u = up.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
     let to_vec = |b: Option<&Tensor>| -> Result<Option<Vec<f32>>> {
@@ -373,6 +374,7 @@ pub fn silu(x: &Tensor) -> Result<Tensor> {
     // CPU F32 fused: x / (1 + exp(-x)) in a single pass (vs neg/exp/add/recip/mul
     // = 5 allocating ops); runs over the wide FFN intermediate once per layer.
     if matches!(x.device(), Device::Cpu) && x.dtype() == DType::F32 {
+        // MEMORY: bounded by its input: the output has the size of `x`.
         let mut out = x.flatten_all()?.to_vec1::<f32>()?;
         // recip-then-mul mirrors the chain (x * sigmoid(x)) exactly.
         let f = |v: &mut f32| *v *= 1.0 / (1.0 + (-*v).exp());

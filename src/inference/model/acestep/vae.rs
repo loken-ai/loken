@@ -492,6 +492,7 @@ fn vae_load_t(
         .ok_or_else(|| crate::tensor::Error(format!("ace-vae: missing tensor `{name}`")))?;
     let dims = info.shape.dims().to_vec();
     let qt = content.tensor(file, name, &CDevice::Cpu)?;
+    // MEMORY: bounded by 1 weight: the loader reads 1 tensor at a time.
     let v = qt
         .dequantize(&CDevice::Cpu)?
         .to_dtype(CDType::F32)?

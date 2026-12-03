@@ -273,6 +273,7 @@ fn dit_load_t(
     name: &str,
 ) -> crate::tensor::Result<Tensor> {
     use crate::tensor::{DType as CDType, Device as CDevice};
+    // MEMORY: bounded by 1 weight: the loader reads 1 tensor at a time.
     let dq = content
         .tensor(file, name, &CDevice::Cpu)?
         .dequantize(&CDevice::Cpu)?
@@ -680,6 +681,8 @@ impl DitModel {
         let hid = hid.broadcast_add(self.proj_in.b.as_ref().unwrap())?;
         // Return [S,H] row-major (flat[s.H+h]) - matches the oracle's ggml-contiguous
         // [H,S] dump (ne0=H fastest = column-major = the same flat order).
+        // MEMORY: bounded by the clip's tokens, which `audio_demand::dit_reserve` sizes the
+        // placement for.
         Ok((hid.flatten_all()?.to_vec1_f32()?, s))
     }
 }
@@ -739,6 +742,7 @@ impl DitModel {
         let lin = |w: &Tensor, b: &Option<Tensor>, x: &[f32]| -> crate::tensor::Result<Vec<f32>> {
             let dims = w.dims();
             let (out, inn) = (dims[0], dims[1]);
+            // MEMORY: bounded by 1 weight of the time embedding and its bias.
             let wv: Vec<f32> = w.flatten_all()?.to_vec1_f32()?;
             let bv: Vec<f32> = match b {
                 Some(bb) => bb.flatten_all()?.to_vec1_f32()?,
@@ -913,6 +917,7 @@ impl DitModel {
         // AdaLN-single: table[6H] + tproj[6H], split into six [H] modulation vectors.
         // Build each as a [1,H] device tensor so the affine/gate broadcast over the
         // token axis [S,H] runs on the block's device.
+        // MEMORY: bounded by 1 weight of 1 layer: the `[6, H]` modulation table.
         let sst: Vec<f32> = l.scale_shift_table.flatten_all()?.to_vec1_f32()?;
         let a = adaln_split(tproj, &sst, h);
         let dev = |v: &[f32]| -> crate::tensor::Result<Tensor> {
@@ -980,6 +985,7 @@ impl DitModel {
         hid = hid.to_device(&self.device)?;
         // Final AdaLN-single: rms_norm(hid).(1 + (out_scale + temb)) + (out_shift + temb),
         // per-channel broadcast over the token axis - on-device.
+        // MEMORY: bounded by 1 weight: the `[2, H]` output modulation table.
         let oss: Vec<f32> = self.out_scale_shift.flatten_all()?.to_vec1_f32()?; // [2,H]->2H
         let oshift: Vec<f32> = (0..h).map(|i| oss[i] + temb[i]).collect();
         let oscale: Vec<f32> = (0..h).map(|i| 1.0 + oss[h + i] + temb[i]).collect();
@@ -995,8 +1001,11 @@ impl DitModel {
             .transpose(0, 2)?
             .contiguous()?
             .reshape((oc * p, h))?;
+        // MEMORY: bounded by the clip's tokens, which `audio_demand::dit_reserve` sizes the
+        // placement for.
         let proj: Vec<f32> = w2d.matmul_t(&nout)?.flatten_all()?.to_vec1_f32()?; // [oc.P, S] flat[j.S+s]
         let (mut vel, t_out) = unpatchify(&proj, oc, s, p); // [oc.T]
+        // MEMORY: bounded by 1 weight: the output bias.
         let b = self
             .proj_out
             .b
@@ -1294,6 +1303,7 @@ impl DitModel {
             _ => None,
         };
         let proj_in_b = self.proj_in.b.as_ref().unwrap();
+        // MEMORY: bounded by 1 weight: the output bias.
         let proj_out_b = self
             .proj_out
             .b
@@ -1308,6 +1318,8 @@ impl DitModel {
         let mut apg_avg: Option<Vec<f64>> = None;
         let mut x = noise.to_vec(); // [T,64] token-major
         let unpatch_bias = |proj: &Tensor| -> crate::tensor::Result<(Vec<f32>, usize)> {
+            // MEMORY: bounded by the clip's tokens, which `audio_demand::dit_reserve` sizes the
+            // placement for.
             let proj_host = proj.flatten_all()?.to_vec1_f32()?; // [oc.P, S] flat[j.S+s]
             let (mut vel, t_out) = unpatchify(&proj_host, oc, s, p); // [oc.T] channel-major
             for c in 0..oc {

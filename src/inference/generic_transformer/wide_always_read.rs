@@ -233,6 +233,7 @@ impl CardProjection {
             let (dev, head) = self.held.as_ref()?;
             let run = || -> crate::tensor::Result<crate::tensor::Tensor> {
                 let rows = h.dim(0)?;
+                // MEMORY: bounded by 1 forward's rows: the host copy the card's projection takes.
                 let up = crate::tensor::cuda::upload_f32(
                     dev,
                     "projection rows",
@@ -660,6 +661,7 @@ impl GenericHeteroTransformer {
         let text = |e: crate::tensor::Error| e.to_string();
         let block = self.layers[il].sinkhorn.as_ref().ok_or("no wide layer")?;
         let ws = self.wide_sparse.as_ref().ok_or("no wide residual")?;
+        // MEMORY: bounded by 1 vector: the norm's weight.
         let norm = block
             .ffn_norm
             .flatten_all()
@@ -723,6 +725,7 @@ impl GenericHeteroTransformer {
                 let width = router.dims().get(1).copied().ok_or("not a matrix")?;
                 let x = row(width);
                 let xt = Tensor::from_vec(x.clone(), (1, width), &Device::Cpu).map_err(text)?;
+                // MEMORY: bounded by 1 row of the router's output.
                 let host = router
                     .apply_here(&xt)
                     .and_then(|t| t.flatten_all()?.to_vec1::<f32>())

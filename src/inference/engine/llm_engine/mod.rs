@@ -100,6 +100,7 @@ impl LoadedModelState {
             _ => return self.model.forward(x, pos),
         };
         const MOONDREAM_GRAPH_WARMUP: u32 = 3;
+        // MEMORY: bounded by 1 token id.
         let token: u32 = x.flatten_all()?.to_vec1::<u32>()?[0];
 
         // Step 1: ensure input_buf + set token
@@ -864,6 +865,7 @@ impl LlmEngine {
             if let Some(mark) = st.draft_mark.as_mut() {
                 mark.fed(tok);
             }
+            // MEMORY: bounded by 1 row of logits.
             let mut v: Vec<f32> = match logits
                 .flatten_all()
                 .and_then(|t| t.to_dtype(crate::tensor::DType::F32))
@@ -1545,6 +1547,7 @@ pub(crate) fn warm_card(ordinal: usize) {
             );
         }
     }
+    // MEMORY: bounded by a `16 x 16` probe.
     let a = crate::tensor::Tensor::zeros_on((16usize, 16usize), crate::tensor::DType::F32, &dev);
     if let Ok(a) = a {
         let _ = a.matmul(&a);

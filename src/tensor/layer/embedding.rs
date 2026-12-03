@@ -56,6 +56,7 @@ impl Embedding {
                 qt.dtype()
             )));
         }
+        // MEMORY: bounded by 1 row of `dim`.
         let anchor = Tensor::zeros((1usize, dim), crate::tensor::DType::F32)?;
         Ok(Self {
             table: anchor,
@@ -156,6 +157,7 @@ impl Embedding {
         let flat = ids.reshape(vec![ids.elem_count()])?;
         let rows = match &self.stored {
             Some(qt) => {
+                // MEMORY: bounded by the step's tokens: 1 id each.
                 let host: Vec<u32> = flat
                     .to_device(&Device::Cpu)?
                     .to_dtype(crate::tensor::DType::U32)?

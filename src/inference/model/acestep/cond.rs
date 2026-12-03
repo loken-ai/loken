@@ -205,6 +205,8 @@ impl CondModel {
             };
             hid = self.enc_layer(l, &hid, s, win)?;
         }
+        // MEMORY: bounded by the request's tokens: 1 row of `H` a token of the caption or the
+        // lyrics.
         hid.rms_norm(norm, self.rms_eps())?
             .flatten_all()?
             .to_vec1_f32()
@@ -222,6 +224,7 @@ impl CondModel {
     pub fn text_forward(&self, text_hidden: &[f32], s: usize) -> crate::tensor::Result<Vec<f32>> {
         let width = text_hidden.len() / s.max(1);
         let x = Tensor::from_vec_f32(text_hidden.to_vec(), (s, width))?.to_device(&self.device)?;
+        // MEMORY: bounded by the request's tokens: 1 row of `H` a token of the caption.
         self.text_proj.forward(&x)?.flatten_all()?.to_vec1_f32()
     }
 
@@ -242,6 +245,7 @@ impl CondModel {
             // XL: prepend the learned CLS token -> [1+S_ref, H].
             let cls_row = cls.reshape((1, h))?.to_device(&self.device)?;
             s += 1;
+            // MEMORY: bounded by the reference clip's frames, 1 row of `H` each, and 1 class row.
             Tensor::cat(&[&cls_row, &emb], 0)?
         } else {
             emb

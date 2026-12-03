@@ -884,6 +884,7 @@ impl ShortConv {
                 "short convolution of {l_cache} taps keeps no state"
             )));
         }
+        // MEMORY: bounded by 1 convolution kernel of 1 layer.
         let conv_w_host = conv_w.flatten_all()?.to_vec1::<f32>()?;
         Ok(Self {
             in_proj,
@@ -906,6 +907,7 @@ impl ShortConv {
             let y = self.host_steps(&proj.to_dtype(DType::F32)?, seq)?;
             return Tensor::from_vec(y, (1, seq, self.d_model), &x.device())?.to_dtype(x.dtype());
         }
+        // MEMORY: bounded by the recurrent state of 1 layer for the sequences of the batch.
         let state = match self.state.clone() {
             Some(ConvState::Card(t)) => t,
             _ => Tensor::zeros_on((b, self.d_model, self.l_cache - 1), DType::F32, &x.device())?,
@@ -983,6 +985,7 @@ pub fn short_conv_card_steps(
         state = next;
         rows.push(y.unsqueeze(1)?);
     }
+    // MEMORY: bounded by the rows of 1 chunk.
     let y = match rows.len() {
         1 => rows.pop().expect("one row"),
         _ => Tensor::cat(&rows.iter().collect::<Vec<_>>(), 1)?,
@@ -1131,6 +1134,7 @@ impl Mamba2 {
                 a.dims1()?
             )));
         }
+        // MEMORY: bounded by the small weights of 1 layer's mixer.
         let host = Mamba2Host {
             conv_w: conv_w.flatten_all()?.to_vec1()?,
             conv_b: conv_b.to_vec1()?,
@@ -1184,6 +1188,7 @@ impl Mamba2 {
             );
             return Tensor::from_vec(y, (1, seq, dims.d_inner), &x.device())?.to_dtype(x.dtype());
         }
+        // MEMORY: bounded by the recurrent state of 1 layer for the sequences of the batch.
         let (conv, h) = match self.state.clone() {
             Some(SsmState::Card { conv, h }) => (conv, h),
             _ => (
@@ -1333,6 +1338,7 @@ impl Mamba2 {
             )?;
             rows.push(y.unsqueeze(1)?);
         }
+        // MEMORY: bounded by the rows of 1 chunk.
         let y = match rows.len() {
             1 => rows.pop().expect("one row"),
             _ => Tensor::cat(&rows.iter().collect::<Vec<_>>(), 1)?,
@@ -1558,6 +1564,7 @@ impl GatedDeltaNet {
             return Ok(false);
         }
         if self.window.is_none() {
+            // MEMORY: bounded by the rows of 1 window of 1 layer.
             let d = self.dims;
             let zeros = |w: usize| Tensor::zeros_on((rows, w), DType::F32, device);
             self.window = Some(WindowRows {
@@ -1618,6 +1625,7 @@ impl GatedDeltaNet {
                 conv_w.dims()
             )));
         }
+        // MEMORY: bounded by the small weights of 1 layer's mixer.
         let host = DeltaHost {
             conv_w: conv_w.flatten_all()?.to_vec1()?,
             a: a.to_vec1()?,
@@ -1700,6 +1708,7 @@ impl GatedDeltaNet {
             let d = self.dims;
             match &self.state {
                 Some(SsmState::Host { conv, h }) => l.held.write(conv, h)?,
+                // MEMORY: bounded by the recurrent state of 1 layer for 1 sequence.
                 Some(SsmState::Card { conv, h }) => l.held.write(
                     &conv.flatten_all()?.to_vec1::<f32>()?,
                     &h.flatten_all()?.to_vec1::<f32>()?,
@@ -1838,6 +1847,7 @@ impl GatedDeltaNet {
         let (kg, vg, kd, vd) = (d.k_heads, d.v_heads, d.k_dim, d.v_dim);
         let rep = vg / kg;
         let qk = kd * kg;
+        // MEMORY: bounded by the recurrent state of 1 layer for the sequences of the batch.
         let (mut conv, mut s) = match self.state.clone() {
             Some(SsmState::Card { conv, h }) => (conv, h),
             _ => (
@@ -1846,6 +1856,7 @@ impl GatedDeltaNet {
                     DType::F32,
                     &x.device(),
                 )?,
+                // MEMORY: bounded by the recurrent state of 1 layer for the sequences of the batch.
                 Tensor::zeros_on((b, vg, vd, kd), DType::F32, &x.device())?,
             ),
         };
@@ -1857,6 +1868,7 @@ impl GatedDeltaNet {
         for t in 0..seq {
             let (qkv, z, alpha, beta) = self.project(&x.i((.., t, ..))?)?;
             let qkv = qkv.to_dtype(DType::F32)?;
+            // MEMORY: bounded by the convolution window of 1 layer for the sequences of the batch.
             let win = Tensor::cat(&[&conv, &qkv.unsqueeze(qkv.rank())?], D::Minus1)?;
             let mut acc = self
                 .conv_w
@@ -1919,6 +1931,7 @@ impl GatedDeltaNet {
             outs.push(y.to_dtype(x.dtype())?.unsqueeze(1)?);
         }
         hold_ssm(&mut self.state, conv, s, &mut self.moves)?;
+        // MEMORY: bounded by the rows of 1 chunk.
         Tensor::cat(&outs.iter().collect::<Vec<_>>(), 1)
     }
 
@@ -1972,6 +1985,7 @@ impl GatedDeltaNet {
         let (kg, vg, kd, vd) = (d.k_heads, d.v_heads, d.k_dim, d.v_dim);
         let (rep, qk) = (vg / kg, kd * kg);
         let dev = qkv.device();
+        // MEMORY: bounded by the recurrent state of 1 layer for 1 sequence.
         let (conv, s) = match self.state.clone() {
             Some(SsmState::Card { conv, h }) => (conv, h),
             _ => (

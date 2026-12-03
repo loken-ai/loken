@@ -385,6 +385,7 @@ impl Tens {
             dims: t.dims().to_vec(),
             dtype: dtype_code(t.dtype())?,
             card: true,
+            // MEMORY: bounded by 1 layer's recurrent state or 1 row of logits.
             data: t
                 .to_dtype(DType::F32)?
                 .to_device(&Device::Cpu)?

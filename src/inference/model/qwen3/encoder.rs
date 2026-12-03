@@ -91,6 +91,7 @@ pub(crate) fn load_t(
     device: &Device,
 ) -> crate::tensor::Result<Tensor> {
     use crate::tensor::{DType as CDType, Device as CDevice};
+    // MEMORY: bounded by 1 weight: the loader reads 1 tensor at a time.
     let dq = c
         .tensor(f, name, &CDevice::Cpu)?
         .dequantize(&CDevice::Cpu)?

@@ -20,6 +20,7 @@ pub(super) fn read_classifier(
     use crate::tensor::quantized::gguf_source::{GgufMeta, GgufSource};
     let values = |t: Tensor| -> Option<(Vec<f32>, Vec<usize>)> {
         let dims = t.dims().to_vec();
+        // MEMORY: bounded by 1 weight of the classifier head.
         let v = t
             .to_dtype(crate::tensor::DType::F32)
             .ok()?
@@ -62,6 +63,7 @@ pub(super) fn read_classifier(
                     .ok()?
             }
         };
+        // MEMORY: bounded by 1 weight of the classifier head.
         // CONVERSION: the head is a few small tensors read to host f32 once at load.
         values(q.dequantize(&Device::Cpu).ok()?)
     };

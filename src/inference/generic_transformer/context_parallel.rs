@@ -288,6 +288,8 @@ impl ContextShards {
         if positions == 0 {
             return Ok(());
         }
+        // MEMORY: budget the shares of `free_now` the range was given: `positions` stays under the
+        // range's `cap`.
         shard.segs.push(Seg {
             k: Tensor::zeros_on((1, positions, h_kv, d), DType::F16, &shard.dev)?,
             v: Tensor::zeros_on((1, positions, h_kv, d), DType::F16, &shard.dev)?,
@@ -343,6 +345,8 @@ impl ContextShards {
                         shard.closed = true;
                         break;
                     }
+                    // MEMORY: budget `free_now`: a card short of 1 block closes its range, and the
+                    // next range takes the positions.
                     shard.segs.push(Seg {
                         k: Tensor::zeros_on((1, seg, h_kv, d), DType::F16, &shard.dev)?,
                         v: Tensor::zeros_on((1, seg, h_kv, d), DType::F16, &shard.dev)?,
@@ -401,6 +405,7 @@ impl ContextShards {
                 }
                 let (lo, hi) = (from.max(at), to.min(at + in_seg));
                 if lo < hi {
+                    // MEMORY: bounded by 1 block of `seg` positions.
                     let rows = |t: &Tensor| -> Result<Vec<half::f16>> {
                         t.narrow(1, lo - at, hi - lo)?
                             .to_device(&Device::Cpu)?

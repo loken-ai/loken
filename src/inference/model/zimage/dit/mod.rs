@@ -732,6 +732,7 @@ pub(crate) fn timestep_embedding(t: &Tensor, dim: usize) -> Result<Tensor> {
     // (1, half) gives the angle each of them stands at, (B, half).
     let t = t.to_dtype(DType::F32)?.unsqueeze(1)?;
     let args = t.broadcast_mul(&freqs)?;
+    // MEMORY: bounded by 1 row of `dim` values a timestep.
     Tensor::cat(&[&args.cos()?, &args.sin()?], D::Minus1)
 }
 
@@ -860,6 +861,8 @@ impl RopeEmbedder {
         }
         let cos_refs: Vec<&Tensor> = cos_parts.iter().collect();
         let sin_refs: Vec<&Tensor> = sin_parts.iter().collect();
+        // MEMORY: bounded by the image's tokens and the caption's: the rotary rows of each
+        // position.
         let cos = Tensor::cat(&cos_refs, D::Minus1)?;
         let sin = Tensor::cat(&sin_refs, D::Minus1)?;
         Ok((cos, sin))
@@ -890,6 +893,7 @@ pub fn apply_rotary_emb(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor
         .add(&x_imag.broadcast_mul(&cos)?)?;
 
     // Re-interleave the pairs: the real and imaginary halves alternate again along head_dim.
+    // MEMORY: bounded by its input: the output has the shape of `x`.
     Tensor::stack(&[&y_real, &y_imag], 4)?.reshape(vec![b, seq_len, n_heads, head_dim])
 }
 
@@ -1635,6 +1639,8 @@ impl ZImageTransformer2DModel {
                 // Unified RoPE: cat(index_select(ids_part)) ==
                 // index_select(cat(ids_parts)) elementwise, so concatenate
                 // the per-part cos/sin tables directly (avoids a u32 cat).
+                // MEMORY: bounded by the image's tokens and the caption's: the rotary rows of each
+                // position.
                 let unified_cos = Tensor::cat(&[&x_cos, &cap_cos], 0)?;
                 let unified_sin = Tensor::cat(&[&x_sin, &cap_sin], 0)?;
                 // All-ones image attention mask (f32 0/1 in the native port)
@@ -1683,9 +1689,12 @@ impl ZImageTransformer2DModel {
         }
 
         // 9. Concatenate image and text: [image_tokens, text_tokens]
+        // MEMORY: bounded by the image's tokens, which `runtime_demand::dit_activation_bytes`
+        // sizes the placement for.
         let mut unified = Tensor::cat(&[&x, &cap], 1)?;
 
         // 10. Unified mask (the cos/sin tables come from the cache above)
+        // MEMORY: bounded by the image's tokens and the caption's: 1 mask value a position.
         let unified_attn_mask = Tensor::cat(&[&x_attn_mask, &cap_attn_mask], 1)?;
 
         // 11. Main transformer layers.

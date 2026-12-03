@@ -209,6 +209,7 @@ impl VarBuilder {
                     .get(&path)
                     .ok_or_else(|| Error(format!("VarBuilder: no tensor `{path}`")))?;
                 // CONVERSION: the stored values are widened to F32 to be read, and dropped once read.
+                // MEMORY: bounded by 1 weight: 1 tensor is widened at a time.
                 let values = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
                 Ok(super::conversion::narrowest_exact_dtype(&[&values]))
             }

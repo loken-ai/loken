@@ -41,6 +41,7 @@ fn sort_by_expert(choices: &Tensor) -> Result<(Tensor, Tensor)> {
     }
     // Past the tensor sort's ceiling - only a wide prefill reaches it. Pull the keys back,
     // sort them alongside their positions, and hand both sides back where they came from.
+    // MEMORY: bounded by the routing keys of 1 chunk of rows.
     let device = flat.device().clone();
     let host = crate::tensor::Device::Cpu;
     let mut keys: Vec<u32> = flat.to_device(&host)?.to_vec1()?;
@@ -722,6 +723,7 @@ impl SigmoidRouting {
         if k > n_experts {
             crate::tensor::bail!("{k} experts chosen of {n_experts}");
         }
+        // MEMORY: bounded by the router logits of 1 chunk of rows.
         let rows: Vec<f32> = logits
             .to_device(&host)?
             .to_dtype(crate::tensor::DType::F32)?
@@ -731,6 +733,7 @@ impl SigmoidRouting {
             .selection_bias
             .as_ref()
             .map(|b| {
+                // MEMORY: bounded by 1 bias vector of the experts.
                 b.to_device(&host)?
                     .to_dtype(crate::tensor::DType::F32)?
                     .flatten_all()?
@@ -772,6 +775,7 @@ pub struct SharedExpert {
 fn bounded_swiglu(g: &Tensor, u: &Tensor, limit: f32) -> Result<Tensor> {
     let host = Device::Cpu;
     let shape = g.shape().clone();
+    // MEMORY: bounded by the rows of 1 chunk.
     let gv: Vec<f32> = g.to_device(&host)?.flatten_all()?.to_vec1()?;
     let uv: Vec<f32> = u.to_device(&host)?.flatten_all()?.to_vec1()?;
     let h: Vec<f32> = gv
@@ -826,6 +830,7 @@ impl SharedExpert {
                                 None => break,
                             }
                         }
+                        // MEMORY: bounded by the rows of 1 verify window.
                         match parts.len() == rows {
                             true => Some(Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0)?),
                             false => None,
@@ -1253,6 +1258,7 @@ impl MoeWeights {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+        // MEMORY: bounded by the rows of 1 chunk.
         Tensor::cat(&rows.iter().collect::<Vec<_>>(), 1)
     }
 
@@ -1411,6 +1417,7 @@ impl MoeWeights {
                         match &self.gate_inp {
                             crate::tensor::quantized::QMatMul::QTensor(_) => exact_logits()?,
                             gate => {
+                                // MEMORY: bounded by the rows of 1 verify window.
                                 let rows = (0..num_tokens)
                                     .map(|r| gate.forward(&xs.narrow(0, r, 1)?))
                                     .collect::<Result<Vec<_>>>()?;
@@ -1600,11 +1607,13 @@ impl MoeWeights {
         // The shared expert's projections, when a recorded decode queued them ahead of the wait.
         let expert_rows = if let Some(experts) = self.block_scaled.as_ref() {
             // Block-scaled experts run on the host, whatever device the rows are on.
+            // MEMORY: bounded by the routing of 1 chunk of rows.
             let ids: Vec<u32> = topk_ids
                 .to_device(&Device::Cpu)?
                 .to_dtype(crate::tensor::DType::U32)?
                 .flatten_all()?
                 .to_vec1()?;
+            // MEMORY: bounded by the routing of 1 chunk of rows.
             let weights: Vec<f32> = topk_weights_scaled
                 .to_device(&Device::Cpu)?
                 .to_dtype(crate::tensor::DType::F32)?
@@ -1840,6 +1849,7 @@ impl MoeWeights {
         t_route: Option<std::time::Instant>,
     ) -> Result<Tensor> {
         let dev = &xs.device();
+        // MEMORY: bounded by the routing of 1 chunk of rows.
         let ids: Vec<u32> = topk_ids
             .to_dtype(crate::tensor::DType::U32)?
             .flatten_all()?
@@ -1917,6 +1927,7 @@ impl MoeWeights {
         let dev = xs.device();
         let ids = topk_ids.to_dtype(DType::U32)?.contiguous()?;
         let weights = topk_weights.to_dtype(DType::F32)?.contiguous()?;
+        // MEMORY: bounded by the routing of 1 chunk of rows.
         let local_ids = Tensor::zeros_on(ids.shape().clone(), DType::U32, &dev)?;
         let local_weights = Tensor::zeros_on(weights.shape().clone(), DType::F32, &dev)?;
         let rows = ids.elem_count() / k;
@@ -2283,6 +2294,7 @@ impl MoeWeights {
             crate::tensor::Error::msg("MoE CPU path: the layer has no fused gate||up stack")
         })?;
         let dense = |stack: &std::sync::Arc<crate::tensor::quantized::QTensor>| -> Result<Tensor> {
+            // MEMORY: bounded by 1 expert of the stack.
             // CONVERSION: one routed expert is decoded to F32 for the call and dropped.
             crate::tensor::quant_view::expert_view(stack, e)?.dequantize(&Device::Cpu)
         };
@@ -2351,6 +2363,7 @@ impl MoeWeights {
             }
         }
 
+        // MEMORY: bounded by the routing and the rows of 1 chunk.
         let topk_ids_v: Vec<u32> = topk_ids.flatten_all()?.to_vec1()?;
         let topk_w_v: Vec<f32> = topk_weights.flatten_all()?.to_vec1()?;
         let xs_v: Vec<f32> = xs.flatten_all()?.to_vec1()?;
@@ -2395,6 +2408,7 @@ impl MoeWeights {
                 (up * gate.gelu()?)?
             }; // [m, ffn]
             let y = inner.matmul(&w_dn.transpose(0, 1)?)?; // [m, hidden]
+            // MEMORY: bounded by the rows routed to 1 expert.
             let y_v: Vec<f32> = y.flatten_all()?.to_vec1()?;
             for (i, &(tok, w)) in bucket.iter().enumerate() {
                 let src = i * hidden_dim;

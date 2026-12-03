@@ -22,6 +22,7 @@ pub(crate) fn apply_repeat_penalty(
     if penalty <= 1.0 || last_n == 0 || recent_tokens.is_empty() {
         return Ok(logits.clone());
     }
+    // MEMORY: bounded by 1 row of logits.
     let mut logits_v: Vec<f32> = logits.to_vec1()?;
     penalise_recent(&mut logits_v, recent_tokens, penalty, last_n);
     Tensor::from_vec(logits_v, logits.shape(), &logits.device())
@@ -104,6 +105,7 @@ pub(crate) fn gpu_sample(
     // Any other sampled draw, a bias or a log-probability request is served on the host,
     // where the sampler reads the whole row; the device argmax knows none of them.
     if logits_processor.needs_host() {
+        // MEMORY: bounded by 1 row of logits.
         let mut v = logits
             .flatten_all()?
             .to_dtype(crate::tensor::DType::F32)?
@@ -569,6 +571,7 @@ pub(super) fn copy_draft(
 /// Whether every row of `logits` (`[.., rows, vocab]`) is finite: a row's sum is not finite
 /// when any of its values is not.
 pub(super) fn rows_finite(logits: &Tensor) -> crate::tensor::Result<bool> {
+    // MEMORY: bounded by 1 value a row.
     let sums = logits
         .sum_keepdim(crate::tensor::D::Minus1)?
         .flatten_all()?
@@ -579,6 +582,7 @@ pub(super) fn rows_finite(logits: &Tensor) -> crate::tensor::Result<bool> {
 /// Each row's sum and the token it names, for a report.
 #[cfg(feature = "gpu")]
 fn rows_told(logits: &Tensor) -> crate::tensor::Result<String> {
+    // MEMORY: bounded by 1 value a row.
     let sums = logits
         .sum_keepdim(crate::tensor::D::Minus1)?
         .flatten_all()?
@@ -588,6 +592,7 @@ fn rows_told(logits: &Tensor) -> crate::tensor::Result<String> {
     for (r, sum) in sums.iter().enumerate() {
         let row = logits.flatten_to(1)?.narrow(0, r, 1)?.flatten_all()?;
         let top = row.argmax(0)?.to_scalar::<u32>()?;
+        // MEMORY: bounded by 1 value.
         let peak = row.max_keepdim(0)?.flatten_all()?.to_vec1::<f32>()?[0];
         out.push(format!("row {r}: sum {sum}, top {top} at {peak}"));
     }
@@ -720,6 +725,7 @@ pub(super) fn verify_recorded(
             }
         };
         let _ = stream.synchronize();
+        // MEMORY: bounded by the verify window: 1 row of logits for each of its rows.
         let want: Option<Vec<Vec<f32>>> = (0..rows)
             .map(|r| {
                 eager
@@ -827,6 +833,7 @@ pub(super) fn verify_recorded(
         }
         let out = logits.clone();
         if let Some(want) = held_rows.as_ref() {
+            // MEMORY: bounded by 1 row of logits at a time.
             let agrees = (0..rows).all(|r| {
                 out.narrow(1, r, 1)
                     .and_then(|t| t.flatten_all())
@@ -860,6 +867,7 @@ pub(super) fn verify_recorded(
         }
     };
     let _ = stream.synchronize();
+    // MEMORY: bounded by the verify window: 1 row of logits for each of its rows.
     let eager_rows: Option<Vec<Vec<f32>>> = (0..rows)
         .map(|r| {
             eager
@@ -907,6 +915,7 @@ pub(super) fn verify_recorded(
         };
         let _ = stream.synchronize();
         if let Some(want) = eager_rows.as_ref() {
+            // MEMORY: bounded by 1 row of logits at a time.
             let distances: Vec<String> = (0..rows)
                 .map(|r| {
                     again
@@ -919,6 +928,7 @@ pub(super) fn verify_recorded(
                         .map_or("?".to_string(), |d| format!("{d:.4}"))
                 })
                 .collect();
+            // MEMORY: bounded by 1 row of logits at a time.
             let returned = (0..rows).all(|r| {
                 again
                     .narrow(1, r, 1)
@@ -968,6 +978,7 @@ pub(super) fn verify_recorded(
     let replay_secs = replay.elapsed().as_secs_f64();
     // Every row of the replay against the eager row; every row's distance is named when one fails.
     let mut distances = Vec::with_capacity(rows);
+    // MEMORY: bounded by 1 row of logits at a time.
     let agrees = eager_rows.is_some_and(|want| {
         (0..rows).all(|r| {
             logits

@@ -207,6 +207,7 @@ fn read_dense(folder: &Path) -> Result<Linear, String> {
         }
         let t = st.load(n, &crate::tensor::Device::Cpu).ok()?;
         let dims = t.dims().to_vec();
+        // MEMORY: bounded by 1 weight: the projection head.
         let v = t
             .to_dtype(crate::tensor::DType::F32)
             .ok()?

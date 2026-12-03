@@ -74,6 +74,7 @@ pub(crate) fn cpu_qmatmul_supported(dtype: GgmlDType) -> bool {
 ///
 /// A stack no host kernel reads in place costs 1 expert of F32 at a time, never the stack.
 // CONVERSION: a stack no host kernel reads in place runs as F32 matrices, 1 expert at a time.
+// MEMORY: bounded 1 expert: only expert `e` of the stack becomes an F32 matrix, never the stack.
 fn expert_f32(weights: &Arc<QTensor>, e: usize, dev: &crate::tensor::Device) -> Result<Tensor> {
     crate::tensor::quant_view::expert_view(weights, e)?.dequantize(dev)
 }
@@ -583,6 +584,7 @@ fn fused_gate_up_silu_t<T: crate::tensor::quant_cpu::BlockFormat>(
         std::slice::from_raw_parts(ud.as_ptr() as *const T, ud.len() / std::mem::size_of::<T>())
     };
     // quantize each distinct token row ONCE
+    // MEMORY: bounded 1 tile of rows: xs holds the tile's input rows.
     let xs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let vblk = <T::ActivationBlock as crate::tensor::quant_cpu::BlockFormat>::BLOCK_LEN;
     let xq: Vec<Vec<T::ActivationBlock>> = xs
@@ -670,6 +672,7 @@ fn fused_gate_up_silu_q4k_tiled(
     }
     let m = sti.len();
     if m == 0 {
+        // MEMORY: bounded 1 vector: no slot is routed, so the output holds no rows.
         return Ok(Some(Tensor::zeros_on((0, n), DType::F32, &input.device())?));
     }
     let bpr = k / 256;
@@ -684,6 +687,7 @@ fn fused_gate_up_silu_q4k_tiled(
         None => return Ok(None),
     };
     // Quantize each token's activation ONCE (identical to fused_gate_up_silu_t).
+    // MEMORY: bounded 1 tile of rows: xs holds the tile's input rows.
     let xs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let xq: Vec<Vec<BlockQ8K>> = xs
         .iter()
@@ -761,6 +765,7 @@ fn fused_gate_up_silu_q4k_gemv_v2(
     }
     let m = sti.len();
     if m == 0 {
+        // MEMORY: bounded 1 vector: no slot is routed, so the output holds no rows.
         return Ok(Some(Tensor::zeros_on((0, n), DType::F32, &input.device())?));
     }
     let bpr = k / 256;
@@ -774,6 +779,7 @@ fn fused_gate_up_silu_q4k_gemv_v2(
         Some(a) => a,
         None => return Ok(None),
     };
+    // MEMORY: bounded 1 tile of rows: xs holds the tile's input rows.
     let xs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let xq: Vec<Vec<BlockQ8K>> = xs
         .iter()
@@ -840,6 +846,7 @@ fn fused_gate_up_silu_fused_q4k_gemv_v2(
     }
     let m = sti.len();
     if m == 0 {
+        // MEMORY: bounded 1 vector: no slot is routed, so the output holds no rows.
         return Ok(Some(Tensor::zeros_on((0, n), DType::F32, &input.device())?));
     }
     let bpr = k / 256;
@@ -849,6 +856,7 @@ fn fused_gate_up_silu_fused_q4k_gemv_v2(
         Some(a) => a,
         None => return Ok(None),
     };
+    // MEMORY: bounded 1 tile of rows: xs holds the tile's input rows.
     let xs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let xq: Vec<Vec<BlockQ8K>> = xs
         .iter()
@@ -970,6 +978,7 @@ fn fused_gate_up_silu_fused_t<T: crate::tensor::quant_cpu::BlockFormat>(
         std::slice::from_raw_parts(wd.as_ptr() as *const T, wd.len() / std::mem::size_of::<T>())
     };
     // quantize each distinct token row ONCE
+    // MEMORY: bounded 1 tile of rows: xs holds the tile's input rows.
     let xs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let vblk = <T::ActivationBlock as BlockFormat>::BLOCK_LEN;
     let xq: Vec<Vec<T::ActivationBlock>> = xs
@@ -1011,7 +1020,9 @@ pub fn moe_gemm_gguf_gate_up_silu_mul_fused(
     topk: usize,
 ) -> Result<Tensor> {
     let dev = input.device();
+    // MEMORY: bounded 1 tile of rows: the routing slots of one tile.
     let sti: Vec<u32> = sorted_token_ids.to_vec1()?;
+    // MEMORY: bounded 1 tile of rows: the routed expert of each slot.
     let eid: Vec<u32> = expert_ids.to_vec1()?;
     if let Some(h) = fused_gate_up_silu_fused_cpu(input, gate_up_weights, &sti, &eid, topk)? {
         return Ok(h);
@@ -1021,6 +1032,7 @@ pub fn moe_gemm_gguf_gate_up_silu_mul_fused(
     let n = two_n / 2;
     let m = sorted_token_ids.dim(0)?;
     let xs = input.to_dtype(DType::F32)?.contiguous()?;
+    // MEMORY: bounded 1 tile of rows: one output row per routed slot.
     let h = Tensor::zeros_on((m, n), DType::F32, &dev)?;
     for (e, j0, j1) in expert_runs(&eid) {
         let toks: Vec<u32> = (j0..j1).map(|s| sti[s] / topk as u32).collect();
@@ -1068,6 +1080,7 @@ fn fused_gate_up_oai_t<T: crate::tensor::quant_cpu::BlockFormat>(
     let uw: &[T] = unsafe {
         std::slice::from_raw_parts(ud.as_ptr() as *const T, ud.len() / std::mem::size_of::<T>())
     };
+    // MEMORY: bounded 1 tile of rows: xs holds the tile's input rows.
     let xs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let vblk = <T::ActivationBlock as BlockFormat>::BLOCK_LEN;
     let xq: Vec<Vec<T::ActivationBlock>> = xs
@@ -1106,7 +1119,9 @@ pub fn moe_gemm_gguf_gate_up_silu_mul(
     topk: usize,
 ) -> Result<Tensor> {
     let dev = input.device();
+    // MEMORY: bounded 1 tile of rows: the routing slots of one tile.
     let sti: Vec<u32> = sorted_token_ids.to_vec1()?;
+    // MEMORY: bounded 1 tile of rows: the routed expert of each slot.
     let eid: Vec<u32> = expert_ids.to_vec1()?;
     if let Some(h) = fused_gate_up_silu_cpu(input, gate_weights, up_weights, &sti, &eid, topk)? {
         return Ok(h);
@@ -1116,6 +1131,7 @@ pub fn moe_gemm_gguf_gate_up_silu_mul(
     let n = gate_weights.shape().dims()[1];
     let m = sorted_token_ids.dim(0)?;
     let xs = input.to_dtype(DType::F32)?.contiguous()?;
+    // MEMORY: bounded 1 tile of rows: one output row per routed slot.
     let h = Tensor::zeros_on((m, n), DType::F32, &dev)?;
     for (e, j0, j1) in expert_runs(&eid) {
         let toks: Vec<u32> = (j0..j1).map(|s| sti[s] / topk as u32).collect();
@@ -1151,7 +1167,9 @@ pub fn moe_gemm_gguf_gate_up_swiglu_oai(
     let dev = input.device();
     let n = gate_weights.shape().dims()[1];
     let k_dim = gate_weights.shape().dims()[2];
+    // MEMORY: bounded 1 tile of rows: the routing slots of one tile.
     let sti: Vec<u32> = sorted_token_ids.to_vec1()?;
+    // MEMORY: bounded 1 tile of rows: the routed expert of each slot.
     let eid: Vec<u32> = expert_ids.to_vec1()?;
     if let (Some(gbt), Some(ubt)) = (gate_bias, up_bias) {
         if gate_weights.dtype() == up_weights.dtype() {
@@ -1177,6 +1195,7 @@ pub fn moe_gemm_gguf_gate_up_swiglu_oai(
     let qu = expert_qmms(up_weights);
     let m = sorted_token_ids.dim(0)?;
     let xs = input.to_dtype(DType::F32)?.contiguous()?;
+    // MEMORY: bounded 1 tile of rows: one output row per routed slot.
     let h = Tensor::zeros_on((m, n), DType::F32, &dev)?;
     for (e, j0, j1) in expert_runs(&eid) {
         let toks: Vec<u32> = (j0..j1).map(|s| sti[s] / topk as u32).collect();
@@ -1237,6 +1256,7 @@ fn fused_gate_up_limited_t<T: crate::tensor::quant_cpu::BlockFormat>(
     let uw: &[T] = unsafe {
         std::slice::from_raw_parts(ud.as_ptr() as *const T, ud.len() / std::mem::size_of::<T>())
     };
+    // MEMORY: bounded 1 tile of rows: xs holds the tile's input rows.
     let xs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let vblk = <T::ActivationBlock as BlockFormat>::BLOCK_LEN;
     let xq: Vec<Vec<T::ActivationBlock>> = xs
@@ -1277,7 +1297,9 @@ pub fn moe_gemm_gguf_gate_up_swiglu_limited(
     let dev = input.device();
     let n = gate_weights.shape().dims()[1];
     let k_dim = gate_weights.shape().dims()[2];
+    // MEMORY: bounded 1 tile of rows: the routing slots of one tile.
     let sti: Vec<u32> = sorted_token_ids.to_vec1()?;
+    // MEMORY: bounded 1 tile of rows: the routed expert of each slot.
     let eid: Vec<u32> = expert_ids.to_vec1()?;
     if gate_weights.dtype() == up_weights.dtype() {
         use crate::tensor::quant_cpu::*;
@@ -1312,6 +1334,7 @@ pub fn moe_gemm_gguf_gate_up_swiglu_limited(
             Some(q) => q[e].forward(&x_e)?,
             None => x_e.matmul(&expert_f32(up_weights, e, &dev)?.t()?)?,
         };
+        // MEMORY: bounded the rows routed to 1 expert: g and u hold this expert's [te, N].
         let g: Vec<f32> = g.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
         let u: Vec<f32> = u.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
         for (o, (&gv, &uv)) in h[j0 * n..j1 * n].iter_mut().zip(g.iter().zip(&u)) {
@@ -1383,6 +1406,7 @@ fn fused_up_relu2_t<T: crate::tensor::quant_cpu::BlockFormat>(
         std::slice::from_raw_parts(wd.as_ptr() as *const T, wd.len() / std::mem::size_of::<T>())
     };
     // quantize each distinct token row ONCE
+    // MEMORY: bounded 1 tile of rows: xs holds the tile's input rows.
     let xs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let vblk = <T::ActivationBlock as crate::tensor::quant_cpu::BlockFormat>::BLOCK_LEN;
     let xq: Vec<Vec<T::ActivationBlock>> = xs
@@ -1419,7 +1443,9 @@ pub fn moe_gemm_gguf_up_relu2(
     experts_ids: &Tensor,
     topk: usize,
 ) -> Result<Tensor> {
+    // MEMORY: bounded 1 tile of rows: the routing slots of one tile.
     let sti: Vec<u32> = sorted_token_ids.to_vec1()?;
+    // MEMORY: bounded 1 tile of rows: the routed expert of each slot.
     let eid: Vec<u32> = experts_ids.to_vec1()?;
     if let Some(h) = fused_up_relu2_cpu(input, weights, &sti, &eid, topk)? {
         return Ok(h);
@@ -1451,13 +1477,17 @@ pub fn moe_gemm_gguf(
     let qw = expert_qmms(weights);
     let n = weights.shape().dims()[1];
     let m = sorted_token_ids.dim(0)?;
+    // MEMORY: bounded 1 tile of rows: the routing slots of one tile.
     let sti: Vec<u32> = sorted_token_ids.to_vec1()?;
+    // MEMORY: bounded 1 tile of rows: the routed expert of each slot.
     let eid: Vec<u32> = experts_ids.to_vec1()?;
     let xs = input.to_dtype(DType::F32)?.contiguous()?;
     let tw: Option<Vec<f32>> = match topk_weights {
+        // MEMORY: bounded 1 tile of rows: one top-k weight per slot.
         Some(t) => Some(t.flatten_all()?.to_dtype(DType::F32)?.to_vec1()?),
         None => None,
     };
+    // MEMORY: bounded 1 tile of rows: one output row per routed slot.
     let out = Tensor::zeros_on((m, n), DType::F32, &dev)?;
     for (e, j0, j1) in expert_runs(&eid) {
         let toks: Vec<u32> = (j0..j1).map(|s| sti[s] / topk as u32).collect();
@@ -1613,6 +1643,7 @@ fn fused_down_reduce_t<T: crate::tensor::quant_cpu::BlockFormat>(
         std::slice::from_raw_parts(wd.as_ptr() as *const T, wd.len() / std::mem::size_of::<T>())
     };
     // quantize each slot's GLU row once
+    // MEMORY: bounded 1 tile of rows: hs holds the tile's slot rows.
     let hs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let vblk = <T::ActivationBlock as BlockFormat>::BLOCK_LEN;
     let hq: Vec<Vec<T::ActivationBlock>> = hs
@@ -1630,6 +1661,7 @@ fn fused_down_reduce_t<T: crate::tensor::quant_cpu::BlockFormat>(
             .reshape((n_real_tokens, hidden))?
             .to_dtype(DType::F32)?
             .flatten_all()?
+            // MEMORY: bounded 1 tile of rows: the tile's residual rows.
             .to_vec1::<f32>()?,
         None => vec![0f32; n_real_tokens * hidden],
     };
@@ -1704,6 +1736,7 @@ fn fused_down_reduce_q6k_tiled(
         None => return Ok(None),
     };
     // Quantize each slot's GLU row ONCE (identical to fused_down_reduce_t).
+    // MEMORY: bounded 1 tile of rows: hs holds the tile's slot rows.
     let hs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let hq: Vec<Vec<BlockQ8K>> = hs
         .iter()
@@ -1720,6 +1753,7 @@ fn fused_down_reduce_q6k_tiled(
             .reshape((n_real_tokens, hidden))?
             .to_dtype(DType::F32)?
             .flatten_all()?
+            // MEMORY: bounded 1 tile of rows: the tile's residual rows.
             .to_vec1::<f32>()?,
         None => vec![0f32; n_real_tokens * hidden],
     };
@@ -1797,6 +1831,7 @@ fn fused_down_reduce_q4k_tiled(
         Some(a) => a,
         None => return Ok(None),
     };
+    // MEMORY: bounded 1 tile of rows: hs holds the tile's slot rows.
     let hs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let hq: Vec<Vec<BlockQ8K>> = hs
         .iter()
@@ -1813,6 +1848,7 @@ fn fused_down_reduce_q4k_tiled(
             .reshape((n_real_tokens, hidden))?
             .to_dtype(DType::F32)?
             .flatten_all()?
+            // MEMORY: bounded 1 tile of rows: the tile's residual rows.
             .to_vec1::<f32>()?,
         None => vec![0f32; n_real_tokens * hidden],
     };
@@ -1896,6 +1932,7 @@ fn fused_down_reduce_q6k_gemv(
         Some(a) => a,
         None => return Ok(None),
     };
+    // MEMORY: bounded 1 tile of rows: hs holds the tile's slot rows.
     let hs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let hq: Vec<Vec<BlockQ8K>> = hs
         .iter()
@@ -1910,6 +1947,7 @@ fn fused_down_reduce_q6k_gemv(
             .reshape((n_real_tokens, hidden))?
             .to_dtype(DType::F32)?
             .flatten_all()?
+            // MEMORY: bounded 1 tile of rows: the tile's residual rows.
             .to_vec1::<f32>()?,
         None => vec![0f32; n_real_tokens * hidden],
     };
@@ -1976,6 +2014,7 @@ fn fused_down_reduce_q4k_gemv_v2(
         Some(a) => a,
         None => return Ok(None),
     };
+    // MEMORY: bounded 1 tile of rows: hs holds the tile's slot rows.
     let hs = input.to_dtype(DType::F32)?.contiguous()?.to_vec2::<f32>()?;
     let hq: Vec<Vec<BlockQ8K>> = hs
         .iter()
@@ -1990,6 +2029,7 @@ fn fused_down_reduce_q4k_gemv_v2(
             .reshape((n_real_tokens, hidden))?
             .to_dtype(DType::F32)?
             .flatten_all()?
+            // MEMORY: bounded 1 tile of rows: the tile's residual rows.
             .to_vec1::<f32>()?,
         None => vec![0f32; n_real_tokens * hidden],
     };
@@ -2057,11 +2097,14 @@ pub fn moe_gemm_gguf_down_reduce(
     }
     let dev = input.device();
     let hidden = weights.shape().dims()[1];
+    // MEMORY: bounded 1 tile of rows: the routing slots of one tile.
     let sti: Vec<u32> = sorted_token_ids.to_vec1()?;
+    // MEMORY: bounded 1 tile of rows: the routed expert of each slot.
     let eid: Vec<u32> = expert_ids.to_vec1()?;
     let tw: Vec<f32> = topk_weights
         .flatten_all()?
         .to_dtype(DType::F32)?
+        // MEMORY: bounded 1 tile of rows: one top-k weight per slot.
         .to_vec1()?;
     if down_bias.is_none() {
         if let Some(o) = fused_down_reduce_cpu(
@@ -2080,6 +2123,7 @@ pub fn moe_gemm_gguf_down_reduce(
     let qd = expert_qmms(weights);
     let mut out = match residual {
         Some(r) => r.reshape((n_real_tokens, hidden))?.to_dtype(DType::F32)?,
+        // MEMORY: bounded 1 tile of rows: one output row per token.
         None => Tensor::zeros_on((n_real_tokens, hidden), DType::F32, &dev)?,
     };
     for (e, j0, j1) in expert_runs(&eid) {

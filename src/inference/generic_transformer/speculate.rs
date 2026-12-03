@@ -150,6 +150,7 @@ impl GenericHeteroTransformer {
     /// Start recording: the layers keep their state before the rows of the verify about to run.
     pub(super) fn spec_open(&mut self, input_ids: &Tensor, index_pos: usize) -> Result<()> {
         self.spec_clear();
+        // MEMORY: bounded by the verify window: the ids of the rows about to be verified.
         let ids = input_ids
             .flatten_all()?
             .to_dtype(DType::U32)?

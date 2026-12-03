@@ -165,6 +165,7 @@ impl Indexer {
             (1, 1, input.len()),
             &crate::tensor::Device::Cpu,
         );
+        // MEMORY: bounded by 1 row of query heads.
         row.and_then(|r| self.w.wq_b.forward(&r))
             .and_then(|q| q.to_dtype(crate::tensor::DType::F32))
             .and_then(|q| q.flatten_all())

@@ -101,6 +101,7 @@ impl GenericTransformerLayer {
                 self.head_dim - self.rope_dim,
             )?;
             let x_rot = apply_rope(&x_rot, &cos, &sin)?;
+            // MEMORY: bounded by its input: the output has the shape of `x`.
             Tensor::cat(&[&x_rot, &x_pass], crate::tensor::D::Minus1)?.contiguous()
         } else {
             apply_rope(&x, &cos, &sin)
@@ -154,6 +155,7 @@ impl GenericTransformerLayer {
                 self.head_dim - self.rope_dim,
             )?;
             let x_rot = apply_rope(&x_rot, &cos, &sin)?;
+            // MEMORY: bounded by its input: the output has the shape of `x`.
             Tensor::cat(&[&x_rot, &x_pass], crate::tensor::D::Minus1)?.contiguous()
         } else {
             apply_rope(x, &cos, &sin)
@@ -753,6 +755,7 @@ impl GenericTransformerLayer {
             let y = self.gate_attention(&row, y)?;
             ys.push(self.attn_output_projection(&y, via_graph_buffer)?);
         }
+        // MEMORY: bounded by 1 forward's rows: 1 attention row a position.
         Ok(Some(Tensor::cat(&ys.iter().collect::<Vec<_>>(), 1)?))
     }
 
@@ -824,6 +827,7 @@ impl GenericTransformerLayer {
             // the rows' projections packed as one row each take the same launch over the rows.
             #[cfg(feature = "gpu")]
             if self.split_fused_serves() && q.dtype() == DType::F32 {
+                // MEMORY: bounded by 1 forward's rows: the 3 projections side by side.
                 let qkv = Tensor::cat(&[&q, &k, &v], crate::tensor::D::Minus1)?;
                 if recorded {
                     let y = self.attend_rows_packed_recorded(x, &qkv)?;
@@ -853,6 +857,7 @@ impl GenericTransformerLayer {
             let (y, _) = self.attend(&row(x, r)?, None, index_pos + r, None, Some(p), donor_f16)?;
             ys.push(y);
         }
+        // MEMORY: bounded by 1 forward's rows: 1 attention row a position.
         let y = Tensor::cat(&ys.iter().collect::<Vec<_>>(), 1)?;
         let y = self.gate_attention(x, y)?;
         self.attn_output_projection(&y, false)
@@ -1918,6 +1923,7 @@ impl GenericTransformerLayer {
             // Allocate tiny dummies that match dtype/device. These get
             // overwritten by `shared_k`/`shared_v` and never feed into a
             // matmul.
+            // MEMORY: bounded by 1 forward's rows: `kv_dim_dummy` a row.
             let dummy =
                 crate::tensor::Tensor::zeros_on((b, seq, kv_dim_dummy), q.dtype(), &q.device())?;
             (q, dummy.clone(), dummy)

@@ -485,6 +485,8 @@ impl EzAudioDiT {
         let h = self.hidden;
         // U-Net skip: concat([x, skip]) -> skip_norm (over 2H) -> skip_linear (-> H).
         if let (Some((skip_norm, skip_linear)), Some(skip_x)) = (&b.skip, skip) {
+            // MEMORY: bounded by the clip's tokens: 2 rows of `H` a token, which `audio_demand`
+            // sizes the placement for.
             let cat = Tensor::cat(&[&x, skip_x], 1)?; // [S, 2H]
             x = skip_linear.forward(&skip_norm.forward(&cat)?)?;
         }

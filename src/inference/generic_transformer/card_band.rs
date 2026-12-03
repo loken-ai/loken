@@ -444,6 +444,7 @@ impl CardBand {
         let (d, band) = (m.dims, b.band);
         let (hd, ihd, itopk) = (d.head_dim, band.index_head_dim, band.index_topk);
         let (hidden, host_row) = match &rows {
+            // MEMORY: bounded by 1 forward's rows, which the prefill sizing plans.
             FrontRows::Host(x2) => (x2.dim(1)?, Some(x2.flatten_all()?.to_vec1::<f32>()?)),
             FrontRows::Card(row) => (row.len(), None),
         };

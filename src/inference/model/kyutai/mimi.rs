@@ -222,6 +222,7 @@ impl KyutaiMimiDecoder {
         }
         y = elu(&y)?;
         y = causal_conv1d(&y, &self.conv_out.w, self.conv_out.b.as_ref(), 1, 1, 1)?;
+        // MEMORY: bounded by 1 generation, at most `MAX_GEN` frames.
         y.flatten_all()?.to_vec1_f32()
     }
 }

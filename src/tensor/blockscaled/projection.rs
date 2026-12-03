@@ -79,6 +79,7 @@ impl Projection {
 
     /// The weight decoded to `[out, in]` f32, row-major, on the host.
     pub fn dense_f32(&self) -> Result<Vec<f32>> {
+        // MEMORY: bounded by 1 weight of 1 layer.
         Ok(match self {
             Self::Dense(w) => w
                 .to_dtype(DType::F32)?
@@ -86,6 +87,7 @@ impl Projection {
                 .flatten_all()?
                 .to_vec1::<f32>()?,
             // CONVERSION: the caller asks for the decoded values.
+            // MEMORY: bounded by 1 weight of 1 layer.
             Self::Quant(q) => q
                 .dequantize(&Device::Cpu)?
                 .to_dtype(DType::F32)?
@@ -242,11 +244,13 @@ impl Projection {
             Self::Dense(w) if x.elem_count() == w.dim(1)? => {
                 use rayon::prelude::*;
                 let (out, inp) = w.dims2()?;
+                // MEMORY: bounded by 1 row.
                 let xs = x.flatten_all()?.to_vec1::<f32>()?;
                 let contiguous;
                 let wv: &[f32] = match w.cpu_f32_data() {
                     Ok(v) => v,
                     Err(_) => {
+                        // MEMORY: bounded by 1 weight of 1 layer.
                         contiguous = w.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
                         &contiguous
                     }
@@ -293,6 +297,7 @@ impl Projection {
                 let wv: &[f32] = match w.cpu_f32_data() {
                     Ok(v) => v,
                     Err(_) => {
+                        // MEMORY: bounded by 1 weight of 1 layer.
                         contiguous = w.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
                         &contiguous
                     }
@@ -301,6 +306,7 @@ impl Projection {
             }
             _ => {
                 let xt = Tensor::from_vec(x.to_vec(), (n, inp), &Device::Cpu)?;
+                // MEMORY: bounded by the rows given.
                 self.apply_here(&xt)?.flatten_all()?.to_vec1::<f32>()
             }
         }

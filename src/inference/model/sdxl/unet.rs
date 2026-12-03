@@ -956,6 +956,7 @@ impl SdxlUnet {
             .to_device(&self.device)?
             .to_dtype(self.dtype)?;
         let pooled = pooled.to_device(&self.device)?.to_dtype(self.dtype)?;
+        // MEMORY: bounded by 1 vector: the pooled row and the size sinusoids.
         Tensor::cat(&[&pooled, &micro], 1)
     }
 
@@ -1058,6 +1059,8 @@ impl SdxlUnet {
                 .pop()
                 .ok_or_else(|| crate::tensor::Error("sdxl unet: skip stack underflow".into()))?;
             h = h.to_device(dev)?;
+            // MEMORY: bounded by 1 image latent, which `runtime_demand::unet_activation_bytes`
+            // sizes the placement for.
             h = Tensor::cat(&[&h, &skip.to_device(dev)?], 1)?;
             let (e, c) = (emb.to_device(dev)?, ctx.to_device(dev)?);
             for layer in block {

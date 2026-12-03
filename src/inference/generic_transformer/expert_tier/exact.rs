@@ -719,6 +719,7 @@ pub(super) struct GraphRooms {
 impl GraphRooms {
     pub(super) fn new(dev: &Device, exact: &Exact, rows_max: usize, k: usize) -> Result<Self> {
         let pairs = rows_max * k;
+        // MEMORY: bounded by the mailbox: `rows_max` rows of `k` pairs.
         let f32s = |n: usize| Tensor::zeros_on(n, crate::tensor::DType::F32, dev);
         let u32s = |n: usize| Tensor::zeros_on(n, crate::tensor::DType::U32, dev);
         Ok(Self {
@@ -797,6 +798,8 @@ impl LayerTier {
         let rows = x_host.len() / hidden;
         let k = pairs / rows.max(1);
         let x = xs.to_dtype(crate::tensor::DType::F32)?.contiguous()?;
+        // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans, or a
+        // verify window.
         let f32s = |n: usize| Tensor::zeros_on(n, crate::tensor::DType::F32, &dev);
         let (xq, h, hq, pair_rows) = (
             f32s(Exact::act_bytes(exact.gate, rows, exact.dim) / 4)?,
@@ -1078,6 +1081,7 @@ pub mod bench {
                 bytes: [0, 1, 2].map(|i| host[i].native_qtensor().data().len() / count),
             };
             let (pairs, rows) = (experts.len(), experts.len() / k.max(1));
+            // MEMORY: bounded by the rows 1 microbench run passes.
             let f32s = |n: usize| Tensor::zeros_on(n, crate::tensor::DType::F32, dev);
             let buffers = vec![
                 f32s(Exact::act_bytes(exact.gate, rows, exact.dim) / 4)?,
@@ -1245,6 +1249,7 @@ pub mod bench {
                 (m, 1),
                 &host,
             )?;
+            // MEMORY: bounded by the pairs 1 microbench run passes.
             routing
                 .host_down_reduce(&h, &self.host[2], &w, m, None)?
                 .flatten_all()?

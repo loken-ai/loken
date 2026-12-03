@@ -369,6 +369,7 @@ impl ZImageTextEncoder {
         input_ids: &crate::tensor::Tensor,
     ) -> crate::tensor::Result<crate::tensor::Tensor> {
         let (b, l) = input_ids.dims2()?;
+        // MEMORY: bounded by the request's caption tokens: 1 id a token.
         let ids: Vec<u32> = input_ids.flatten_all()?.to_vec1::<u32>()?;
         let out = self.forward_ids(&ids, b, l)?;
         let out = if out.dtype() != DType::F32 {

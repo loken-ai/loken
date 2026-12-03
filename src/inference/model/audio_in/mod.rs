@@ -183,6 +183,7 @@ impl AudioTower {
             from += n;
         }
         let refs: Vec<&Tensor> = parts.iter().collect();
+        // MEMORY: bounded by 1 clip: 1 projected row a frame, each window encoded alone.
         Tensor::cat(&refs, 0)?.unsqueeze(0)
     }
 

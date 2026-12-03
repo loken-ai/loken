@@ -62,6 +62,7 @@ impl RmsNorm {
     pub fn from_qtensor(weight: crate::tensor::quantized::QTensor, eps: f64) -> Result<Self> {
         let dev = weight.device();
         // CONVERSION: a norm scale is a small vector held F32.
+        // MEMORY: bounded by 1 vector: the norm's weight.
         Ok(Self::new(weight.dequantize(dev)?, eps as f32))
     }
     pub fn new(weight: Tensor, eps: f32) -> Self {

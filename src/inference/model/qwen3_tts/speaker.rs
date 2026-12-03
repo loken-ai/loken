@@ -237,6 +237,8 @@ fn reflect_tensor(x: &Tensor, left: usize, right: usize) -> Result<Tensor> {
         parts.push(x.narrow(2, l - 1 - i, 1)?);
     }
     let refs: Vec<&Tensor> = parts.iter().collect();
+    // MEMORY: bounded by 1 voice clip, at most `SAMPLE_MAX_SECONDS` long: the input and a few
+    // padding frames.
     Tensor::cat(&refs, 2)?.contiguous()
 }
 
@@ -283,6 +285,8 @@ impl Block {
             outs.push(conv.tdnn(&input.contiguous()?)?);
         }
         let refs: Vec<&Tensor> = outs.iter().collect();
+        // MEMORY: bounded by 1 voice clip, at most `SAMPLE_MAX_SECONDS` long: the output has the
+        // size of `h`.
         let h = self.tdnn2.tdnn(&Tensor::cat(&refs, 1)?)?;
         let s = self.se1.forward(&h.mean_keepdim(2)?)?.relu()?;
         let s = self.se2.forward(&s)?.sigmoid()?;
@@ -407,6 +411,8 @@ impl SpeakerEncoder {
             outs.push(h.clone());
         }
         let refs: Vec<&Tensor> = outs.iter().collect();
+        // MEMORY: bounded by 1 voice clip, at most `SAMPLE_MAX_SECONDS` long: the outputs of the
+        // blocks side by side.
         let h = self.mfa.tdnn(&Tensor::cat(&refs, 1)?)?;
         let uniform = Tensor::from_vec(
             vec![1.0 / frames as f32; frames],
@@ -416,6 +422,8 @@ impl SpeakerEncoder {
         .to_device(&self.device)?;
         let (mean, std) = statistics(&h, &uniform)?;
         let shape = h.dims().to_vec();
+        // MEMORY: bounded by 1 voice clip, at most `SAMPLE_MAX_SECONDS` long: 3 times the size of
+        // `h`.
         let context = Tensor::cat(
             &[
                 &h,
@@ -428,6 +436,7 @@ impl SpeakerEncoder {
         let a = self.asp_tdnn.tdnn(&context)?.tanh()?;
         let a = crate::tensor::ops::softmax_last_dim(&self.asp_conv.forward(&a)?)?;
         let (mean, std) = statistics(&h, &a)?;
+        // MEMORY: bounded by 1 vector: the pooled mean and deviation.
         let pooled = Tensor::cat(&[&mean, &std], 1)?;
         let out = self.fc.forward(&pooled)?;
         out.flatten_all()?.to_device(&Device::Cpu)?.to_vec1::<f32>()

@@ -237,6 +237,7 @@ impl QTensor {
     /// Host-side quantize + padded upload - correctness-identical to the
     /// fork's device kernels.
     pub fn quantize_onto(t: &Tensor, dtype: GgmlDType, device: &Device) -> Result<Self> {
+        // MEMORY: bounded by its input: 1 weight.
         let f32s: Vec<f32> = t
             .to_dtype(crate::tensor::DType::F32)?
             .flatten_all()?
@@ -329,6 +330,7 @@ impl QTensor {
             )?;
             out
         } else {
+            // MEMORY: bounded by 1 weight.
             // CONVERSION: a dense decode is what dequantize returns.
             self.inner.dequantize_f32()?
         };
@@ -366,6 +368,7 @@ impl QTensor {
             return Tensor::from_vec(words, self.shape.clone(), &tensor::Device::Cpu)?
                 .to_device(device);
         }
+        // MEMORY: bounded by 1 weight.
         // CONVERSION: F16 dequantisation goes through the host decode.
         self.dequantize(&tensor::Device::Cpu)?
             .to_dtype(crate::tensor::DType::F16)?
@@ -392,6 +395,7 @@ impl QTensor {
             }
         }
         let _ = piece_bytes;
+        // MEMORY: bounded by 1 weight.
         // CONVERSION: F16 is what the caller asked for; off a card or from a block format, whole.
         self.dequantize_f16(device)
     }

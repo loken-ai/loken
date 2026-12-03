@@ -109,6 +109,7 @@ impl TextEncoder {
         let h = self.hidden;
         let mut out = vec![0f32; token_ids.len() * h];
         for (i, &id) in token_ids.iter().enumerate() {
+            // MEMORY: bounded by 1 row of the embedding table.
             let row: Vec<f32> = self
                 .embed_tokens
                 .narrow(0, id as usize, 1)?
@@ -129,10 +130,12 @@ impl TextEncoder {
             .map(|&id| self.embed_tokens.narrow(0, id as usize, 1))
             .collect::<crate::tensor::Result<_>>()?;
         let refs: Vec<&Tensor> = rows.iter().collect();
+        // MEMORY: bounded by the request's tokens: 1 row of `H` a token of the caption.
         let mut hid = Tensor::cat(&refs, 0)?.to_dtype(crate::tensor::DType::F32)?; // [s,h] on device
         for l in &self.layers {
             hid = self.enc_layer(l, &hid, s)?;
         }
+        // MEMORY: bounded by the request's tokens, as above.
         hid.rms_norm(&self.norm, self.rms_eps())?
             .flatten_all()?
             .to_vec1_f32()

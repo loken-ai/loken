@@ -112,6 +112,7 @@ fn host_f32(w: &crate::tensor::quantized::QTensor) -> Result<Option<Tensor>> {
         return Ok(None);
     }
     // CONVERSION: widened on the host at load for the int8 rows or the F16 check, then dropped.
+    // MEMORY: bounded by 1 weight of 1 layer.
     Ok(Some(
         w.dequantize(&crate::tensor::Device::Cpu)?
             .to_dtype(DType::F32)?,
@@ -131,6 +132,7 @@ pub(super) fn int8_rows(
     if k % group != 0 {
         return Ok(None);
     }
+    // MEMORY: bounded by 1 weight of 1 layer.
     let host: Vec<f32> = t
         .to_device(&crate::tensor::Device::Cpu)?
         .flatten_all()?
@@ -210,6 +212,7 @@ impl Weight {
                 // the weight had: a stored BF16 weight is exact in it but for the values under
                 // its smallest normal, which move by less than 1e-7.
                 let half = t.to_dtype(DType::F16)?;
+                // MEMORY: bounded by 1 value: the largest error of the weight.
                 let worst = (&t - half.to_dtype(DType::F32)?)?
                     .abs()?
                     .flatten_all()?
@@ -475,6 +478,7 @@ impl HyperMixer {
             at += n;
         }
         let refs: Vec<&Tensor> = mixed.iter().collect();
+        // MEMORY: bounded by 1 forward's rows: the mixes and injections of its chunks.
         let inj = if inj.is_empty() {
             None
         } else {
@@ -587,6 +591,7 @@ pub fn combine_on_card(
 /// The residual a token starts from: its embedding, repeated once per stream.
 pub fn widen(embedding: &Tensor, streams: usize) -> Result<Tensor> {
     let parts: Vec<&Tensor> = (0..streams).map(|_| embedding).collect();
+    // MEMORY: bounded by the step's rows: `streams` copies of each embedding row.
     Tensor::cat(&parts, D::Minus1)
 }
 

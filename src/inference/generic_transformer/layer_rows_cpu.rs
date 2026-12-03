@@ -84,6 +84,8 @@ impl GenericTransformerLayer {
             }
         };
 
+        // MEMORY: bounded by the verify window: the host buffers below hold `rows` rows,
+        // and a forward runs under the decode order only for a verify of at most `VERIFY_ROWS`.
         // -- Attention block ----------------------------------------------
         let mut norm = vec![0f32; rows * hidden];
         for (x, n) in xs.chunks(hidden).zip(norm.chunks_mut(hidden)) {
@@ -153,11 +155,13 @@ impl GenericTransformerLayer {
                 }
             }
             let pos = index_pos + r;
+            // MEMORY: bounded by 1 row of the rotary table.
             let cos = self
                 .cos
                 .narrow(0, pos, 1)?
                 .flatten_all()?
                 .to_vec1::<f32>()?;
+            // MEMORY: bounded by 1 row of the rotary table.
             let sin = self
                 .sin
                 .narrow(0, pos, 1)?
@@ -260,6 +264,7 @@ impl GenericTransformerLayer {
         {
             return Ok(None);
         }
+        // MEMORY: bounded by the verify window: the decode order holds at most `VERIFY_ROWS` rows.
         let mut xs = x.flatten_all()?.to_vec1::<f32>()?;
         if !self.decode_rows_cpu(&mut xs, dims[2], index_pos)? {
             return Ok(None);

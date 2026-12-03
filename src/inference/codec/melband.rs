@@ -233,6 +233,8 @@ impl Attention {
                 )?);
                 off += l;
             }
+            // MEMORY: bounded by 1 audio chunk: the output has the size of `q`, the scores live
+            // `SCORE_BUDGET` at a time.
             let refs: Vec<&Tensor> = outs.iter().collect();
             Tensor::cat(&refs, 0)?
         };
@@ -434,6 +436,7 @@ impl MelBandRoformer {
 
         // Rotary inv-freqs from the checkpoint (one shared instance per axis,
         // aliased across the layers).
+        // MEMORY: bounded by 1 weight: the rotary frequencies of 1 axis.
         let freqs = |name: &str| -> Result<Vec<f32>> {
             vb.get(vb.shape_of(name)?, name)?
                 .to_device(&Device::Cpu)?
@@ -536,6 +539,8 @@ impl MelBandRoformer {
             feats.push(self.bands[band].lin.forward(&h)?);
             off += dim_in;
         }
+        // MEMORY: bounded by 1 audio chunk, which `window_activation_bytes` sizes the placement
+        // for.
         let mut x = Tensor::stack(&feats, 1)?; // [t, bands, dim]
         if let Some(tp) = taps.as_deref_mut() {
             tp.band_split = Some(x.flatten_all()?.to_vec1_f32()?);
@@ -551,6 +556,7 @@ impl MelBandRoformer {
             let xt = x.transpose(0, 1)?.contiguous()?; // [bands, t, dim]
             let xt = time_block.forward(&xt, &cos_t, &sin_t)?;
             if li == 0 {
+                // MEMORY: bounded by 1 audio chunk: an optional trace of 1 activation.
                 if let Some(tp) = taps.as_deref_mut() {
                     tp.layer0_time = Some(xt.flatten_all()?.to_vec1_f32()?);
                 }
@@ -559,6 +565,7 @@ impl MelBandRoformer {
             let xf = xt.transpose(0, 1)?.contiguous()?; // [t, bands, dim]
             x = freq_block.forward(&xf, &cos_f, &sin_f)?;
             if li == 0 {
+                // MEMORY: bounded by 1 audio chunk: an optional trace of 1 activation.
                 if let Some(tp) = taps.as_deref_mut() {
                     tp.layer0_freq = Some(x.flatten_all()?.to_vec1_f32()?);
                 }
@@ -571,6 +578,8 @@ impl MelBandRoformer {
             let xb = x.narrow(1, band, 1)?.squeeze(1)?.contiguous()?; // [t, dim]
             outs.push(mlp.forward(&xb)?);
         }
+        // MEMORY: bounded by 1 audio chunk, which `window_activation_bytes` sizes the placement
+        // for.
         let refs: Vec<&Tensor> = outs.iter().collect();
         let mask = Tensor::cat(&refs, D::Minus1)?; // [t, width]
         let mask_v = mask.to_device(&Device::Cpu)?.flatten_all()?.to_vec1_f32()?;

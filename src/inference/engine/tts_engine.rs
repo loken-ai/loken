@@ -1435,6 +1435,7 @@ fn synthesize_parler(
         .flatten_all()?
         .to_dtype(DType::F32)?
         .to_device(&Device::Cpu)?;
+    // MEMORY: bounded by the generation's codes, at most `step_limit` steps of samples.
     let pcm = pcm.to_vec1::<f32>()?;
     Ok(TtsResult { pcm, sample_rate })
 }

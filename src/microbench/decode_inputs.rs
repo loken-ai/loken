@@ -70,6 +70,7 @@ impl Step {
                 block * o.block_size + last % o.block_size
             })
             .collect();
+        // MEMORY: bounded by 1 decode step of the microbench's lanes.
         let zeros = |dims: &[usize], dt: DType| {
             Tensor::zeros_on(dims, dt, &device).map_err(|e| format!("stable buffer: {e:?}"))
         };

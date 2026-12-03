@@ -66,6 +66,7 @@ pub fn cond_emb_apply(
     let x = Tensor::from_vec_f32(enc_hidden.to_vec(), (s, in_dim))?.to_device(&dit.device)?;
     let y = x.matmul_t(&dit.cond_emb.w)?;
     let y = y.broadcast_add(dit.cond_emb.b.as_ref().unwrap())?;
+    // MEMORY: bounded by the request's tokens: 1 row of `H` a conditioning token.
     y.flatten_all()?.to_vec1_f32()
 }
 

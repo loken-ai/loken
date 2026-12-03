@@ -524,6 +524,7 @@ impl MmqRouting {
                 .reshape((self.tokens, hidden))?
                 .to_dtype(DType::F32)?
                 .affine(1.0, 0.0)?,
+            // MEMORY: bounded by 1 forward's rows: `hidden` a token.
             None => Tensor::zeros_on((self.tokens, hidden), DType::F32, &hs.device())?,
         };
         let weights = topk_weights.to_dtype(DType::F32)?.contiguous()?;

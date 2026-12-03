@@ -156,6 +156,8 @@ fn sdpa_query_tiled(
         off += t;
     }
     let refs: Vec<&Tensor> = outs.iter().collect();
+    // MEMORY: bounded by the image's tokens: the output has the size of `q`, the scores live 1
+    // tile at a time.
     Tensor::cat(&refs, D::Minus2)
 }
 
@@ -200,6 +202,8 @@ fn sdpa_byte_budget(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
             off += t;
         }
         let refs: Vec<&Tensor> = outs.iter().collect();
+        // MEMORY: bounded by the image's tokens: the output has the size of `q`, the scores live 1
+        // slab at a time.
         Tensor::cat(&refs, D::Minus2)?
     } else {
         let attn_weights = (q.matmul_t(&k)? * scale_factor)?;
@@ -571,6 +575,8 @@ fn mlp_slabbed(mlp: &common::Mlp, xs: &Tensor) -> Result<Tensor> {
             off += t;
         }
         let refs: Vec<&Tensor> = outs.iter().collect();
+        // MEMORY: bounded by the image's tokens: the output has the size of `xs`, the widening
+        // lives 1 slab at a time.
         Tensor::cat(&refs, D::Minus2)
     }
 }
@@ -651,6 +657,8 @@ impl HeteroDoubleBlock {
         // This is what makes the block double rather than two blocks: the streams keep their
         // own weights but attend as one sequence, text in front of image, so each can read
         // the other.
+        // MEMORY: bounded by the image's tokens, which `runtime_demand::dit_activation_bytes`
+        // sizes the placement for.
         let q = Tensor::cat(&[&txt_q, &img_q], 2)?;
         let k = Tensor::cat(&[&txt_k, &img_k], 2)?;
         let v = Tensor::cat(&[&txt_v, &img_v], 2)?;
@@ -744,6 +752,7 @@ impl HeteroSingleBlock {
             }
             let qr: Vec<&Tensor> = qkv_parts.iter().collect();
             let mr: Vec<&Tensor> = mlp_parts.iter().collect();
+            // MEMORY: bounded by the image's tokens: the projection rows, built 1 slab at a time.
             (Tensor::cat(&qr, D::Minus2)?, Tensor::cat(&mr, D::Minus2)?)
         } else {
             let projected = x_mod.apply(&self.linear1)?;
@@ -766,12 +775,16 @@ impl HeteroSingleBlock {
                 let t = (tokens - off).min(step);
                 let a = attn.narrow(D::Minus2, off, t)?;
                 let m = mlp.narrow(D::Minus2, off, t)?.gelu()?;
+                // MEMORY: bounded by 1 slab of token rows.
                 outs.push(Tensor::cat(&[&a, &m], 2)?.apply(&self.linear2)?);
                 off += t;
             }
+            // MEMORY: bounded by the image's tokens: the output has the size of `xs`.
             let refs: Vec<&Tensor> = outs.iter().collect();
             Tensor::cat(&refs, D::Minus2)?
         } else {
+            // MEMORY: bounded by the image's tokens, which `runtime_demand::dit_activation_bytes`
+            // sizes the placement for.
             Tensor::cat(&[&attn, &mlp.gelu()?], 2)?.apply(&self.linear2)?
         };
         xs + m.gate(&output)
@@ -1632,6 +1645,7 @@ fn tensor_to_ocl_buf(
     buf: &mut opencl3::memory::Buffer<u8>,
     pipelines: &OpenCLPipelines,
 ) -> Result<()> {
+    // MEMORY: bounded by the image's tokens: the host copy of 1 activation the OpenCL buffer holds.
     let t = tensor.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
     let data = t.flatten_all()?.to_vec1::<f32>()?;
     let byte_slice =
@@ -1733,12 +1747,14 @@ impl crate::inference::model::flux::sampling::WithForward for HeteroFlux {
                 if *c_txt == txt_dims && *c_img == img_dims {
                     c_pe.clone()
                 } else {
+                    // MEMORY: bounded by the image's tokens: 3 position values a token.
                     let ids = Tensor::cat(&[&txt_ids, &img_ids], 1)?;
                     let pe = ids.apply(&self.pe_embedder)?;
                     *guard = Some((txt_dims, img_dims, pe.clone()));
                     pe
                 }
             } else {
+                // MEMORY: bounded by the image's tokens: 3 position values a token.
                 let ids = Tensor::cat(&[&txt_ids, &img_ids], 1)?;
                 let pe = ids.apply(&self.pe_embedder)?;
                 *guard = Some((txt_dims, img_dims, pe.clone()));
@@ -1827,6 +1843,8 @@ impl crate::inference::model::flux::sampling::WithForward for HeteroFlux {
                 // Check if this segment also has single blocks
                 if seg.block_end > depth {
                     let txt_len = txt.dim(1)?;
+                    // MEMORY: bounded by the image's tokens, which
+                    // `runtime_demand::dit_activation_bytes` sizes the placement for.
                     let mut seq = Tensor::cat(&[&txt, &img], 1)?;
                     seq = self.process_single_blocks(seq, txt_len, depth, &cond_cache)?;
                     let from = seq.device().clone();
@@ -1875,6 +1893,8 @@ impl crate::inference::model::flux::sampling::WithForward for HeteroFlux {
                     // Single block - merge txt+img on first single block
                     if i == depth {
                         let txt_len = txt.dim(1)?;
+                        // MEMORY: bounded by the image's tokens, which
+                        // `runtime_demand::dit_activation_bytes` sizes the placement for.
                         let mut seq = Tensor::cat(&[&txt, &img], 1)?;
 
                         // Process all remaining single blocks in this and subsequent segments

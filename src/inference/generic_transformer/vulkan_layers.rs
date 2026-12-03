@@ -140,6 +140,7 @@ impl VulkanLayers {
             let seg = &mut self.segments[at];
             seg.stack.keep_trails(recording);
             let shape = hidden.dims().to_vec();
+            // MEMORY: bounded by 1 forward's rows: the host copy the Vulkan layers take.
             let rows = hidden
                 .to_device(&Device::Cpu)?
                 .to_dtype(DType::F32)?

@@ -200,6 +200,7 @@ pub(super) mod gpu {
     impl Mix {
         fn new(dev: &CudaDevice, m: &SinkhornMixer) -> Result<Self> {
             let (func, scale, base) = m.weights();
+            // MEMORY: bounded by 1 weight of 1 layer: the mixer's projection.
             let func = func.flatten_all()?.to_vec1::<f32>()?;
             let (iters, hc_eps, norm_eps) = m.epsilons();
             Ok(Self {
@@ -321,6 +322,7 @@ pub(super) mod gpu {
         /// The sublayer output `out` folded into the stream `s`.
         fn fold(&self, s: &mut DecodeStreamDev, out: &Tensor) -> Result<()> {
             let dev: &CudaDevice = &self.dev;
+            // MEMORY: bounded by 1 row: the sublayer output of 1 decoded row.
             let up = upload_f32(
                 dev,
                 "sublayer output",
@@ -346,6 +348,7 @@ pub(super) mod gpu {
             let dev: &CudaDevice = &self.dev;
             let (hc, d) = (self.hc, self.d);
             let flat = hc * d;
+            // MEMORY: bounded by 1 row and 1 weight of 1 layer.
             let x = r.flatten_all()?.to_vec1::<f32>()?;
             let w = mixer.weights().0.flatten_all()?.to_vec1::<f32>()?;
             let rows = w.len() / flat.max(1);
@@ -374,6 +377,7 @@ pub(super) mod gpu {
             });
 
             // The collapse and its norm.
+            // MEMORY: bounded by 1 vector: the norm weight of 1 layer.
             let wn = norm.flatten_all()?.to_vec1::<f32>()?;
             let v: Vec<f64> = (0..d)
                 .map(|k| (0..hc).map(|c| pre[c] as f64 * x[c * d + k] as f64).sum())
@@ -386,6 +390,7 @@ pub(super) mod gpu {
                 .map(|(a, &g)| a / den * g as f64)
                 .collect();
             let collapsed = rms_norm(&mixer.pre(r, &[pre.to_vec()])?, norm, self.eps)?;
+            // MEMORY: bounded by 1 row.
             let host = collapsed.flatten_all()?.to_vec1::<f32>()?;
             let i = s.collapse(dev, &norm_dev.slice(0..d), self.eps)?;
             let card = pack_download(dev, &[i.slice(0..d)])?;
@@ -412,6 +417,7 @@ pub(super) mod gpu {
                 })
                 .collect();
             let folded = mixer.post(&collapsed, r, &m.post, &m.comb)?;
+            // MEMORY: bounded by 1 row.
             let host_post = folded.flatten_all()?.to_vec1::<f32>()?;
             s.set_post_comb(dev, post, &comb)?;
             let up = upload_f32(dev, "probe output", &host)?;
@@ -560,6 +566,7 @@ pub(super) mod gpu {
                 }
                 other => {
                     let (r, pre) = other.down()?;
+                    // MEMORY: bounded by 1 row: the residual of 1 decoded row.
                     let x = r.flatten_all()?.to_vec1::<f32>()?;
                     let mut s = DecodeStreamDev::open(&h.dev, &x, h.hc, h.d)?;
                     s.replace(&h.dev, &x, &pre)?;
@@ -603,6 +610,7 @@ pub(super) mod gpu {
                 seq,
                 pos,
             )?;
+            // MEMORY: bounded by 1 row: the residual of 1 decoded row.
             s.replace(dev, &r.flatten_all()?.to_vec1::<f32>()?, &pre)?;
             engram_added = true;
         }
@@ -767,6 +775,7 @@ pub(super) mod gpu {
             }
             let run = || -> Result<Option<(Tensor, Vec<f32>)>> {
                 let d = s.d();
+                // MEMORY: bounded by 1 vector: the final norm weight.
                 let norm =
                     upload_f32(dev, "final norm", &ws.norm.flatten_all()?.to_vec1::<f32>()?)?;
                 let h = s.collapse(dev, &norm.slice(0..d), ws.eps)?;
@@ -886,6 +895,7 @@ pub(super) mod gpu {
         let (hc, d) = (s.hc(), s.d());
         let x = s.rows(dev)?;
         let pre = s.pre_host(dev)?;
+        // MEMORY: bounded by 1 vector: the norm weight.
         let wn = norm.flatten_all()?.to_vec1::<f32>()?;
         let v: Vec<f64> = (0..d)
             .map(|k| (0..hc).map(|c| pre[c] as f64 * x[c * d + k] as f64).sum())
@@ -898,6 +908,7 @@ pub(super) mod gpu {
             .map(|(a, &g)| a / den * g as f64)
             .collect();
         let r = Tensor::from_vec(x, (1, 1, hc * d), &Device::Cpu)?;
+        // MEMORY: bounded by 1 row.
         let host = rms_norm(&collapse.pre(&r, &[pre])?, norm, eps)?
             .flatten_all()?
             .to_vec1::<f32>()?;

@@ -276,6 +276,7 @@ impl LatentMqa {
     pub(super) fn queries(&self, qr: &Tensor, cos: &[f32], sin: &[f32]) -> Result<Vec<f32>> {
         let d = self.dims;
         let q = self.w.wq_b.apply_here(qr)?;
+        // MEMORY: bounded by 1 forward's rows: `heads * head_dim` a row.
         let mut q = q.flatten_all()?.to_vec1::<f32>()?;
         rotate_tails(&mut q, d.heads, d.head_dim, d.rope_dim, cos, sin);
         Ok(q)
@@ -286,6 +287,7 @@ impl LatentMqa {
     pub(super) fn key_rows(&self, x2: &Tensor, cos: &[f32], sin: &[f32]) -> Result<Vec<f32>> {
         let d = self.dims;
         let kv = rms_norm(&self.w.wkv.apply_here(x2)?, &self.w.kv_norm, d.eps)?;
+        // MEMORY: bounded by 1 forward's rows: `head_dim` a row.
         let mut kv = kv.flatten_all()?.to_vec1::<f32>()?;
         rotate_tails(&mut kv, 1, d.head_dim, d.rope_dim, cos, sin);
         fp8_round_trip(&mut kv, FP8_BLOCK);
@@ -313,6 +315,7 @@ impl LatentMqa {
             parts.push(wa.apply_here(&slice)?);
         }
         let refs: Vec<&Tensor> = parts.iter().collect();
+        // MEMORY: bounded by 1 forward's rows: the output groups side by side.
         Tensor::cat(&refs, 1)
     }
 

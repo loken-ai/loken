@@ -130,6 +130,7 @@ impl Bf16Weight {
             )));
         }
         let n = x.elem_count() / k;
+        // MEMORY: bounded by its input: a host copy of the rows of `x`.
         let xs = x.flatten_all()?.to_vec1::<f32>()?;
         let bytes = self.bytes.as_slice();
         let inp = self.inp;

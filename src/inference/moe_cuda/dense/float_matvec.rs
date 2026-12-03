@@ -356,6 +356,7 @@ fn measure_variants(card: &Card, x: &Tensor, w: &Tensor) -> Result<FloatVariants
     };
     let (cards, weights, next) = (&cards, &weights, &next);
     let one = x.narrow(0, 0, 1)?.contiguous()?;
+    // MEMORY: bounded by `GROUP_ROWS` and `FLOAT_MATVEC_ROWS` copies of 1 row.
     let group = Tensor::cat(&[&one; GROUP_ROWS], 0)?.contiguous()?;
     let verify = Tensor::cat(&[&one; FLOAT_MATVEC_ROWS], 0)?.contiguous()?;
     let (one, group, verify) = (&one, &group, &verify);

@@ -559,6 +559,7 @@ mod device {
             let wts = Tensor::from_vec(vec![1.0 / pairs as f32; n], n, &Device::Cpu)
                 .and_then(|t| t.to_device(&device))
                 .map_err(|e| format!("{e:?}"))?;
+            // MEMORY: bounded by the microbench's shape: `rows` of `hidden`.
             let x = Tensor::zeros_on((rows, hidden), DType::F32, &device)
                 .map_err(|e| format!("{e:?}"))?;
             // The counts loken's timing picks for the 2 launches at this shape.

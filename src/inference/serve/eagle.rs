@@ -197,6 +197,7 @@ impl EagleHead {
         debug_assert_eq!(h, self.cfg.hidden);
         let (nh, nkv, hd) = (self.cfg.n_head, self.cfg.n_kv_head, self.cfg.head_dim);
 
+        // MEMORY: bounded by the draft: `seq` rows of 1 draft sequence.
         let x = Tensor::cat(&[feature, embed_next], D::Minus1)?; // [seq, 2h]
         let x = self.fc.forward(&x)?; // [seq, h]
 
@@ -265,6 +266,7 @@ impl EagleHead {
     ) -> Result<Tensor> {
         let (nh, nkv, hd) = (self.cfg.n_head, self.cfg.n_kv_head, self.cfg.head_dim);
 
+        // MEMORY: bounded by 1 row.
         let x = Tensor::cat(&[feature, embed_next], D::Minus1)?; // [1, 2h]
         let x = self.fc.forward(&x)?; // [1, h]
 
@@ -296,6 +298,7 @@ impl EagleHead {
         let k = rope(&k)?; // [nkv, 1, hd]
 
         // Append the new K/V to the cache -> [nkv, T, hd].
+        // MEMORY: bounded by the draft: the cache lives for 1 chain of `k` drafted tokens.
         let k_all = match &cache.k {
             None => k.clone(),
             Some(c) => Tensor::cat(&[c, &k], 1)?,

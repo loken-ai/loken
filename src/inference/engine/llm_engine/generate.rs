@@ -737,6 +737,7 @@ impl LlmEngine {
             // Hash ALL logits + the argmax index - the first 8 weren't enough
             // because the argmax can be anywhere in the vocab.
             {
+                // MEMORY: bounded by 1 row of logits.
                 let all: Vec<f32> = logits.squeeze(0).ok()
                     .and_then(|t| t.to_vec1::<f32>().ok())
                     .unwrap_or_default();
@@ -1476,6 +1477,7 @@ impl LlmEngine {
                                 // of the request eagerly - a resurrected
                                 // graph path can never emit replay garbage.
                                 if graph_validations < GRAPH_VALIDATIONS {
+                                    // MEMORY: bounded by 1 row of logits.
                                     let rep_logits: Option<Vec<f32>> = logits_ref
                                         .flatten_all().ok()
                                         .and_then(|t| t.to_vec1::<f32>().ok());
@@ -1497,6 +1499,7 @@ impl LlmEngine {
                                             let eag_argmax = eag.flatten_all()?
                                                 .argmax(0)?.to_scalar::<u32>()?;
                                             let agrees = rep_argmax == Some(eag_argmax)
+                                                // MEMORY: bounded by 1 row of logits.
                                                 || rep_logits.as_ref().is_some_and(|g| {
                                                     eag.flatten_all()
                                                         .and_then(|t| t.to_vec1::<f32>())
@@ -1772,6 +1775,7 @@ impl LlmEngine {
                                                 .flatten_all().ok()
                                                 .and_then(|t| t.argmax(0).ok())
                                                 .and_then(|t| t.to_scalar::<u32>().ok());
+                                            // MEMORY: bounded by 1 row of logits.
                                             let rep_logits: Option<Vec<f32>> = logits
                                                 .flatten_all().ok()
                                                 .and_then(|t| t.to_vec1::<f32>().ok());
@@ -1787,6 +1791,7 @@ impl LlmEngine {
                                                     let eag_argmax = eag.flatten_all()?
                                                         .argmax(0)?.to_scalar::<u32>()?;
                                                     let agrees = rep_argmax == Some(eag_argmax)
+                                                        // MEMORY: bounded by 1 row of logits.
                                                         || rep_logits.as_ref().is_some_and(|g| {
                                                             eag.flatten_all()
                                                                 .and_then(|t| t.to_vec1::<f32>())

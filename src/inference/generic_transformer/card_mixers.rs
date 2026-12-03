@@ -239,6 +239,7 @@ pub(super) fn download(dev: &CudaDevice, s: &CudaSlice<f32>, n: usize) -> Result
 
 /// A norm scale or another vector, uploaded as F32.
 pub(super) fn vector(dev: &CudaDevice, t: &Tensor) -> Result<CudaSlice<f32>> {
+    // MEMORY: bounded by 1 vector.
     let v = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
     upload_f32(dev, "mixer vector", &v)
 }
@@ -353,6 +354,8 @@ impl CardLatent {
         // The rows and the 3 phases tables lie in one buffer.
         let (x, tables, seq) = match rows {
             FrontRows::Host(x2) => {
+                // MEMORY: bounded by 1 forward's rows, which the prefill sizing plans, and 3
+                // rotary tables.
                 let mut up = x2.flatten_all()?.to_vec1::<f32>()?;
                 let tables = up.len();
                 up.extend_from_slice(&phases);

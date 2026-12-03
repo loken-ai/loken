@@ -168,6 +168,7 @@ impl GraphHop {
         let bytes = rows * width * std::mem::size_of::<f32>();
         let host =
             crate::tensor::cuda_ext::malloc_host(bytes).map_err(crate::tensor::Error::msg)?;
+        // MEMORY: bounded by the verify window: `rows` is 1 or `VERIFY_ROWS`.
         let dst = Tensor::zeros_on((1, rows, width), crate::tensor::DType::F32, dst_dev)?;
         Ok(Self { host, bytes, dst })
     }
@@ -216,6 +217,7 @@ impl GraphHop {
             .iter()
             .filter(|v| !v.is_finite())
             .count();
+        // MEMORY: bounded by the hop's landing buffer, at most `VERIFY_ROWS` rows.
         let landing = self
             .dst
             .narrow(1, 0, rows.min(self.dst.dims()[1]))
@@ -1216,6 +1218,7 @@ impl GenericHeteroTransformer {
             .ok_or_else(|| crate::tensor::Error::msg("embed_for_graph needs CUDA"))?;
         let hidden_gpu = hidden.to_device(&target_dev)?;
         let input = self.ensure_hidden_buffer(&hidden_gpu)?;
+        // MEMORY: bounded by 1 decode step: the graph input holds the hidden state of 1 token.
         if self.graph_work_buffer.is_none() {
             self.graph_work_buffer = Some(Tensor::zeros_on(
                 input.dims(),

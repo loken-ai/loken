@@ -115,6 +115,8 @@ impl QVarBuilder {
             .map(
                 |(name, t)| -> Result<(String, std::sync::Arc<QHostTensor>)> {
                     let dims = t.dims().to_vec();
+                    // MEMORY: bounded by 1 tensor a worker: each thread converts 1 tensor at a
+                    // time.
                     let f32s: Vec<f32> = t
                         .to_dtype(crate::tensor::DType::F32)?
                         .flatten_all()?
@@ -230,6 +232,7 @@ impl QVarBuilder {
         if device.is_dry() {
             return crate::tensor::Tensor::dry(device, crate::tensor::DType::F32, qt.dims.clone());
         }
+        // MEMORY: bounded by 1 weight: the entry asked for.
         // CONVERSION: a dense accessor decodes the stored entry on request.
         let data = qt.dequantize_f32()?;
         crate::tensor::Tensor::from_vec_f32(data, qt.dims.clone())?.to_device(device)

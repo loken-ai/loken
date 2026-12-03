@@ -534,6 +534,7 @@ impl PagedKvStore {
     ) -> crate::tensor::Result<Self> {
         let feat = n_kv_head * head_dim;
         let slots = num_blocks * block_size;
+        // MEMORY: budget `paged::plan_for`: the pool holds the blocks the card's room offered.
         Ok(Self {
             k: crate::tensor::Tensor::zeros_on(&[slots, feat][..], dtype, device)?,
             v: crate::tensor::Tensor::zeros_on(&[slots, feat][..], dtype, device)?,

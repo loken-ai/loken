@@ -531,6 +531,7 @@ impl Coupling {
         let h = self.wn.forward(&self.pre.forward(&x0)?)?;
         let m = self.post.forward(&h)?; // [1,half,T] (mean)
         let x1 = x1.add(&m.affine(-1.0, 0.0)?)?;
+        // MEMORY: bounded by its input: the output has the shape of `x`.
         Tensor::cat(&[&x0, &x1], 1)
     }
 }
@@ -728,6 +729,7 @@ impl ConvFlow {
             out[pos] = spline_inverse(z1[pos], &uw, &uh, &ud);
         }
         let z1n = Tensor::from_vec_f32(out, (1, 1, t))?.to_device(dev)?;
+        // MEMORY: bounded by its input: the output has the shape of the flow's input.
         Tensor::cat(&[&z0, &z1n], 1)
     }
 }

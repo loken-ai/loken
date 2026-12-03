@@ -152,6 +152,7 @@ fn rope_neox(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
         .broadcast_mul(cos)?
         .add(&x2.broadcast_mul(sin)?.affine(-1.0, 0.0)?)?;
     let o2 = x1.broadcast_mul(sin)?.add(&x2.broadcast_mul(cos)?)?;
+    // MEMORY: bounded by its input: the output has the shape of `x`.
     Tensor::cat(&[&o1, &o2], last)
 }
 
@@ -567,6 +568,7 @@ impl Qwen3Lm {
         }
         // ensure the device's scratch exists (rope_row creates it), then add `ones[n]`.
         let _ = self.rope_row(0, dev)?;
+        // MEMORY: bounded by 1 vector of `n` ones.
         let ones = Tensor::zeros_on(vec![n, 1], DType::F32, dev)?.affine(0.0, 1.0)?;
         let mut s = self.scratch.borrow_mut();
         let e = s
@@ -603,6 +605,8 @@ impl Qwen3Lm {
         if kc.is_none() {
             let dev = k_new.device();
             let dt = k_new.dtype();
+            // MEMORY: budget the placement: `kv_bytes_per_layer` counted this cache at `MAX_SEQ`
+            // before the load.
             *kc = Some(Tensor::zeros_on(vec![1, nkv, MAX_SEQ, d], dt, &dev)?);
             *vc = Some(Tensor::zeros_on(vec![1, nkv, MAX_SEQ, d], dt, &dev)?);
         }
@@ -731,6 +735,7 @@ impl Qwen3Lm {
             attn_rows.push(ao);
         }
         let aref: Vec<&Tensor> = attn_rows.iter().collect();
+        // MEMORY: bounded by 1 decode step: 1 attention row for each of the 2 rows.
         let attn = Tensor::cat(&aref, 0)?; // [2,1,nh.d]
         let ao = l.o.forward(&attn)?;
         let xl = xl.add(&ao)?;
@@ -819,6 +824,7 @@ impl Qwen3Lm {
             attn_rows.push(ao);
         }
         let aref: Vec<&Tensor> = attn_rows.iter().collect();
+        // MEMORY: bounded by 1 decode step: 1 attention row a batch row.
         let attn = Tensor::cat(&aref, 0)?; // [B,1,nh.d]
         let ao = l.o.forward(&attn)?; // [B,1,H]
         let xl = xl.add(&ao)?;
@@ -996,6 +1002,7 @@ impl Qwen3Lm {
         let half = d / 2;
         let dev = &self.device;
         let row = self.embed_row(chosen)?; // [1,1,H]
+        // MEMORY: bounded by 1 decode step: 2 rows of `H`.
         let x = Tensor::cat(&[&row, &row], 0)?; // [2,1,H]
                                                 // per-row RoPE rows (gathered from the precomputed table), stacked.
         let mut cos_rows = Vec::with_capacity(2);
@@ -1005,6 +1012,7 @@ impl Qwen3Lm {
             cos_rows.push(c);
             sin_rows.push(s);
         }
+        // MEMORY: bounded by 1 decode step: 2 rotary rows.
         let cos = Tensor::cat(&[&cos_rows[0], &cos_rows[1]], 0)?; // [2,1,1,half]
         let sin = Tensor::cat(&[&sin_rows[0], &sin_rows[1]], 0)?;
         let _ = (h, half);
@@ -1133,6 +1141,7 @@ impl Qwen3Lm {
         // Re-home the stable input buffers before the capture, so they outlive it and the graph
         // reads them at fixed addresses.
         let stable_copy = |t: &Tensor| -> Result<Tensor> {
+            // MEMORY: bounded by the step's inputs: a copy of 1 graph input.
             let a = Tensor::zeros_on(t.dims().to_vec(), t.dtype(), &dev)?;
             a.slice_set(t, 0, 0)?;
             Ok(a)
@@ -1421,12 +1430,14 @@ impl Qwen3Lm {
                                 use_graph = false;
                                 kv.graph = None;
                                 let row = self.embed_row(chosen)?;
+                                // MEMORY: bounded by 1 decode step: 2 rows of `H`.
                                 let rows2 = Tensor::cat(&[&row, &row], 0)?;
                                 self.forward_b2_t(&rows2, &mut kv)?
                             }
                         }
                     } else {
                         let row = self.embed_row(chosen)?;
+                        // MEMORY: bounded by 1 decode step: 2 rows of `H`.
                         let rows2 = Tensor::cat(&[&row, &row], 0)?;
                         self.forward_b2_t(&rows2, &mut kv)?
                     }
@@ -1434,6 +1445,7 @@ impl Qwen3Lm {
                 #[cfg(not(feature = "gpu"))]
                 {
                     let row = self.embed_row(chosen)?;
+                    // MEMORY: bounded by 1 decode step: 2 rows of `H`.
                     let rows2 = Tensor::cat(&[&row, &row], 0)?;
                     self.forward_b2_t(&rows2, &mut kv)?
                 }

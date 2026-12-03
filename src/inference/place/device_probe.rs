@@ -476,6 +476,7 @@ pub fn group_sum(cards: &[usize]) -> Option<(f64, f64)> {
         let time = |elems: usize, times: usize| -> Option<f64> {
             let parts = devices
                 .iter()
+                // MEMORY: bounded by the probe's 2 fixed sizes.
                 .map(|d| Tensor::zeros_on((elems,), DType::F32, d).ok())
                 .collect::<Option<Vec<_>>>()?;
             let settled = || devices.iter().all(|d| d.synchronize().is_ok());
@@ -534,6 +535,7 @@ pub fn card_matmul_rate(card: usize) -> Option<f64> {
         let dev = crate::tensor::Device::new_cuda(card).ok()?;
         // Rows of a prompt block through a square projection of a mid-sized model.
         let (rows, width) = (512usize, 4096usize);
+        // MEMORY: bounded by the probe's fixed sizes: 1 block of rows and 1 square weight.
         let x = Tensor::zeros_on((rows, width), DType::BF16, &dev).ok()?;
         let w = Tensor::zeros_on((width, width), DType::BF16, &dev).ok()?;
         let time = || -> Option<f64> {

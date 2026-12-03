@@ -158,6 +158,7 @@ pub(super) fn dump_rows(dir: &str, name: &str, t: &Tensor) {
     if path.exists() {
         return;
     }
+    // MEMORY: bounded by the rows given, a debugging dump of 1 chunk.
     if let Ok(v) = t
         .to_dtype(DType::F32)
         .and_then(|t| t.flatten_all())
@@ -512,6 +513,7 @@ impl GenericHeteroTransformer {
         let carried = d.carried.take();
         let committed = d.committed;
         let head = hidden.narrow(1, 0, c - 1)?;
+        // MEMORY: bounded by the rows of 1 chunk and 1 carried row.
         let (tokens, rows) = match carried {
             Some(prev) => (
                 ids.to_vec(),
@@ -541,6 +543,7 @@ impl GenericHeteroTransformer {
                     committed + from,
                     false,
                 )?;
+                // MEMORY: bounded by 1 token per row of the fit probe's span.
                 let guessed = self
                     .draft_logits(&wide)?
                     .to_dtype(DType::F32)?
@@ -647,6 +650,7 @@ impl GenericHeteroTransformer {
             let top = logits.max_keepdim(1)?;
             let mass = logits.broadcast_sub(&top)?.exp()?.sum_keepdim(1)?;
             let token = logits.argmax_keepdim(1)?.to_dtype(DType::F32)?;
+            // MEMORY: bounded by 2 values.
             let read = Tensor::cat(&[&token, &mass], 1)?
                 .flatten_all()?
                 .to_vec1::<f32>()?;
@@ -760,6 +764,7 @@ impl GenericHeteroTransformer {
         let d = self.draft.as_mut().expect("checked above");
         let (streams, dim) = (d.streams, d.dim);
         if d.step.is_none() {
+            // MEMORY: bounded by a fixed count of verify rows.
             d.step = Some(DraftStep {
                 emb: Tensor::zeros_on((1, VERIFY_ROWS, dim), DType::F32, &dev)?,
                 rows_in: Tensor::zeros_on((1, VERIFY_ROWS, streams * dim), DType::F32, &dev)?,
@@ -767,6 +772,7 @@ impl GenericHeteroTransformer {
                 ids: Tensor::zeros_on(1, DType::U32, &dev)?,
                 read: Tensor::zeros_on((1, 1), DType::F32, &dev)?,
                 tok_ids: Tensor::zeros_on(VERIFY_ROWS, DType::U32, &dev)?,
+                // MEMORY: bounded by a fixed count of verify rows.
                 counter: Tensor::zeros_on(1, DType::U32, &dev)?,
                 told: Told::new(&dev)?,
                 seen: 0,
@@ -1002,6 +1008,7 @@ impl GenericHeteroTransformer {
 
     /// The row the last step wrote, on the host.
     fn draft_step_row(&self) -> Result<Vec<f32>> {
+        // MEMORY: bounded by 1 hidden row.
         self.draft
             .as_ref()
             .and_then(|d| d.step.as_ref())

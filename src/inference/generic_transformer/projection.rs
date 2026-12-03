@@ -123,6 +123,7 @@ impl AwqWeight {
     /// the dp4a and Marlin load-time repacks.
     #[cfg(feature = "gpu")]
     fn host_tensors(&self) -> Result<(Vec<i32>, Vec<i32>, Vec<half::f16>)> {
+        // MEMORY: bounded by 1 weight of 1 layer.
         let qweight = self.qweight.flatten_all()?.to_vec1::<i32>()?;
         let qzeros = self.qzeros.flatten_all()?.to_vec1::<i32>()?;
         let scales_f32 = self
@@ -319,6 +320,7 @@ impl AwqWeight {
                     let y = tensor_from_cuda_storage(st, (1, self.n))?;
                     rows.push(y);
                 }
+                // MEMORY: bounded by the rows of 1 small batch.
                 let y = Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0)?;
                 let y = self.add_bias(y)?;
                 let _ = dev;
@@ -406,6 +408,7 @@ impl AwqWeight {
     /// The weight unpacked to f32 `[K, N]` on the host.
     fn dequant_host(&self) -> Result<Tensor> {
         use crate::inference::load::awq::AwqTensor;
+        // MEMORY: bounded by 1 weight of 1 layer.
         let qweight = self.qweight.flatten_all()?.to_vec1::<i32>()?;
         let qzeros = self.qzeros.flatten_all()?.to_vec1::<i32>()?;
         let scales_f32 = self
@@ -610,6 +613,7 @@ impl QMatMul {
                     // serve every M (no 2x VRAM for the raw copy).
                     if dp4a_built || marlin_built {
                         let dev = w.qweight.device().clone();
+                        // MEMORY: bounded by 1 value.
                         if let Ok(d) = Tensor::zeros_on((1, 1), DType::I32, &dev) {
                             w.qweight = d.clone();
                             w.qzeros = d;

@@ -103,11 +103,13 @@ impl GenericTransformerLayer {
             .as_ref()
             .map(|ple| ple.rows_buffer(dev))
             .transpose()?;
+        // MEMORY: bounded by the verify window: `VERIFY_ROWS` rows.
         let input = match self.ngram.is_some() {
             true => Some(Tensor::zeros_on((1, VERIFY_ROWS, s * d), DType::F32, dev)?),
             false => None,
         };
         let replays = self.mixer.window_rows_ready(VERIFY_ROWS, dev)?;
+        // MEMORY: bounded by the verify window: `VERIFY_ROWS` rows.
         let mixed = match self.mixer.is_recurrent() && !replays {
             true => Some(Tensor::zeros_on((1, VERIFY_ROWS, d), mixed_dtype, dev)?),
             false => None,
@@ -235,6 +237,7 @@ impl GenericTransformerLayer {
                                 row0 + r,
                             )?);
                         }
+                        // MEMORY: bounded by the verify window: the rows of 1 verify.
                         Tensor::cat(&parts.iter().collect::<Vec<_>>(), 1)?
                     }
                 };
@@ -592,6 +595,7 @@ impl GenericHeteroTransformer {
                 Some(buffer) => buffer.slice_set(&pending, 1, 0)?,
                 None => {
                     let width = pending.dim(2)?;
+                    // MEMORY: bounded by the verify window: `VERIFY_ROWS` rows.
                     let buffer = Tensor::zeros_on((1, VERIFY_ROWS, width), DType::F32, &dev)?;
                     buffer.slice_set(&pending, 1, 0)?;
                     held.verify_ngram_rows = Some(buffer);
@@ -616,6 +620,7 @@ impl GenericHeteroTransformer {
         match self.verify.hidden.as_ref() {
             Some(buffer) => buffer.slice_set(&hidden, 1, 0)?,
             None => {
+                // MEMORY: bounded by the verify window: `VERIFY_ROWS` rows.
                 let buffer = Tensor::zeros_on((1, VERIFY_ROWS, wide), DType::F32, &card)?;
                 buffer.slice_set(&hidden, 1, 0)?;
                 self.verify.hidden = Some(buffer);
@@ -725,6 +730,7 @@ impl GenericHeteroTransformer {
             Some(buffer) => buffer.slice_set(&hidden, 1, 0)?,
             None => {
                 let width = hidden.dim(2)?;
+                // MEMORY: bounded by the verify window: `VERIFY_ROWS` rows.
                 let buffer = Tensor::zeros_on((1, VERIFY_ROWS, width), hidden.dtype(), &card)?;
                 buffer.slice_set(&hidden, 1, 0)?;
                 self.verify.hidden = Some(buffer);
@@ -886,6 +892,7 @@ impl GenericHeteroTransformer {
                     let (mixed, _) = oh.mix(&h.narrow(1, r, 1)?.contiguous()?)?;
                     parts.push(mixed.reshape((1, width))?);
                 }
+                // MEMORY: bounded by the verify window: the rows of 1 verify.
                 Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0)?
             }
             None => {
@@ -981,6 +988,7 @@ impl GenericHeteroTransformer {
             if let Some(rows) = layer.ngram.as_ref().and_then(|p| p.state_rows()) {
                 tensors.push(rows.clone());
             }
+            // MEMORY: bounded by 1 value a tensor.
             let finite = tensors.iter().all(|t| {
                 t.to_dtype(DType::F32)
                     .and_then(|t| t.flatten_all())
@@ -1050,6 +1058,7 @@ impl GenericHeteroTransformer {
                 ple.history = history;
             }
         }
+        // MEMORY: bounded by 1 row of logits.
         logits?.flatten_all()?.to_vec1::<f32>()
     }
 

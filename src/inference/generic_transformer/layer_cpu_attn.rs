@@ -72,6 +72,7 @@ impl GenericTransformerLayer {
             return;
         }
         let (hd, nkv) = (self.head_dim, self.n_kv_head);
+        // MEMORY: bounded by the keys and values of 1 chunk of rows.
         let to_f32 = |t: &Tensor| -> Option<Vec<f32>> {
             t.to_dtype(crate::tensor::DType::F32)
                 .ok()
@@ -232,6 +233,7 @@ impl GenericTransformerLayer {
                 // q is [1, n_head, seq, hd] (head-major); attention_multi wants
                 // token-major [seq, n_head, hd].
                 let qtok = q.transpose(1, 2)?.contiguous()?;
+                // MEMORY: bounded by the queries of 1 verify window.
                 let qf = qtok
                     .to_dtype(crate::tensor::DType::F32)?
                     .flatten_all()?
@@ -259,6 +261,7 @@ impl GenericTransformerLayer {
             // no scores-tensor materialise). Falls back if not populated.
             if self.cpu_q8_kv.is_none() {
                 if let Some(c) = self.cpu_f16_kv.as_ref().filter(|c| !c.is_empty()) {
+                    // MEMORY: bounded by the queries of 1 row.
                     let qf = q
                         .to_dtype(crate::tensor::DType::F32)?
                         .flatten_all()?
@@ -281,6 +284,7 @@ impl GenericTransformerLayer {
                 Some(c) if !c.is_empty() => c,
                 _ => return Ok(None),
             };
+            // MEMORY: bounded by the queries of 1 row.
             let qf = q
                 .to_dtype(crate::tensor::DType::F32)?
                 .flatten_all()?
@@ -360,6 +364,7 @@ impl GenericTransformerLayer {
         }
         let base = cache.len() - seq;
         // `q` is `[1, n_head, seq, hd]`: row `s` takes its own heads.
+        // MEMORY: bounded by the queries of 1 chunk of rows.
         let qf = q
             .to_dtype(crate::tensor::DType::F32)?
             .contiguous()?
@@ -438,12 +443,14 @@ impl GenericTransformerLayer {
                     .iter()
                     .map(|q| q.narrow(1, h, 1))
                     .collect::<Result<Vec<_>>>()?;
+                // MEMORY: bounded by the scores of 1 verify window against the keys of 1 layer.
                 let scores = Tensor::cat(&qh.iter().collect::<Vec<_>>(), 2)?.matmul_t(&kh)?;
                 let scores = if (scale - 1.0).abs() < 1e-6 {
                     scores
                 } else {
                     scores.affine(scale as f32, 0.0)?
                 };
+                // MEMORY: bounded by the scores of 1 verify window against the keys of 1 layer.
                 let scores = self
                     .softcap_scores(scores)?
                     .to_dtype(DType::F32)?
@@ -473,6 +480,7 @@ impl GenericTransformerLayer {
                 weights.matmul(&vh)
             })
             .collect::<Result<Vec<_>>>()?;
+        // MEMORY: bounded by the output of 1 verify window.
         let rows_out = (0..rows)
             .map(|r| {
                 let parts = heads
@@ -482,6 +490,7 @@ impl GenericTransformerLayer {
                 Tensor::cat(&parts.iter().collect::<Vec<_>>(), 1)?.reshape((1, self.n_head, 1, d))
             })
             .collect::<Result<Vec<_>>>()?;
+        // MEMORY: bounded by the output of 1 verify window.
         let out = Tensor::cat(&rows_out.iter().collect::<Vec<_>>(), 2)?;
         if out.dtype() == q.dtype() {
             Ok(out)
@@ -514,6 +523,7 @@ impl GenericTransformerLayer {
         let lo = first(0);
         let width = base + rows - lo;
         let m = rows * n_rep;
+        // MEMORY: bounded by the queries of 1 verify window.
         let queries = q.flatten_all()?.to_vec1::<f32>()?;
         // Each row reads the keys `starts[r]..base + r + 1`, counted from `lo`.
         let starts: Vec<usize> = (0..rows).map(|r| first(r) - lo).collect();
@@ -707,11 +717,13 @@ impl GenericTransformerLayer {
     ) -> Result<Tensor> {
         let (b, n_head, seq_q, d) = q.dims4()?;
         let (_, n_kv, seq_kv, _) = k.dims4()?;
+        // MEMORY: bounded by 1 chunk of queries and the keys of 1 layer for 1 sequence.
         let qd = q.flatten_all()?.to_vec1::<f32>()?;
         let kd = k.flatten_all()?.to_vec1::<f32>()?;
         let vd = v.flatten_all()?.to_vec1::<f32>()?;
         // Mask broadcasts to [seq_q, seq_kv] (0 = keep, nonzero = masked). The
         // causal mask is stored u8 - promote to f32 for a uniform read.
+        // MEMORY: bounded by the mask of 1 chunk of queries against the keys of 1 layer.
         let md = mask
             .flatten_all()?
             .to_dtype(crate::tensor::DType::F32)?
@@ -831,6 +843,7 @@ impl GenericTransformerLayer {
                 (self.cpu_f16_kv.as_ref(), self.attn_sinks_host.as_deref())
             {
                 if cache.len() == kv_len && cache.window() == window {
+                    // MEMORY: bounded by the queries of 1 row.
                     let qf = q
                         .to_dtype(crate::tensor::DType::F32)?
                         .flatten_all()?
@@ -1053,6 +1066,7 @@ impl GenericTransformerLayer {
                     outs.push(attend(&qd.narrow(2, off, t)?, off)?);
                     off += t;
                 }
+                // MEMORY: bounded by the output of 1 chunk of queries, taken a tile at a time.
                 let refs: Vec<&Tensor> = outs.iter().collect();
                 Tensor::cat(&refs, 2)?
             };
@@ -1540,6 +1554,7 @@ pub(super) fn sink_attention_matmul(
             outs.push(attend(&q.narrow(2, off, t)?, off)?);
             off += t;
         }
+        // MEMORY: bounded by the output of 1 chunk of queries, taken a tile at a time.
         Tensor::cat(&outs.iter().collect::<Vec<_>>(), 2)
     };
     let per_row = (b * n_head * kv_len).max(1) * std::mem::size_of::<f32>();

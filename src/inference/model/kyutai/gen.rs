@@ -288,6 +288,7 @@ pub fn generate(
             None
         };
         let (transformer_out, text_logits) = lm.forward_text_step(&seq, &sum, &mut kv)?;
+        // MEMORY: bounded by 1 row of logits.
         let tl = text_logits.flatten_all()?.to_vec1_f32()?;
         if let Some(t) = tl0 {
             t_lm += t.elapsed().as_micros();

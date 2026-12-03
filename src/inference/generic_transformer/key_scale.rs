@@ -297,6 +297,7 @@ fn scaled_rows(t: &QTensor, exponents: &[i32]) -> Result<Option<QTensor>> {
 /// The values of a host vector, as F32.
 fn vector_values(t: &QTensor) -> Result<Vec<f32>> {
     // CONVERSION: reads a vector once at load to derive the key scale; the stored weight is kept.
+    // MEMORY: bounded by 1 vector.
     t.dequantize(&Device::Cpu)?
         .to_dtype(DType::F32)?
         .flatten_all()?
@@ -473,6 +474,7 @@ fn renormed(norm: &RmsNorm, values: Vec<f32>) -> Result<RmsNorm> {
 
 /// The values of a norm's weight, as F32 on the host.
 fn host_values(norm: &RmsNorm) -> Result<Vec<f32>> {
+    // MEMORY: bounded by 1 vector: the norm's weight.
     norm.weight()
         .to_device(&Device::Cpu)?
         .to_dtype(DType::F32)?

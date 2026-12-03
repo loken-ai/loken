@@ -705,6 +705,8 @@ impl EncoderDecoder {
                 let q = a.queries(h, stack)?;
                 let k = split_heads(&a.k.forward(h)?, stack)?;
                 let v = split_heads(&a.v.forward(h)?, stack)?;
+                // MEMORY: bounded by the decoder's sequence: 1 key and 1 value row a generated
+                // position.
                 let (k, v) = match past.take() {
                     Some((pk, pv)) => (Tensor::cat(&[&pk, &k], 1)?, Tensor::cat(&[&pv, &v], 1)?),
                     None => (k, v),

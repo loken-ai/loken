@@ -579,6 +579,7 @@ impl SaoDit {
 
         let mut h = x.add(&self.preprocess.forward(x)?)?;
         h = self.project_in.forward(&h)?;
+        // MEMORY: bounded by the clip's latent frames, at most `MAX_LATENT_T`, and 1 global row.
         h = Tensor::cat(&[&g, &h], 0)?; // prepend the global token
         let seq = seq_x + 1;
 
@@ -682,6 +683,7 @@ impl SaoDit {
         let pass = t.narrow(2, rotated, hd - rotated)?.contiguous()?;
         let ra = a.broadcast_mul(cos)?.sub(&b.broadcast_mul(sin)?)?;
         let rb = b.broadcast_mul(cos)?.add(&a.broadcast_mul(sin)?)?;
+        // MEMORY: bounded by its input: the output has the shape of `t`.
         Tensor::cat(&[&ra, &rb, &pass], 2)
     }
 }
@@ -1250,12 +1252,14 @@ pub fn render_with_init(
     let nc_total = &res.nc_total;
     let e_start = nc_start.forward(0.0)?;
     let e_total = nc_total.forward(seconds)?;
+    // MEMORY: bounded by the request's prompt tokens and 2 number rows.
     let cross = Tensor::cat(&[&prompt_emb, &e_start, &e_total], 0)?;
     let cross_uncond = match &neg_emb {
         Some(n) => Some(Tensor::cat(&[n, &e_start, &e_total], 0)?),
         None if cfg > 1.0 => Some(cross.zeros_like()?),
         None => None,
     };
+    // MEMORY: bounded by 2 number rows.
     let glob = Tensor::cat(&[&e_start, &e_total], 1)?;
 
     let dit = &res.dit;

@@ -743,6 +743,7 @@ impl StepGraph {
 /// The row of `logits` on the host, `None` when it cannot be read.
 #[cfg(feature = "gpu")]
 fn host_row(logits: &Tensor) -> Option<Vec<f32>> {
+    // MEMORY: bounded by 1 row of logits.
     logits
         .flatten_all()
         .ok()

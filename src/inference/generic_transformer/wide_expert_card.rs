@@ -921,6 +921,7 @@ pub fn host_outputs(
     limit: f32,
 ) -> Result<Vec<Vec<f32>>> {
     use rayon::prelude::*;
+    // MEMORY: bounded by the experts given: 1 output for the rows of `x` an expert.
     experts
         .par_iter()
         .map(|e| e.forward(x, limit)?.flatten_all()?.to_vec1::<f32>())

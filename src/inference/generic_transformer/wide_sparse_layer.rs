@@ -597,6 +597,7 @@ impl RoutedFfn {
         let dim = dims.last().copied().unwrap_or(0);
         let n = x.elem_count() / dim.max(1);
         let x2 = x.reshape((n, dim))?;
+        // MEMORY: bounded by the rows of 1 chunk.
         let rows = x2.flatten_all()?.to_vec1::<f32>()?;
         let host = Device::Cpu;
         let logits = match logits.filter(|_| n == 1) {
@@ -746,6 +747,7 @@ impl RoutedFfn {
         asked_ns += ahead.elapsed().as_nanos() as u64;
         crate::inference::stage_prof::prof_record("experts: reads asked", asked_ns);
         let shared_on_card = self.shared.is_some() && self.card.keeps_shared();
+        // MEMORY: bounded by the rows of 1 chunk.
         let host_shared = |s: &BlockScaledExpert| -> Result<Vec<Vec<f32>>> {
             s.forward(&x2, self.limit)?.to_vec2::<f32>()
         };
@@ -774,6 +776,7 @@ impl RoutedFfn {
                     let xe = Tensor::from_vec(picked(e), (assign[e].len(), dim), &Device::Cpu)?;
                     let seen = std::cell::RefCell::new(Vec::new());
                     let keep = |h: &[f32]| *seen.borrow_mut() = h.to_vec();
+                    // MEMORY: bounded by the rows routed to 1 expert.
                     let out = self.experts[e]
                         .forward_seen(
                             &xe,
@@ -1147,6 +1150,7 @@ impl GenericTransformerLayer {
                     pres.extend(p);
                     inputs.push(i);
                 }
+                // MEMORY: bounded by the rows of 1 chunk.
                 let mids: Vec<&Tensor> = mids.iter().collect();
                 let inputs: Vec<&Tensor> = inputs.iter().collect();
                 (Tensor::cat(&mids, 1)?, pres, Tensor::cat(&inputs, 1)?)
@@ -1240,6 +1244,7 @@ impl WideSparseHead {
     pub fn widen(&self, hidden: &Tensor, input_ids: &Tensor, index_pos: usize) -> Result<Tensor> {
         let seq = hidden.dim(1)?;
         if self.tokens.is_some() || self.draft.is_some() {
+            // MEMORY: bounded by the ids of 1 forward.
             let ids = input_ids
                 .flatten_all()?
                 .to_dtype(DType::U32)?
@@ -1639,6 +1644,7 @@ impl GenericHeteroTransformer {
         }
 
         // Each row's head collapses with the pre mix its last layer left.
+        // MEMORY: bounded by the logits of 1 verify window.
         let mut logits = Vec::with_capacity(rows_in);
         for (j, row) in rows.into_iter().enumerate() {
             carry.put(positions[j], 1, std::mem::take(&mut pres[j]));
@@ -1724,6 +1730,7 @@ impl GenericHeteroTransformer {
                 .sinkhorn
                 .as_ref()
                 .ok_or_else(|| crate::tensor::Error::msg("a Sinkhorn layer without its block"))?;
+            // MEMORY: bounded by 1 row per sequence of the batch.
             let mid = Tensor::cat(&mids.iter().collect::<Vec<_>>(), 1)?;
             let mixes = block.ffn_mix.mixes(&mid)?;
             let input = rms_norm(

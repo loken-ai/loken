@@ -114,6 +114,7 @@ pub(crate) struct SiteDelta {
 fn place_columns(up: &Tensor, offset: usize, total: usize) -> Result<Tensor> {
     let (r, w) = up.dims2()?;
     let device = up.device();
+    // MEMORY: bounded by 1 adapter weight: `r` rows of the projection's width.
     let mut parts = Vec::with_capacity(3);
     if offset > 0 {
         parts.push(Tensor::zeros_on((r, offset), up.dtype(), &device)?);
@@ -126,6 +127,7 @@ fn place_columns(up: &Tensor, offset: usize, total: usize) -> Result<Tensor> {
             &device,
         )?);
     }
+    // MEMORY: bounded by 1 adapter weight, as above.
     let refs: Vec<&Tensor> = parts.iter().collect();
     Tensor::cat(&refs, 1)?.contiguous()
 }
@@ -506,6 +508,7 @@ impl GenericHeteroTransformer {
             }
             _ => vec![(slot, 0, width)],
         };
+        // MEMORY: bounded by 1 adapter weight.
         let host = |t: &Tensor| -> Result<Vec<f32>> {
             t.to_device(&Device::Cpu)?
                 .to_dtype(DType::F32)?

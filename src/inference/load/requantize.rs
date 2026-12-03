@@ -162,6 +162,7 @@ pub fn requantize_gguf(
             // dequantize returns the source's own float dtype - F32 from a quantised tensor, but
             // F16 or BF16 from a half-precision one. Cast to F32 so the quantiser always gets the
             // element type it reads.
+            // MEMORY: bounded by 1 tensor: the requantiser converts 1 tensor at a time.
             let f32s = q
                 // CONVERSION: the requantiser decodes a tensor to F32 and encodes it as its target, one tensor at a time.
                 .dequantize(&dev)?

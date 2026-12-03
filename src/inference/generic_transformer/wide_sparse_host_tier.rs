@@ -715,6 +715,7 @@ impl LayerKeep {
         let Some(next) = self.next.get() else {
             return;
         };
+        // MEMORY: bounded by 1 row of router logits: `x` is 1 decoded row.
         let Ok(logits) = next.router.apply_here(x).and_then(|t| t.to_vec2::<f32>()) else {
             return;
         };

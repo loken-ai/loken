@@ -126,6 +126,8 @@ impl GenericHeteroTransformer {
         self.trim_kv(0);
         let (rows, _) = out?;
         let rows = rows.ok_or_else(|| crate::tensor::Error::msg("empty spliced prefill"))?;
+        // MEMORY: bounded by the prompt: 1 normed row of `hidden` a position, each chunk run as
+        // the prefill sizing plans.
         rows.to_vec2::<f32>()
     }
 
@@ -158,6 +160,7 @@ impl GenericHeteroTransformer {
         }
         let next = mrope_next(&pos);
         if outputs == super::hetero::Outputs::NormedRows {
+            // MEMORY: bounded by the prompt: 1 normed row of `hidden` a position.
             let all = Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0)?;
             return Ok((Some(all), next));
         }
@@ -231,6 +234,7 @@ impl GenericHeteroTransformer {
         if ids.len() > at {
             parts.push(text.narrow(1, at, ids.len() - at)?);
         }
+        // MEMORY: bounded by the prompt: 1 embedding row a text token or an image row.
         let spliced = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 1)?;
 
         Ok((spliced, mrope_positions(&ids, token, &grids)))

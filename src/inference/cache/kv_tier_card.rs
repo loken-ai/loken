@@ -277,6 +277,7 @@ impl CardTier {
         let n = self.host.pages();
         match (rows, self.plan.selection) {
             (1, Selection::Top(top)) if n > 0 => {
+                // MEMORY: bounded by 1 query row of the decode step.
                 let qh = q.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
                 let pick = select(&self.host, &qh, nh, Selection::Top(top));
                 for f in self.slots.admit(&pick, self.plan.fetch_per_step) {
@@ -322,6 +323,7 @@ impl CardTier {
             };
             outs.push(run.output()?);
         }
+        // MEMORY: bounded by the step's rows: the output is the size of the query it answers.
         let y = Tensor::cat(&outs.iter().collect::<Vec<_>>(), 2)?
             .reshape((1, nkv, rows, group, hd))?
             .transpose(2, 3)?
@@ -411,6 +413,7 @@ fn buffers(cache: &SpecKvCache) -> Result<(Tensor, Tensor)> {
 
 /// Rows `[1, n_kv, rows, head_dim]` as host F32 rows `[rows, n_kv, head_dim]`.
 fn host_rows(t: &Tensor) -> Result<Vec<f32>> {
+    // MEMORY: bounded by the step's rows: the keys or values it appends.
     t.squeeze(0)?
         .transpose(0, 1)?
         .contiguous()?

@@ -625,6 +625,7 @@ pub fn render_with_progress(
             use crate::tensor::{DType, Device};
             let mut f = std::fs::File::open(&dit_g)?;
             let c = crate::tensor::quantized::gguf_file::read_mapped_file(&f)?;
+            // MEMORY: bounded by 1 weight: the silence latent, of which 1 frame is kept.
             c.tensor(&mut f, "silence_latent", &Device::Cpu)?
                 .dequantize(&Device::Cpu)?
                 .to_dtype(DType::F32)?

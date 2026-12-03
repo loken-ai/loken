@@ -156,6 +156,7 @@ macro_rules! device_dtypes {
                 Ok(match self {
                     $(Self::$variant(s) => {
                         // SAFETY: fully overwritten by the memcpy below.
+                        // MEMORY: bounded by its input: a copy of `s` on the target card.
                         let mut dst: CudaSlice<$ty> = with_oom_retry(target, "peer copy", || {
                             unsafe { stream.alloc(s.len()) }
                         })?;

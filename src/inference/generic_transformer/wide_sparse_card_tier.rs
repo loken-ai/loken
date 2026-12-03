@@ -789,6 +789,7 @@ impl GenericHeteroTransformer {
             .ffn_norm
             .reshape((1, dim))
             .map_err(|e| e.to_string())?;
+        // MEMORY: bounded by 1 vector: the norm weight of 1 layer.
         let values = row
             .flatten_all()
             .and_then(|t| t.to_vec1::<f32>())

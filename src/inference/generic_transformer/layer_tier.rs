@@ -162,6 +162,7 @@ impl GenericTransformerLayer {
                 )?;
                 ys.push(y);
             }
+            // MEMORY: bounded by the verify window: the decode order holds at most `VERIFY_ROWS` rows.
             Tensor::cat(&ys.iter().collect::<Vec<_>>(), 1)?
         } else {
             let projected = pre_computed_qkv.map(|t| Projected::Qkv(t.clone()));

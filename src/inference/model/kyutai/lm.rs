@@ -138,6 +138,7 @@ impl KyutaiLm {
     /// single-stream TTS text (`id < TEXT_CARD`) `right = -1` -> only the out1 term.
     fn text_embed(&self, text_ids: &Tensor) -> Result<Tensor> {
         let s = text_ids.shape().dims1()?;
+        // MEMORY: bounded by the step's tokens: 1 id a row.
         let ids = text_ids.to_vec1_u32()?;
         let card = self.text_card as u32;
         let left: Vec<u32> = ids.iter().map(|&t| t % card).collect();
@@ -173,6 +174,7 @@ impl KyutaiLm {
         let s = seq.shape().dims2()?.1;
         let mut input: Option<Tensor> = None;
         for cb in 0..self.audio_emb.len() {
+            // MEMORY: bounded by the step's tokens: 1 id a row.
             let ids_host = seq
                 .narrow(0, cb + AUDIO_OFFSET, 1)?
                 .reshape(s)?

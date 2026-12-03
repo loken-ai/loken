@@ -471,6 +471,7 @@ impl GenericHeteroTransformer {
             first,
             streams: ws.streams,
             hidden: width / ws.streams.max(1),
+            // MEMORY: bounded by 1 forward's rows: the residual of each.
             residual: hidden.flatten_all()?.to_vec1::<f32>()?,
             pre: ws.carry.get(first, rows)?,
             recent,

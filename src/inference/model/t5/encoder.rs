@@ -453,6 +453,7 @@ impl T5EncoderModel {
         input_ids: &crate::tensor::Tensor,
     ) -> crate::tensor::Result<crate::tensor::Tensor> {
         let dims = input_ids.dims().to_vec();
+        // MEMORY: bounded by the request's tokens: 1 id a token.
         let ids: Vec<u32> = input_ids.flatten_all()?.to_vec1::<u32>()?;
         let nids = Tensor::from_vec_u32(ids, dims)?;
         let out = self.encoder.forward(&nids, &self.device, self.dtype)?;

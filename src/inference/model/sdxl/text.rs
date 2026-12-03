@@ -258,6 +258,7 @@ impl SdxlTextEncoders {
             .to_device(&self.device)?;
         let (hg, pooled) = self.g.forward(&ids_g)?;
         // cat on the FEATURE axis: L first, then G (the reference's order).
+        // MEMORY: bounded by `CONTEXT_TOKENS` rows of the 2 towers' widths.
         let ctx = Tensor::cat(&[&hl, &hg], 2)?;
         Ok((ctx, pooled))
     }

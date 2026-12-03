@@ -253,6 +253,8 @@ impl MimiDecoder {
         }
         x = elu(&x)?;
         x = causal_conv1d(&x, &self.conv_out.w, self.conv_out.b.as_ref(), 1, 1, 1)?;
+        // MEMORY: bounded by 1 generation's frames, at most the rows of the flow model's cache the
+        // placement sized.
         let l = x.shape().dims3()?.2;
         x.reshape((l,))?.to_vec1_f32()
     }
@@ -347,6 +349,7 @@ impl MimiEncoder {
             let reps: Vec<&Tensor> = std::iter::repeat_n(&first, pad).collect();
             let mut parts = reps;
             parts.push(x);
+            // MEMORY: bounded by 1 generation's frames: the rows of `x` and a few padding frames.
             let xp = Tensor::cat(&parts, 2)?;
             xp.conv1d(w, 0, down_stride, 1, 1)
         };
@@ -695,6 +698,7 @@ impl TimeEmbed {
     fn load(vb: &VarBuilder, flow: usize) -> Result<Self> {
         let half = vb.shape_of("freqs")?[0];
         Ok(Self {
+            // MEMORY: bounded by 1 weight: the `half` time frequencies.
             freqs: vb.get(half, "freqs")?.to_vec1_f32()?,
             w0: vb.get((flow, 2 * half), "mlp.0.weight")?,
             b0: vb.get(flow, "mlp.0.bias")?,
@@ -1078,6 +1082,7 @@ impl PocketTts {
             out_eos_w: f.get((1, dim), "out_eos.weight")?,
             out_eos_b: f.get(1, "out_eos.bias")?,
             bos_emb: f.get(latent, "bos_emb")?,
+            // MEMORY: bounded by 1 weight each: 1 value a latent channel.
             emb_mean: f.get(latent, "emb_mean")?.to_vec1_f32()?,
             emb_std: f.get(latent, "emb_std")?.to_vec1_f32()?,
             speaker_proj: f.get((dim, codec), "speaker_proj_weight")?,
@@ -1104,6 +1109,7 @@ impl PocketTts {
             .map(|&id| self.embed.narrow(0, id as usize, 1))
             .collect::<Result<_>>()?;
         let refs: Vec<&Tensor> = rows.iter().collect();
+        // MEMORY: bounded by 1 text chunk: 1 row of `dim` a token, at most `CHUNK_TOKENS` tokens.
         Tensor::cat(&refs, 0)
     }
 
@@ -1119,6 +1125,8 @@ impl PocketTts {
         }
         parts.push(&text_emb);
         parts.push(&bos);
+        // MEMORY: bounded by 1 text chunk and the voice rows: the prompt the flow model's cache
+        // holds.
         Tensor::cat(&parts, 0)
     }
 
@@ -1169,6 +1177,7 @@ impl PocketTts {
             // only be observed here. See `cancel::scoped` for why this loop reads a
             // thread-published token instead of taking one.
             crate::inference::serve::cancel::scoped::bail()?;
+            // MEMORY: bounded by 1 value: the end-of-speech logit.
             let eos = linear_b(&c, &self.out_eos_w, &self.out_eos_b)?
                 .flatten_all()?
                 .to_vec1_f32()?[0];
@@ -1180,6 +1189,7 @@ impl PocketTts {
             let x0 = Tensor::from_vec_f32(noise, (1, self.latent))?.to_device(&self.device)?;
             let v = self.flow.velocity(&c, 0.0, 1.0, &x0)?;
             let latent = x0.add(&v)?; // normalized latent [1,latent]
+            // MEMORY: bounded by 1 frame: `latent` values.
             latents.push(latent.reshape((self.latent,))?.to_vec1_f32()?);
             if let Some(es) = eos_step {
                 if step >= es + frames_after_eos {
@@ -1276,6 +1286,8 @@ impl PocketTts {
                 true => voice.clone(),
                 false => {
                     let end = self.voice_from_audio(enc, tail(&previous, clip_samples))?;
+                    // MEMORY: bounded by the voice rows and those of 1 clip of `clip_samples`
+                    // samples.
                     Tensor::cat(&[voice, &end], 0)?
                 }
             };

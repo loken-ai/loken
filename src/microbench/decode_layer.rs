@@ -588,6 +588,7 @@ mod device {
             .and_then(|t| QTensor::quantize_onto(&t, EMBED_DTYPE, &dev))
             .map_err(tensor)?;
         let gathered = Tensor::randn(0.0, 1.0, &[b, hidden][..], &dev).map_err(tensor)?;
+        // MEMORY: bounded by 1 decode step of `b` rows and 1 weight: the head.
         let hidden_buf = Tensor::zeros_on(&[b, hidden][..], DType::F16, &dev).map_err(tensor)?;
         let head = Tensor::zeros_on(&[vocab, hidden][..], DType::F16, &dev).map_err(tensor)?;
         let logits = x.matmul_t(&head).map_err(tensor)?;

@@ -115,6 +115,7 @@ impl SinkhornMixer {
                 .contiguous()
         };
         let func = host(func)?;
+        // MEMORY: bounded by 1 weight each: the scale and the base of the mix.
         let scale = host(scale)?.flatten_all()?.to_vec1::<f32>()?;
         let base = host(base)?.flatten_all()?.to_vec1::<f32>()?;
         let rows = meta.mix_rows();
@@ -300,6 +301,7 @@ impl SinkhornMixer {
         let xf = r.reshape((n, flat))?;
         let rows = dense_f32(&xf)?;
         let w = dense_f32(&self.func)?;
+        // MEMORY: bounded by 1 vector: the norm's weight.
         let gamma = norm.to_vec1::<f32>()?;
         let mix_hc = self.meta.mix_rows();
         let mut input = vec![0f32; n * d];
@@ -399,6 +401,7 @@ impl SinkhornMixer {
     pub fn add_to_streams(&self, r: &Tensor, post: &[f32], delta: &[f32]) -> Result<Tensor> {
         let (b, s, wide) = r.dims3()?;
         let (hc, d) = (self.meta.streams, self.dim);
+        // MEMORY: bounded by 1 forward's rows: the output has the size of `r`.
         let mut out = r.flatten_all()?.to_vec1::<f32>()?;
         for (j, copy) in out.chunks_mut(d).enumerate() {
             let pj = post[j % hc];
@@ -420,6 +423,7 @@ fn dense_f32(t: &Tensor) -> Result<std::borrow::Cow<'_, [f32]>> {
             }
         }
     }
+    // MEMORY: bounded by its input: a host copy of `t`, 1 forward's rows or 1 weight.
     Ok(std::borrow::Cow::Owned(t.flatten_all()?.to_vec1::<f32>()?))
 }
 

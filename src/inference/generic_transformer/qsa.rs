@@ -611,6 +611,7 @@ impl SparseAttention {
                 self.cache.len()
             )));
         }
+        // MEMORY: bounded by 1 forward's rows: 1 indexer key a row.
         let host =
             |t: Tensor| -> Result<Vec<f32>> { t.to_dtype(DType::F32)?.flatten_all()?.to_vec1() };
         let keys = host(self.k_proj.forward(x)?)?;

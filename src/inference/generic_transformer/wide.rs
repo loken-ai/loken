@@ -19,6 +19,7 @@ pub(super) fn load_matrix(qt: QTensor, dev: &Device) -> Result<QMatMul> {
         BF16 if dev.is_cuda() => QMatMul::bf16_onto(&qt, dev),
         F16 | BF16 => {
             // CONVERSION: a float weight is held F32 beside the wide residual's F32 activations.
+            // MEMORY: bounded by 1 weight of 1 layer.
             let w = qt.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?;
             QMatMul::from_qtensor(QTensor::quantize_onto(&w, F32, dev)?)
         }
@@ -138,6 +139,7 @@ pub(super) fn dense_router(qt: QTensor) -> Result<crate::tensor::quantized::QMat
         F16 | BF16 => {
             let dev = qt.device().clone();
             // CONVERSION: a float router weight is held F32, as the wide residual's projections are.
+            // MEMORY: bounded by 1 weight: the router of 1 layer.
             let w = qt.dequantize(&dev)?.to_dtype(DType::F32)?;
             crate::tensor::quantized::QMatMul::from_qtensor(QTensor::quantize_onto(&w, F32, &dev)?)
         }
@@ -858,6 +860,7 @@ impl GenericTransformerLayer {
                     self.attend_on_card_eager(&x.narrow(1, r, 1)?.contiguous()?, index_pos + r)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            // MEMORY: bounded by 1 forward's rows: 1 attention row a position.
             return Tensor::cat(&rows.iter().collect::<Vec<_>>(), 1);
         }
         // A decoded token of a layer whose indexer runs on the card never reaches the host.
@@ -1290,6 +1293,8 @@ impl GenericTransformerLayer {
         let y = if parts.len() == 1 {
             parts.remove(0)
         } else {
+            // MEMORY: bounded by 1 forward's rows: the output has the size of the queries, the
+            // scores live 1 part at a time.
             Tensor::cat(&parts.iter().collect::<Vec<_>>(), 2)?
         };
         let y = y.transpose(1, 2)?.reshape((b, seq, n_head * hd))?;

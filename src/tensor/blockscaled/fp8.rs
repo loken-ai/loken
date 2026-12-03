@@ -281,6 +281,7 @@ impl Fp8Weight {
             )));
         }
         let n = x.elem_count() / k;
+        // MEMORY: bounded by its input: a host copy of the rows of `x`.
         let xs = x.flatten_all()?.to_vec1::<f32>()?;
         let table: [f32; 256] = std::array::from_fn(|i| e4m3_to_f32(i as u8));
         let bytes = self.bytes.as_slice();

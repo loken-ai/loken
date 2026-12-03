@@ -76,6 +76,7 @@ fn position_ids(
     dtype: DType,
     dev: &Device,
 ) -> Result<Tensor> {
+    // MEMORY: bounded by the image's tokens: 3 position values a token.
     Tensor::stack(
         &[
             // Every row is f32: `stack` concatenates them and the tensor library takes one
@@ -105,6 +106,7 @@ impl State {
         let img = pack(img)?;
         let img_ids = position_ids(0f32, bs, h, w, dtype, &dev)?;
         let txt = t5_emb.repeat(bs)?;
+        // MEMORY: bounded by the request's text tokens: 3 position values a token.
         let txt_ids = Tensor::zeros_on((bs, txt.dim(1)?, 3), dtype, &dev)?;
         let vec = clip_emb.repeat(bs)?;
         Ok(Self {
@@ -254,6 +256,7 @@ pub fn denoise_kontext<M: WithForward>(
     let n_noise = noise.dim(1)?;
     let dev = noise.device();
     let guidance = Tensor::full(guidance as f32, b_sz, &dev)?;
+    // MEMORY: bounded by the image's tokens: 3 position values a token.
     let ids = Tensor::cat(&[noise_ids, ctx_ids], 1)?;
     let mut img = noise.clone();
     for (step, (t_curr, t_prev)) in flow_match::steps(timesteps).enumerate() {
@@ -261,6 +264,8 @@ pub fn denoise_kontext<M: WithForward>(
             return Err(cancel_err());
         }
         let t_vec = Tensor::full(t_curr as f32, b_sz, &dev)?;
+        // MEMORY: bounded by the image's tokens, which `runtime_demand::dit_activation_bytes`
+        // sizes the placement for.
         let full = Tensor::cat(&[&img, ctx], 1)?; // [noise ‖ fixed context]
         let pred = model.forward(&full, &ids, txt, txt_ids, &t_vec, vec_, Some(&guidance))?;
         let pred_noise = pred.narrow(1, 0, n_noise)?; // only the noise tokens' velocity
@@ -529,6 +534,7 @@ pub fn denoise_kontext_native<M: WithForward>(
     let n_noise = state.img.dim(1)?;
     let dev = state.img.device();
     let guidance = full_native(guidance as f32, b_sz, &dev)?;
+    // MEMORY: bounded by the image's tokens: 3 position values a token.
     let ids = tensor::Tensor::cat(&[&state.img_ids, ctx_ids], 1)?;
     let mut img = state.img.clone();
     for (step, (t_curr, t_prev)) in flow_match::steps(timesteps).enumerate() {
@@ -536,6 +542,8 @@ pub fn denoise_kontext_native<M: WithForward>(
             return Err(cancel_err());
         }
         let t_vec = full_native(t_curr as f32, b_sz, &dev)?;
+        // MEMORY: bounded by the image's tokens, which `runtime_demand::dit_activation_bytes`
+        // sizes the placement for.
         let full = tensor::Tensor::cat(&[&img, ctx], 1)?;
         let pred = predict(model, &full, &ids, state.conditioning(), &t_vec, &guidance)?;
         // Only the noise tokens integrate the velocity; the reference stays clean.

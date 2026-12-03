@@ -890,6 +890,7 @@ impl PackedDev {
             (out, inp),
             &Device::Cpu,
         )?);
+        // MEMORY: bounded by the probe's rows of 1 weight.
         let flat = |t: Tensor| -> Result<Vec<f32>> { t.flatten_all()?.to_vec1::<f32>() };
         let mut before: Option<Vec<f64>> = None;
         let mut size = 1usize;

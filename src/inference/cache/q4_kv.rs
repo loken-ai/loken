@@ -206,6 +206,7 @@ impl Q4Parts<'_> {
             t.reshape((full_seq, self.n_kv_heads, self.head_dim))?
         } else {
             // Empty - placeholder shape; we'll skip concat when full_seq == 0.
+            // MEMORY: bounded by 0 positions: the tensor is empty.
             Tensor::zeros_on((0, self.n_kv_heads, self.head_dim), DType::F16, self.device)?
         };
 

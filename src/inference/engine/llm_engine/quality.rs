@@ -312,6 +312,7 @@ pub fn score_pass(
         let mut done = 0usize;
         while done < len {
             let n = ROW_BLOCK.min(len - done);
+            // MEMORY: bounded by 1 block of `ROW_BLOCK` rows of logits.
             let block = logits
                 .narrow(1, done, n)?
                 .to_device(&Device::Cpu)?

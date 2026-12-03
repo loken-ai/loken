@@ -94,6 +94,7 @@ impl OpenClLayers {
                     ))
                 })?;
             let shape = hidden.dims().to_vec();
+            // MEMORY: bounded by 1 forward's rows: the host copy the OpenCL layers take.
             let rows = hidden
                 .to_device(&Device::Cpu)?
                 .to_dtype(DType::F32)?
@@ -533,6 +534,7 @@ fn build_stack(
     if let Some(why) = refusal(config, layers) {
         anyhow::bail!("the OpenCL layers do not run {why}");
     }
+    // MEMORY: bounded by 1 weight of 1 layer.
     let host = |t: &Tensor| -> anyhow::Result<Vec<f32>> {
         Ok(t.to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?

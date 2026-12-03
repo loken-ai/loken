@@ -224,6 +224,7 @@ impl SafeTensorsLoader {
             return Ok(dtype);
         }
         // CONVERSION: the stored values are widened to F32 to be read, and dropped once read.
+        // MEMORY: bounded by 1 weight: 1 tensor is widened at a time.
         let values = self
             .load(name)?
             .to_dtype(DType::F32)?

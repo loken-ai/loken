@@ -223,6 +223,7 @@ pub(crate) fn card_zeros<
 > {
     match kept_bytes(dev, len * std::mem::size_of::<T>(), true) {
         Some(ptr) => Ok(unsafe { dev.stream().upgrade_device_ptr::<T>(ptr?, len) }),
+        // MEMORY: bounded by its caller: the `len` elements it asks for.
         None => dev.stream().alloc_zeros(len),
     }
 }
@@ -241,6 +242,7 @@ pub(crate) unsafe fn card_uninit<T: crate::tensor::gpu_runtime::driver::DeviceRe
 > {
     match kept_bytes(dev, len * std::mem::size_of::<T>(), false) {
         Some(ptr) => Ok(unsafe { dev.stream().upgrade_device_ptr::<T>(ptr?, len) }),
+        // MEMORY: bounded by its caller: the `len` elements it asks for.
         None => unsafe { dev.stream().alloc(len) },
     }
 }

@@ -461,6 +461,7 @@ impl Network {
             .query
             .broadcast_as((rows, n_dec, c.d_model))?
             .contiguous()?;
+        // MEMORY: bounded by the request's series: 1 row a patch of the context and of the horizon.
         let mut x = Tensor::cat(&[&x_enc, &x_dec], 1)?;
 
         // Which patches are keys: observed, or after the row's first observation.
@@ -512,6 +513,7 @@ impl Network {
             }
         }
         let x = self.out_norm.forward(&x)?;
+        // MEMORY: bounded by the request's horizon: the quantiles of its patches.
         let raw = self
             .head
             .forward(&x.narrow(1, n, n_dec)?.contiguous()?)?
@@ -725,6 +727,7 @@ impl Network {
             order.extend_from_slice(members);
         }
         let refs: Vec<&Tensor> = parts.iter().collect();
+        // MEMORY: bounded by its input: the output has the rows of `h`.
         let out = Tensor::cat(&refs, 0)?;
         let mut back = vec![0u32; rows];
         for (at, r) in order.iter().enumerate() {
@@ -818,6 +821,7 @@ impl Rotary {
                     })
                     .collect::<tensor::Result<Vec<_>>>()?;
                 let refs: Vec<&Tensor> = parts.iter().collect();
+                // MEMORY: bounded by its input: the output has the shape of `x`.
                 Tensor::cat(&refs, 0)
             }
         }

@@ -78,12 +78,14 @@ impl Qwen25Vision {
             .collect();
         let (dim, ffn) = (geo.width, geo.feed_forward);
         let dqv = |name: &str| -> Result<(Vec<f32>, Vec<usize>)> {
+            // MEMORY: bounded by 1 weight: the tower reads 1 tensor at a time.
             let t = content
                 .tensor(name, &CDevice::Cpu)
                 .and_then(|t| t.dequantize(&CDevice::Cpu))
                 .and_then(|t| t.to_dtype(CDType::F32))
                 .map_err(|e| err(format!("dq {name}: {e}")))?;
             let dims = t.dims().to_vec();
+            // MEMORY: bounded by 1 weight, as above.
             let v = t
                 .flatten_all()
                 .and_then(|t| t.to_vec1::<f32>())
@@ -233,6 +235,7 @@ fn rotate_half(x: &Tensor) -> Result<Tensor> {
     let half = d / 2;
     let x1 = x.narrow(2, 0, half)?;
     let x2 = x.narrow(2, half, half)?.affine(-1.0, 0.0)?;
+    // MEMORY: bounded by its input: the output has the shape of `x`.
     Tensor::cat(&[&x2, &x1], 2)
 }
 

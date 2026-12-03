@@ -126,6 +126,7 @@ mod device {
             .max(0) as usize;
         // A weight `[n, k]` of `dtype` on the card, filled a block of `k` rows at a time.
         let weight = |n: usize, k: usize, dtype: DType| -> std::result::Result<Tensor, String> {
+            // MEMORY: bounded by 1 weight of the microbench, `[n, k]`.
             let w = Tensor::zeros_on((n, k), dtype, &dev).map_err(tensor)?;
             let mut at = 0;
             while at < n {

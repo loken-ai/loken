@@ -56,6 +56,7 @@ fn dq_t(
     name: &str,
 ) -> crate::tensor::Result<Tensor> {
     use crate::tensor::{DType as CDType, Device as CDevice};
+    // MEMORY: bounded by 1 weight: the loader reads 1 tensor at a time.
     let dq = content
         .tensor(file, name, &CDevice::Cpu)
         // CONVERSION: small vectors (norm scales) are held F32.
@@ -372,6 +373,7 @@ impl Qwen2TextEncoder {
             }
         }
         let refs: Vec<&Tensor> = rows.iter().collect();
+        // MEMORY: bounded by the request's caption tokens and the image's vision rows: 1 row each.
         let embeds = Tensor::cat(&refs, 0)?;
         let hid = self.forward_embeds_pos(&embeds, positions)?;
         let s = hid.dim(0)?;
@@ -394,6 +396,7 @@ impl Qwen2TextEncoder {
             .map(|&id| self.embed_row(id))
             .collect::<crate::tensor::Result<_>>()?;
         let refs: Vec<&Tensor> = rows.iter().collect();
+        // MEMORY: bounded by the request's caption tokens: 1 row a token.
         Tensor::cat(&refs, 0)
     }
 
@@ -463,6 +466,7 @@ impl Qwen2TextEncoder {
             self.embed_ids(&vs_ids)?,
             self.embed_ids(&tail_ids)?,
         );
+        // MEMORY: bounded by the request's caption tokens and the image's vision rows: 1 row each.
         let embeds = Tensor::cat(&[&pre, &vs, vision, &tailt], 0)?; // [pre ; vision_start ; image ; tail]
         let _ = (llm_h, llm_w);
         // The diffusers pipeline calls the text encoder WITHOUT position_ids -> the Qwen2.5-VL text

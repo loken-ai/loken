@@ -48,6 +48,7 @@ pub fn run(cx: &Context) -> Result<Vec<Measured>, String> {
         .and_then(|t| t.to_dtype(DType::F16))
         .map_err(tensor)?;
     let conv_w = Tensor::randn(0.0f32, 0.5, (d, taps), &dev).map_err(tensor)?;
+    // MEMORY: bounded by the convolution's state of 1 sequence.
     let state = Tensor::zeros_on((1, d, taps - 1), DType::F32, &dev).map_err(tensor)?;
     let target = Duration::from_secs_f64(cx.options.seconds);
     let fail = Fail::default();

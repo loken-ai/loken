@@ -179,6 +179,7 @@ impl Fp4Weight {
             )));
         }
         let n = x.elem_count() / k;
+        // MEMORY: bounded by its input: a host copy of the rows of `x`.
         let xs = x.flatten_all()?.to_vec1::<f32>()?;
         let act = Q8Rows::quantize(&xs, n, self.inp, self.block);
         let y = self.apply_q8(&act, n);

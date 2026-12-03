@@ -153,6 +153,8 @@ fn to_frame(t: &Tensor) -> crate::tensor::Result<(WireDType, Vec<u32>, Vec<u8>)>
     let shape = t.dims().iter().map(|&d| d as u32).collect();
     let flat = t.flatten_all()?;
     let (dtype, bytes) = match t.dtype() {
+        // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans, or a
+        // verify window.
         DType::F32 => (
             WireDType::F32,
             flat.to_vec1::<f32>()?
@@ -160,6 +162,7 @@ fn to_frame(t: &Tensor) -> crate::tensor::Result<(WireDType, Vec<u32>, Vec<u8>)>
                 .flat_map(|v| v.to_le_bytes())
                 .collect(),
         ),
+        // MEMORY: bounded by 1 forward's rows, as above.
         DType::F16 => (
             WireDType::F16,
             flat.to_vec1::<half::f16>()?
@@ -167,6 +170,7 @@ fn to_frame(t: &Tensor) -> crate::tensor::Result<(WireDType, Vec<u32>, Vec<u8>)>
                 .flat_map(|v| v.to_le_bytes())
                 .collect(),
         ),
+        // MEMORY: bounded by 1 forward's rows, as above.
         DType::BF16 => (
             WireDType::BF16,
             flat.to_vec1::<half::bf16>()?
@@ -218,6 +222,7 @@ fn encode_hidden_payload(op: u8, hidden: &Tensor) -> crate::tensor::Result<Vec<u
     let mut bytes = vec![op];
     bytes.extend(dim(tokens)?.to_le_bytes());
     bytes.extend(dim(width)?.to_le_bytes());
+    // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
     for v in h.flatten_all()?.to_vec1::<f32>()? {
         bytes.extend(v.to_le_bytes());
     }
@@ -258,6 +263,7 @@ fn decode_hidden_payload(payload: &[u8]) -> crate::tensor::Result<(Tensor, &[u8]
 fn encode_ple_payload(hidden: &Tensor, ple: Vec<Tensor>) -> crate::tensor::Result<Vec<u8>> {
     let mut bytes = encode_hidden_payload(OP_PLE, hidden)?;
     for t in ple {
+        // MEMORY: bounded by 1 forward's rows: the per-layer inputs of 1 prompt chunk.
         for v in t.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()? {
             bytes.extend(v.to_le_bytes());
         }

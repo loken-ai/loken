@@ -217,6 +217,7 @@ pub fn render_midi(
 
 /// Last-position logits `[.,vocab]` -> `Vec<f32>`.
 fn row(logits: &Tensor) -> Result<Vec<f32>, DynErr> {
+    // MEMORY: bounded by 1 row of logits.
     Ok(logits
         .flatten_all()
         .and_then(|t| t.to_dtype(DType::F32))

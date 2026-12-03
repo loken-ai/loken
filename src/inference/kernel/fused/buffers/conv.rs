@@ -591,6 +591,7 @@ pub fn fused_gelu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
     if !gate.device().runs_as_card() {
         if gate.dtype() == DType::F32 && up.dtype() == DType::F32 && gate.shape() == up.shape() {
             use rayon::prelude::*;
+            // MEMORY: bounded by its inputs: host copies of `gate` and `up`.
             let g = gate.flatten_all()?.to_vec1::<f32>()?;
             let u = up.flatten_all()?.to_vec1::<f32>()?;
             // EXACT native gelu form (tensor/tensor/mod.rs): 0.5*v*(1 + tanh(0.797_884_56*(v + 0.044715*v³)))

@@ -226,6 +226,7 @@ pub fn rope_apply(
         let o2 = x1
             .broadcast_mul(sin)?
             .broadcast_add(&x2.broadcast_mul(cos)?)?;
+        // MEMORY: bounded by the step's query rows: the output is the size of `x`.
         return crate::tensor::Tensor::stack(&[&o1, &o2], 3)?.reshape(&[b, nh, hd][..]);
     }
     let x1 = x.narrow(2, 0, half)?; // [B, nh, half]
@@ -237,6 +238,7 @@ pub fn rope_apply(
     let o2 = x2
         .broadcast_mul(cos)?
         .broadcast_add(&x1.broadcast_mul(sin)?)?;
+    // MEMORY: bounded by the step's query rows: the output is the size of `x`.
     crate::tensor::Tensor::cat(&[&o1, &o2], 2)
 }
 
@@ -270,6 +272,7 @@ pub fn paged_attn_decode_seq_tensor(
         outs.push(p.matmul(&vv)?); // [g, hd]
     }
     let refs: Vec<&crate::tensor::Tensor> = outs.iter().collect();
+    // MEMORY: bounded by 1 query row: the output is `[nh, hd]`.
     crate::tensor::Tensor::cat(&refs, 0) // [nh, hd]
 }
 
@@ -431,6 +434,8 @@ pub fn paged_prefill_attn_seqs(
         )?);
         start += n;
     }
+    // MEMORY: bounded by the prompt chunk `paged::plan_for` reserved work room for: the output
+    // is the size of `q`.
     crate::tensor::Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0)
 }
 
@@ -518,6 +523,8 @@ pub fn paged_prefill_attn_tensor(
         outs.push(p.broadcast_matmul(&vv)?); // [g,T,hd]
     }
     let refs: Vec<&crate::tensor::Tensor> = outs.iter().collect();
+    // MEMORY: bounded by the prompt chunk `paged::plan_for` reserved work room for: the output
+    // is the size of `q`.
     let cat = crate::tensor::Tensor::cat(&refs, 0)?; // [nh,T,hd]
     cat.transpose(0, 1)?.contiguous() // [T,nh,hd]
 }
@@ -578,6 +585,8 @@ pub fn paged_prefill_attn_suffix(
         outs.push(p.broadcast_matmul(&vv)?); // [g, tsfx, hd]
     }
     let refs: Vec<&crate::tensor::Tensor> = outs.iter().collect();
+    // MEMORY: bounded by the prompt chunk `paged::plan_for` reserved work room for: the output
+    // is the size of `q`.
     let cat = crate::tensor::Tensor::cat(&refs, 0)?; // [nh, tsfx, hd]
     cat.transpose(0, 1)?.contiguous() // [tsfx, nh, hd]
 }

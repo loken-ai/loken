@@ -18,6 +18,7 @@ use crate::tensor::{DType, Device, Result, Tensor, D};
 use std::io::{Read, Seek};
 
 fn ld<R: Read + Seek>(c: &gguf_file::Content, r: &mut R, name: &str, d: &Device) -> Result<Tensor> {
+    // MEMORY: bounded by 1 weight: the tower reads 1 tensor at a time.
     c.tensor(r, name, d)?.dequantize(d)?.to_dtype(DType::F32)
 }
 
@@ -131,6 +132,7 @@ fn rotate_half(x: &Tensor) -> Result<Tensor> {
     let d = x.dim(D::Minus1)?;
     let x1 = x.narrow(D::Minus1, 0, d / 2)?;
     let x2 = x.narrow(D::Minus1, d / 2, d / 2)?;
+    // MEMORY: bounded by its input: the output has the shape of `x`.
     Tensor::cat(&[&x2.neg()?, &x1], D::Minus1)
 }
 
@@ -168,6 +170,7 @@ impl Qwen35Vision {
                 w.reshape((cfg.hidden, 3, 1, per_channel))
             };
             // [hidden, channel, frame, pixel]: the order the patches are laid out in.
+            // MEMORY: bounded by 1 weight: the slices of the patch projection laid side by side.
             let w = Tensor::cat(
                 &[
                     &slice("v.patch_embd.weight")?,

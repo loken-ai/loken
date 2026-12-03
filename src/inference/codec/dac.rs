@@ -385,6 +385,7 @@ impl Model {
             )));
         }
         let seq = dims[2];
+        // MEMORY: bounded by the generation's codes, at most `step_limit` steps of 1 id a codebook.
         let codes: Vec<u32> = audio_codes
             .flatten_all()?
             .to_dtype(crate::tensor::DType::U32)?

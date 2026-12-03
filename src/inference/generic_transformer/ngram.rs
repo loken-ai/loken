@@ -448,6 +448,7 @@ impl PleBlock {
     /// A buffer of the shape of the carried rows on `device`, zeroed, for
     /// [`Self::save_rows_into`] to fill.
     pub fn rows_buffer(&self, device: &Device) -> Result<Tensor> {
+        // MEMORY: bounded by the convolution's history: `(taps - 1) * dilation` rows.
         let hist = (self.taps - 1) * self.dilation;
         Tensor::zeros_on((hist, self.streams * self.dim), DType::F32, device)
     }
@@ -482,6 +483,7 @@ impl PleBlock {
     pub fn ensure_state(&mut self, device: &Device) -> Result<()> {
         if self.state.is_none() {
             let wide = self.streams * self.dim;
+            // MEMORY: bounded by the convolution's history: `(taps - 1) * dilation` rows.
             let hist = (self.taps - 1) * self.dilation;
             self.state = Some(Tensor::zeros_on((hist, wide), DType::F32, device)?);
             self.moves += 1;
@@ -519,6 +521,7 @@ impl PleBlock {
             self.eps,
         )?.reshape((seq, wide))?;
         let hist = (self.taps - 1) * self.dilation;
+        // MEMORY: bounded by the convolution's history and 1 forward's rows.
         let past = match (index_pos, self.state.as_ref()) {
             (p, Some(st)) if p > 0 => st.clone(),
             _ => Tensor::zeros_on((hist, wide), DType::F32, &r.device())?,

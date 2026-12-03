@@ -69,6 +69,7 @@ pub fn run(cx: &Context) -> Result<Vec<Measured>, String> {
         in_proj: QMatMul::from_qtensor(
             // CONVERSION: synthetic weight of a microbench, no stored weight.
             QTensor::quantize_onto(
+                // MEMORY: bounded by 1 weight of 1 layer of the microbench.
                 &Tensor::zeros_on((width, 1), DType::F32, &Device::Cpu).map_err(tensor)?,
                 GgmlDType::F32,
                 &Device::Cpu,
@@ -85,6 +86,7 @@ pub fn run(cx: &Context) -> Result<Vec<Measured>, String> {
     };
     let mamba = Mamba2::new(weights, dims, 1e-5, &dev).map_err(tensor)?;
     let proj = randn(1.0, &[1, rows, width])?;
+    // MEMORY: bounded by the recurrent state of 1 sequence: the convolution's and the scan's.
     let conv = Tensor::zeros_on((1, dx, dims.d_conv), DType::F32, &dev).map_err(tensor)?;
     let h = Tensor::zeros_on((1, nh, hd, dims.d_state), DType::F32, &dev).map_err(tensor)?;
     let target = Duration::from_secs_f64(cx.options.seconds);

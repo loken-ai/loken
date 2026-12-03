@@ -77,6 +77,7 @@ pub fn half_matmul_pays(dev: &Device, rows: usize, width: usize) -> Result<bool>
     if let Some(&pays) = measured.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(pays);
     }
+    // MEMORY: bounded by 1 weight of 1 layer: a square probe of `width`.
     let weight = Tensor::zeros((width, width), DType::F32)?;
     // The probe's projections are dropped once timed: they are not noted as held.
     let (full, half) = crate::tensor::layer::held::aside(|| -> Result<(Linear, Linear)> {
@@ -85,6 +86,7 @@ pub fn half_matmul_pays(dev: &Device, rows: usize, width: usize) -> Result<bool>
             linear(&weight, None, dev)?,
         ))
     })?;
+    // MEMORY: bounded by the probe's `rows` of `width`.
     let x = Tensor::zeros_on((1, rows, width), DType::F32, dev)?;
     let fastest = |l: &Linear| -> Result<std::time::Duration> {
         l.forward(&x)?;

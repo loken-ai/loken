@@ -352,6 +352,7 @@ fn load_weight_from_qtensor(
                 "Dequantizing {:?} weight [{rows}x{cols}] to F32 for OpenCL",
                 other
             );
+            // MEMORY: bounded by 1 weight of 1 layer.
             let f32_data = qt
                 // CONVERSION: the OpenCL path takes dense weights.
                 .dequantize(&crate::tensor::Device::Cpu)?
@@ -380,6 +381,7 @@ fn load_qlinear(
     let bias = if has_bias {
         let bias_name = format!("{}.bias", prefix);
         let bias_tensor = content.tensor(reader, &bias_name, &crate::tensor::Device::Cpu)?;
+        // MEMORY: bounded by 1 weight: the bias of 1 layer.
         let bias_f32 = bias_tensor
             // CONVERSION: the OpenCL path takes dense weights.
             .dequantize(&crate::tensor::Device::Cpu)?
@@ -433,6 +435,7 @@ fn load_rms_norm(
     pipelines: &OpenCLPipelines,
 ) -> Result<OclRmsNorm> {
     let qt = content.tensor(reader, name, &crate::tensor::Device::Cpu)?;
+    // MEMORY: bounded by 1 weight: the norm scale of 1 layer.
     let f32_data = qt
         // CONVERSION: the OpenCL path takes dense weights.
         .dequantize(&crate::tensor::Device::Cpu)?

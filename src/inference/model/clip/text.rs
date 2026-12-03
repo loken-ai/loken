@@ -292,6 +292,8 @@ impl Transformer {
         input_ids: &crate::tensor::Tensor,
     ) -> crate::tensor::Result<crate::tensor::Tensor> {
         let (b, seq) = input_ids.dims2()?;
+        // MEMORY: bounded by the request's tokens, at most the context of the text tower: 1 id a
+        // token.
         let ids: Vec<u32> = input_ids.flatten_all()?.to_vec1::<u32>()?;
         let out = self.forward_ids(&ids, b, seq, usize::MAX)?;
         // pooled: row at the per-sequence max token id (the EOS position)
@@ -312,6 +314,7 @@ impl Transformer {
             pooled.push(row);
         }
         let refs: Vec<&Tensor> = pooled.iter().collect();
+        // MEMORY: bounded by 1 row of `dim` a sequence.
         let pooled = Tensor::cat(&refs, 0)?;
         pooled.to_device(&input_ids.device())
     }

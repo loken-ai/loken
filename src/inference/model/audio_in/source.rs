@@ -133,6 +133,7 @@ impl TensorReader<'_> {
             return sinusoids(*positions, width, self.dev);
         }
         // CONVERSION: an audio tower's weights are held F32; the tower runs once per clip.
+        // MEMORY: bounded by 1 weight: the tower reads 1 tensor at a time.
         let host = match self.source {
             Source::Gguf(f) => f
                 .tensor(name, &Device::Cpu)

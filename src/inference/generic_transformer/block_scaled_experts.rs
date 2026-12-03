@@ -41,6 +41,7 @@ impl BlockScaledExpert {
         limit: f32,
         seen: Option<&dyn Fn(&[f32])>,
     ) -> Result<Tensor> {
+        // MEMORY: bounded by 1 expert: the rows routed to it in 1 forward, `inter` wide.
         let gate = self.gate.apply_here(x)?.to_vec2::<f32>()?;
         let up = self.up.apply_here(x)?.to_vec2::<f32>()?;
         let (n, inter) = (gate.len(), gate.first().map_or(0, Vec::len));
@@ -115,6 +116,7 @@ impl BlockScaledExperts {
             let picked: Vec<u32> = pairs.iter().map(|&p| (p / k) as u32).collect();
             let picked = Tensor::from_vec(picked, pairs.len(), &host)?;
             let x_e = xs.index_select(&picked, 0)?.contiguous()?;
+            // MEMORY: bounded by 1 expert: the rows routed to it in 1 forward.
             let y: Vec<f32> = self.experts[e]
                 .forward(&x_e, self.swiglu_limit)?
                 .flatten_all()?

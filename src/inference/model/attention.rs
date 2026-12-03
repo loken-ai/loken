@@ -91,6 +91,8 @@ impl Reserved {
                 && bk.device().same_device(&k.device())
         });
         if !fits {
+            // MEMORY: bounded by `capacity`: the positions the model reserved when it built the
+            // cache.
             let zeros = || Tensor::zeros_on(wanted.clone(), k.dtype(), &k.device());
             self.buffers = Some((zeros()?, zeros()?));
         }
@@ -304,6 +306,8 @@ impl MultiHeadAttention {
                 let kept = match past.take() {
                     // The heads axis is 1 and the positions axis is 2: the new step goes after
                     // the ones already seen, not beside them.
+                    // MEMORY: bounded by the decoder's sequence: 1 key and 1 value row a generated
+                    // position.
                     Some((pk, pv)) => (Tensor::cat(&[&pk, &nk], 2)?, Tensor::cat(&[&pv, &nv], 2)?),
                     None => (nk, nv),
                 };

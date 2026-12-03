@@ -50,6 +50,7 @@ pub fn fused_add_rmsnorm_f32(
     if ad.len() != n || bd.len() != n {
         return Ok(None);
     }
+    // MEMORY: bounded by 1 vector: the norm's weight.
     let wd = weight.flatten_all()?.to_vec1::<f32>()?;
     let rows = n / hidden;
     let mut sum = vec![0f32; n];
@@ -106,6 +107,7 @@ pub fn rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
     {
         let hidden = x.dim(D::Minus1)?;
         if weight.dims() == [hidden] {
+            // MEMORY: bounded by its input: the output has the size of `x`, the weight is 1 vector.
             let w = weight.flatten_all()?.to_vec1::<f32>()?;
             let mut out = x.flatten_all()?.to_vec1::<f32>()?;
             let rows = out.len() / hidden;

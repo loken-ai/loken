@@ -319,6 +319,7 @@ fn feed(
 
 /// A row of logits on the host, in f32.
 fn host_row(logits: &Tensor) -> AnyResult<Vec<f32>> {
+    // MEMORY: bounded by 1 row of logits.
     Ok(logits
         .to_device(&Device::Cpu)?
         .squeeze(0)?

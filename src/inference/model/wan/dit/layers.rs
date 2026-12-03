@@ -14,6 +14,7 @@ pub(super) fn wan_load_t(
     name: &str,
 ) -> Result<Tensor> {
     use crate::tensor::{DType as CDType, Device as CDevice};
+    // MEMORY: bounded by 1 weight: the loader reads 1 tensor at a time.
     let dq = content
         .tensor(file, name, &CDevice::Cpu)?
         .dequantize(&CDevice::Cpu)?
@@ -995,6 +996,8 @@ impl WanDit {
                 parts.push(proj.narrow(0, at, n)?.contiguous()?.rms_norm(&w, EPS)?);
                 at += n;
             }
+            // MEMORY: bounded by the video's tokens: the output has the size of `proj`, normed 1
+            // chunk at a time.
             let refs: Vec<&Tensor> = parts.iter().collect();
             Tensor::cat(&refs, 0)?
         };
@@ -1056,6 +1059,8 @@ impl WanDit {
                 .contiguous()?;
             rows.push(o);
         }
+        // MEMORY: bounded by the video's tokens, which `runtime_demand::dit_activation_bytes_tc`
+        // sizes the placement for.
         let refs: Vec<&Tensor> = rows.iter().collect();
         let tokens = Tensor::cat(&refs, 0)?; // [F.hp.wp, dim]
         let tokens = tokens.broadcast_add(&self.patch_b.to_dtype(DType::F32)?)?;
@@ -1360,6 +1365,8 @@ impl WanDit {
             parts.push(blk.ffn2.forward(&blk.ffn0.forward(&slice)?.gelu()?)?);
             at += n;
         }
+        // MEMORY: bounded by the video's tokens: the output has the size of `norm2`, the widening
+        // lives 1 chunk at a time.
         let refs: Vec<&Tensor> = parts.iter().collect();
         Tensor::cat(&refs, axis)
     }

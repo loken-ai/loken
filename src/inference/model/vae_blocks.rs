@@ -521,9 +521,12 @@ pub fn decode_in_tiles(
             );
         }
         let refs: Vec<&Tensor> = cols.iter().collect();
+        // MEMORY: bounded by 1 decoded image: the tiles of 1 row of tiles side by side.
         rows.push(Tensor::cat(&refs, 3)?);
     }
     let refs: Vec<&Tensor> = rows.iter().collect();
+    // MEMORY: bounded by 1 decoded image, which `runtime_demand::vae_decode_bytes` sizes the
+    // placement for.
     Tensor::cat(&refs, 2)
 }
 
