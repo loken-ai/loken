@@ -269,8 +269,19 @@ const FACTS: &[(&str, ArchFacts)] = &[
             ..ADJACENT
         },
     ),
+    // The same model as `glm_moe_dsa`, under the name llama.cpp's files give it.
+    (
+        "glm-dsa",
+        ArchFacts {
+            indexer_norm_eps: Some(1e-6),
+            latent_norm_eps: Some(1e-6),
+            ..ADJACENT
+        },
+    ),
     // The latent attention rotates adjacent lane pairs of its own rope slice.
     ("mistral_large4", ADJACENT),
+    // The same model as `mistral_large4`, under the name llama.cpp's files give it.
+    ("mistral-large4", ADJACENT),
     ("stablelm", HALF_SPLIT),
     ("starcoder2", HALF_SPLIT),
     ("olmo2", HALF_SPLIT),

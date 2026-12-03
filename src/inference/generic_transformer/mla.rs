@@ -497,6 +497,38 @@ impl Mla {
     }
 }
 
+/// The joined `kv_b` of a head set whose key and value halves a file stores apart.
+///
+/// `k_b` is `[n_head, kv_lora_rank, nope_dim]`: per head, `W_UK` transposed.
+/// `v_b` is `[n_head, v_dim, kv_lora_rank]`: per head, `W_UV`.
+/// The result is `[n_head * (nope_dim + v_dim), kv_lora_rank]`: per head, `nope_dim` rows of
+/// `W_UK`, then `v_dim` rows of `W_UV`.
+pub fn joined_kv_b(
+    k_b: &[f32],
+    v_b: &[f32],
+    meta: &MlaMeta,
+    n_head: usize,
+) -> crate::tensor::Result<Vec<f32>> {
+    let (kv, nope, v_dim) = (meta.kv_lora_rank, meta.nope_dim, meta.v_dim);
+    if k_b.len() != n_head * kv * nope || v_b.len() != n_head * v_dim * kv {
+        return Err(crate::tensor::Error::msg(format!(
+            "latent attention: {} key and {} value weights of the split kv_b for {n_head} heads \
+             of {nope} and {v_dim} lanes over a latent of {kv}",
+            k_b.len(),
+            v_b.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(n_head * (nope + v_dim) * kv);
+    for h in 0..n_head {
+        let k = &k_b[h * kv * nope..(h + 1) * kv * nope];
+        for d in 0..nope {
+            out.extend((0..kv).map(|c| k[c * nope + d]));
+        }
+        out.extend_from_slice(&v_b[h * v_dim * kv..(h + 1) * v_dim * kv]);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +569,24 @@ mod tests {
             rope_layers: None,
             kv_source: None,
         }
+    }
+
+    /// A `kv_b` split as a converter stores it, key half transposed per head, joins back whole.
+    #[test]
+    fn a_split_kv_b_joins_back_to_the_whole_projection() {
+        let m = meta();
+        let (kv, nope, v_dim) = (m.kv_lora_rank, m.nope_dim, m.v_dim);
+        let whole = values(HEADS * (nope + v_dim) * kv, 7, 1.0);
+        let (mut k_b, mut v_b) = (Vec::new(), Vec::new());
+        for h in 0..HEADS {
+            let head = &whole[h * (nope + v_dim) * kv..(h + 1) * (nope + v_dim) * kv];
+            for c in 0..kv {
+                k_b.extend((0..nope).map(|d| head[d * kv + c]));
+            }
+            v_b.extend_from_slice(&head[nope * kv..]);
+        }
+        assert_eq!(super::joined_kv_b(&k_b, &v_b, &m, HEADS).unwrap(), whole);
+        assert!(super::joined_kv_b(&k_b[1..], &v_b, &m, HEADS).is_err());
     }
 
     fn layer(seed: u64) -> Mla {

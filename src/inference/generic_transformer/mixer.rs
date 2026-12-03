@@ -47,7 +47,7 @@ pub fn layer_mixer_kind(content: &gguf_file::Content, il: usize) -> MixerKind {
     };
     // A converter writes the latent tensors bare or with the `.weight` suffix.
     let has_either = |stem: &str| has(stem) || has(&format!("{stem}.weight"));
-    if has("attn_kv_a_mqa.weight") || has("attn_kv_b.weight") {
+    if has("attn_kv_a_mqa.weight") || has("attn_kv_b.weight") || has("attn_k_b.weight") {
         MixerKind::Mla
     } else if has_either("attn_q_a") && has_either("attn_kv") {
         MixerKind::LatentMqa

@@ -219,13 +219,21 @@ enum RawMixer {
         /// The projection to the latent row and its norm; `None` on a layer that reads
         /// another's latent rows.
         kv_a: Option<(QTensor, QTensor)>,
-        kv_b: QTensor,
+        kv_b: RawKvB,
         /// Slope and bias of the position scale of the query's heads, on a layer that has one.
         q_scale: Option<(QTensor, QTensor)>,
         /// The indexer, on a layer that runs one.
         indexer: Option<RawSparseIndexer>,
     },
     Absent,
+}
+
+/// The projection of a latent attention layer from its latent to its keys and values.
+enum RawKvB {
+    /// 1 matrix: per head, the key rows, then the value rows.
+    Joined(QTensor),
+    /// The key half, transposed per head, and the value half, as 2 tensors.
+    Split { k_b: QTensor, v_b: QTensor },
 }
 
 /// Where a model's tensors are read from: one mapped file, or the parts of a split set.
@@ -3188,13 +3196,22 @@ fn build_generic_layer(
                     )))
                 }
             };
+            let kv_b = match kv_b {
+                RawKvB::Joined(kv_b) => floats(kv_b)?,
+                RawKvB::Split { k_b, v_b } => super::mla::joined_kv_b(
+                    &floats(k_b)?,
+                    &floats(v_b)?,
+                    &meta,
+                    config.n_head,
+                )?,
+            };
             let mla = super::mla::Mla::new(
                 meta,
                 config.n_head,
                 super::mla::MlaWeights {
                     query,
                     latent,
-                    kv_b: floats(kv_b)?,
+                    kv_b,
                     q_scale: position_scale(q_scale, config.n_head)?,
                 },
                 inv_freq,
@@ -5338,7 +5355,15 @@ impl GenericHeteroTransformer {
                         RawMixer::Mla {
                             query,
                             kv_a,
-                            kv_b: req_cpu!(&format!("{prefix}.attn_kv_b.weight"))?,
+                            kv_b: match lists("attn_kv_b") {
+                                true => {
+                                    RawKvB::Joined(req_cpu!(&format!("{prefix}.attn_kv_b.weight"))?)
+                                }
+                                false => RawKvB::Split {
+                                    k_b: req_cpu!(&format!("{prefix}.attn_k_b.weight"))?,
+                                    v_b: req_cpu!(&format!("{prefix}.attn_v_b.weight"))?,
+                                },
+                            },
                             q_scale: opt_pair("attn_ssmax")?,
                             indexer,
                         },
