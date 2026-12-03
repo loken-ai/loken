@@ -27,6 +27,8 @@ pub mod ladder;
 pub mod layer_executor;
 pub mod layer_perf;
 pub mod llm;
+#[cfg(all(test, feature = "image"))]
+mod memory_invariants;
 #[cfg(test)]
 pub(crate) mod model_name_rule;
 pub mod model_request;
