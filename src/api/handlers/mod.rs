@@ -2618,20 +2618,35 @@ impl APIServer {
         );
         // This node is first in the nodes: it holds the request and starts the stack.
         let cuts = engine.placement_cut_allowed().await;
-        let plan = crate::distributed::auto_tune::auto_dense_distribution(
-            &inputs.layer_bytes,
-            inputs.head_bytes,
-            &nodes,
-            0,
-            &rtt_refs,
-            |at| cuts.get(at).copied().unwrap_or(true),
-        );
+        let plan_from = |first: Option<usize>| {
+            crate::distributed::auto_tune::auto_dense_distribution(
+                &inputs.layer_bytes,
+                inputs.head_bytes,
+                &nodes,
+                first,
+                &rtt_refs,
+                |at| cuts.get(at).copied().unwrap_or(true),
+            )
+        };
+        let plan = plan_from(Some(0));
         let Some(plan) = plan else {
             info!("cluster auto-tune {model_id}: no arrangement of the measured nodes holds the model");
             return Ok(engine);
         };
         if plan.segments.len() < 2 {
             info!("cluster auto-tune {model_id}: single node is fastest; not splitting");
+            return Ok(engine);
+        }
+        // A plan that starts on another node and runs faster leaves the model whole here: the
+        // routing sends the requests to that node.
+        if let Some(elsewhere) = plan_from(None).filter(|p| p.total_ms < plan.total_ms) {
+            info!(
+                "cluster auto-tune {model_id}: {:.2} ms per token over {:?} against {:.2} ms from \
+                 here; not splitting",
+                elsewhere.total_ms,
+                elsewhere.segments,
+                plan.total_ms
+            );
             return Ok(engine);
         }
         info!(

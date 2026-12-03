@@ -46,6 +46,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Cluster: serve a model whole on a faster node rather than cut it from a slower one.
 - Prefill: read a prompt without cards in the host kernels' row batches.
 - Serving: stop reading an abandoned prompt at the next layer.
 - Cluster: route a request by the answers measured, not by its token limit.

@@ -512,17 +512,17 @@ fn dense_ms(node: &TimedNode, layers: &[u64], head_bytes: u64) -> f64 {
 /// minimise predicted per-token time: each used node's layers at its own measured cost, and
 /// each boundary's crossing on the link. `NodeProfile` reads here as the room the node has for
 /// weights (`vram`), the time of one layer on its cards (`layer_ms`) and on its host
-/// (`miss_ms`, zero when none was measured). The stack starts on `nodes[first]`, the node that
-/// holds the request.
+/// (`miss_ms`, zero when none was measured). With `first`, the stack starts on `nodes[first]`;
+/// without it, on whichever node gives the least time.
 pub fn plan_dense_by_time(
     layer_bytes: &[u64],
     head_bytes: u64,
     nodes: &[TimedNode],
-    first: usize,
+    first: Option<usize>,
     costs: &CutCosts,
     is_clean: impl Fn(usize) -> bool,
 ) -> Option<TimePlan> {
-    if layer_bytes.is_empty() || first >= nodes.len() {
+    if layer_bytes.is_empty() || first.is_some_and(|f| f >= nodes.len()) {
         return None;
     }
     let total = layer_bytes.len();
@@ -530,7 +530,7 @@ pub fn plan_dense_by_time(
         total,
         nodes,
         costs,
-        Some(first),
+        first,
         &is_clean,
         &|node, k, i| {
             let head = if i == total { head_bytes } else { 0 };
@@ -1129,9 +1129,23 @@ mod dense_tests {
     fn a_stack_the_head_holds_stays_on_the_head() {
         let layers = vec![GB; 12];
         let nodes = [node("a", 16, 1.0, 0.0), node("b", 16, 1.0, 0.0)];
-        let p = plan_dense_by_time(&layers, 0, &nodes, 0, &link(0.2), |_| true).unwrap();
+        let p = plan_dense_by_time(&layers, 0, &nodes, Some(0), &link(0.2), |_| true).unwrap();
         assert_eq!(p.segments.len(), 1);
         assert_eq!(p.segments[0].node, "a");
+    }
+
+    /// A plan free to start anywhere runs a stack on a faster node alone: a slow node that
+    /// holds the request is left out, where a plan that starts on it cuts the stack.
+    #[test]
+    fn a_plan_free_to_start_anywhere_leaves_a_slow_head_out() {
+        let layers = vec![GB; 12];
+        let nodes = [node("a", 2, 1.0, 9.0), node("b", 16, 0.5, 0.0)];
+        let here = plan_dense_by_time(&layers, 0, &nodes, Some(0), &link(0.2), |_| true).unwrap();
+        assert_eq!(here.segments[0].node, "a");
+        let any = plan_dense_by_time(&layers, 0, &nodes, None, &link(0.2), |_| true).unwrap();
+        assert_eq!(any.segments.len(), 1, "{any:?}");
+        assert_eq!(any.segments[0].node, "b");
+        assert!(any.total_ms < here.total_ms);
     }
 
     /// A faster node takes layers the head could hold, when its time saved beats the crossing.
@@ -1139,9 +1153,9 @@ mod dense_tests {
     fn a_faster_node_takes_layers_the_head_could_hold() {
         let layers = vec![GB; 12];
         let nodes = [node("a", 16, 1.0, 0.0), node("b", 16, 0.5, 0.0)];
-        let p = plan_dense_by_time(&layers, 0, &nodes, 0, &link(0.2), |_| true).unwrap();
+        let p = plan_dense_by_time(&layers, 0, &nodes, Some(0), &link(0.2), |_| true).unwrap();
         assert_eq!(p.segments.len(), 2, "{p:?}");
-        let dear = plan_dense_by_time(&layers, 0, &nodes, 0, &link(20.0), |_| true).unwrap();
+        let dear = plan_dense_by_time(&layers, 0, &nodes, Some(0), &link(20.0), |_| true).unwrap();
         assert_eq!(dear.segments.len(), 1);
     }
 
@@ -1151,7 +1165,7 @@ mod dense_tests {
     fn a_stack_beyond_the_head_continues_on_the_other_node() {
         let layers = vec![GB; 28];
         let nodes = [node("a", 16, 1.0, 8.0), node("b", 16, 1.0, 8.0)];
-        let p = plan_dense_by_time(&layers, 0, &nodes, 0, &link(0.3), |_| true).unwrap();
+        let p = plan_dense_by_time(&layers, 0, &nodes, Some(0), &link(0.3), |_| true).unwrap();
         assert_eq!(p.segments.len(), 2, "{p:?}");
         assert_eq!(p.segments[0].node, "a");
         assert_eq!(p.segments[1].node, "b");
@@ -1167,7 +1181,7 @@ mod dense_tests {
     fn a_dear_link_keeps_the_stack_on_one_node() {
         let layers = vec![GB; 18];
         let nodes = [node("a", 16, 1.0, 2.0), node("b", 16, 1.0, 2.0)];
-        let p = plan_dense_by_time(&layers, 0, &nodes, 0, &link(50.0), |_| true).unwrap();
+        let p = plan_dense_by_time(&layers, 0, &nodes, Some(0), &link(50.0), |_| true).unwrap();
         assert_eq!(p.segments.len(), 1);
         assert_eq!(p.segments[0].len(), 18);
     }
@@ -1178,9 +1192,9 @@ mod dense_tests {
     fn a_node_with_no_host_rate_takes_only_what_its_cards_hold() {
         let layers = vec![GB; 20];
         let alone = [node("a", 16, 1.0, 0.0)];
-        assert!(plan_dense_by_time(&layers, 0, &alone, 0, &link(0.3), |_| true).is_none());
+        assert!(plan_dense_by_time(&layers, 0, &alone, Some(0), &link(0.3), |_| true).is_none());
         let pair = [node("a", 16, 1.0, 0.0), node("b", 16, 1.0, 0.0)];
-        let p = plan_dense_by_time(&layers, 0, &pair, 0, &link(0.3), |_| true).unwrap();
+        let p = plan_dense_by_time(&layers, 0, &pair, Some(0), &link(0.3), |_| true).unwrap();
         assert_eq!(p.segments.len(), 2);
     }
 
@@ -1190,8 +1204,8 @@ mod dense_tests {
         let layers = vec![GB; 31];
         let nodes = [node("a", 16, 1.0, 0.0), node("b", 16, 1.0, 0.0)];
         // Together the cards hold 32 layers, and 31 with a 2 GB head do not fit.
-        assert!(plan_dense_by_time(&layers, 2 * GB, &nodes, 0, &link(0.3), |_| true).is_none());
-        assert!(plan_dense_by_time(&layers, GB, &nodes, 0, &link(0.3), |_| true).is_some());
+        assert!(plan_dense_by_time(&layers, 2 * GB, &nodes, Some(0), &link(0.3), |_| true).is_none());
+        assert!(plan_dense_by_time(&layers, GB, &nodes, Some(0), &link(0.3), |_| true).is_some());
     }
 
     /// The stack starts on the node that holds the request, even when the other is faster.
@@ -1199,9 +1213,9 @@ mod dense_tests {
     fn the_stack_starts_on_the_named_node() {
         let layers = vec![GB; 28];
         let nodes = [node("a", 16, 4.0, 0.0), node("b", 16, 1.0, 0.0)];
-        let p = plan_dense_by_time(&layers, 0, &nodes, 0, &link(0.1), |_| true).unwrap();
+        let p = plan_dense_by_time(&layers, 0, &nodes, Some(0), &link(0.1), |_| true).unwrap();
         assert_eq!(p.segments[0].node, "a");
-        let q = plan_dense_by_time(&layers, 0, &nodes, 1, &link(0.1), |_| true).unwrap();
+        let q = plan_dense_by_time(&layers, 0, &nodes, Some(1), &link(0.1), |_| true).unwrap();
         assert_eq!(q.segments[0].node, "b");
     }
 
@@ -1211,7 +1225,7 @@ mod dense_tests {
         let layers = vec![GB; 12];
         let nodes = [node("a", 8, 1.0, 0.0), node("b", 8, 1.0, 0.0)];
         // Only cuts at or after layer 6 are allowed.
-        let p = plan_dense_by_time(&layers, 0, &nodes, 0, &link(0.2), |at| at >= 6).unwrap();
+        let p = plan_dense_by_time(&layers, 0, &nodes, Some(0), &link(0.2), |at| at >= 6).unwrap();
         assert_eq!(p.segments.len(), 2, "the stack still splits");
         for s in &p.segments {
             if s.start > 0 {
