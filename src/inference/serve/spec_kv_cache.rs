@@ -57,6 +57,8 @@ impl SpecKvSnapshot {
     /// The card takes no copy of them.
     pub fn host_rows(&self, from: usize, to: usize) -> Result<(Vec<f32>, Vec<f32>)> {
         let n = to - from;
+        // MEMORY: budget `room_on_host` or `host_room_for`: the callers admit the host copy of
+        // the rows before they read them.
         let on_host = |t: Tensor| -> Result<Vec<f32>> {
             t.to_device(&Device::Cpu)?
                 .to_dtype(DType::F32)?
@@ -244,6 +246,7 @@ impl SpecKvCache {
     ) -> Result<()> {
         let shape = [1, n_kv, self.max_seq_len, head_dim];
         let _kept = keeping();
+        // MEMORY: budget the placement: it counted this cache at its size before the load.
         self.k = Some(Tensor::zeros_on(&shape[..], dtype, device)?);
         self.v = Some(Tensor::zeros_on(&shape[..], dtype, device)?);
         self.dim = 2;
@@ -640,6 +643,7 @@ impl SpecKvCache {
             let mut shape = dims.to_vec();
             shape[dim] = self.max_seq_len;
             let _kept = keeping();
+            // MEMORY: bounded by the size the placement made the cache with.
             let k_buf = Tensor::zeros_on(&shape[..], k_new.dtype(), &k_new.device())?;
             let v_buf = Tensor::zeros_on(&shape[..], v_new.dtype(), &v_new.device())?;
             self.k = Some(k_buf);
@@ -745,6 +749,8 @@ impl SpecKvCache {
         let _kept = keeping();
         let mut shape = k_old.dims().to_vec();
         shape[dim] = self.max_seq_len + grow;
+        // MEMORY: budget `grow_to`: a doubling the card cannot hold is made again to the
+        // positions asked, and a growth still short goes to `recover::grow_with_room`.
         let k_new = Tensor::zeros_on(&shape[..], k_old.dtype(), &k_old.device())?;
         k_new.slice_set(k_old, dim, 0)?;
         let v_new = Tensor::zeros_on(&shape[..], v_old.dtype(), &v_old.device())?;
@@ -925,6 +931,7 @@ impl SpecKvCache {
             self.moves += 1;
             if self.resident {
                 shape[dim] = cap;
+                // MEMORY: bounded by the buffers it replaces: `cap` is below their size.
                 let made = Tensor::zeros_on(&shape[..], dtype, &device)
                     .and_then(|k| Ok((k, Tensor::zeros_on(&shape[..], dtype, &device)?)));
                 // Without room the first rows make the buffers.
@@ -936,6 +943,8 @@ impl SpecKvCache {
             return Ok(true);
         }
         shape[dim] = cap - held;
+        // MEMORY: budget the card's answer: a card short of room keeps the old buffers, and
+        // `cap` is below their size.
         let made = |old: &Tensor| -> Result<Tensor> {
             let room = Tensor::zeros_on(&shape[..], dtype, &device)?;
             Tensor::cat(&[&old.narrow(dim, 0, held)?, &room], dim)
@@ -1013,6 +1022,7 @@ impl SpecKvCache {
             let mut shape = dims.to_vec();
             shape[dim] = self.max_seq_len;
             let _kept = keeping();
+            // MEMORY: bounded by the size the placement made the cache with.
             self.k = Some(Tensor::zeros_on(
                 &shape[..],
                 k_new.dtype(),
@@ -1026,11 +1036,8 @@ impl SpecKvCache {
             self.moves += 1;
         }
 
-        // Grow if needed
-        while self.current_seq_len + n_new > self.max_seq_len {
-            let grow = self.max_seq_len.max(n_new);
-            self.grow_by(grow, dim)?;
-        }
+        // Grow if needed: a doubling the card cannot hold falls back to the positions asked.
+        self.grow_to(self.current_seq_len + n_new, n_new)?;
 
         let k_buf = self.k.as_mut().unwrap();
         let v_buf = self.v.as_mut().unwrap();
@@ -1586,5 +1593,33 @@ mod tests {
         assert_eq!(k.dims()[2], 3, "view must narrow to current_seq_len");
         // The full buffer is still 16.
         assert_eq!(c.k_buffer().unwrap().dims()[2], 16);
+    }
+
+    /// The padded append grows its buffers as the plain append does: to the same sizes, with
+    /// the same rows.
+    #[test]
+    fn a_padded_append_grows_as_a_plain_append() {
+        let dev = Device::Cpu;
+        let mut plain = SpecKvCache::new(4);
+        let mut padded = SpecKvCache::new(4);
+        let mut at = 0;
+        for n in [3, 4, 9, 1] {
+            let x = make_4d_pos(&dev, at, n);
+            plain.append(&x, &x).unwrap();
+            padded.append_padded(&x, &x).unwrap();
+            assert_eq!(padded.max_seq_len_padded(), plain.max_seq_len_padded());
+            at += n;
+        }
+        let rows = |c: &SpecKvCache| {
+            c.k_buffer()
+                .unwrap()
+                .narrow(2, 0, at)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+        };
+        assert_eq!(rows(&padded), rows(&plain));
     }
 }

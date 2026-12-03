@@ -641,6 +641,8 @@ impl CompressedBand {
         let mut pooled_x = std::mem::take(&mut state.filling);
         if self.compressor.is_some() {
             staged("token mixer: group rows", &Device::Cpu, false, || {
+                // MEMORY: bounded by 1 forward's rows and 1 group filling: a prompt chunk the
+                // prefill sizing plans.
                 match x2.cpu_f32_data() {
                     Ok(rows) => pooled_x.extend_from_slice(rows),
                     Err(_) => pooled_x.extend(x2.flatten_all()?.to_vec1::<f32>()?),
@@ -804,6 +806,7 @@ impl CompressedBand {
 
         // A kv-source keeps the row, and pools the group the row completes.
         if let Some(c) = &self.compressor {
+            // MEMORY: bounded by 1 row.
             state
                 .filling
                 .extend_from_slice(&x2.flatten_all()?.to_vec1::<f32>()?);
@@ -892,6 +895,7 @@ impl CompressedBand {
             false => linear(&latent, wk)?,
         };
         let k = rms_norm(&k, k_norm, d.eps)?;
+        // MEMORY: bounded by the groups 1 forward completes: 1 key a group.
         let mut k = k.flatten_all()?.to_vec1::<f32>()?;
         rotate_tails(&mut k, 1, band.index_head_dim, d.rope_dim, cos, sin);
         fp4_round_trip(&mut k, INDEX_BLOCK, true);
@@ -909,6 +913,7 @@ impl CompressedBand {
     ) -> Result<Vec<f32>> {
         let band = self.band;
         let q = ix.wq_b.apply_here(qr)?;
+        // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
         let mut q = q.flatten_all()?.to_vec1::<f32>()?;
         let (nh, ihd) = (band.index_heads, band.index_head_dim);
         rotate_tails(&mut q, nh, ihd, self.base.dims.rope_dim, cos, sin);
@@ -949,6 +954,7 @@ impl CompressedBand {
         }
         let (q, weights) = staged("token mixer: index queries", &Device::Cpu, false, || {
             let q = self.index_queries(ix, qr, cos, sin)?;
+            // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
             let weights = linear(x2, &ix.weights_proj)?
                 .flatten_all()?
                 .to_vec1::<f32>()?;
@@ -956,63 +962,87 @@ impl CompressedBand {
         })?;
         let scale = (ihd as f32).powf(-0.5) * (nh as f32).powf(-0.5);
         let reach = |i: usize| (base + i + 1) / ratio;
-
-        // The score of every reachable compressed row, `-inf` beyond.
-        // The queries are scored on all the cores, 1 query a task.
-        // A task scores the rows in blocks, a lane per row.
-        let mut scores = staged("token mixer: scores", &Device::Cpu, false, || {
-            let mut scores = vec![f32::NEG_INFINITY; seq * gtot];
-            let lanes = key_lanes(index_keys, ihd);
-            scores
-                .par_chunks_exact_mut(gtot)
-                .enumerate()
-                .for_each(|(i, row)| {
-                    let qi = &q[i * nh * ihd..(i + 1) * nh * ihd];
-                    let wi = &weights[i * nh..(i + 1) * nh];
-                    let reached = &mut row[..reach(i).min(gtot)];
-                    index_scores(qi, &lanes, ihd, wi, scale, reached);
-                });
-            Ok(scores)
-        })?;
-        let reaches: Vec<usize> = (0..seq).map(reach).collect();
-        staged("token mixer: candidates", &Device::Cpu, false, || {
-            if band.candidate_source {
-                let (blocks, size) = (band.candidate_blocks, band.candidate_block_size);
-                let mask = select_candidate_blocks(&scores, seq, gtot, &reaches, blocks, size);
-                self.cell.with(|p| put(&mut p.candidates, at, mask));
-            } else if band.uses_candidates {
-                let mask = self
-                    .cell
-                    .with(|p| read(&p.candidates, at, "candidate blocks"))?;
-                scores = apply_candidate_mask(&scores, &mask);
-            }
-            Ok(())
-        })?;
-
-        // The best `index_topk` reachable rows by score, ties to the lower row, compacted.
+        let lanes = key_lanes(index_keys, ihd);
+        // The mask a candidate source left, read once for every tile of rows.
+        let left_mask = match band.uses_candidates && !band.candidate_source {
+            true => Some(
+                self.cell
+                    .with(|p| read(&p.candidates, at, "candidate blocks"))?,
+            ),
+            false => None,
+        };
+        let mut kept_mask = band.candidate_source.then(|| Vec::with_capacity(seq * gtot));
         let topk = itopk.min(gtot);
         let mut out = vec![-1i32; seq * itopk];
-        let top = std::time::Instant::now();
-        out.par_chunks_mut(itopk)
-            .enumerate()
-            .for_each(|(qi, slots)| {
-                let row = &scores[qi * gtot..(qi + 1) * gtot];
-                let mut order: Vec<usize> = (0..gtot).collect();
-                let by =
-                    |a: &usize, c: &usize| row[*c].partial_cmp(&row[*a]).unwrap().then(a.cmp(c));
-                if topk < gtot {
-                    order.select_nth_unstable_by(topk - 1, by);
+        let mut top_ns = 0u64;
+        // The rows are scored a tile at a time: a row's picks read its own scores alone.
+        let tile = score_tile_rows(seq, gtot, nh * ihd);
+        for from in (0..seq).step_by(tile) {
+            let rows = tile.min(seq - from);
+            // The score of every reachable compressed row, `-inf` beyond.
+            // The queries are scored on all the cores, 1 query a task.
+            // A task scores the rows in blocks, a lane per row.
+            let mut scores = staged("token mixer: scores", &Device::Cpu, false, || {
+                // MEMORY: bounded by 1 tile of rows: `score_tile_rows` keeps it within the
+                // index queries of the forward.
+                let mut scores = vec![f32::NEG_INFINITY; rows * gtot];
+                scores
+                    .par_chunks_exact_mut(gtot)
+                    .enumerate()
+                    .for_each(|(t, row)| {
+                        let i = from + t;
+                        let qi = &q[i * nh * ihd..(i + 1) * nh * ihd];
+                        let wi = &weights[i * nh..(i + 1) * nh];
+                        let reached = &mut row[..reach(i).min(gtot)];
+                        index_scores(qi, &lanes, ihd, wi, scale, reached);
+                    });
+                Ok(scores)
+            })?;
+            staged("token mixer: candidates", &Device::Cpu, false, || {
+                if let Some(kept) = kept_mask.as_mut() {
+                    let (blocks, size) = (band.candidate_blocks, band.candidate_block_size);
+                    let reaches: Vec<usize> = (from..from + rows).map(reach).collect();
+                    kept.extend(select_candidate_blocks(
+                        &scores, rows, gtot, &reaches, blocks, size,
+                    ));
+                } else if let Some(mask) = left_mask.as_ref() {
+                    let tile = mask.get(from * gtot..(from + rows) * gtot).ok_or_else(|| {
+                        crate::tensor::Error::msg("the candidate blocks miss rows of the forward")
+                    })?;
+                    scores = apply_candidate_mask(&scores, tile);
                 }
-                let kept = &mut order[..topk];
-                kept.sort_by(by);
-                let reachable = kept.iter().filter(|&&t| t < reach(qi));
-                for (slot, &t) in slots.iter_mut().zip(reachable) {
-                    *slot = (t + offset) as i32;
-                }
-            });
+                Ok(())
+            })?;
+
+            // The best `index_topk` reachable rows by score, ties to the lower row, compacted.
+            let top = std::time::Instant::now();
+            out[from * itopk..(from + rows) * itopk]
+                .par_chunks_mut(itopk)
+                .enumerate()
+                .for_each(|(t, slots)| {
+                    let qi = from + t;
+                    let row = &scores[t * gtot..(t + 1) * gtot];
+                    let mut order: Vec<usize> = (0..gtot).collect();
+                    let by = |a: &usize, c: &usize| {
+                        row[*c].partial_cmp(&row[*a]).unwrap().then(a.cmp(c))
+                    };
+                    if topk < gtot {
+                        order.select_nth_unstable_by(topk - 1, by);
+                    }
+                    let kept = &mut order[..topk];
+                    kept.sort_by(by);
+                    let reachable = kept.iter().filter(|&&t| t < reach(qi));
+                    for (slot, &t) in slots.iter_mut().zip(reachable) {
+                        *slot = (t + offset) as i32;
+                    }
+                });
+            top_ns += top.elapsed().as_nanos() as u64;
+        }
+        if let Some(mask) = kept_mask {
+            self.cell.with(|p| put(&mut p.candidates, at, mask));
+        }
         if crate::inference::stage_prof::stage_prof_enabled() {
-            let ns = top.elapsed().as_nanos() as u64;
-            crate::inference::stage_prof::prof_record("token mixer: top rows", ns);
+            crate::inference::stage_prof::prof_record("token mixer: top rows", top_ns);
         }
         let published = out.clone();
         self.cell.with(|p| put(&mut p.picks, at, published));
@@ -1051,6 +1081,7 @@ impl CompressedBand {
         let (cos, sin) = phases(&self.base.inv_freq, pos..pos + 1);
         let q = self.index_queries(ix, qr, &cos, &sin)?;
         let weights = x2.matmul(&ix.weights_proj.t()?)?;
+        // MEMORY: bounded by 1 row.
         let weights = weights.flatten_all()?.to_vec1::<f32>()?;
         let scale = (ihd as f32).powf(-0.5) * (nh as f32).powf(-0.5);
 
@@ -1103,11 +1134,13 @@ fn pool(
     let n = rows.len() / hidden;
     let groups = n / ratio;
     let x2 = Tensor::from_vec(rows.to_vec(), (n, hidden), &Device::Cpu)?;
+    // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
     let kv = linear(&x2, &c.wkv)?.flatten_all()?.to_vec1::<f32>()?;
     let pooled = match &c.wgate {
         // Ratio 1: each row is its own group.
         None => kv,
         Some(wgate) => {
+            // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
             let score = linear(&x2, wgate)?.flatten_all()?.to_vec1::<f32>()?;
             let mut pooled = vec![0f32; groups * hd];
             for (g, out) in pooled.chunks_exact_mut(hd).enumerate() {
@@ -1130,6 +1163,7 @@ fn pool(
         }
     };
     let pooled = Tensor::from_vec(pooled, (groups, hd), &Device::Cpu)?;
+    // MEMORY: bounded by the groups 1 forward completes: 1 row a group.
     rms_norm(&pooled, &c.norm, eps)?
         .flatten_all()?
         .to_vec1::<f32>()
@@ -1151,6 +1185,25 @@ fn index_score(q: &[f32], key: &[f32], weights: &[f32], scale: f32) -> f32 {
 
 /// Rows [`index_scores`] scores together, a lane each.
 const SCORE_LANES: usize = 16;
+
+/// The rows of a prompt forward of `seq` rows scored at once against `gtot` compressed rows,
+/// when each row's index queries take `query_width` values.
+///
+/// The scores of a tile take no more room than the index queries of the whole forward.
+/// A tile holds 1 row at least.
+fn score_tile_rows(seq: usize, gtot: usize, query_width: usize) -> usize {
+    #[cfg(test)]
+    if let Some(rows) = SCORE_TILE_ROWS.with(std::cell::Cell::get) {
+        return rows.clamp(1, seq.max(1));
+    }
+    (seq.saturating_mul(query_width) / gtot.max(1)).clamp(1, seq.max(1))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tile of rows a test makes the prompt scoring take; `None` leaves it derived.
+    static SCORE_TILE_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 
 /// `keys` `[rows, hd]` in blocks of [`SCORE_LANES`] rows, each block input-major.
 ///
@@ -1556,6 +1609,32 @@ mod tests {
         // The continuation completes the group the first prompt left filling.
         prompt(&wo_bs, &mut news, (5, 6), 17);
         same_state(&news[0], "after the continuation");
+    }
+
+    /// A prompt scored a tile of rows at a time gives the bits of the prompt scored at once.
+    #[test]
+    fn a_prompt_scored_by_tiles_of_rows_gives_the_bits_of_the_v41_band() {
+        for rows in [1, 2, 3] {
+            SCORE_TILE_ROWS.with(|t| t.set(Some(rows)));
+            let (wo_bs, mut news) = pair();
+            prompt(&wo_bs, &mut news, (0, 11), 7);
+            same_state(&news[0], "after the prompt");
+            let (wo_bs, mut news) = pair();
+            prompt(&wo_bs, &mut news, (0, 5), 7);
+            prompt(&wo_bs, &mut news, (5, 6), 17);
+            same_state(&news[0], "after the continuation");
+        }
+        SCORE_TILE_ROWS.with(|t| t.set(None));
+    }
+
+    /// A tile of rows takes no more scores than the index queries of the forward, and 1 row
+    /// at least.
+    #[test]
+    fn a_score_tile_holds_no_more_than_the_queries() {
+        assert_eq!(score_tile_rows(8, 4, 64), 8);
+        assert_eq!(score_tile_rows(2048, 32_768, 4096), 256);
+        assert_eq!(score_tile_rows(4, 1 << 20, 64), 1);
+        assert_eq!(score_tile_rows(0, 0, 64), 1);
     }
 
     #[test]

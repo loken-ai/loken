@@ -51,24 +51,12 @@ impl LlmEngine {
             let encoding = super::encode_prompt(&state.tokenizer, prompt.as_str())
                 .map_err(|e| anyhow!("reranker encode: {e}"))?;
             let ids: Vec<u32> = encoding.get_ids().to_vec();
-            let seq = ids.len();
-            let vocab = state.vocab_size;
             let device = state.device.clone();
             let x = Tensor::new(ids.as_slice(), &device)?.unsqueeze(0)?;
             let logits = state.model.forward_all(&x, 0)?;
-            let logits_cpu = match logits.device() {
-                Device::Cpu => logits,
-                _ => logits.to_device(&Device::Cpu)?,
-            };
-            let flat = logits_cpu
-                .squeeze(0)?
-                .to_dtype(crate::tensor::DType::F32)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            // last position's row [vocab]
-            let base = (seq - 1) * vocab;
-            let ly = flat[base + yes_id as usize];
-            let ln = flat[base + no_id as usize];
+            let row = last_row_on_host(&logits)?;
+            let ly = row[yes_id as usize];
+            let ln = row[no_id as usize];
             Ok(relevance_from_logits(ly, ln))
         })
         .await;
@@ -567,4 +555,30 @@ fn block_bytes(content: &crate::tensor::quantized::gguf_file::Content) -> Vec<u6
         layer_bytes[idx] += info.size_in_bytes() as u64;
     }
     layer_bytes
+}
+
+/// The last position's row of `logits` `[1, seq, vocab]`, on the host in f32.
+fn last_row_on_host(logits: &Tensor) -> crate::tensor::Result<Vec<f32>> {
+    let seq = logits.dim(1)?;
+    // MEMORY: bounded by 1 row of logits: the row is cut on its device before the copy.
+    logits
+        .narrow(1, seq.saturating_sub(1), 1)?
+        .to_device(&Device::Cpu)?
+        .to_dtype(crate::tensor::DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()
+}
+
+#[cfg(test)]
+mod last_row_tests {
+    use super::*;
+
+    #[test]
+    fn the_last_row_equals_that_row_of_the_whole_copy() {
+        let (seq, vocab) = (5usize, 7usize);
+        let values: Vec<f32> = (0..seq * vocab).map(|i| i as f32 * 0.25 - 3.0).collect();
+        let logits = Tensor::from_vec_f32(values.clone(), (1, seq, vocab)).unwrap();
+        let whole = logits.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(last_row_on_host(&logits).unwrap(), whole[(seq - 1) * vocab..]);
+    }
 }

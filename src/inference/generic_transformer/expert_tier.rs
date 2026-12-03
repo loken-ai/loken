@@ -2768,6 +2768,7 @@ impl LayerTier {
             let h = routing.host_gate_up_silu(&x, &self.host[0], &self.host[1])?;
             let w = Tensor::from_vec(host_w.to_vec(), (1, m), &host)?;
             let product = routing.host_down_reduce(&h, &self.host[2], &w, 1, None)?;
+            // MEMORY: bounded by 1 row.
             h_out.copy_from_slice(&product.flatten_all()?.to_vec1::<f32>()?);
             driver("product to card", unsafe {
                 crate::tensor::gpu_runtime::driver::sys::cuMemcpyHtoDAsync_v2(
@@ -2906,11 +2907,15 @@ impl LayerTier {
             }
         }
         // The choices of every row come to the host together, behind the work that made them.
+        // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans, or a
+        // verify window.
         let ids_h: Vec<u32> = ids
             .to_dtype(crate::tensor::DType::U32)?
             .to_device(&host)?
             .flatten_all()?
             .to_vec1()?;
+        // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans, or a
+        // verify window.
         let w_h: Vec<f32> = weights
             .to_dtype(crate::tensor::DType::F32)?
             .to_device(&host)?
@@ -2963,6 +2968,8 @@ impl LayerTier {
             let slots: Vec<Option<u32>> = (0..pairs)
                 .map(|p| is_hit[p].then_some(slot_ids[p]))
                 .collect();
+            // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans, or a
+            // verify window.
             let x_host: Vec<f32> = xs
                 .to_device(&host)?
                 .to_dtype(crate::tensor::DType::F32)?
@@ -3113,6 +3120,8 @@ impl LayerTier {
         let host_out = if host_experts.is_empty() {
             None
         } else {
+            // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans, or a
+            // verify window.
             let mut product = vec![0f32; rows * hidden];
             let x_host: Vec<f32> = xs
                 .to_device(&host)?
@@ -3135,6 +3144,7 @@ impl LayerTier {
             let routing = ExpertRouting::group(&choice, 1)?;
             let h = routing.host_gate_up_silu(&x, &self.host[0], &self.host[1])?;
             let w = Tensor::from_vec(mine.iter().map(|&p| w_h[p]).collect(), (m, 1), &host)?;
+            // MEMORY: bounded by the pairs of 1 forward's rows: `k` a row.
             let out = routing
                 .host_down_reduce(&h, &self.host[2], &w, m, None)?
                 .flatten_all()?
@@ -3423,10 +3433,10 @@ impl LayerTier {
             .collect();
         missing.sort_unstable();
         missing.dedup();
-        // Where each pair's row is read from: the card's rows (all ones), or a row of the rounds'.
+        // Where each pair's row is read from: the card's rows (all ones), or its row of the rounds'.
         let mut src = vec![u32::MAX; pairs];
         let mut rounds = Vec::new();
-        let mut late = Vec::new();
+        let mut late = None;
         for (r, round) in missing.chunks(stage.stager.transit.max(1)).enumerate() {
             // The room's next copies wait for the kernels of the round before to have read it.
             if r > 0 {
@@ -3452,10 +3462,11 @@ impl LayerTier {
                         .map_or(u32::MAX, |at| at as u32),
                 })
                 .collect();
-            for (p, &at) in places.iter().enumerate() {
-                if at != u32::MAX {
-                    src[p] = (r * pairs + p) as u32;
-                }
+            let in_round: Vec<u32> = (0..pairs as u32)
+                .filter(|&p| places[p as usize] != u32::MAX)
+                .collect();
+            for &p in &in_round {
+                src[p as usize] = p;
             }
             let routing = ExpertRouting {
                 slots: order.clone(),
@@ -3463,20 +3474,18 @@ impl LayerTier {
                 topk: k,
             };
             let h = routing.gate_up_silu(&x, &stage.compact[0], &stage.compact[1])?;
-            late.push(routing.down_pairs_over(&h, &stage.compact[2], None, &w)?);
+            let computed = routing.down_pairs_over(&h, &stage.compact[2], None, &w)?;
+            fold_round(&mut late, computed, &in_round)?;
             rounds.push(round.to_vec());
         }
         laps.mark("tier pairs: transit");
-        let late = match late.len() {
-            0 => None,
-            1 => late.pop(),
-            _ => Some(Tensor::cat(&late.iter().collect::<Vec<_>>(), 0)?),
-        };
         let first = card_rows
             .as_ref()
             .or(late.as_ref())
             .expect("a row routes to at least one expert");
         let src = on_card(src)?;
+        // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans, or a
+        // verify window.
         let out = Tensor::zeros_on(rows * hidden, crate::tensor::DType::F32, &dev)?;
         exact::sum(
             &dev,
@@ -3944,6 +3953,32 @@ fn copier(ordinal: usize) -> std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>> {
             tx
         })
         .clone()
+}
+
+/// Folds the rows `pairs` of `computed` `[pairs_total, hidden]`, the rows of 1 round of the
+/// transit room, into `held`, the rows of the rounds before, at the same rows.
+///
+/// A pair is computed in 1 round at most, so `held` row `p` ends as the row of pair `p`'s round.
+/// The first round's rows are held as they are.
+fn fold_round(held: &mut Option<Tensor>, computed: Tensor, pairs: &[u32]) -> Result<()> {
+    let Some(rows) = held.as_ref() else {
+        *held = Some(computed);
+        return Ok(());
+    };
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let dev = computed.device();
+    let hidden = computed.dim(1)?;
+    let n = pairs.len();
+    let ids = Tensor::from_vec(pairs.to_vec(), n, &Device::Cpu)?.to_device(&dev)?;
+    let picked = computed.index_select(&ids, 0)?;
+    let at: Vec<u32> = pairs
+        .iter()
+        .flat_map(|&p| std::iter::repeat_n(p, hidden))
+        .collect();
+    let at = Tensor::from_vec(at, (n, hidden), &Device::Cpu)?.to_device(&dev)?;
+    rows.scatter_set(&at, &picked, 0)
 }
 
 /// Fold `sample` into the running figure in `cell` (an `f64`'s bits), which a first sample sets.
@@ -4485,6 +4520,8 @@ impl LayerTier {
         let stream = cd.0.stream().clone();
         let k = moe.n_experts_used;
         // The layer's one wait: the choices of every row come to the host.
+        // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans, or a
+        // verify window.
         let ids_h: Vec<u32> = ids
             .to_dtype(crate::tensor::DType::U32)?
             .to_device(&host)?
@@ -9774,6 +9811,42 @@ mod tests {
                 differ.is_empty(),
                 "{formats:?}: not the bits of the steps: {differ:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod fold_round_tests {
+    use crate::tensor::{Device, Tensor};
+
+    /// The rounds folded into 1 buffer give each pair the row the rounds stacked whole gave it.
+    #[test]
+    fn rounds_folded_give_each_pair_the_row_of_its_round() {
+        let (pairs, hidden) = (6usize, 4usize);
+        // The pairs each round computes, every pair in 1 round.
+        let rounds: [&[u32]; 3] = [&[0, 4], &[1, 2, 5], &[3]];
+        let computed = |r: usize| {
+            let v: Vec<f32> = (0..pairs * hidden)
+                .map(|i| (r * 1000 + i) as f32)
+                .collect();
+            Tensor::from_vec(v, (pairs, hidden), &Device::Cpu).unwrap()
+        };
+        let all: Vec<Tensor> = (0..rounds.len()).map(computed).collect();
+        let stacked = Tensor::cat(&all.iter().collect::<Vec<_>>(), 0)
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+        let mut held = None;
+        for (r, round) in rounds.iter().enumerate() {
+            super::fold_round(&mut held, computed(r), round).unwrap();
+        }
+        let held = held.unwrap().to_vec2::<f32>().unwrap();
+        assert_eq!(held.len(), pairs);
+        for (r, round) in rounds.iter().enumerate() {
+            for &p in *round {
+                let p = p as usize;
+                assert_eq!(held[p], stacked[r * pairs + p], "pair {p} of round {r}");
+            }
         }
     }
 }

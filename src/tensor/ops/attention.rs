@@ -147,9 +147,10 @@ pub fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     // 4 broadcast_muls + 2 adds = ~10 allocating ops). Bit-identical math.
     if matches!(x.device(), Device::Cpu) && x.dtype() == DType::F32 && cos.dtype() == DType::F32 {
         let chalf = cos.dim(D::Minus1)?;
+        // MEMORY: bounded by the rows of 1 chunk: the tables are read for its `s` positions only.
         let xv = x.flatten_all()?.to_vec1::<f32>()?;
-        let cv = cos.flatten_all()?.to_vec1::<f32>()?;
-        let sv = sin.flatten_all()?.to_vec1::<f32>()?;
+        let cv = cos.narrow(0, 0, s)?.flatten_all()?.to_vec1::<f32>()?;
+        let sv = sin.narrow(0, 0, s)?.flatten_all()?.to_vec1::<f32>()?;
         let mut out = vec![0f32; xv.len()];
         // Parallelize the per-(b*h) row rotation on the shared spin-pool instead
         // of running it serially on the caller thread while the GEMM pool's
@@ -178,6 +179,7 @@ pub fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     let sin = sin.narrow(0, 0, s)?.reshape((1, 1, s, half))?;
     let o1 = (x1.broadcast_mul(&cos)? - x2.broadcast_mul(&sin)?)?;
     let o2 = (x2.broadcast_mul(&cos)? + x1.broadcast_mul(&sin)?)?;
+    // MEMORY: bounded by the rows of 1 chunk.
     Tensor::cat(&[&o1, &o2], D::Minus1)
 }
 
@@ -200,9 +202,10 @@ pub fn rope_i(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     // / `x_even*sin + x_odd*cos` float ops in the same order.
     if matches!(x.device(), Device::Cpu) && x.dtype() == DType::F32 && cos.dtype() == DType::F32 {
         let chalf = cos.dim(D::Minus1)?;
+        // MEMORY: bounded by the rows of 1 chunk: the tables are read for its `s` positions only.
         let xv = x.flatten_all()?.to_vec1::<f32>()?;
-        let cv = cos.flatten_all()?.to_vec1::<f32>()?;
-        let sv = sin.flatten_all()?.to_vec1::<f32>()?;
+        let cv = cos.narrow(0, 0, s)?.flatten_all()?.to_vec1::<f32>()?;
+        let sv = sin.narrow(0, 0, s)?.flatten_all()?.to_vec1::<f32>()?;
         let mut out = vec![0f32; xv.len()];
         crate::tensor::quant_cpu::pool_par_chunks_mut(&mut out, s * d, &|r, orow| {
             let roff = r * s * d;
@@ -228,6 +231,7 @@ pub fn rope_i(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     let sin = sin.narrow(0, 0, s)?.reshape((1, 1, s, half))?;
     let o1 = (x1.broadcast_mul(&cos)? - x2.broadcast_mul(&sin)?)?;
     let o2 = (x1.broadcast_mul(&sin)? + x2.broadcast_mul(&cos)?)?;
+    // MEMORY: bounded by the rows of 1 chunk.
     Tensor::stack(&[&o1, &o2], D::Minus1)?.reshape((b, h, s, d))
 }
 
@@ -508,6 +512,28 @@ pub fn causal_mask(seq: usize, masked: f32, device: &Device) -> Result<Tensor> {
 mod repeat_kv_tests {
     use super::*;
     use crate::tensor::Device;
+
+    /// A rotation given tables longer than its rows rotates as with tables cut to its rows.
+    #[test]
+    fn a_rotation_reads_only_the_table_rows_of_its_positions() {
+        let (h, s, d, table) = (2usize, 3usize, 8usize, 11usize);
+        let fill = |n: usize, k: f32| -> Vec<f32> {
+            (0..n).map(|i| (i as f32 * k).sin()).collect()
+        };
+        let x = Tensor::from_vec(fill(h * s * d, 0.3), (1, h, s, d), &Device::Cpu).unwrap();
+        let table_of = |k: f32| {
+            Tensor::from_vec(fill(table * d / 2, k), (table, d / 2), &Device::Cpu).unwrap()
+        };
+        let (cos, sin) = (table_of(0.7), table_of(1.1));
+        let cut = |t: &Tensor| t.narrow(0, 0, s).unwrap().contiguous().unwrap();
+        let values = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        type Rotation = fn(&Tensor, &Tensor, &Tensor) -> Result<Tensor>;
+        for f in [rope as Rotation, rope_i] {
+            let long = values(f(&x, &cos, &sin).unwrap());
+            let short = values(f(&x, &cut(&cos), &cut(&sin)).unwrap());
+            assert_eq!(long, short);
+        }
+    }
 
     /// A banded attention answers what the whole-context form answers.
     ///

@@ -705,6 +705,7 @@ pub fn decode_run_yielding(
             if yielded() {
                 crate::tensor::bail!("the calibration gave way to a request");
             }
+            // MEMORY: bounded by 1 row of logits.
             let x = crate::tensor::Tensor::from_vec(vec![t], (1, 1), &crate::tensor::Device::Cpu)?;
             m.forward(&x, pos)?.flatten_all()?.to_vec1::<f32>()
         })
@@ -759,9 +760,17 @@ pub fn prefill_run(m: &mut GenericHeteroTransformer, toks: &[u32]) -> Result<Vec
         (1, toks.len()),
         &crate::tensor::Device::Cpu,
     )?;
-    let all = m.forward_all(&x, 0)?.flatten_all()?.to_vec1::<f32>()?;
-    let vocab = all.len() / toks.len().max(1);
-    Ok(all.chunks(vocab.max(1)).map(<[f32]>::to_vec).collect())
+    host_rows(&m.forward_all(&x, 0)?, toks.len())
+}
+
+/// The `n` rows of `logits` on the host, copied 1 row at a time.
+fn host_rows(logits: &crate::tensor::Tensor, n: usize) -> Result<Vec<Vec<f32>>> {
+    let vocab = logits.elem_count() / n.max(1);
+    let rows = logits.reshape((n, vocab))?;
+    (0..n)
+        // MEMORY: bounded by 1 row of logits: the host holds the rows kept and 1 more.
+        .map(|r| rows.narrow(0, r, 1)?.flatten_all()?.to_vec1::<f32>())
+        .collect()
 }
 
 /// The logits of every position of `toks`, decoded 1 at a time from position 0.
@@ -786,6 +795,15 @@ pub fn calibration_ids(tokenizer: &tokenizers::Tokenizer, bos: Option<u32>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_copied_one_at_a_time_equal_the_whole_copy_cut_in_rows() {
+        let (n, vocab) = (4usize, 6usize);
+        let values: Vec<f32> = (0..n * vocab).map(|i| i as f32 * 0.5 - 2.0).collect();
+        let logits = crate::tensor::Tensor::from_vec_f32(values.clone(), (1, n, vocab)).unwrap();
+        let whole: Vec<Vec<f32>> = values.chunks(vocab).map(<[f32]>::to_vec).collect();
+        assert_eq!(host_rows(&logits, n).unwrap(), whole);
+    }
 
     #[test]
     fn a_level_is_a_multiple_of_the_models_noise() {
