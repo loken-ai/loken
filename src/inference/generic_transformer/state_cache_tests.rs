@@ -1080,11 +1080,28 @@ fn wide_tokens(n: usize, offset: usize) -> Vec<u32> {
 /// that wrote it: its indexer caches and n-gram blocks come back with its layers.
 #[test]
 fn a_restored_wide_state_continues_bit_for_bit_like_its_live_twin() {
-    let dir = scratch_dir("wide-twin");
+    restored_wide_state_continues(None);
+}
+
+/// [`a_restored_wide_state_continues_bit_for_bit_like_its_live_twin`] on each card.
+#[cfg(feature = "gpu")]
+#[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle card")]
+fn a_restored_wide_state_continues_on_each_card() {
+    let cards = crate::tensor::gpu_runtime::driver::CudaContext::device_count().unwrap_or(0);
+    for card in 0..cards as usize {
+        restored_wide_state_continues(Some(card));
+    }
+}
+
+/// A state written by the wide model on `ordinal`, restored by another on it, continues as the
+/// writer's live twin.
+fn restored_wide_state_continues(ordinal: Option<usize>) {
+    let dir = scratch_dir(&format!("wide-twin-{ordinal:?}"));
     let store = open_store(&dir);
     let stride = CHUNK / BLOCK * BLOCK;
     let first = wide_tokens(stride + 37, 1);
-    let mut writer = super::wide_tests::toy_on(None);
+    let mut writer = super::wide_tests::toy_on(ordinal);
     assert_eq!(writer.state_cache_refusal(), None);
     attach(&mut writer, &store, b"wide");
     let cache = writer.state_cache().unwrap();
@@ -1096,7 +1113,7 @@ fn a_restored_wide_state_continues_bit_for_bit_like_its_live_twin() {
 
     let mut second = first.clone();
     second.extend(wide_tokens(40, 3));
-    let mut restored = super::wide_tests::toy_on(None);
+    let mut restored = super::wide_tests::toy_on(ordinal);
     attach(&mut restored, &store, b"wide");
     let covered = restored
         .state_cache()
@@ -1105,7 +1122,7 @@ fn a_restored_wide_state_continues_bit_for_bit_like_its_live_twin() {
     assert_eq!(covered, first.len(), "the longest stored state this prompt extends");
     let (logits_r, _) = prefill(&mut restored, &second, covered);
 
-    let mut twin = super::wide_tests::toy_on(None);
+    let mut twin = super::wide_tests::toy_on(ordinal);
     let _ = prefill(&mut twin, &first, 0);
     let (logits_t, _) = prefill(&mut twin, &second, first.len());
     assert_eq!(bits(&logits_r), bits(&logits_t), "logits after the remainder");

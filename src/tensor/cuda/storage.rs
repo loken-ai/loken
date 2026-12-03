@@ -96,9 +96,19 @@ macro_rules! device_dtypes {
             /// Download device storage to the host.
             pub fn download(&self, dev: &CudaDevice) -> Result<CpuStorage> {
                 let stream = dev.stream();
-                let err = |e| Error(format!("cuda download: {e}"));
                 Ok(match self {
                     $(Self::$variant(s) => {
+                        // The refused copy is logged with the card, the length and the stream.
+                        let err = |e| {
+                            let at = format!(
+                                "card {} (nvidia {}), {} elements, stream capture {:?}",
+                                dev.ordinal(),
+                                crate::tensor::gpu_runtime::is_nvidia_ordinal(dev.ordinal()),
+                                s.len(),
+                                stream.capture_status(),
+                            );
+                            download_failed(e, &at)
+                        };
                         CpuStorage::$variant(stream.clone_dtoh(s).map_err(err)?)
                     })+
                 })
@@ -112,10 +122,21 @@ macro_rules! device_dtypes {
                 range: std::ops::Range<usize>,
             ) -> Result<CpuStorage> {
                 let stream = dev.stream();
-                let err = |e| Error(format!("cuda download: {e}"));
                 Ok(match self {
                     $(Self::$variant(s) => {
-                        CpuStorage::$variant(stream.clone_dtoh(&s.slice(range)).map_err(err)?)
+                        // The refused copy is logged with the card, the range and the stream.
+                        let err = |e| {
+                            let at = format!(
+                                "card {} (nvidia {}), elements {:?} of {}, stream capture {:?}",
+                                dev.ordinal(),
+                                crate::tensor::gpu_runtime::is_nvidia_ordinal(dev.ordinal()),
+                                range,
+                                s.len(),
+                                stream.capture_status(),
+                            );
+                            download_failed(e, &at)
+                        };
+                        CpuStorage::$variant(stream.clone_dtoh(&s.slice(range.clone())).map_err(err)?)
                     })+
                 })
             }
@@ -999,3 +1020,16 @@ extern "C" __global__ void native_gemv_f16w_f32(
 
 // --- GPU op launchers - same kernels + launch configs as the live
 // --- decode path's fused_kernels launchers, fed from native storage.
+
+/// The error of a copy from a card to the host the runtime refused, logged with the calls that
+/// led to it: such a refusal is a fault of the code that asked for the copy.
+fn download_failed(
+    e: crate::tensor::gpu_runtime::driver::DriverError,
+    at: &str,
+) -> crate::tensor::Error {
+    tracing::error!(
+        "cuda download: {e} ({at})\n{}",
+        std::backtrace::Backtrace::force_capture()
+    );
+    crate::tensor::Error(format!("cuda download: {e}"))
+}
