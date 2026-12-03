@@ -566,6 +566,7 @@ fn rows_round_trip_bit_for_bit() {
             kinds: vec![StateKind::Global],
             geometry: vec![(1, rows.len())],
             block_tokens: 1,
+            wide: false,
         };
         let back = decode_block_for_test(&block, &layout);
         for (a, b) in rows.iter().zip(&back.0) {
@@ -1067,4 +1068,97 @@ fn a_failed_read_stores_the_prompt_read_up_to_its_last_state() {
     attach(&mut fresh, &store, b"");
     let covered = fresh.state_cache().unwrap().restore(&mut fresh, &text);
     assert_eq!(covered, kept);
+}
+
+/// Tokens of the tiny wide model's vocabulary, `n` of them from `offset`.
+fn wide_tokens(n: usize, offset: usize) -> Vec<u32> {
+    let vocab = super::wide_tests::toy_vocab();
+    (0..n).map(|i| ((i * 5 + offset) % vocab) as u32).collect()
+}
+
+/// A state of the gated wide residual model restored from disk continues exactly as the model
+/// that wrote it: its indexer caches and n-gram blocks come back with its layers.
+#[test]
+fn a_restored_wide_state_continues_bit_for_bit_like_its_live_twin() {
+    let dir = scratch_dir("wide-twin");
+    let store = open_store(&dir);
+    let stride = CHUNK / BLOCK * BLOCK;
+    let first = wide_tokens(stride + 37, 1);
+    let mut writer = super::wide_tests::toy_on(None);
+    assert_eq!(writer.state_cache_refusal(), None);
+    attach(&mut writer, &store, b"wide");
+    let cache = writer.state_cache().unwrap();
+    let (_, grid) = prefill(&mut writer, &first, 0);
+    cache.save(&writer, &first, grid, None);
+    for len in [stride, first.len()] {
+        wait_for_len(&store, len);
+    }
+
+    let mut second = first.clone();
+    second.extend(wide_tokens(40, 3));
+    let mut restored = super::wide_tests::toy_on(None);
+    attach(&mut restored, &store, b"wide");
+    let covered = restored
+        .state_cache()
+        .unwrap()
+        .restore(&mut restored, &second);
+    assert_eq!(covered, first.len(), "the longest stored state this prompt extends");
+    let (logits_r, _) = prefill(&mut restored, &second, covered);
+
+    let mut twin = super::wide_tests::toy_on(None);
+    let _ = prefill(&mut twin, &first, 0);
+    let (logits_t, _) = prefill(&mut twin, &second, first.len());
+    assert_eq!(bits(&logits_r), bits(&logits_t), "logits after the remainder");
+    assert_eq!(
+        decode(&mut restored, &logits_r, second.len(), 6),
+        decode(&mut twin, &logits_t, second.len(), 6),
+        "decode after a restore"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A restored state of the gated wide residual model plus its remainder is a cold prefill to
+/// rounding, with the same argmax.
+#[test]
+fn a_restored_wide_state_and_its_remainder_equal_a_cold_prefill() {
+    let dir = scratch_dir("wide-cold");
+    let store = open_store(&dir);
+    let first = wide_tokens(150, 1);
+    let mut writer = super::wide_tests::toy_on(None);
+    attach(&mut writer, &store, b"wide");
+    let cache = writer.state_cache().unwrap();
+    let (_, grid) = prefill(&mut writer, &first, 0);
+    cache.save(&writer, &first, grid, None);
+    wait_for_len(&store, first.len());
+
+    let mut second = first.clone();
+    second.extend(wide_tokens(30, 5));
+    let mut restored = super::wide_tests::toy_on(None);
+    attach(&mut restored, &store, b"wide");
+    let covered = restored
+        .state_cache()
+        .unwrap()
+        .restore(&mut restored, &second);
+    assert!(covered > 0);
+    let (warm, _) = prefill(&mut restored, &second, covered);
+
+    let mut cold = super::wide_tests::toy_on(None);
+    let mut last = None;
+    for (i, c) in second.chunks(100).enumerate() {
+        let x = Tensor::new(c, &Device::Cpu).unwrap().unsqueeze(0).unwrap();
+        last = Some(cold.forward(&x, i * 100).unwrap());
+    }
+    let (warm, cold) = (floats(&warm), floats(&last.unwrap()));
+    let worst = warm
+        .iter()
+        .zip(&cold)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    let scale = cold.iter().map(|x| x.abs()).fold(0f32, f32::max);
+    assert!(
+        worst <= 1e-3 * scale.max(1.0),
+        "restored and cold differ by {worst} (scale {scale})"
+    );
+    assert_eq!(argmax(&warm), argmax(&cold));
+    let _ = std::fs::remove_dir_all(&dir);
 }

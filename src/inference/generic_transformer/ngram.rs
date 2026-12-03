@@ -320,6 +320,16 @@ impl PleState {
             history: self.history.clone(),
         })
     }
+
+    /// The carried rows and the token history, copied.
+    pub(crate) fn parts(&self) -> (Option<Tensor>, Vec<u32>, usize) {
+        (self.conv.clone(), self.history.prev.clone(), self.history.seen)
+    }
+
+    /// The state built from its parts.
+    pub(crate) fn from_parts(conv: Option<Tensor>, prev: Vec<u32>, seen: usize) -> Self {
+        Self { conv, history: NgramHistory { prev, seen } }
+    }
 }
 
 impl PleBlock {
@@ -399,6 +409,11 @@ impl PleBlock {
                 .transpose()?,
             history: self.history.clone(),
         })
+    }
+
+    /// The history rows and the width of the carried rows.
+    pub(crate) fn rows_shape(&self) -> (usize, usize) {
+        ((self.taps - 1) * self.dilation, self.streams * self.dim)
     }
 
     /// Make `state` the carried state; the copy stays reusable. The rows are written where the

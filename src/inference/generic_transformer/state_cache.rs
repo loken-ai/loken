@@ -207,13 +207,22 @@ enum Held {
 pub(crate) struct Point {
     pub pos: usize,
     layers: Vec<Held>,
-    /// The draft head's state at `pos`; `None` for a model without one, or when the head did
-    /// not hold the pairs of the `pos` tokens.
+    /// Each wide layer's state beyond its KV rows and mixer, one entry per layer; empty for a
+    /// model without a gated wide residual.
+    extras: Vec<Option<WideExtras>>,
     draft: Option<DraftHeld>,
 }
 
-/// A draft head's state after the target read `pos` tokens: it has read `committed` pairs,
-/// `pos - 1`, and the last prompt row waits for the token after it.
+/// A wide layer's state beyond its KV rows and mixer: its indexer cache, and its n-gram block's
+/// carried rows and token history.
+#[derive(Clone)]
+pub(crate) struct WideExtras {
+    /// The indexer cache: the raw rows, the pooled keys, their lanes and the tokens held.
+    index: Option<(Vec<f32>, Vec<f32>, Vec<f32>, usize)>,
+    /// The n-gram block's carried rows, the last tokens seen and how many were.
+    ple: Option<(Option<Tens>, Vec<u32>, usize)>,
+}
+
 #[derive(Clone)]
 pub(crate) struct DraftHeld {
     committed: usize,
@@ -329,7 +338,13 @@ impl Point {
                     .map_or(0, |(a, b, c, _)| ((a.len() + b.len() + c.len()) * 4) as u64)
                 + d.carried.as_ref().map_or(0, Tens::host_bytes)
         });
-        layers + draft
+        let extras: u64 = self.extras.iter().map(|ex| ex.as_ref().map_or(0, |e| {
+            e.index
+                .as_ref()
+                .map_or(0, |(a, b, c, _)| ((a.len() + b.len() + c.len()) * 4) as u64)
+                + e.ple.as_ref().map_or(0, |(conv, prev, _)| conv.as_ref().map_or(0, Tens::host_bytes) + (prev.len() * 4) as u64)
+        })).sum();
+        layers + draft + extras
     }
 }
 
@@ -706,6 +721,9 @@ pub(crate) struct Layout {
     /// `(n_kv_head, head_dim)` of each layer.
     pub geometry: Vec<(usize, usize)>,
     pub block_tokens: usize,
+    /// Whether the model has a gated wide residual, whose layers carry an indexer cache and
+    /// n-gram rows beyond their KV rows and mixers.
+    pub wide: bool,
 }
 
 impl Layout {
@@ -768,6 +786,19 @@ fn encode_manifest(identity: &[u8; 32], layout: &Layout, p: &Point) -> Vec<u8> {
                 w.grid(Grid::Fp4Pow2, &h.index);
                 w.u64(h.filling.len());
                 w.raw(&h.filling);
+            }
+        }
+    }
+    if layout.wide {
+        w.u32(p.extras.len());
+        for ex in &p.extras {
+            match ex {
+                None => w.u8(0),
+                Some(e) => {
+                    w.u8(1);
+                    write_wide_index(&mut w, &e.index);
+                    write_wide_ple(&mut w, &e.ple);
+                }
             }
         }
     }
@@ -834,6 +865,77 @@ fn read_draft(r: &mut Reader) -> AnyResult<DraftHeld> {
         indexer,
         carried,
     })
+}
+
+/// A wide layer's indexer cache: its tokens held, then the three parts of its rows.
+fn write_wide_index(w: &mut Writer, index: &Option<(Vec<f32>, Vec<f32>, Vec<f32>, usize)>) {
+    match index {
+        Some((raw, pooled, lanes, tokens)) => {
+            w.u8(1);
+            w.u64(*tokens);
+            for xs in [raw, pooled, lanes] {
+                w.u64(xs.len());
+                w.raw(xs);
+            }
+        }
+        None => w.u8(0),
+    }
+}
+
+/// A wide layer's n-gram block: its carried rows, the last tokens seen and how many were.
+fn write_wide_ple(w: &mut Writer, ple: &Option<(Option<Tens>, Vec<u32>, usize)>) {
+    match ple {
+        Some((conv, prev, seen)) => {
+            w.u8(1);
+            match conv {
+                Some(t) => {
+                    w.u8(1);
+                    w.tens(t);
+                }
+                None => w.u8(0),
+            }
+            w.u64(prev.len());
+            for t in prev {
+                w.u32(*t as usize);
+            }
+            w.u64(*seen);
+        }
+        None => w.u8(0),
+    }
+}
+
+/// The wide layer's indexer cache [`write_wide_index`] wrote.
+fn read_wide_index(r: &mut Reader) -> AnyResult<Option<(Vec<f32>, Vec<f32>, Vec<f32>, usize)>> {
+    match r.u8()? {
+        0 => Ok(None),
+        _ => {
+            let tokens = r.u64()?;
+            let mut part = || -> AnyResult<Vec<f32>> {
+                let n = r.u64()?;
+                r.raw(n)
+            };
+            Ok(Some((part()?, part()?, part()?, tokens)))
+        }
+    }
+}
+
+/// The wide layer's n-gram block [`write_wide_ple`] wrote.
+fn read_wide_ple(r: &mut Reader) -> AnyResult<Option<(Option<Tens>, Vec<u32>, usize)>> {
+    match r.u8()? {
+        0 => Ok(None),
+        _ => {
+            let conv = match r.u8()? {
+                0 => None,
+                _ => Some(r.tens()?),
+            };
+            let n = r.u64()?;
+            let prev = (0..n)
+                .map(|_| r.u32().map(|t| t as u32))
+                .collect::<AnyResult<Vec<u32>>>()?;
+            let seen = r.u64()?;
+            Ok(Some((conv, prev, seen)))
+        }
+    }
 }
 
 fn decode_manifest(bytes: &[u8], identity: &[u8; 32], layout: &Layout) -> AnyResult<Point> {
@@ -928,12 +1030,31 @@ fn decode_manifest(bytes: &[u8], identity: &[u8; 32], layout: &Layout) -> AnyRes
             }
         });
     }
+    let extras = if layout.wide {
+        let n = r.u32()?;
+        if n != layout.kinds.len() {
+            bail!("state cache: extras written for another layer count");
+        }
+        (0..n)
+            .map(|_| -> AnyResult<Option<WideExtras>> {
+                Ok(match r.u8()? {
+                    0 => None,
+                    _ => Some(WideExtras {
+                        index: read_wide_index(&mut r)?,
+                        ple: read_wide_ple(&mut r)?,
+                    }),
+                })
+            })
+            .collect::<AnyResult<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     let draft = match r.u8()? {
         0 => None,
         _ => Some(read_draft(&mut r)?),
     };
     r.done()?;
-    Ok(Point { pos, layers, draft })
+    Ok(Point { pos, layers, extras, draft })
 }
 
 /// A block of `rows`, 1 pair per layer with rows in the blocks, in layer order.
@@ -1169,6 +1290,7 @@ impl GenericHeteroTransformer {
             kinds,
             geometry,
             block_tokens,
+            wide: self.output_hyper.is_some(),
         }
     }
 
@@ -1176,14 +1298,6 @@ impl GenericHeteroTransformer {
     pub(crate) fn state_cache_refusal(&self) -> Option<&'static str> {
         if !self.is_recurrent() {
             return Some("the model keeps no recurrent state; its KV is reused by trimming");
-        }
-        // The token ids a Sinkhorn wide residual's engram layers hash are the restored prompt's.
-        // The gated wide residual's layers carry an indexer cache and n-gram rows beside their
-        // mixers, which a stored state does not hold.
-        if self.output_hyper.is_some() {
-            return Some(
-                "the wide-residual layers' indexer cache and n-gram rows have no stored form",
-            );
         }
         if self.has_kv_tier() {
             return Some("a layer keeps its KV in the host tier");
@@ -1240,6 +1354,11 @@ impl GenericHeteroTransformer {
         h.update([self.draft.is_some() as u8]);
         if self.draft.as_ref().is_some_and(|d| d.layer.key_scaled) {
             h.update(b"draft key scale");
+        }
+        // A gated wide residual stores its layers' extras: the identity names that it does, so a
+        // model without one keeps its old identity and its bytes.
+        if probe.wide {
+            h.update(b"wide extras");
         }
         let identity: [u8; 32] = h.finalize().into();
         // What one token adds to the blocks: both rows of every global layer, at the widest
@@ -1327,8 +1446,56 @@ impl GenericHeteroTransformer {
         Ok(Point {
             pos,
             layers,
+            extras: self.capture_extras()?,
             draft: self.capture_draft(pos)?,
         })
+    }
+
+    /// Each layer's state beyond its KV rows and mixer: its indexer cache and its n-gram block's
+    /// carried rows, `None` for a layer that has neither. Empty for a model without a gated
+    /// wide residual, whose layers carry none of these.
+    pub(crate) fn capture_extras(&self) -> Result<Vec<Option<WideExtras>>> {
+        if self.output_hyper.is_none() {
+            return Ok(Vec::new());
+        }
+        self.layers.iter().map(|l| -> Result<Option<WideExtras>> {
+            let index = match l.sparse.as_ref() {
+                None => None,
+                Some(sp) => {
+                    let c = sp.snapshot_cache()?;
+                    let (raw, pooled, lanes, tokens) = c.parts();
+                    Some((raw.to_vec(), pooled.to_vec(), lanes.to_vec(), tokens))
+                }
+            };
+            let ple = match l.ngram.as_ref() {
+                None => None,
+                Some(p) => {
+                    let s = p.snapshot()?;
+                    let (conv, prev, seen) = s.parts();
+                    Some((conv.as_ref().map(Tens::of).transpose()?, prev, seen))
+                }
+            };
+            Ok(match (index.is_some(), ple.is_some()) {
+                (false, false) => None,
+                _ => Some(WideExtras { index, ple }),
+            })
+        }).collect()
+    }
+
+    /// The host bytes the indexer caches of [`Self::capture_extras`] take, read from their
+    /// lengths; 0 for a model without a gated wide residual.
+    pub(crate) fn extras_host_bytes(&self) -> u64 {
+        if self.output_hyper.is_none() {
+            return 0;
+        }
+        self.layers
+            .iter()
+            .filter_map(|l| l.sparse.as_ref())
+            .map(|sp| {
+                let (raw, pooled, lanes, _) = sp.cache.parts();
+                ((raw.len() + pooled.len() + lanes.len()) * std::mem::size_of::<f32>()) as u64
+            })
+            .sum()
     }
 
     /// The draft head's state after the target read `pos` tokens; `None` without a head, or
@@ -1542,8 +1709,34 @@ impl GenericHeteroTransformer {
         if let Some(log) = self.wide_sparse.as_ref().and_then(|ws| ws.tokens.as_ref()) {
             log.reset(tokens);
         }
+        self.restore_extras(point)?;
         self.restore_draft(point.draft.as_ref())?;
         self.invalidate_graph_state();
+        Ok(())
+    }
+
+    /// Makes `point`'s wide extras the layers' indexer caches and n-gram blocks, each restored
+    /// whole in the store its layer holds it in.
+    fn restore_extras(&mut self, point: &Point) -> Result<()> {
+        for (l, ex) in self.layers.iter_mut().zip(&point.extras) {
+            let Some(WideExtras { index, ple }) = ex.as_ref() else {
+                continue;
+            };
+            if let (Some(sp), Some((raw, pooled, lanes, tokens))) = (l.sparse.as_mut(), index) {
+                let cache = super::qsa::IndexerCache::from_parts(
+                    raw.clone(),
+                    pooled.clone(),
+                    lanes.clone(),
+                    *tokens,
+                );
+                sp.restore_cache(&cache, false);
+            }
+            if let (Some(p), Some((conv, prev, seen))) = (l.ngram.as_mut(), ple) {
+                let device = l.cos.device();
+                let conv = conv.as_ref().map(|t| t.tensor(&device)).transpose()?;
+                p.restore(&super::ngram::PleState::from_parts(conv, prev.clone(), *seen))?;
+            }
+        }
         Ok(())
     }
 
@@ -1636,6 +1829,7 @@ impl GenericHeteroTransformer {
         let point = Point {
             pos,
             layers,
+            extras: self.capture_extras()?,
             draft: None,
         };
         let manifest = encode_manifest(&handover_identity(&layout), &layout, &point);
@@ -1781,6 +1975,9 @@ impl GenericHeteroTransformer {
             }
         }
         super::graph::end_windows_at(&mut self.layers, point.pos);
+        // A wide point's indexer caches and n-gram blocks are put back to the point's state, as
+        // restore_point does: the cut left them at the position the prefill read to.
+        self.restore_extras(point)?;
         self.invalidate_graph_state();
         Ok(true)
     }
@@ -1906,6 +2103,9 @@ fn handover_identity(layout: &Layout) -> [u8; 32] {
         for width in kind.shape().into_iter().flatten() {
             h.update((width as u64).to_le_bytes());
         }
+    }
+    if layout.wide {
+        h.update(b"wide extras");
     }
     h.finalize().into()
 }
@@ -2451,6 +2651,16 @@ impl HybridStateCache {
             && (give_way_host_ram(1) == 0 || host_spill_budget_bytes() == 0)
         {
             tracing::info!("state cache: not stored: no host memory left");
+            return;
+        }
+        // A state whose indexer caches alone exceed what the store holds is not captured.
+        let extras = model.extras_host_bytes();
+        if extras > self.store.room() {
+            tracing::info!(
+                "state cache: not stored: its indexer caches take {} MB, the store holds {} MB",
+                extras >> 20,
+                self.store.room() >> 20
+            );
             return;
         }
         let end = match model.capture_point(prompt.len(), layout) {

@@ -6,6 +6,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Added
 
+- State cache: keep the conversations of a model with a gated wide residual.
 - Experts: run IQ4_XS experts through the exact kernels.
 - Models: serve GLM-5.3 from its FP8 checkpoint on the host.
 - Models: serve the text of Mistral Large 4 from its FP8 checkpoint.

@@ -430,18 +430,12 @@ fn a_prefix_snapshot_resumes_to_the_same_logits() {
     assert_eq!(first, again);
 }
 
-/// The disk cache refuses the wide model and names what a stored state cannot hold.
+/// The disk cache takes the wide model: its indexer caches and n-gram rows are stored.
 #[test]
-fn the_disk_cache_names_what_the_wide_model_cannot_store() {
+fn the_disk_cache_takes_the_wide_model() {
     let model = toy();
     assert!(model.is_recurrent());
-    let reason = model
-        .state_cache_refusal()
-        .expect("the wide model is refused");
-    assert!(
-        reason.contains("indexer") && reason.contains("n-gram"),
-        "{reason}"
-    );
+    assert_eq!(model.state_cache_refusal(), None);
 }
 
 /// The next turn of a conversation restores the state kept at the boundary, indexer cache and
