@@ -164,6 +164,26 @@ Tensors that only the further file carries are ignored.
 The generic route reads this layout for a wide-residual model, DeepSeek V4.1 among them.
 Another model's further files are left unread, and the log says so.
 
+### Convert a checkpoint
+
+`loken convert` writes a GGUF file of a safetensors checkpoint that the generic route serves.
+The generic loader builds the same model from the file as from the checkpoint.
+
+| Element | Content |
+|---|---|
+| Keys and tensor names | Those the generic loader reads the checkpoint with |
+| Chat template | The checkpoint's `tokenizer_config.json`, else its `chat_template.jinja` |
+| Model name | The last segment of the checkpoint's Hugging Face id |
+| Query and key rows | Reordered when the architecture pairs rotary lanes otherwise than the checkpoint |
+| Routed experts | `--gate-up` and `--down`, the `--always-read` format when not given |
+| Other large matrices | `--always-read` |
+| Other tensors | F32 |
+
+No calibration applies, and the file holds every layer.
+A checkpoint is refused when a GGUF file cannot describe its model.
+That is a class without an output head, a token table or a final norm, or a class that runs the error-function GELU.
+A block-scaled checkpoint, which carries `inference/config.json`, is converted as the next section says.
+
 ### Convert DeepSeek V4.1
 
 `loken convert` writes a DeepSeek V4.1 file in llama.cpp's `deepseek41` layout.

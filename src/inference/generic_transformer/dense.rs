@@ -1093,6 +1093,59 @@ impl DenseCheckpoint {
         self.fp8.get(name).map(Fp8Tiles::stored_bytes)
     }
 
+    /// The values of the loader's tensor `name` decoded to F32, row-major, with its dimensions.
+    ///
+    /// The values are those the loader reads: in place, assembled, dequantised from fp8 tiles,
+    /// or computed from the configuration.
+    /// `None` when the checkpoint lists no such tensor.
+    pub(super) fn values_of(&self, name: &str) -> Result<Option<(Vec<usize>, Vec<f32>)>> {
+        if let Some((dtype, dims, bytes)) = self.assemble(name)? {
+            return decode_values(dtype, &bytes).map(|v| Some((dims, v)));
+        }
+        let stored = |(p, info): &(usize, TensorInfo)| -> Result<&[u8]> {
+            let part = &self.parts[*p];
+            let at = (part.content.tensor_data_offset + info.offset) as usize;
+            part.mmap
+                .get(at..at + info.size_in_bytes())
+                .ok_or_else(|| Error(format!("{name}: a tensor reaches past its shard")))
+        };
+        if let Some(t) = self.fp8.get(name) {
+            let mut values = Vec::with_capacity(t.pairs.len() * t.rows * t.cols);
+            for [bytes, scales] in &t.pairs {
+                let scales: Vec<f32> = stored(scales)?
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                values.extend(crate::tensor::blockscaled::dequant::dequant_fp8_blocked(
+                    stored(bytes)?,
+                    &scales,
+                    t.rows,
+                    t.cols,
+                    t.block,
+                ));
+            }
+            return Ok(Some((vec![t.pairs.len(), t.rows, t.cols], values)));
+        }
+        if let Some(info) = self.computed.0.tensor_infos.get(name) {
+            let at = info.offset as usize;
+            let bytes = self
+                .computed
+                .1
+                .get(at..at + info.size_in_bytes())
+                .ok_or_else(|| Error(format!("{name}: past the computed tensors")))?;
+            return decode_values(info.ggml_dtype, bytes)
+                .map(|v| Some((info.shape.dims().to_vec(), v)));
+        }
+        for (p, part) in self.parts.iter().enumerate() {
+            if let Some(info) = part.content.tensor_infos.get(name) {
+                let bytes = stored(&(p, info_clone(info)))?;
+                return decode_values(info.ggml_dtype, bytes)
+                    .map(|v| Some((info.shape.dims().to_vec(), v)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Bytes of the shards the fp8 tensors of the names that start with `prefix` are made of.
     pub(super) fn fp8_stored_bytes_under(&self, prefix: &str) -> u64 {
         self.fp8
@@ -1273,6 +1326,47 @@ fn fix_metadata(content: &mut Content, cfg: &AwqConfigJson) {
         content
             .metadata
             .insert(format!("{a}.shortconv.l_cache"), Value::U32(l_cache as u32));
+    }
+}
+
+/// The values `bytes` hold in `dtype`, decoded to F32.
+///
+/// A float type is read value by value, at any alignment.
+/// A block type is copied into blocks of its own alignment first.
+fn decode_values(dtype: GgmlDType, bytes: &[u8]) -> Result<Vec<f32>> {
+    let width = dtype.type_size();
+    match dtype {
+        GgmlDType::F32 => Ok(bytes
+            .chunks_exact(width)
+            .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+            .collect()),
+        GgmlDType::F16 => Ok(bytes
+            .chunks_exact(width)
+            .map(|v| half::f16::from_le_bytes([v[0], v[1]]).to_f32())
+            .collect()),
+        GgmlDType::BF16 => Ok(bytes
+            .chunks_exact(width)
+            .map(|v| half::bf16::from_le_bytes([v[0], v[1]]).to_f32())
+            .collect()),
+        _ => {
+            let blocks = bytes.len() / width;
+            let mut aligned = vec![0u64; bytes.len().div_ceil(8)];
+            // Safety: `aligned` holds at least `bytes.len()` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    aligned.as_mut_ptr() as *mut u8,
+                    bytes.len(),
+                )
+            };
+            // Safety: the view covers the bytes copied in.
+            let view =
+                unsafe { std::slice::from_raw_parts(aligned.as_ptr() as *const u8, bytes.len()) };
+            let mut values = vec![0f32; blocks * dtype.block_size()];
+            crate::tensor::quant_cpu::to_float_bytes(dtype, view, &mut values)
+                .map_err(|e| Error(e.to_string()))?;
+            Ok(values)
+        }
     }
 }
 

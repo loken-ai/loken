@@ -1,6 +1,7 @@
-//! A GGUF from a block-scaled safetensors checkpoint, calibrated and written a tensor at a time.
+//! A GGUF from a safetensors checkpoint, calibrated or not, written a tensor at a time.
 //!
 //! A plan lists the file's keys and its tensors in file order, each with where its bytes come from.
+//! A source gives a planned tensor's values by the name the plan names it by.
 //! A dense tensor is decoded to F32 and encoded in its planned format on the host.
 //! A stack of routed experts is quantised expert by expert with the calibration records it names.
 //! A table is decoded and encoded a run of rows at a time.
@@ -50,6 +51,56 @@ pub const LARGE_MATRIX: usize = 1 << 20;
 
 /// Experts quantised at once.
 const WORKERS: usize = 8;
+
+/// The checkpoint a plan's tensors are read from, by the names the plan gives them.
+pub trait ConvertSource: Sync {
+    /// The values of the tensor `name`, decoded to F32, row-major.
+    fn values(&self, name: &str) -> Result<Vec<f32>>;
+
+    /// Asks the kernel to read the tensor `name` ahead of its use.
+    fn will_need(&self, _name: &str) {}
+
+    /// The pieces of the 2-D table `name` in `dtype`, `step` rows a piece.
+    fn table_pieces<'a>(
+        &'a self,
+        name: &str,
+        _dtype: GgmlDType,
+        _step: usize,
+    ) -> Box<dyn Iterator<Item = Result<Vec<u8>>> + 'a> {
+        Box::new(std::iter::once(Err(Error::msg(format!(
+            "{name}: the checkpoint holds no table read by rows"
+        )))))
+    }
+}
+
+impl ConvertSource for BlockScaledCheckpoint {
+    fn values(&self, name: &str) -> Result<Vec<f32>> {
+        self.stored_values(name)
+    }
+
+    fn will_need(&self, name: &str) {
+        self.will_need_stored(name)
+    }
+
+    fn table_pieces<'a>(
+        &'a self,
+        name: &str,
+        dtype: GgmlDType,
+        step: usize,
+    ) -> Box<dyn Iterator<Item = Result<Vec<u8>>> + 'a> {
+        match self.table(name) {
+            Err(e) => Box::new(std::iter::once(Err(e))),
+            Ok(table) => {
+                table.advise_sequential();
+                let rows = table.n_rows();
+                Box::new((0..rows).step_by(step).map(move |start| {
+                    let end = (start + step).min(rows);
+                    from_float_bytes_parallel(dtype, &table.values(start..end))
+                }))
+            }
+        }
+    }
+}
 
 /// The format a tensor outside the routed experts is written in.
 ///
@@ -113,7 +164,7 @@ type SharedFactor = Arc<OnceLock<std::result::Result<Arc<Factor>, String>>>;
 
 /// What quantising an expert stack reads: the checkpoint and the calibration.
 struct Stacks<'a> {
-    src: &'a BlockScaledCheckpoint,
+    src: &'a dyn ConvertSource,
     records: &'a Records,
     recipe: Recipe,
     /// The factors of the shared records, by record name and column count.
@@ -196,7 +247,7 @@ impl Stacks<'_> {
             _ => None,
         };
         let encode = |name: &str| -> Result<Vec<u8>> {
-            let values = time(Stage::Dequant, || self.src.stored_values(name))?;
+            let values = time(Stage::Dequant, || self.src.values(name))?;
             quantize_projection_on(
                 dtype,
                 &values,
@@ -231,9 +282,9 @@ impl Stacks<'_> {
         (0..n).step_by(WORKERS).flat_map(move |start| {
             let end = (start + WORKERS).min(n);
             for e in end..(end + WORKERS).min(n) {
-                self.src.will_need_stored(&first[e]);
+                self.src.will_need(&first[e]);
                 if let Some(s) = second {
-                    self.src.will_need_stored(&s[e]);
+                    self.src.will_need(&s[e]);
                 }
             }
             // The shared factor is computed here, outside the parallel loop: computing it
@@ -266,34 +317,16 @@ impl Stacks<'_> {
     }
 }
 
-/// The pieces of the stored table `name` in `dtype`, `step` rows a piece.
-fn table_pieces<'a>(
-    src: &'a BlockScaledCheckpoint,
-    name: &str,
-    dtype: GgmlDType,
-    step: usize,
-) -> Box<dyn Iterator<Item = Result<Vec<u8>>> + 'a> {
-    match src.table(name) {
-        Err(e) => Box::new(std::iter::once(Err(e))),
-        Ok(table) => {
-            table.advise_sequential();
-            let rows = table.n_rows();
-            Box::new((0..rows).step_by(step).map(move |start| {
-                let end = (start + step).min(rows);
-                from_float_bytes_parallel(dtype, &table.values(start..end))
-            }))
-        }
-    }
-}
-
 /// Writes the file `plan` describes at `out`, reading `src` and quantising expert stacks with
 /// `records`, as `calibration::read` returns them, under `recipe`.
+///
+/// An expert without a record is quantised without importance.
 ///
 /// `after` counts the bytes the caller writes beside the file once it is done.
 /// The file is refused before its first byte when its disk cannot hold both.
 /// Returns the SHA-256 of the file, hashed as it was written.
 pub fn convert(
-    src: &BlockScaledCheckpoint,
+    src: &dyn ConvertSource,
     plan: &ConvertPlan,
     records: &Records,
     recipe: Recipe,
@@ -328,14 +361,14 @@ pub fn convert(
         let started = std::time::Instant::now();
         match produce {
             Produce::Dense(name) => {
-                let values = time(Stage::Dequant, || src.stored_values(name))?;
+                let values = time(Stage::Dequant, || src.values(name))?;
                 let bytes = time(Stage::HostEncode, || {
                     from_float_bytes_parallel(entry.dtype, &values)
                 })?;
                 time(Stage::Write, || writer.append(&bytes))?;
             }
             Produce::Product(a, b) => {
-                let (a, b) = (src.stored_values(a)?, src.stored_values(b)?);
+                let (a, b) = (src.values(a)?, src.values(b)?);
                 if a.len() != b.len() {
                     return Err(Error::msg(format!(
                         "{}: factors of {} and {} values",
@@ -355,7 +388,7 @@ pub fn convert(
                 let step = (*rows_per_piece).max(1);
                 let pieces = stored
                     .iter()
-                    .flat_map(|name| table_pieces(src, name, entry.dtype, step));
+                    .flat_map(|name| src.table_pieces(name, entry.dtype, step));
                 writer.append_parts(pieces)?;
             }
             Produce::Experts {

@@ -7,18 +7,22 @@
 //! goes away stops receiving, and the work still finishes.
 //!
 //! `POST /api/calibrate` serves the checkpoint over the texts the request carries and keeps the
-//! record under the store, by name. `POST /api/convert` writes a GGUF from a checkpoint and a record,
-//! and names it as a model in the store, servable at once.
+//! record under the store, by name. `POST /api/convert` writes a GGUF from a checkpoint, and names it
+//! as a model in the store, servable at once.
+//!
+//! A block-scaled checkpoint is converted with a calibration record, in llama.cpp's layout.
+//! Any other checkpoint the generic route reads is converted without one, in the generic loader's
+//! names and keys.
 
 use super::*;
 use crate::inference::engine::llm_engine as engine;
 use crate::inference::generic_transformer::wide_sparse_complete::{self as complete, Layout};
 use crate::inference::generic_transformer::wide_sparse_config::WideSparseMeta;
 use crate::inference::generic_transformer::{
-    wide_sparse_calibrate, wide_sparse_convert, BlockScaledCheckpoint,
+    dense_convert, wide_sparse_calibrate, wide_sparse_convert, BlockScaledCheckpoint,
 };
 use crate::inference::load::block_scaled_convert::{self, Formats};
-use crate::inference::load::calibrated::Recipe;
+use crate::inference::load::calibrated::{Recipe, Records};
 use crate::inference::load::{calibration, requantize::parse_dtype};
 use crate::tensor::quantized::GgmlDType;
 use std::path::PathBuf;
@@ -46,7 +50,9 @@ pub(crate) struct CalibrateRequest {
 pub(crate) struct ConvertRequest {
     /// The released checkpoint, by its Hugging Face id.
     pub model: String,
-    /// The record `/api/calibrate` wrote, by name. Not needed to complete a file.
+    /// The record `/api/calibrate` wrote, by name.
+    /// A block-scaled checkpoint needs one, except to complete a file.
+    /// Any other checkpoint is converted without one.
     #[serde(default)]
     pub calibration: Option<String>,
     /// An existing conversion, `name:tag`, to complete instead of converting again: its tensors
@@ -78,20 +84,39 @@ fn calibrations_dir(state: &APIServer) -> PathBuf {
     blobs.parent().unwrap_or(&blobs).join("calibrations")
 }
 
-/// The released checkpoint `model` names, which this conversion knows how to read.
-async fn checkpoint(state: &APIServer, model: &str) -> Result<PathBuf, ApiError> {
+/// The folder of the released checkpoint `model` names in the store.
+async fn checkpoint_dir(state: &APIServer, model: &str) -> Result<PathBuf, ApiError> {
     validate_model_id(model)?;
-    let dir = state
+    state
         .model_manager
         .resolve_path(model, "huggingface")
         .await
-        .map_err(|_| ApiError::NotFound(format!("no checkpoint {model} in the store")))?;
-    if !dir.join("inference").join("config.json").is_file() {
+        .map_err(|_| ApiError::NotFound(format!("no checkpoint {model} in the store")))
+}
+
+/// Whether `dir` is a block-scaled checkpoint: it carries the reference converter's arguments
+/// in `inference/config.json`.
+fn block_scaled(dir: &std::path::Path) -> bool {
+    dir.join("inference").join("config.json").is_file()
+}
+
+/// The released block-scaled checkpoint `model` names, which a calibration reads.
+async fn checkpoint(state: &APIServer, model: &str) -> Result<PathBuf, ApiError> {
+    let dir = checkpoint_dir(state, model).await?;
+    if !block_scaled(&dir) {
         return Err(ApiError::Validation(format!(
-            "{model}: calibrate and convert read a released DeepSeek V4.1 checkpoint, and this is not one"
+            "{model}: calibrate reads a block-scaled checkpoint, which carries \
+             inference/config.json, and this is not one"
         )));
     }
     Ok(dir)
+}
+
+/// The format `name` names, `default` when it names none.
+fn format_or(name: Option<&str>, default: GgmlDType) -> Result<GgmlDType, ApiError> {
+    name.map_or(Ok(default), |n| {
+        parse_dtype(n).ok_or_else(|| ApiError::Validation(format!("unknown format {n}")))
+    })
 }
 
 enum Msg {
@@ -300,8 +325,11 @@ pub(crate) async fn convert_model(
     State(state): State<APIServer>,
     Json(request): Json<ConvertRequest>,
 ) -> Result<Response, ApiError> {
-    let dir = checkpoint(&state, &request.model).await?;
+    let dir = checkpoint_dir(&state, &request.model).await?;
     validate_model_id(&request.name)?;
+    if !block_scaled(&dir) {
+        return convert_dense(state, request, dir);
+    }
     if let Some(existing) = request.complete.clone() {
         return complete_model(state, request, dir, existing).await;
     }
@@ -316,16 +344,11 @@ pub(crate) async fn convert_model(
             "no calibration '{calibration}'"
         )));
     }
-    let format = |name: Option<&str>, default: GgmlDType| -> Result<GgmlDType, ApiError> {
-        name.map_or(Ok(default), |n| {
-            parse_dtype(n).ok_or_else(|| ApiError::Validation(format!("unknown format {n}")))
-        })
-    };
     let defaults = Formats::default();
     let formats = Formats {
-        gate_up: format(request.gate_up.as_deref(), defaults.gate_up)?,
-        down: format(request.down.as_deref(), defaults.down)?,
-        always_read: format(request.always_read.as_deref(), defaults.always_read)?,
+        gate_up: format_or(request.gate_up.as_deref(), defaults.gate_up)?,
+        down: format_or(request.down.as_deref(), defaults.down)?,
+        always_read: format_or(request.always_read.as_deref(), defaults.always_read)?,
     };
     let recipe = Recipe {
         min_rows: request.min_rows.unwrap_or(8),
@@ -428,6 +451,88 @@ pub(crate) async fn convert_model(
                 let _ = std::fs::remove_file(w);
                 let _ = std::fs::remove_file(w.with_extension("gguf.partial"));
             }
+        }
+        outcome.map(|()| "success".to_string())
+    }))
+}
+
+/// Convert the checkpoint in `dir`, which the generic route reads, into `request.name`.
+///
+/// The file holds the tensors and keys the generic loader reads the checkpoint with.
+/// No calibration applies: an expert format not asked takes the always-read format.
+fn convert_dense(
+    state: APIServer,
+    request: ConvertRequest,
+    dir: PathBuf,
+) -> Result<Response, ApiError> {
+    let model = &request.model;
+    let refused = if request.calibration.is_some() {
+        Some("a calibration record")
+    } else if request.complete.is_some() {
+        Some("completing a conversion")
+    } else if request.layers.is_some() {
+        Some("a partial file")
+    } else {
+        None
+    };
+    if let Some(what) = refused {
+        return Err(ApiError::Validation(format!(
+            "{model}: {what} applies to a block-scaled checkpoint, and this is not one"
+        )));
+    }
+    let path = dir.to_string_lossy().to_string();
+    if crate::inference::load::awq_loader::find_dense_model_dir(&path).is_none() {
+        return Err(ApiError::Validation(format!(
+            "{model}: convert reads a block-scaled checkpoint or a dense checkpoint the generic \
+             route serves, and this is neither"
+        )));
+    }
+    let always_read = format_or(
+        request.always_read.as_deref(),
+        Formats::default().always_read,
+    )?;
+    let formats = Formats {
+        gate_up: format_or(request.gate_up.as_deref(), always_read)?,
+        down: format_or(request.down.as_deref(), always_read)?,
+        always_read,
+    };
+    let recipe = Recipe {
+        min_rows: request.min_rows.unwrap_or(8),
+        damping: request.damping.unwrap_or(1.0),
+    };
+    let manager = state.model_manager.clone();
+    let blobs = manager.ollama().blobs_dir();
+    std::fs::create_dir_all(&blobs).map_err(|e| ApiError::Internal(format!("blobs dir: {e}")))?;
+    let work = work_file(&blobs, "convert");
+    let first = format!("converting {model} into '{}'", request.name);
+    let name = request.name.clone();
+    let checkpoint_id = request.model.clone();
+    Ok(detached(request.stream, first, move |progress| {
+        let run = || -> std::result::Result<(), String> {
+            let src = dense_convert::DenseSource::open(&dir).map_err(|e| e.to_string())?;
+            let plan = dense_convert::plan(
+                &src,
+                formats,
+                wide_sparse_convert::model_name(&checkpoint_id),
+            )
+            .map_err(|e| e.to_string())?;
+            let digest = block_scaled_convert::convert(
+                &src,
+                &plan,
+                &Records::new(),
+                recipe,
+                &work,
+                0,
+                &|done, total, _name| progress(done, total, "converting tensors"),
+            )
+            .map_err(|e| e.to_string())?;
+            progress(0, 0, "writing manifest");
+            ollama::store_gguf_with_digest(manager.ollama(), &work, &digest, &name, [None; 4])
+        };
+        let outcome = run();
+        if outcome.is_err() {
+            let _ = std::fs::remove_file(&work);
+            let _ = std::fs::remove_file(work.with_extension("gguf.partial"));
         }
         outcome.map(|()| "success".to_string())
     }))

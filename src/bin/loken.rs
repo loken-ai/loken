@@ -139,12 +139,13 @@ enum Commands {
         rows: Option<usize>,
     },
 
-    /// Have the daemon write a calibrated GGUF of a checkpoint and name it as a model
+    /// Have the daemon write a GGUF of a checkpoint and name it as a model
     Convert {
         /// The released checkpoint, by its Hugging Face id
         model: String,
-        /// The calibration record, by the name `calibrate` gave it
-        #[arg(short, long, required_unless_present = "complete")]
+        /// The calibration record, by the name `calibrate` gave it; a block-scaled checkpoint
+        /// needs one, any other checkpoint is converted without one
+        #[arg(short, long)]
         calibration: Option<String>,
         /// Complete this existing conversion, name:tag, instead of converting again: carry its
         /// tensors and keys byte for byte, add the checkpoint's draft, lay it out for reading
@@ -153,10 +154,12 @@ enum Commands {
         /// The model to create, name:tag
         #[arg(short, long)]
         name: String,
-        /// Format of the routed experts' gate and up projections
+        /// Format of the routed experts' gate and up projections; without a calibration, the
+        /// always-read format by default
         #[arg(long)]
         gate_up: Option<String>,
-        /// Format of the routed experts' down projection
+        /// Format of the routed experts' down projection; without a calibration, the
+        /// always-read format by default
         #[arg(long)]
         down: Option<String>,
         /// Format of every large weight a token always reads: attention, shared expert,

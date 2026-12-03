@@ -6,6 +6,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Added
 
+- Models: convert any safetensors checkpoint the generic route serves to GGUF.
 - Models: serve GLM-5.3 from the GGUF files llama.cpp writes.
 - Models: read and write IQ2_XS tensors.
 - Models: serve Mistral Large 4 from the GGUF files llama.cpp writes.
