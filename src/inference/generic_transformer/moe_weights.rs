@@ -1104,6 +1104,12 @@ pub struct MoeWeights {
     pub n_experts: usize,
     pub n_experts_used: usize,
     pub expert_ffn_dim: usize,
+    /// The routed experts read a narrower input than the router: this maps the block's width
+    /// to theirs. `None` leaves the experts on the router's own input.
+    pub routed_down: Option<QMatMul>,
+    /// Maps the routed experts' weighted sum back to the block's width, set beside
+    /// [`Self@routed_down`].
+    pub routed_up: Option<QMatMul>,
     /// Standard MoE (granitemoe): router reads the already-normed hidden directly
     /// - skip the internal rms_norm*gate_inp_scale (which is Gemma4-only).
     pub router_prenormed: bool,
@@ -1284,6 +1290,10 @@ impl MoeWeights {
             && !self.up_relu2
             && self.shared_expert.is_none()
             && self.decode_slots.is_some()
+            // A layer that narrows its experts reads their sum through a projection, so the
+            // residual cannot join before it.
+            && self.routed_down.is_none()
+            && self.routed_up.is_none()
     }
 
     /// [`Self::forward_rows`] for a single token, its output already added to `residual`
@@ -1554,10 +1564,20 @@ impl MoeWeights {
         add_after: Option<&Tensor>,
         shared_projected: &mut Option<Tensor>,
     ) -> Result<Tensor> {
-        let (xs, topk_ids, topk_weights_scaled) =
-            (&routed.xs, &routed.topk_ids, &routed.topk_weights_scaled);
-        let (num_tokens, hidden_dim, t_route) =
-            (routed.num_tokens, routed.hidden_dim, routed.t_route);
+        let (topk_ids, topk_weights_scaled) = (&routed.topk_ids, &routed.topk_weights_scaled);
+        let (num_tokens, t_route) = (routed.num_tokens, routed.t_route);
+        // The rows the routed experts read: the block's input through `routed_down`, which
+        // narrows it, when the layer carries that projection.
+        // The router keeps the block's own input, as does the shared expert.
+        let narrowed: Option<Tensor> = match self.routed_down.as_ref() {
+            None => None,
+            Some(down) => Some(down.forward(&routed.xs)?),
+        };
+        // The width the expert stacks read, and answer in before they are widened back.
+        let (xs, expert_dim) = match &narrowed {
+            Some(t) => (t, t.dim(1)?),
+            None => (&routed.xs, routed.hidden_dim),
+        };
         // Which arrangement, not which hardware. True only on the host either way -
         // the two spellings agree on every device - but the question being asked here
         // is the shape of the expert loop, so it is asked in those terms.
@@ -1635,7 +1655,7 @@ impl MoeWeights {
             if tier.records(&xs.device()) {
                 let pending = tier.graph_begin(self, xs, topk_ids, topk_weights_scaled)?;
                 if let Some(shared) = &self.shared_expert {
-                    *shared_projected = shared.project(xs)?;
+                    *shared_projected = shared.project(&routed.xs)?;
                 }
                 tier.graph_end(pending)?
             } else {
@@ -1666,7 +1686,7 @@ impl MoeWeights {
                 tier.decode_rows(self, xs, topk_ids, topk_weights_scaled)?
             }
         } else if on_cpu {
-            self.forward_cpu(xs, topk_ids, topk_weights_scaled, num_tokens, hidden_dim)?
+            self.forward_cpu(xs, topk_ids, topk_weights_scaled, num_tokens, expert_dim)?
         } else {
             self.forward_cuda(
                 xs,
@@ -1678,6 +1698,12 @@ impl MoeWeights {
                 add_after,
                 None,
             )?
+        };
+        // The weighted sum back to the block's width, when the layer narrowed what the experts
+        // read.
+        let expert_rows = match self.routed_up.as_ref() {
+            None => expert_rows,
+            Some(up) => up.forward(&expert_rows)?,
         };
         Ok(expert_rows)
     }
@@ -2491,6 +2517,8 @@ mod clamped_swiglu_tests {
                 down_exps_f32: cache.then(|| dense(&down)),
                 tier: None,
                 block_scaled: None,
+                routed_down: None,
+                routed_up: None,
             }
         };
         let input =
@@ -2564,6 +2592,8 @@ mod clamped_swiglu_tests {
                 down_exps_f32: None,
                 tier: None,
                 block_scaled: None,
+                routed_down: None,
+                routed_up: None,
             }
         };
         let whole = build(0, experts);
@@ -2684,6 +2714,8 @@ mod clamped_swiglu_tests {
                 tier: None,
                 block_scaled: None,
                 down_exps_f32: None,
+                routed_down: None,
+                routed_up: None,
             };
             let xs = values(tokens * hidden, 26, 1.0);
             let input = Tensor::from_vec(xs.clone(), (1, tokens, hidden), &dev).unwrap();
@@ -2834,6 +2866,8 @@ mod clamped_swiglu_tests {
             tier: None,
             block_scaled: None,
             down_exps_f32: None,
+            routed_down: None,
+            routed_up: None,
         };
         let xs = values(tokens * hidden, 36, 1.0);
         let input = Tensor::from_vec(xs.clone(), (1, tokens, hidden), dev).unwrap();
@@ -2946,6 +2980,8 @@ mod clamped_swiglu_tests {
             tier: None,
             block_scaled: None,
             down_exps_f32: None,
+            routed_down: None,
+            routed_up: None,
         };
         let xs = values(tokens * hidden, 19, 1.0);
         let input = Tensor::from_vec(xs.clone(), (1, tokens, hidden), &dev).unwrap();
@@ -3068,6 +3104,8 @@ mod clamped_swiglu_tests {
             tier: None,
             block_scaled: None,
             down_exps_f32: None,
+            routed_down: None,
+            routed_up: None,
         };
         let xs = values(tokens * hidden, 25, 1.0);
         let input = Tensor::from_vec(xs.clone(), (1, tokens, hidden), &dev).unwrap();
@@ -3262,6 +3300,8 @@ mod clamped_swiglu_tests {
             tier: None,
             block_scaled: Some(set.clone()),
             down_exps_f32: None,
+            routed_down: None,
+            routed_up: None,
         };
         let xs = values(tokens * hidden, 42, 1.0);
         let input = Tensor::from_vec(xs.clone(), (1, tokens, hidden), &dev).unwrap();
@@ -3348,6 +3388,142 @@ mod clamped_swiglu_tests {
             bounded.iter().all(|v| v.abs() <= reach * (1.0 + 1e-6)),
             "a value past {reach}"
         );
+    }
+
+    /// A layer that narrows its experts through `routed_down` and widens their sum through
+    /// `routed_up` gives what the router, the narrowed experts and the widened sum give written
+    /// out in plain operations.
+    #[test]
+    fn routed_down_up_narrow_and_widen_the_experts() {
+        let (experts, used, hidden, expert_dim, ffn, tokens) =
+            (4usize, 2usize, 16usize, 8usize, 8usize, 3usize);
+        let dev = Device::Cpu;
+        // Router reads the block's input (16 wide).
+        let router = values(experts * hidden, 61, 0.5);
+        // routed_down maps 16 to 8.
+        let down_w = values(expert_dim * hidden, 62, 1.0);
+        // routed_up maps 8 to 16.
+        let up_w = values(hidden * expert_dim, 63, 1.0);
+        // gate_up stacks: [experts, 2*ffn, expert_dim]
+        let gu = values(experts * 2 * ffn * expert_dim, 64, 1.0);
+        // down stacks: [experts, expert_dim, ffn]
+        let dw = values(experts * expert_dim * ffn, 65, 1.0);
+        let t =
+            |v: &[f32], shape: (usize, usize)| Tensor::from_vec(v.to_vec(), shape, &dev).unwrap();
+        let t3 = |v: &[f32], shape: (usize, usize, usize)| {
+            Tensor::from_vec(v.to_vec(), shape, &dev).unwrap()
+        };
+        let moe = MoeWeights {
+            gate_inp: QMatMul::Tensor(t(&router, (experts, hidden))),
+            gate_inp_scale: Tensor::ones(hidden, DType::F32, &dev).unwrap(),
+            gate_inp_bias: None,
+            gate_exps_bias: None,
+            up_exps_bias: None,
+            down_exps_bias: None,
+            swiglu_clamp: None,
+            swiglu_limit: None,
+            gate_up_exps: Some(Arc::new(
+                QTensor::quantize_onto(
+                    &t3(&gu, (experts, 2 * ffn, expert_dim)), GgmlDType::F32, &dev
+                ).unwrap(),
+            )),
+            down_exps: Arc::new(
+                QTensor::quantize_onto(
+                    &t3(&dw, (experts, expert_dim, ffn)), GgmlDType::F32, &dev
+                ).unwrap(),
+            ),
+            gate_exps_sep: None,
+            up_exps_sep: None,
+            down_exps_scale: None,
+            decode_slots: None,
+            n_experts: experts,
+            shards: Vec::new(),
+            local: None,
+            n_experts_used: used,
+            expert_ffn_dim: ffn,
+            router_prenormed: true,
+            use_silu: false,
+            gelu: true,
+            norm_topk: true,
+            sigmoid_routing: None,
+            up_relu2: false,
+            shared_expert: None,
+            gate_up_exps_f32: Some(Arc::new(t3(&gu, (experts, 2 * ffn, expert_dim)))),
+            down_exps_f32: Some(Arc::new(t3(&dw, (experts, expert_dim, ffn)))),
+            tier: None,
+            block_scaled: None,
+            routed_down: Some(
+                super::super::projection::QMatMul::from_qtensor(
+                    QTensor::quantize_onto(
+                        &t(&down_w, (expert_dim, hidden)), GgmlDType::F32, &dev
+                    ).unwrap(),
+                ).unwrap(),
+            ),
+            routed_up: Some(
+                super::super::projection::QMatMul::from_qtensor(
+                    QTensor::quantize_onto(
+                        &t(&up_w, (hidden, expert_dim)), GgmlDType::F32, &dev
+                    ).unwrap(),
+                ).unwrap(),
+            ),
+        };
+        let xs = values(tokens * hidden, 66, 1.0);
+        let input = Tensor::from_vec(xs.clone(), (1, tokens, hidden), &dev).unwrap();
+        let got = moe
+            .forward(&input, &input, hidden, 1e-5, false)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        // The same computation written out: router on 16, experts on 8, sum widened to 16.
+        let gelu = |x: f32|
+            0.5 * x
+            * (
+                1.0
+                + ((2.0f32 / std::f32::consts::PI).sqrt()
+                    * (x + 0.044715 * x * x * x)).tanh()
+            );
+        let mut want = vec![0f32; tokens * hidden];
+        for tok in 0..tokens {
+            let x = &xs[tok * hidden..(tok + 1) * hidden];
+            // Router logits on the 16-wide input.
+            let logits = matvec(&router, x, experts);
+            // Softmax top-k with renormalisation.
+            let mut order: Vec<usize> = (0..experts).collect();
+            order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            let chosen = &order[..used];
+            let m = logits[chosen[0]];
+            let z: f32 = chosen.iter().map(|&e| (logits[e] - m).exp()).sum();
+            // Narrow the input through routed_down.
+            let narrowed = matvec(&down_w, x, expert_dim);
+            // Weighted sum of expert outputs in 8-wide.
+            let mut sum8 = vec![0f32; expert_dim];
+            for &e in chosen {
+                let w = (logits[e] - m).exp() / z;
+                // Gate is first ffn rows, up is second ffn rows of the fused stack.
+                let gate_off = e * 2 * ffn * expert_dim;
+                let up_off = gate_off + ffn * expert_dim;
+                let g = matvec(&gu[gate_off..gate_off + ffn * expert_dim], &narrowed, ffn);
+                let u = matvec(&gu[up_off..up_off + ffn * expert_dim], &narrowed, ffn);
+                let h: Vec<f32> = (0..ffn).map(|i| gelu(g[i]) * u[i]).collect();
+                let d = matvec(&dw[e * expert_dim * ffn..(e + 1) * expert_dim * ffn], &h, expert_dim);
+                for c in 0..expert_dim {
+                    sum8[c] += w * d[c];
+                }
+            }
+            // Widen the weighted sum through routed_up.
+            let out16 = matvec(&up_w, &sum8, hidden);
+            for c in 0..hidden {
+                want[tok * hidden + c] = out16[c];
+            }
+        }
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(worst <= 1e-4, "max diff {worst}");
     }
 }
 

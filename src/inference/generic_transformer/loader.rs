@@ -2925,6 +2925,9 @@ fn build_generic_layer(
             local: None,
             n_experts_used: flags.n_experts_used,
             expert_ffn_dim: flags.expert_ffn_dim,
+            // The loader reads no narrower routed input yet, so every model keeps the router's.
+            routed_down: None,
+            routed_up: None,
             router_prenormed,
             use_silu,
             // Real activation, decoupled from the use_silu layout flag.

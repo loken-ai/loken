@@ -5210,6 +5210,8 @@ mod tests {
             local: None,
             n_experts_used: used,
             expert_ffn_dim: ffn,
+            routed_down: None,
+            routed_up: None,
             router_prenormed: true,
             use_silu: true,
             gelu: false,
