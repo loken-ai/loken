@@ -2240,6 +2240,11 @@ impl APIServer {
     fn read_chat_format(&self, model_id: &str) -> chat_prompt::ChatFormat {
         self.read_ollama_chat_format(model_id)
             .or_else(|| {
+                // A hub repository read with a selector answers from the GGUF the load reads.
+                self.hub_gguf(model_id, &self.config_for_model(model_id))
+                    .map(|p| chat_prompt::path_chat_format(&p))
+            })
+            .or_else(|| {
                 let hf = crate::inference::load::huggingface_manager::HuggingFaceManager::new(
                     PathBuf::from(&self.huggingface_models_dir),
                 );
