@@ -268,8 +268,22 @@ impl Mla {
     }
 
     /// Values of a cached token's row.
-    fn row_width(&self) -> usize {
+    pub(super) fn row_width(&self) -> usize {
         self.meta.kv_lora_rank + self.meta.rope_dim
+    }
+
+    /// Values of a cached token's indexer key, `0` on a layer that runs no indexer.
+    pub(super) fn index_width(&self) -> usize {
+        self.indexer.as_ref().map_or(0, |ix| ix.head_dim)
+    }
+
+    /// Whether this layer attends over the latent rows `source` projects and leaves for the
+    /// later layers.
+    pub(super) fn reads_rows_of(&self, source: &Mla) -> bool {
+        match (&self.w.latent, &source.published) {
+            (LatentRows::Shared(cell), Some(left)) => Arc::ptr_eq(cell, left),
+            _ => false,
+        }
     }
 
     /// Width of the heads' values side by side.
@@ -303,7 +317,7 @@ impl Mla {
     /// Drop the tokens from position `len` on: the cache then holds the first `len` tokens.
     pub fn truncate(&mut self, len: usize) {
         let width = self.row_width();
-        let index_width = self.indexer.as_ref().map_or(0, |ix| ix.head_dim);
+        let index_width = self.index_width();
         if let Some(state) = self.state.as_mut().filter(|s| s.len > len) {
             state.len = len;
             state.rows.truncate(len * width);

@@ -17,6 +17,10 @@
 //!
 //! - A latent attention layer keeps its token count and its window of key rows in the
 //!   manifest.
+//! - A latent attention layer that caches 1 latent row per token keeps the rows and indexer
+//!   keys of a block's tokens in the block, and the rest in the manifest.
+//!   A layer that reads another's latent rows keeps none of them.
+//!   A restore gives it the rows of the layer it reads.
 //! - A compressed band layer keeps its compressed rows and index keys of a block's groups in
 //!   the block, and the rest of its state in the manifest.
 //!   A block is then a whole number of groups at every compression ratio.
@@ -37,6 +41,7 @@
 use super::compressed_band::BandState;
 use super::latent_mqa::LatentMqaState;
 use super::mixer::{ConvState, Mixer, MixerState, SsmState};
+use super::mla::MlaState;
 use super::packed_rows::Grid;
 use super::*;
 use crate::inference::cache::state_disk::{Entry, PrefixKeys, StateStore};
@@ -56,6 +61,9 @@ const LATENT_TAG: u8 = 4;
 
 /// The tag of a compressed band layer in a manifest.
 const BAND_TAG: u8 = 5;
+
+/// The tag of a latent row cache layer in a manifest.
+const LATENT_CACHE_TAG: u8 = 6;
 
 /// What a layer contributes to a stored state, fixed by the layer and not by the position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +96,19 @@ pub(crate) enum StateKind {
         /// Values of an index key, `0` on a layer that keeps none.
         index: usize,
     },
+    /// Latent attention that caches 1 latent row per token.
+    ///
+    /// The rows and indexer keys of a block's tokens are in the block.
+    /// The token count and the rows past the last whole block are in the manifest.
+    LatentCache {
+        /// Values of a latent row and its position key, `0` on a layer that reads another's.
+        row: usize,
+        /// Values of an indexer key, `0` on a layer that runs no indexer.
+        index: usize,
+        /// The layer whose latent rows this layer attends over: itself when it projects its
+        /// own.
+        source: usize,
+    },
 }
 
 impl StateKind {
@@ -99,6 +120,7 @@ impl StateKind {
             StateKind::Mixer => 3,
             StateKind::Latent { .. } => LATENT_TAG,
             StateKind::Band { .. } => BAND_TAG,
+            StateKind::LatentCache { .. } => LATENT_CACHE_TAG,
         }
     }
 
@@ -112,13 +134,26 @@ impl StateKind {
                 compressed,
                 index,
             } => Some([row, ratio, compressed, index]),
+            StateKind::LatentCache { row, index, source } => Some([row, index, source, 0]),
             _ => None,
         }
     }
 
     /// The kind has rows in the blocks.
     fn in_blocks(self) -> bool {
-        matches!(self, StateKind::Global | StateKind::Band { .. })
+        match self {
+            StateKind::Global | StateKind::Band { .. } => true,
+            StateKind::LatentCache { row, index, .. } => row + index > 0,
+            _ => false,
+        }
+    }
+
+    /// The layer whose latent rows a layer of this kind reads, when it keeps none of its own.
+    fn rows_source(self) -> Option<usize> {
+        match self {
+            StateKind::LatentCache { row: 0, source, .. } => Some(source),
+            _ => None,
+        }
     }
 
     /// The tokens 1 compressed row pools, for a band layer that builds compressed rows.
@@ -192,6 +227,21 @@ struct BandHeld {
     filling: Vec<f32>,
 }
 
+/// What a latent row cache layer keeps at a position, but the rows of the whole blocks.
+#[derive(Clone)]
+struct LatentCacheHeld {
+    /// Tokens held.
+    len: usize,
+    /// The latent rows past the last whole block; empty on a layer that reads another's.
+    rows: Vec<f32>,
+    /// The indexer keys past the last whole block; empty on a layer without an indexer.
+    index: Vec<f32>,
+    /// The layer whose rows a layer that keeps none of its own reads.
+    source: Option<usize>,
+    /// Whether the layer has rows or indexer keys in the blocks.
+    blocked: bool,
+}
+
 #[derive(Clone)]
 enum Held {
     Nothing,
@@ -200,6 +250,7 @@ enum Held {
     Mixer(MixerHost),
     Latent(WindowHeld),
     Band(BandHeld),
+    LatentCache(LatentCacheHeld),
 }
 
 /// A model's state after `pos` tokens, copied to the host: all of it but the blocks.
@@ -329,6 +380,7 @@ impl Point {
                     window(&b.window)
                         + ((b.compressed.len() + b.index.len() + b.filling.len()) * 4) as u64
                 }
+                Held::LatentCache(c) => ((c.rows.len() + c.index.len()) * 4) as u64,
             })
             .sum();
         let draft = self.draft.as_ref().map_or(0, |d| {
@@ -357,6 +409,12 @@ fn fits_in_memory(point_bytes: u64, room: u64) -> bool {
 /// encoded manifest, its sealed form and the store's copy beside the point.
 fn memory_for_write(point_bytes: u64) -> u64 {
     point_bytes.saturating_mul(3)
+}
+
+/// The host memory a copy of blocks whose rows take `block_bytes` as f32 takes: the rows read and
+/// their encoded form.
+fn memory_for_blocks(block_bytes: u64) -> u64 {
+    block_bytes.saturating_mul(2)
 }
 
 fn dtype_code(d: DType) -> Result<u8> {
@@ -732,6 +790,30 @@ impl Layout {
     fn compression_ratios(&self) -> impl Iterator<Item = usize> + '_ {
         self.kinds.iter().filter_map(|k| k.compression_ratio())
     }
+
+    /// The host bytes 1 token adds to the blocks, read as f32.
+    ///
+    /// A global layer adds both rows.
+    /// A band layer adds its share of a compressed row and an index key.
+    /// A latent row cache layer adds its latent row and its indexer key.
+    fn token_bytes(&self) -> usize {
+        let f32_bytes = std::mem::size_of::<f32>();
+        self.kinds
+            .iter()
+            .zip(&self.geometry)
+            .map(|(k, (n_kv, hd))| match *k {
+                StateKind::Global => 2 * n_kv * hd * f32_bytes,
+                StateKind::Band {
+                    ratio,
+                    compressed,
+                    index,
+                    ..
+                } => ((compressed + index) * f32_bytes).div_ceil(ratio),
+                StateKind::LatentCache { row, index, .. } => (row + index) * f32_bytes,
+                _ => 0,
+            })
+            .sum()
+    }
 }
 
 fn encode_manifest(identity: &[u8; 32], layout: &Layout, p: &Point) -> Vec<u8> {
@@ -787,6 +869,12 @@ fn encode_manifest(identity: &[u8; 32], layout: &Layout, p: &Point) -> Vec<u8> {
                 w.grid(Grid::Fp4Pow2, &h.index);
                 w.u64(h.filling.len());
                 w.raw(&h.filling);
+            }
+            Held::LatentCache(h) => {
+                w.u8(LATENT_CACHE_TAG);
+                w.u64(h.len);
+                w.packed(&h.rows);
+                w.packed(&h.index);
             }
         }
     }
@@ -1029,6 +1117,27 @@ fn decode_manifest(bytes: &[u8], identity: &[u8; 32], layout: &Layout) -> AnyRes
                     filling,
                 })
             }
+            StateKind::LatentCache { row, index, .. } => {
+                let len = r.u64()?;
+                if len != pos {
+                    bail!("state cache: layer {il} holds {len} tokens in a {pos}-token state");
+                }
+                // The blocks hold the rows of the whole blocks, the manifest the rest.
+                let tail = pos % layout.block_tokens;
+                let size = |width: usize| {
+                    tail.checked_mul(width)
+                        .ok_or_else(|| anyhow!("state cache: size"))
+                };
+                let rows = r.packed(size(*row)?)?;
+                let index = r.packed(size(*index)?)?;
+                Held::LatentCache(LatentCacheHeld {
+                    len,
+                    rows,
+                    index,
+                    source: kind.rows_source(),
+                    blocked: kind.in_blocks(),
+                })
+            }
         });
     }
     let extras = if layout.wide {
@@ -1074,6 +1183,7 @@ fn encode_block(rows: &[(Vec<f32>, Vec<f32>)], layout: &Layout) -> Vec<u8> {
                 w.grid(Grid::Fp4Scaled, a);
                 w.grid(Grid::Fp4Pow2, b);
             }
+            // A global layer's K and V rows, or a latent layer's rows and indexer keys.
             _ => {
                 w.packed(a);
                 w.packed(b);
@@ -1115,6 +1225,10 @@ fn decode_block(bytes: &[u8], layout: &Layout) -> AnyResult<Vec<(Vec<f32>, Vec<f
                     bail!("state cache: layer {il} has another row geometry");
                 }
                 (rows, keys)
+            }
+            StateKind::LatentCache { row, index, .. } => {
+                let g = layout.block_tokens;
+                (r.packed(g * row)?, r.packed(g * index)?)
             }
             _ => {
                 let (n_kv, hd) = layout.geometry[il];
@@ -1263,7 +1377,8 @@ impl GenericHeteroTransformer {
         let kinds = self
             .layers
             .iter()
-            .map(|l| match &l.mixer {
+            .enumerate()
+            .map(|(il, l)| match &l.mixer {
                 Mixer::Attention if l.kv_cache.is_windowed() => StateKind::Window,
                 Mixer::Attention => StateKind::Global,
                 Mixer::Absent => StateKind::Nothing,
@@ -1279,6 +1394,7 @@ impl GenericHeteroTransformer {
                         index,
                     }
                 }
+                Mixer::Mla(m) => self.latent_cache_kind(il, m),
                 _ => StateKind::Mixer,
             })
             .collect();
@@ -1292,6 +1408,20 @@ impl GenericHeteroTransformer {
             geometry,
             block_tokens,
             wide: self.output_hyper.is_some(),
+        }
+    }
+
+    /// The kind of layer `il`, whose latent attention `m` caches 1 latent row per token.
+    /// A layer that reads the rows of an earlier layer stores none of them.
+    fn latent_cache_kind(&self, il: usize, m: &super::mla::Mla) -> StateKind {
+        let source = self.layers[..il].iter().position(|s| match &s.mixer {
+            Mixer::Mla(src) => m.reads_rows_of(src),
+            _ => false,
+        });
+        StateKind::LatentCache {
+            row: if source.is_some() { 0 } else { m.row_width() },
+            index: m.index_width(),
+            source: source.unwrap_or(il),
         }
     }
 
@@ -1362,24 +1492,8 @@ impl GenericHeteroTransformer {
             h.update(b"wide extras");
         }
         let identity: [u8; 32] = h.finalize().into();
-        // What one token adds to the blocks: both rows of every global layer, at the widest
-        // element a cache holds, and a band layer's share of a compressed row and index key.
-        let f32_bytes = std::mem::size_of::<f32>();
-        let token_bytes: usize = probe
-            .kinds
-            .iter()
-            .zip(&probe.geometry)
-            .map(|(k, (n_kv, hd))| match *k {
-                StateKind::Global => 2 * n_kv * hd * f32_bytes,
-                StateKind::Band {
-                    ratio,
-                    compressed,
-                    index,
-                    ..
-                } => ((compressed + index) * f32_bytes).div_ceil(ratio),
-                _ => 0,
-            })
-            .sum();
+        // What one token adds to the blocks, at the widest element a cache holds.
+        let token_bytes = probe.token_bytes();
         // A block holds whole groups of every band layer: a multiple of every ratio.
         let granule = probe
             .compression_ratios()
@@ -1441,6 +1555,9 @@ impl GenericHeteroTransformer {
                 StateKind::Window => Held::Window(live_rows(l, 0, resident_len(l))?),
                 StateKind::Latent { .. } | StateKind::Band { .. } => {
                     latent_held(*kind, l.mixer.snapshot()?.as_ref(), pos, g)?
+                }
+                StateKind::LatentCache { .. } => {
+                    latent_cache_held(*kind, latent_cache_of(l), pos, g)?
                 }
             });
         }
@@ -1646,6 +1763,26 @@ impl GenericHeteroTransformer {
                         };
                         rows.push((cut(&s.compressed, compressed)?, cut(&s.index_keys, index)?));
                     }
+                    StateKind::LatentCache { row, index, .. } if row + index > 0 => {
+                        let s = latent_cache_of(l).ok_or_else(|| {
+                            crate::tensor::Error::msg(
+                                "state cache: a latent layer holds no rows".to_string(),
+                            )
+                        })?;
+                        // The tokens of block `b`.
+                        let tokens = b * g..(b + 1) * g;
+                        let cut = |all: &[f32], width: usize| -> Result<Vec<f32>> {
+                            // MEMORY: budget the blocks' bytes checked in `save` before the copy.
+                            all.get(tokens.start * width..tokens.end * width)
+                                .map(<[f32]>::to_vec)
+                                .ok_or_else(|| {
+                                    crate::tensor::Error::msg(format!(
+                                        "state cache: a latent layer holds no rows for block {b}"
+                                    ))
+                                })
+                        };
+                        rows.push((cut(&s.rows, row)?, cut(&s.index_keys, index)?));
+                    }
                     _ => {}
                 }
             }
@@ -1662,11 +1799,17 @@ impl GenericHeteroTransformer {
     ) -> Result<Vec<super::LayerKvSnapshot>> {
         // The pair of the next layer with rows in the blocks.
         let mut slot = 0;
-        self.layers
-            .iter()
-            .zip(&point.layers)
-            .map(|(l, held)| held_snapshot(l, held, blocks, &mut slot))
-            .collect()
+        let mut out: Vec<super::LayerKvSnapshot> = Vec::with_capacity(self.layers.len());
+        for (l, held) in self.layers.iter().zip(&point.layers) {
+            // A latent layer that keeps no rows reads those of an earlier layer's snapshot.
+            let source = held_rows_source(held)
+                .and_then(|j| out.get(j))
+                .and_then(snapshot_latent_cache)
+                .map(|s| s.rows.as_slice());
+            let snap = held_snapshot(l, held, blocks, &mut slot, source)?;
+            out.push(snap);
+        }
+        Ok(out)
     }
 
     /// Makes `point`, with the rows of `blocks` before its tail, the resident state.
@@ -1689,9 +1832,10 @@ impl GenericHeteroTransformer {
         self.reserve_context(point.pos);
         // A layer is restored before the next one is read: the card holds 1 layer's copy at most.
         let mut slot = 0;
-        for (l, held) in self.layers.iter_mut().zip(&point.layers) {
+        for (il, held) in point.layers.iter().enumerate().take(self.layers.len()) {
             let snap = match held {
                 Held::Global(tail) => {
+                    let l = &mut self.layers[il];
                     let (k, v) = joined_rows(blocks, slot, (&tail.k, &tail.v));
                     slot += 1;
                     if restore_q8_rows(l, &k, &v)? || restore_history(l, &k, &v, tail.dtype)? {
@@ -1699,9 +1843,17 @@ impl GenericHeteroTransformer {
                     }
                     rows_snapshot(l, &k, &v, tail.dtype)?
                 }
-                _ => held_snapshot(l, held, blocks, &mut slot)?,
+                _ => {
+                    // A latent layer that keeps no rows reads those of an earlier layer, restored
+                    // before it.
+                    let source = held_rows_source(held)
+                        .and_then(|j| self.layers.get(j))
+                        .and_then(latent_cache_of)
+                        .map(|s| s.rows.as_slice());
+                    held_snapshot(&self.layers[il], held, blocks, &mut slot, source)?
+                }
             };
-            super::graph::restore_layer(l, &snap)?;
+            super::graph::restore_layer(&mut self.layers[il], &snap)?;
         }
         super::graph::end_windows_at(&mut self.layers, point.pos);
         for l in &mut self.layers {
@@ -1824,6 +1976,9 @@ impl GenericHeteroTransformer {
                 StateKind::Window => Held::Window(snapshot_rows(l, s)?),
                 StateKind::Latent { .. } | StateKind::Band { .. } => {
                     latent_held(*kind, s.mixer.as_ref(), pos, layout.block_tokens)?
+                }
+                StateKind::LatentCache { .. } => {
+                    latent_cache_held(*kind, snapshot_latent_cache(s), pos, layout.block_tokens)?
                 }
             });
         }
@@ -1950,7 +2105,7 @@ impl GenericHeteroTransformer {
                 .all(|(l, held)| match held {
                     Held::Nothing | Held::Mixer(_) | Held::Window(_) => true,
                     Held::Global(_) => resident_len(l) >= point.pos,
-                    Held::Latent(_) | Held::Band(_) => false,
+                    Held::Latent(_) | Held::Band(_) | Held::LatentCache(_) => false,
                 });
         if !cuts {
             return Ok(false);
@@ -1968,7 +2123,7 @@ impl GenericHeteroTransformer {
                     l.state_restore(&state)?;
                 }
                 Held::Window(_) => {
-                    let snap = held_snapshot(l, held, &[], &mut 0)?;
+                    let snap = held_snapshot(l, held, &[], &mut 0, None)?;
                     super::graph::restore_layer(l, &snap)?;
                     rebuild_host_rows(l);
                 }
@@ -2167,6 +2322,66 @@ fn latent_held(
     }
 }
 
+/// The layer whose latent rows the layer of `held` reads, when it keeps none of its own.
+fn held_rows_source(held: &Held) -> Option<usize> {
+    match held {
+        Held::LatentCache(h) => h.source,
+        _ => None,
+    }
+}
+
+/// The cache of a latent attention layer that caches 1 latent row per token, `None` for another
+/// layer or one that holds no token.
+fn latent_cache_of(l: &GenericTransformerLayer) -> Option<&MlaState> {
+    match &l.mixer {
+        Mixer::Mla(m) => m.state.as_ref(),
+        _ => None,
+    }
+}
+
+/// The cache a snapshot of a latent row cache layer holds, `None` for another snapshot.
+fn snapshot_latent_cache(s: &super::LayerKvSnapshot) -> Option<&MlaState> {
+    match &s.mixer {
+        Some(MixerState::Mla(state)) => state.as_ref(),
+        _ => None,
+    }
+}
+
+/// What a latent row cache layer of `kind` keeps after `pos` tokens, from its cache `state`,
+/// but the rows and indexer keys of the whole blocks of `block_tokens`.
+fn latent_cache_held(
+    kind: StateKind,
+    state: Option<&MlaState>,
+    pos: usize,
+    block_tokens: usize,
+) -> Result<Held> {
+    let err = |m: String| crate::tensor::Error::msg(format!("state cache: {m}"));
+    let StateKind::LatentCache { row, index, .. } = kind else {
+        return Err(err("a latent row cache of another kind".to_string()));
+    };
+    let len = state.map_or(0, |s| s.len);
+    if len != pos {
+        return Err(err(format!(
+            "a latent layer holds {len} tokens at position {pos}"
+        )));
+    }
+    let from = pos / block_tokens * block_tokens;
+    let tail = |all: Option<&Vec<f32>>, width: usize| -> Result<Vec<f32>> {
+        // MEMORY: bounded by the rows of the tokens past the last whole block.
+        all.map_or(Some(&[][..]), |v| v.get(from * width..pos * width))
+            .filter(|t| t.len() == (pos - from) * width)
+            .map(<[f32]>::to_vec)
+            .ok_or_else(|| err(format!("a latent layer holds fewer than {pos} rows")))
+    };
+    Ok(Held::LatentCache(LatentCacheHeld {
+        len,
+        rows: tail(state.map(|s| &s.rows), row)?,
+        index: tail(state.map(|s| &s.index_keys), index)?,
+        source: kind.rows_source(),
+        blocked: kind.in_blocks(),
+    }))
+}
+
 /// The rows a layer's snapshot holds, as host f32 with the element type they are held in.
 fn snapshot_rows(l: &GenericTransformerLayer, s: &super::LayerKvSnapshot) -> Result<Rows> {
     let (dtype, n, (k, v)) = match (&s.spec, &s.quant, &s.cpu_f16) {
@@ -2249,11 +2464,13 @@ fn joined_rows(
 
 /// The snapshot of layer `l` that `held`, with the rows of `blocks` before its tail, makes.
 /// `slot` is the pair of the next layer with rows in the blocks, moved past this layer's.
+/// `source_rows` are the latent rows of the layer a latent layer that keeps none reads.
 fn held_snapshot(
     l: &GenericTransformerLayer,
     held: &Held,
     blocks: &[Vec<(Vec<f32>, Vec<f32>)>],
     slot: &mut usize,
+    source_rows: Option<&[f32]>,
 ) -> Result<super::LayerKvSnapshot> {
     let with_mixer = |state: Option<MixerState>| super::LayerKvSnapshot {
         spec: None,
@@ -2291,6 +2508,33 @@ fn held_snapshot(
                 compressed: Arc::new(compressed),
                 index_keys: Arc::new(index_keys),
                 filling: h.filling.clone(),
+            }))))
+        }
+        Held::LatentCache(h) => {
+            let (own, index_keys) = match h.blocked {
+                true => {
+                    let joined = joined_rows(blocks, *slot, (&h.rows, &h.index));
+                    *slot += 1;
+                    joined
+                }
+                false => (Vec::new(), Vec::new()),
+            };
+            let rows = match h.source {
+                // A layer that reads another's rows holds a copy of them.
+                Some(_) => source_rows
+                    .ok_or_else(|| {
+                        crate::tensor::Error::msg(
+                            "state cache: a latent layer reads rows its source does not hold"
+                                .to_string(),
+                        )
+                    })?
+                    .to_vec(),
+                None => own,
+            };
+            with_mixer(Some(MixerState::Mla(Some(MlaState {
+                len: h.len,
+                rows,
+                index_keys,
             }))))
         }
     })
@@ -2671,9 +2915,45 @@ impl HybridStateCache {
                 return;
             }
         };
+        let identity = model.cache_scope.mixed_into(&self.identity);
+        let keys = self.store.keys(&identity, prompt);
+        let nblocks = prompt.len() / g;
+        // The blocks on disk stay there until the last state is put: only the others are copied.
+        let held = self.store.hold(&keys, nblocks);
+        let first = held.first();
+        // The rows of the blocks to copy, read as f32 before they are encoded.
+        let block_bytes = (layout.token_bytes() as u64)
+            .saturating_mul(g as u64)
+            .saturating_mul(nblocks.saturating_sub(first) as u64);
+        if block_bytes > self.store.room() {
+            tracing::info!(
+                "state cache: not stored: its blocks take {} MB, the store holds {} MB",
+                block_bytes >> 20,
+                self.store.room() >> 20
+            );
+            return;
+        }
+        // The copy of the blocks' rows takes host memory beside the model.
+        if !self.store.is_in_memory() {
+            let need = memory_for_blocks(block_bytes);
+            if need > host_spill_budget_bytes() {
+                // The sleeping models' images give way first.
+                give_way_host_ram(need - host_spill_budget_bytes());
+            }
+            if need > host_spill_budget_bytes() {
+                tracing::info!(
+                    "state cache: not stored: copying its {} MB of blocks does not fit the {} MB \
+                     of host memory left",
+                    block_bytes >> 20,
+                    host_spill_budget_bytes() >> 20
+                );
+                return;
+            }
+        }
         // A store in host memory takes a write only while the host has the room for it now.
+        // It keeps the blocks beside the state.
         if self.store.is_in_memory() {
-            let bytes = end.host_bytes();
+            let bytes = end.host_bytes().saturating_add(block_bytes);
             let mut room = host_spill_budget_bytes();
             if !fits_in_memory(bytes, room) {
                 // The sleeping models' images give way first.
@@ -2695,12 +2975,6 @@ impl HybridStateCache {
                 return;
             }
         }
-        let identity = model.cache_scope.mixed_into(&self.identity);
-        let keys = self.store.keys(&identity, prompt);
-        let nblocks = prompt.len() / g;
-        // The blocks on disk stay there until the last state is put: only the others are copied.
-        let held = self.store.hold(&keys, nblocks);
-        let first = held.first();
         let blocks = match model.capture_blocks(first..nblocks, layout) {
             Ok(blocks) => blocks,
             Err(e) => {

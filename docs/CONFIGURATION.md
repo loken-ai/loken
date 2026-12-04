@@ -373,6 +373,14 @@ A DeepSeek V4.1 state is a manifest and blocks, as a hybrid's is:
 - Blocks hold the band layers' compressed rows and index keys, once per shared prefix.
 - Rows are written as the codes of the fp8 or fp4 grid they lie on, and as f32 where a value is off it, so a restore returns the stored bits.
 
+A GLM-5.3 or Mistral Large 4 state is a manifest and blocks too:
+
+- Blocks hold each latent layer's latent rows and indexer keys for 1 block size of tokens, once per shared prefix.
+- The manifest holds each latent layer's token count and its rows past the last whole block.
+- A layer that attends over the latent rows of an earlier layer stores none of them.
+  A restore gives it the rows of that layer.
+- A state whose blocks do not fit the room of the store or of the host is not stored.
+
 The rest of the prompt is prefilled in chunks onto the restored state, and the states the prefill passes are kept.
 A prompt kept whole in host memory with its logits is answered from them, with nothing to prefill.
 

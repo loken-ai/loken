@@ -1966,11 +1966,11 @@ impl GenericHeteroTransformer {
             let rows = copies_rows(l);
             match d {
                 super::LayerDevice::Cuda(card) => add_snapshot_bytes(&mut need, l, *card, rows),
-                // The layers on the host copy their cache and states in host memory.
-                super::LayerDevice::Cpu => {
-                    need.host += layer_snapshot_bytes(l, rows) + l.mixer.state_host_bytes()
-                }
+                // The layers on the host copy their cache in host memory.
+                super::LayerDevice::Cpu => need.host += layer_snapshot_bytes(l, rows),
             }
+            // A state held on the host is copied in host memory, whatever device its layer runs on.
+            need.host += l.mixer.state_host_bytes();
             // The rows of a cache cut over cards are copied to the host.
             if let Some(c) = l.context.as_ref().filter(|_| rows) {
                 need.host += c.len() as u64 * c.position_bytes();

@@ -166,6 +166,8 @@ pub(crate) use splice::mrope_next;
 #[cfg(test)]
 pub(crate) mod state_cache_tests;
 #[cfg(test)]
+mod latent_cache_state_tests;
+#[cfg(test)]
 pub(crate) mod tiny_model;
 mod tp_forward;
 #[cfg(all(test, feature = "gpu"))]

@@ -167,7 +167,8 @@ impl MixerState {
 
     /// The copy with its tensors on `device`.
     /// A tensor already there and a state held as host values stay as they are.
-    /// A latent attention layer's cache has no such form.
+    /// A latent row cache is held as host values.
+    /// A latent window or band has no such form.
     pub fn on_device(&self, device: &Device) -> Result<MixerState> {
         let conv = |c: &ConvState| -> Result<ConvState> {
             Ok(match c {
@@ -196,7 +197,8 @@ impl MixerState {
                 index: w.index.clone(),
                 ngram: w.ngram.as_ref().map(|n| n.on_device(device)).transpose()?,
             })),
-            MixerState::Mla(_) | MixerState::LatentMqa(_) | MixerState::CompressedBand(_) => {
+            MixerState::Mla(s) => MixerState::Mla(s.clone()),
+            MixerState::LatentMqa(_) | MixerState::CompressedBand(_) => {
                 return Err(crate::tensor::Error::msg(
                     "a latent attention layer's cache has no form on another device",
                 ))
@@ -794,6 +796,10 @@ impl Mixer {
                     _ => 0,
                 }
             }
+            Mixer::Mla(m) => m
+                .state
+                .as_ref()
+                .map_or(0, |s| floats(&s.rows) + floats(&s.index_keys)),
             _ => 0,
         }
     }
