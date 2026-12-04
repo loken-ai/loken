@@ -1572,8 +1572,10 @@ fn pressure_of(owner: &str) -> OwnerPressure {
 pub fn degrade_for(owner: &str) -> u64 {
     let first = (pressure_of(owner).level == 0).then(first_notch);
     with_pressure(owner, |p| {
-        if let (0, Some(first)) = (p.level, first) {
-            p.first = first;
+        // A raise from level 0 fixes the first notch.
+        // The notch is read under the lock when the level fell to 0 after the read above.
+        if p.level == 0 {
+            p.first = first.unwrap_or_else(first_notch);
         }
         p.level += 1;
         p.level
