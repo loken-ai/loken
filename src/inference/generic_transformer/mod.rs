@@ -69,6 +69,7 @@ pub mod dense_convert;
 #[cfg(test)]
 mod dense_convert_tests;
 mod dense_layouts;
+pub mod diff_tpa;
 mod draft_head;
 pub use draft_head::set_probe_dir;
 #[cfg(test)]
@@ -98,6 +99,7 @@ pub mod expert_tier;
 pub mod expert_tier;
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 mod expert_tuner;
+pub(crate) mod geodesic;
 mod graph;
 pub mod hetero;
 pub use hetero::{CachedPrompt, EmbeddingStep};
@@ -142,6 +144,7 @@ mod loader;
 mod loading_tests;
 #[cfg(test)]
 mod loader_expert_copies_tests;
+pub mod mamba3;
 #[cfg(test)]
 pub(crate) mod mimi_class_tests;
 pub mod mixer;
@@ -153,6 +156,10 @@ mod native_judge;
 pub mod ngram;
 #[cfg(test)]
 mod nvfp4_scale_tests;
+#[cfg(test)]
+mod olala_mixer_tests;
+#[cfg(test)]
+pub(crate) mod olala_model_tests;
 mod opencl_layers;
 #[cfg(all(test, feature = "opencl"))]
 mod opencl_parity;
@@ -297,6 +304,7 @@ mod window_verify_tests;
 pub use config::*;
 pub use dense::{text_bytes, BlockScaledCheckpoint, DenseCheckpoint, TableRows};
 pub(crate) use loader::{tp_awq_refusal, tp_file_refusal};
+pub use loader::HostMixerBytes;
 pub use moe_weights::*;
 pub use segment::LayerRates;
 pub use wide::set_prefill_settle;
@@ -315,6 +323,9 @@ pub struct GenericTransformerLayer {
     pub mixer: mixer::Mixer,
     /// The layer has a feed-forward sublayer; a hybrid block may be a mixer alone.
     pub has_ffn: bool,
+    /// The residual is turned along its sphere by each sublayer's output instead of added to,
+    /// when the block carries the turns' scales and biases.
+    pub(crate) geodesic: Option<geodesic::GeodesicResidual>,
     // Attention - split Q/K/V (most models)
     pub attn_q: Option<QMatMul>,
     pub attn_k: Option<QMatMul>,

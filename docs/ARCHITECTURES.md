@@ -121,6 +121,7 @@ The `Verified` column says how the safetensors layout is checked:
 | `lfm2` | `Lfm2ForCausalLM` | GGUF, HF safetensors | `lfm2_loads_from_gguf`, `lfm2_loads_from_safetensors` | reference, synthetic, real checkpoint |
 | `lfm2moe` | `Lfm2MoeForCausalLM` | GGUF, HF safetensors | `lfm2moe_loads_from_gguf`, `lfm2moe_loads_from_safetensors` | reference, synthetic |
 | `nemotron_h_moe` | `NemotronHForCausalLM` | GGUF, HF safetensors | `nemotron_h_moe_loads_from_gguf`, `nemotron_h_moe_loads_from_safetensors` | reference, synthetic |
+| `olala` | none: custom code only, no transformers class, read from the GGUF files of its llama.cpp fork | GGUF | `an_olala_gguf_gives_the_reference_logits`, `an_olala_gguf_in_the_published_formats_gives_the_reference_logits`, `an_olala_gguf_in_bf16_gives_the_reference_logits`, `olala_decoded_steps_give_the_longer_prompt_logits` | reference (`tests/vectors/olala_model.json`), synthetic |
 | `glm_moe_dsa` | `GlmMoeDsaForCausalLM` (latent attention, sparse indexer shared across layers, sigmoid router with a selection bias, shared expert, dense first blocks, fp8 weights with 128 by 128 tile scales read in place on the host, the next-token layer after the last block read as the draft head) | GGUF, HF safetensors | `glm_moe_dsa_loads_from_gguf`, `glm_moe_dsa_matches_reference`, `glm_moe_dsa_dense_matches_reference`, `glm_moe_dsa_sparse_matches_reference`, `glm_moe_dsa_fp8_matches_reference`, `glm_moe_dsa_layers_match_reference`, `an_fp8_checkpoint_is_read_in_place`, `glm_moe_dsa_mtp_matches_reference`, `glm_moe_dsa_mtp_guesses_match_reference`, `glm53_matches_the_reference`, `glm53_draft_head_guesses_the_greedy_ids` | reference (`glm_moe_dsa`, `glm_moe_dsa_dense`, `glm_moe_dsa_sparse`, `glm_moe_dsa_fp8`, `glm_moe_dsa_mtp`), synthetic, real checkpoint (GLM-5.3 against `scripts/glm_reference.py`) |
 | `glm-dsa` | `GlmMoeDsaForCausalLM`, read as `glm_moe_dsa` (the name llama.cpp's GGUF files give GLM-5.3, the key and value projections of the latent attention as 2 tensors) | GGUF | `glm_dsa_loads_from_gguf` | through `glm_moe_dsa` |
 | `mistral_large4` | `MistralLarge4ForConditionalGeneration`, its text model under `text_config` (latent attention with the query in 1 step, a layer in 4 without rotation, layers that attend over an earlier layer's latent rows, a scale per head by log position on the query and on the indexer's query, sparse indexer with a norm on its input, learned rotation frequencies under YaRN, softmax router with a shared expert, capped logits, fp8 weights with 128 by 128 tile scales read in place on the host, the routed experts among them) | the vendor's release: `config.json` and `params.json` beside `consolidated*.safetensors`, GGUF under the `mistral_large4` tag | `mistral_large4_loads_from_gguf`, `mistral_large4_matches_reference`, `mistral_large4_layers_match_reference`, `the_released_layers_match_the_reference` | reference written in torch (`scripts/mistral_large4_vectors.py`, `mistral_large4`), real checkpoint layers |
@@ -260,6 +261,9 @@ Every recipe is written in F32.
 `qwen4exp` loads the seeded toy file `tests/vectors/qwen4exp/toy.gguf`.
 No recipe writes its wide residual, indexer or n-gram table.
 `wide_tests.rs` checks that model against the reference.
+
+`olala` loads the reference's tiny model from `tests/vectors/olala_model.json`, written as a GGUF file by the test.
+The test writes it in F32, in the formats the published file stores, and with its block projections in BF16.
 
 ### What the tests check
 

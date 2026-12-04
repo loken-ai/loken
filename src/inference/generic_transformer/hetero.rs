@@ -670,7 +670,26 @@ thread_local! {
     pub(crate) static LAYER_MAJOR_SHORT_FROM: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
 }
 
+/// The reference's floor under a row's length when it scales the row to unit length.
+const UNIT_ROW_FLOOR: f32 = 1e-12;
+
 impl GenericHeteroTransformer {
+    /// The table's rows `rows` as the first block reads them: multiplied by `embed_scale`, then
+    /// scaled to unit length when the model normalises its embeddings.
+    pub(super) fn scaled_embeddings(&self, rows: Tensor) -> Result<Tensor> {
+        let rows = match self.config.embed_scale {
+            Some(scale) => (rows * scale)?,
+            None => rows,
+        };
+        if !self.config.embed_l2_norm {
+            return Ok(rows);
+        }
+        let length = rows.sqr()?.sum_keepdim(crate::tensor::D::Minus1)?.sqrt()?;
+        let floor = Tensor::full(UNIT_ROW_FLOOR, length.dims(), &length.device())?
+            .to_dtype(length.dtype())?;
+        rows.broadcast_div(&length.maximum(&floor)?)
+    }
+
     /// Keeps the paged pool of the batch worker while the model serves serially.
     #[cfg(feature = "gpu")]
     pub fn park_pool(&self, pool: crate::inference::serve::continuous_serve::ParkedPool) {
@@ -1963,6 +1982,9 @@ impl GenericHeteroTransformer {
         if c.embed_scale.is_some() {
             return Some("embed_scale");
         }
+        if c.embed_l2_norm {
+            return Some("embeddings scaled to unit length");
+        }
         if self.position_embd.is_some() {
             return Some("learned positions");
         }
@@ -2158,6 +2180,22 @@ impl GenericHeteroTransformer {
             shape.bytes_per_token = measured;
             shape.fixed_bytes = 0;
         }
+        // A host mixer takes the work of 1 tile of queries over its cache beside the chunk's
+        // rows, whatever the chunk's length.
+        let host_mixers = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.mixer {
+                super::mixer::Mixer::DiffAttention(m) => {
+                    Some(m.forward_bytes_at(self.kv_capacity(), shape.reserve_rows))
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        shape.fixed_bytes = shape
+            .fixed_bytes
+            .saturating_add(usize::try_from(host_mixers).unwrap_or(usize::MAX));
 
         // A model on cards is sized from the cards it uses, and a model with layers on the host
         // from every card, as before.
@@ -4260,12 +4298,7 @@ impl GenericHeteroTransformer {
             &input_local
         };
         let hidden = self.add_positions(self.embeddings.forward(input_ids)?, index_pos)?;
-        // Embedding scaling (Gemma: √embed_len, Granite: explicit value)
-        let hidden = if let Some(scale) = self.config.embed_scale {
-            (hidden * scale)?
-        } else {
-            hidden
-        };
+        let hidden = self.scaled_embeddings(hidden)?;
         note_if_non_finite("the embedding, before any layer", &hidden);
 
         // A wide residual starts as one copy of the embedding per stream, and the n-gram
@@ -5030,12 +5063,8 @@ impl GenericHeteroTransformer {
         let bos_local = to_emb_device(bos_token)?;
         let text_local = to_emb_device(text_ids)?;
 
-        let mut bos_emb = self.embeddings.forward(&bos_local)?;
-        let mut text_emb = self.embeddings.forward(&text_local)?;
-        if let Some(scale) = self.config.embed_scale {
-            bos_emb = (bos_emb * scale)?;
-            text_emb = (text_emb * scale)?;
-        }
+        let bos_emb = self.scaled_embeddings(self.embeddings.forward(&bos_local)?)?;
+        let text_emb = self.scaled_embeddings(self.embeddings.forward(&text_local)?)?;
         // image_embeds: cast to the same device as bos_emb so the cat below
         // succeeds regardless of where CLIP placed its output.
         let img = if image_embeds.device().same_device(&bos_emb.device()) {
@@ -5145,11 +5174,8 @@ impl GenericHeteroTransformer {
             if ids.dim(1)? == 0 {
                 return Ok(None);
             }
-            let mut e = self.embeddings.forward(&to_emb_device(ids)?)?;
-            if let Some(scale) = self.config.embed_scale {
-                e = (e * scale)?;
-            }
-            Ok(Some(e))
+            let e = self.embeddings.forward(&to_emb_device(ids)?)?;
+            Ok(Some(self.scaled_embeddings(e)?))
         };
         let prefix_emb = embed(prefix_ids)?;
         let suffix_emb = embed(suffix_ids)?;

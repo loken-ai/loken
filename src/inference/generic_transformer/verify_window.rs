@@ -605,13 +605,11 @@ impl GenericHeteroTransformer {
         mark(1, &mut since);
         let emb_device = self.embeddings.embeddings().device().clone();
         // The rows' embeddings gathered on the card when it holds the table.
-        let mut hidden = match self.embed_table_on(&card) {
+        let hidden = match self.embed_table_on(&card) {
             Some(table) => self.embed_rows_on_card(table, &ids_t)?,
             None => self.embeddings.forward(&ids_t.to_device(&emb_device)?)?,
         };
-        if let Some(scale) = self.config.embed_scale {
-            hidden = (hidden * scale)?;
-        }
+        let hidden = self.scaled_embeddings(hidden)?;
         let streams = self.config.hyper.expect("checked above").streams;
         let hidden = super::wide::widen_embedding(&hidden, streams)?.to_device(&card)?;
         let wide = hidden.dim(2)?;
@@ -722,9 +720,7 @@ impl GenericHeteroTransformer {
             None => self.embeddings.forward(&ids_t.to_device(&emb_device)?)?,
         };
         hidden = self.add_positions(hidden, pos)?;
-        if let Some(scale) = self.config.embed_scale {
-            hidden = (hidden * scale)?;
-        }
+        hidden = self.scaled_embeddings(hidden)?;
         let hidden = hidden.to_device(&card)?;
         match self.verify.hidden.as_ref() {
             Some(buffer) => buffer.slice_set(&hidden, 1, 0)?,

@@ -497,6 +497,11 @@ impl MixerHost {
                     "a latent attention layer's cache has no stored form",
                 ))
             }
+            MixerState::Mamba3(_) | MixerState::DiffAttention(_) => {
+                return Err(crate::tensor::Error::msg(
+                    "a Mamba-3 or differential attention layer's state has no stored form",
+                ))
+            }
         })
     }
 

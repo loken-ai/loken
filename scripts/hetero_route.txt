@@ -50,6 +50,8 @@ family voxtral
 family wan
 family whisper
 family zimage
+# olala has no directory: its Mamba-3 and differential attention layers are mixers of the generic
+# transformer in src/inference/generic_transformer/, read from the tensors a block holds.
 debt-family mixformer
 debt-family moondream
 debt-path src/inference/model/kyutai/depformer.rs

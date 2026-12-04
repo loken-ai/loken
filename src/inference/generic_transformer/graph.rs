@@ -1196,9 +1196,7 @@ impl GenericHeteroTransformer {
             None => self.embeddings.forward(input_ids)?,
         };
         hidden = self.add_positions(hidden, self.graph_pos)?;
-        if let Some(scale) = self.config.embed_scale {
-            hidden = (hidden * scale)?;
-        }
+        hidden = self.scaled_embeddings(hidden)?;
         if let Some(h) = self.config.hyper {
             hidden = super::wide::widen_embedding(&hidden, h.streams)?;
         }
@@ -4551,9 +4549,7 @@ impl GenericHeteroTransformer {
         // forward_inner (line 5964) and embed_for_graph (line 7278) both
         // scale; prepare_all_kv was MISSING it -> split-path hidden was 50.6x
         // too small -> garbage. This was bug #1 of the split-path divergence.
-        if let Some(scale) = self.config.embed_scale {
-            hidden = (hidden * scale)?;
-        }
+        hidden = self.scaled_embeddings(hidden)?;
         // Land hidden on the device that owns layer 0 - same canonical
         // placement as embed_for_graph (commit f86ee5c). HashMap iteration
         // order of cuda_devices is non-deterministic, so the previous

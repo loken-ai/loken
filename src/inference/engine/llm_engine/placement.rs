@@ -1123,10 +1123,21 @@ pub(crate) fn plan(
                     .ok()
             })
             .flatten();
+    // A mixer a block runs on the host holds its state or its cache of rows there, and F32
+    // copies of the vectors the file stores narrower.
+    // Each block of the share carries an equal part of them in its cache.
+    let (share_from, share_to) = layer_share.unwrap_or((0, num_layers));
+    let host_mixers = crate::inference::generic_transformer::HostMixerBytes::read(
+        content,
+        share_from..share_to,
+    )
+    .map_err(|e| anyhow!("{arch}: the host mixers: {e}"))?;
+    let share_layers = share_to.saturating_sub(share_from).max(1) as u64;
     let kv_bytes_at = |ctx: u64| -> u64 {
         if let Some(meta) = &wide_meta {
             return meta.kv_bytes_per_layer(ctx as usize);
         }
+        let host_mixers = host_mixers.at(ctx as usize).div_ceil(share_layers);
         let avg = if !pattern.is_empty() && sliding_window > 0 {
             let n_swa = pattern.iter().filter(|&&is_swa| is_swa).count() as u64;
             let n_global = pattern.len() as u64 - n_swa;
@@ -1139,7 +1150,7 @@ pub(crate) fn plan(
             kv_quant,
             native_kv_bytes,
             2u64 * dims.num_kv_heads as u64 * dims.head_dim as u64 * avg,
-        ))
+        )) + host_mixers
     };
     // What the model asks of the cards; the ladder in `place` turns it into a plan, whole on
     // one card when it fits there, and recovers from running out of card memory. The cache is
@@ -1210,12 +1221,18 @@ pub(crate) fn plan(
         "prefill reserve: the products stop gaining speed at {} rows, the experts take full tiles at {floor} rows: every plan keeps {base_rows} rows",
         rates.as_ref().map_or(tile, |(r, _)| r.plateau)
     );
+    // The work of a chunk of `rows` rows at a context of `ctx` positions: its activations, and
+    // what a host mixer takes beyond its cache while it reads them.
+    let chunk_reserve = |ctx: u64, rows: usize| {
+        dims.full_chunk_reserve(ask.prefill_row_bytes, rows)
+            .saturating_add(host_mixers.forward_at(ctx as usize, rows))
+    };
     let demand_at = |ctx: u64| Demand {
         layers: layer_share.map_or(num_layers, |(from, to)| to - from),
         block_bytes,
         head_bytes,
         kv_bytes_per_layer: kv_bytes_at(ctx),
-        runtime_reserve: dims.full_chunk_reserve(ask.prefill_row_bytes, base_rows),
+        runtime_reserve: chunk_reserve(ctx, base_rows),
     };
 
     // What a row costs through a layer: a multiply and an add per weight of the layers'
@@ -1421,7 +1438,7 @@ pub(crate) fn plan(
     // would push onto the host or onto more cards keeps the smaller reserve.
     let demand = {
         let roomy = Demand {
-            runtime_reserve: dims.full_chunk_reserve(ask.prefill_row_bytes, reserve_rows),
+            runtime_reserve: chunk_reserve(ctx_for_planning, reserve_rows),
             ..demand
         };
         let on_cards = |d: &Demand| {

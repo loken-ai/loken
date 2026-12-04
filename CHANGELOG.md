@@ -6,6 +6,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Added
 
+- Models: serve the Olala hybrid from the GGUF files of its llama.cpp fork.
 - Models: calibrate the conversion of any checkpoint the generic route serves.
 - Cluster: finish a chat answer here when the peer serving it drops out.
 - Models: convert any safetensors checkpoint the generic route serves to GGUF.

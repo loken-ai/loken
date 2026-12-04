@@ -9,7 +9,9 @@
 //! Which mixer a layer runs is read from the tensors its block carries.
 
 use super::compressed_band::{BandState, CompressedBand};
+use super::diff_tpa::{DiffAttention, DiffKv};
 use super::latent_mqa::{LatentMqa, LatentMqaState};
+use super::mamba3::{Mamba3Mimo, Mamba3State};
 use super::mla::{Mla, MlaState};
 #[allow(unused_imports)]
 use super::*;
@@ -34,8 +36,22 @@ pub enum MixerKind {
     ///
     /// The header's compress ratio of the layer says whether it attends over a window or a band.
     LatentMqa,
+    /// Mamba-3 MIMO state space: `ssm_mimo_x` with `ssm_in`, `ssm_in_dyn`, `ssm_{b,c}_bias`,
+    /// `ssm_{b,c}_norm`, `ssm_mimo_{z,o}`, `ssm_dt_bias`, `ssm_d` and `attn_output`.
+    Mamba3,
+    /// Differential attention over tensor-product keys and values, with its own cache:
+    /// `attn_lambda` with `attn_q`, `attn_w{a,b}_{k,v}`, `attn_shift_{k,v}`, `attn_{q,k}_norm`,
+    /// `attn_softmax_scaler`, `attn_gate` and `attn_output`.
+    DiffAttention,
     /// No mixing sublayer: the block is a feed-forward alone.
     Absent,
+}
+
+impl MixerKind {
+    /// The mixer has no card form: it runs on the host, its state or its cache with it.
+    pub fn host_only(self) -> bool {
+        matches!(self, MixerKind::Mamba3 | MixerKind::DiffAttention)
+    }
 }
 
 /// The mixer of block `il`, from the tensors the file carries for it.
@@ -47,7 +63,11 @@ pub fn layer_mixer_kind(content: &gguf_file::Content, il: usize) -> MixerKind {
     };
     // A converter writes the latent tensors bare or with the `.weight` suffix.
     let has_either = |stem: &str| has(stem) || has(&format!("{stem}.weight"));
-    if has("attn_kv_a_mqa.weight") || has("attn_kv_b.weight") || has("attn_k_b.weight") {
+    if has("ssm_mimo_x") {
+        MixerKind::Mamba3
+    } else if has("attn_lambda.weight") {
+        MixerKind::DiffAttention
+    } else if has("attn_kv_a_mqa.weight") || has("attn_kv_b.weight") || has("attn_k_b.weight") {
         MixerKind::Mla
     } else if has_either("attn_q_a") && has_either("attn_kv") {
         MixerKind::LatentMqa
@@ -105,6 +125,10 @@ pub enum Mixer {
     /// Latent attention over 1 shared key head and a compressed copy of the past, which keeps
     /// its window and, on a source, its compressed rows.
     CompressedBand(CompressedBand),
+    /// Mamba-3 MIMO state space, whose state is kept on the host.
+    Mamba3(Mamba3Mimo),
+    /// Differential attention, which keeps its own cache of key and value rows on the host.
+    DiffAttention(DiffAttention),
     /// The block has no mixing sublayer.
     Absent,
 }
@@ -118,6 +142,8 @@ pub enum MixerState {
     Mla(Option<MlaState>),
     LatentMqa(Option<LatentMqaState>),
     CompressedBand(Option<BandState>),
+    Mamba3(Option<Mamba3State>),
+    DiffAttention(Option<DiffKv>),
     /// A wide-residual layer's: its mixer's state beside the caches of its indexer and of its
     /// n-gram features.
     Wide(Box<WideState>),
@@ -157,7 +183,9 @@ impl MixerState {
             | MixerState::DeltaNet(_)
             | MixerState::Mla(_)
             | MixerState::LatentMqa(_)
-            | MixerState::CompressedBand(_) => 0,
+            | MixerState::CompressedBand(_)
+            | MixerState::Mamba3(_)
+            | MixerState::DiffAttention(_) => 0,
             MixerState::Wide(w) => {
                 w.mixer.as_ref().map_or(0, MixerState::device_bytes)
                     + w.ngram.as_ref().map_or(0, |n| n.device_bytes())
@@ -192,6 +220,7 @@ impl MixerState {
             MixerState::ShortConv(s) => MixerState::ShortConv(s.as_ref().map(conv).transpose()?),
             MixerState::Ssm(s) => MixerState::Ssm(s.as_ref().map(ssm).transpose()?),
             MixerState::DeltaNet(s) => MixerState::DeltaNet(s.as_ref().map(ssm).transpose()?),
+            MixerState::Mamba3(_) | MixerState::DiffAttention(_) => self.clone(),
             MixerState::Wide(w) => MixerState::Wide(Box::new(WideState {
                 mixer: w.mixer.as_ref().map(|m| m.on_device(device)).transpose()?,
                 index: w.index.clone(),
@@ -606,6 +635,8 @@ impl Mixer {
             Mixer::Mla(_) => false,
             // Its window is kept on the host.
             Mixer::LatentMqa(_) | Mixer::CompressedBand(_) => false,
+            // Its state and its cache are kept on the host.
+            Mixer::Mamba3(_) | Mixer::DiffAttention(_) => false,
         }
     }
 
@@ -652,6 +683,11 @@ impl Mixer {
                     "a latent cache has no buffer to keep in place",
                 ))
             }
+            Mixer::Mamba3(_) | Mixer::DiffAttention(_) => {
+                return Err(crate::tensor::Error::msg(
+                    "a state kept on the host has no buffer to keep in place",
+                ))
+            }
         };
         match current {
             Some(cur) => copy_state_in_place(keep, &cur),
@@ -668,9 +704,11 @@ impl Mixer {
             Mixer::ShortConv(m) => m.state.clone().map(|s| MixerState::ShortConv(Some(s))),
             Mixer::Ssm(m) => m.state.clone().map(|s| MixerState::Ssm(Some(s))),
             Mixer::DeltaNet(m) => m.state.clone().map(|s| MixerState::DeltaNet(Some(s))),
-            Mixer::Mla(_) | Mixer::LatentMqa(_) | Mixer::CompressedBand(_) => {
-                return self.restore(state)
-            }
+            Mixer::Mla(_)
+            | Mixer::LatentMqa(_)
+            | Mixer::CompressedBand(_)
+            | Mixer::Mamba3(_)
+            | Mixer::DiffAttention(_) => return self.restore(state),
         };
         match current {
             Some(cur) if held_on_card(&cur) && held_on_card(state) => {
@@ -698,6 +736,8 @@ impl Mixer {
             Mixer::Mla(m) => m.forward(x, index_pos),
             Mixer::LatentMqa(m) => m.forward(x, index_pos),
             Mixer::CompressedBand(m) => m.forward(x, index_pos),
+            Mixer::Mamba3(m) => m.forward(x, index_pos),
+            Mixer::DiffAttention(m) => m.forward(x, index_pos),
         }
     }
 
@@ -727,6 +767,16 @@ impl Mixer {
                     m.moves += 1;
                 }
             }
+            Mixer::Mamba3(m) => {
+                if m.state.take().is_some() {
+                    m.moves += 1;
+                }
+            }
+            Mixer::DiffAttention(m) => {
+                if m.state.take().is_some() {
+                    m.moves += 1;
+                }
+            }
         }
     }
 
@@ -740,6 +790,8 @@ impl Mixer {
             Mixer::Mla(m) => m.moves,
             Mixer::LatentMqa(m) => m.moves,
             Mixer::CompressedBand(m) => m.moves,
+            Mixer::Mamba3(m) => m.moves,
+            Mixer::DiffAttention(m) => m.moves,
         }
     }
 
@@ -757,6 +809,8 @@ impl Mixer {
             Mixer::Mla(m) => Some(MixerState::Mla(m.state.clone())),
             Mixer::LatentMqa(m) => Some(MixerState::LatentMqa(m.state.clone())),
             Mixer::CompressedBand(m) => Some(MixerState::CompressedBand(m.state.clone())),
+            Mixer::Mamba3(m) => Some(MixerState::Mamba3(m.state.clone())),
+            Mixer::DiffAttention(m) => Some(MixerState::DiffAttention(m.state.clone())),
         })
     }
 
@@ -778,7 +832,9 @@ impl Mixer {
             | Mixer::Absent
             | Mixer::Mla(_)
             | Mixer::LatentMqa(_)
-            | Mixer::CompressedBand(_) => 0,
+            | Mixer::CompressedBand(_)
+            | Mixer::Mamba3(_)
+            | Mixer::DiffAttention(_) => 0,
         }
     }
 
@@ -800,6 +856,8 @@ impl Mixer {
                 .state
                 .as_ref()
                 .map_or(0, |s| floats(&s.rows) + floats(&s.index_keys)),
+            Mixer::Mamba3(m) => m.state.as_ref().map_or(0, Mamba3State::bytes),
+            Mixer::DiffAttention(m) => m.state.as_ref().map_or(0, DiffKv::bytes),
             _ => 0,
         }
     }
@@ -834,6 +892,16 @@ impl Mixer {
                 Ok(())
             }
             (Mixer::CompressedBand(m), MixerState::CompressedBand(s)) => {
+                m.state = s.clone();
+                m.moves += 1;
+                Ok(())
+            }
+            (Mixer::Mamba3(m), MixerState::Mamba3(s)) => {
+                m.state = s.clone();
+                m.moves += 1;
+                Ok(())
+            }
+            (Mixer::DiffAttention(m), MixerState::DiffAttention(s)) => {
                 m.state = s.clone();
                 m.moves += 1;
                 Ok(())
@@ -2270,7 +2338,7 @@ impl GenericTransformerLayer {
                 let x_norm = self.attn_norm.forward(x)?;
                 let mixed = self.mixer.step_in_place(&x_norm)?;
                 let mixed = self.attn_output.forward(&mixed)?;
-                (x + mixed.to_dtype(x.dtype())?)?
+                self.mixer_residual(x, &mixed)?
             }
         };
         match self.has_ffn {
@@ -2285,8 +2353,18 @@ impl GenericTransformerLayer {
         !matches!(self.mixer, Mixer::Attention) || !self.has_ffn
     }
 
+    /// The residual `x` joined by the mixer's projected output `mixed`: turned along its sphere
+    /// on a geodesic block, added to otherwise.
+    fn mixer_residual(&self, x: &Tensor, mixed: &Tensor) -> Result<Tensor> {
+        match &self.geodesic {
+            Some(geodesic) => geodesic.after_mixer(x, mixed),
+            None => x + mixed.to_dtype(x.dtype())?,
+        }
+    }
+
     /// A hybrid family's layer: `x + out(mix(norm(x)))` where it mixes, then
     /// `x + ffn(ffn_norm(x))` where it has a feed-forward.
+    /// A geodesic block turns the residual by each output instead of adding it.
     pub(super) fn forward_hybrid(
         &mut self,
         x: &Tensor,
@@ -2331,7 +2409,7 @@ impl GenericTransformerLayer {
                 let mixed = self.mixer.forward(&x_norm, index_pos)?;
                 let mut since = std::time::Instant::now();
                 let mixed = self.attn_output.forward(&mixed)?;
-                let x = (x + mixed.to_dtype(x.dtype())?)?;
+                let x = self.mixer_residual(x, &mixed)?;
                 if x.device().is_cpu() {
                     host_mark("host mixer: output", &mut since);
                 }
@@ -2364,13 +2442,61 @@ impl GenericTransformerLayer {
             }
             None => self.forward_ffn(&x_norm)?,
         };
-        x + out.to_dtype(x.dtype())?
+        match &self.geodesic {
+            Some(geodesic) => geodesic.after_mlp(x, &out),
+            None => x + out.to_dtype(x.dtype())?,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_olala_mixers_are_read_from_their_tensors() {
+        use crate::tensor::quantized::gguf_file::{Content, TensorInfo, VersionedMagic};
+        let names = [
+            "blk.0.ssm_in.weight",
+            "blk.0.ssm_mimo_x",
+            "blk.0.attn_output.weight",
+            "blk.1.attn_q.weight",
+            "blk.1.attn_lambda.weight",
+            "blk.1.attn_output.weight",
+            "blk.2.attn_q.weight",
+            "blk.2.attn_output.weight",
+            "blk.3.ssm_in.weight",
+            "blk.3.ssm_out.weight",
+        ];
+        let tensor_infos = names
+            .iter()
+            .map(|n| {
+                let info = TensorInfo {
+                    ggml_dtype: crate::tensor::quantized::GgmlDType::F32,
+                    shape: crate::tensor::Shape::from(vec![1usize]),
+                    offset: 0,
+                };
+                (n.to_string(), info)
+            })
+            .collect();
+        let content = Content {
+            magic: VersionedMagic::GgufV3,
+            metadata: Default::default(),
+            tensor_infos,
+            tensor_data_offset: 0,
+            mmap_owner: None,
+        };
+        let kinds: Vec<MixerKind> = (0..4).map(|il| layer_mixer_kind(&content, il)).collect();
+        assert_eq!(
+            kinds,
+            [
+                MixerKind::Mamba3,
+                MixerKind::DiffAttention,
+                MixerKind::Attention,
+                MixerKind::Ssm
+            ]
+        );
+    }
 
     #[test]
     fn the_card_recurrence_serves_equal_instantiated_head_dims_only() {

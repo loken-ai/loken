@@ -949,8 +949,9 @@ fn every_architecture_has_a_loading_test() {
     let tested: std::collections::BTreeSet<&str> = all_recipes().iter().map(|r| r.arch).collect();
     let known: std::collections::BTreeSet<&str> =
         crate::inference::model_facts::architectures().collect();
-    // One architecture's structure is too wide for a recipe: its test loads a seeded toy file.
-    let own_file: std::collections::BTreeSet<&str> = ["qwen4exp"].into_iter().collect();
+    // Some architectures' structure is too wide for a recipe: each test loads a file of its own.
+    // `olala` loads the reference's tiny model in `olala_model_tests`.
+    let own_file: std::collections::BTreeSet<&str> = ["qwen4exp", "olala"].into_iter().collect();
     let covered = tested.union(&own_file).copied().collect();
     assert_eq!(known, covered);
     safetensors_coverage(&known);
@@ -3757,7 +3758,11 @@ const REFERENCE_TESTED: [(&str, &str); 3] = [
 ];
 
 /// Architectures whose publisher ships no safetensors the loader can read, and why.
-const NO_SAFETENSORS: [(&str, &str); 2] = [
+const NO_SAFETENSORS: [(&str, &str); 3] = [
+    (
+        "olala",
+        "custom code only, no transformers class, read from the GGUF files of its llama.cpp fork",
+    ),
     (
         "moondream",
         "custom code only, tensor names that change with each revision, no transformers class",

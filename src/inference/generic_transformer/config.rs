@@ -411,6 +411,8 @@ pub struct GenericTransformerConfig {
     pub shared_kv_layers: usize,
     /// Multiply embeddings after lookup (Gemma: √embed_len, Granite: explicit value)
     pub embed_scale: Option<f64>,
+    /// The embeddings are scaled to unit length after any `embed_scale`.
+    pub embed_l2_norm: bool,
     /// Divide final logits by this value (Granite: 8.0)
     pub logit_scale: Option<f64>,
     /// Custom attention scale replacing 1/√head_dim (Granite: 0.015625)
@@ -556,11 +558,19 @@ pub(super) fn meta_f32(ct: &gguf_file::Content, arch: &str, key: &str) -> Option
 }
 
 /// Why every layer of the file `content` of architecture `arch` runs on the host, `None` when a
-/// card can run them: only the host's attention adds an ALiBi position bias.
+/// card can run them.
+///
+/// Only the host's attention adds an ALiBi position bias.
+/// A Mamba-3 or differential attention mixer has no card form: its state or its cache stays on
+/// the host with the block.
 pub fn host_only_reason(content: &gguf_file::Content, arch: &str) -> Option<&'static str> {
-    meta_f32(content, arch, "attention.max_alibi_bias")
-        .filter(|b| *b > 0.0)
-        .map(|_| "its attention adds an ALiBi position bias, which only the host applies")
+    if meta_f32(content, arch, "attention.max_alibi_bias").is_some_and(|b| b > 0.0) {
+        return Some("its attention adds an ALiBi position bias, which only the host applies");
+    }
+    let blocks = meta_u32(content, arch, "block_count").unwrap_or(0) as usize;
+    (0..blocks)
+        .any(|il| super::mixer::layer_mixer_kind(content, il).host_only())
+        .then_some("a block's token mixer has no card form, and its state stays on the host")
 }
 
 /// Why the layer accelerator `kind` cannot build the layers of the model `content` describes,
@@ -909,6 +919,7 @@ impl GenericTransformerConfig {
             ffn_norm_stem: ffn_norm_stem(content),
             shared_kv_layers,
             embed_scale,
+            embed_l2_norm: facts.embed_l2_norm,
             logit_scale,
             attention_scale,
             residual_scale,

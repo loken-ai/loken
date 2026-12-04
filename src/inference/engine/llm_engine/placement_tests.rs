@@ -610,3 +610,34 @@ fn the_routed_experts_fill_the_room_the_cards_keep() {
     assert!(preview.devices[2].layers.is_empty());
     assert_eq!(preview.host.weight_bytes, 20 * GB - 11 * GB);
 }
+
+/// A model whose blocks run host mixers is placed on the host alone, and the plan's cache
+/// there holds what its mixers hold beyond the file: their F32 copies, their states, and each
+/// attention's cache at its window.
+#[test]
+fn a_plan_of_host_mixers_holds_their_states_and_windows_on_the_host() {
+    use crate::inference::generic_transformer::olala_model_tests::{
+        narrow_mixer_vectors, write_as,
+    };
+    use crate::tensor::quantized::gguf_file;
+    let path = write_as("placement", narrow_mixer_vectors);
+    let engine = LlmEngine::with_config(InferenceConfig {
+        model_id: "olala".to_string(),
+        ..InferenceConfig::default()
+    });
+    let preview = super::placement::preview_file(&path, &engine.placement_ask()).unwrap();
+    let gguf_file::MappedGguf { content, .. } = gguf_file::open_mapped(&path).unwrap();
+    let meta = |key: &str| content.metadata[&format!("olala.{key}")].to_u32().unwrap() as usize;
+    let layers = meta("block_count");
+    let window = meta("attention.sliding_window");
+    let counted =
+        crate::inference::generic_transformer::HostMixerBytes::read(&content, 0..layers).unwrap();
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    assert_eq!(runs(&preview), vec![("CPU".to_string(), 0, 0, layers)]);
+    let host = &preview.devices[0];
+    assert!(preview.context_length > window + 1, "the context passes the window");
+    let held = counted.at(preview.context_length);
+    assert_eq!(held, counted.at(window + 1), "each attention's cache stops at its window");
+    assert!(held > counted.at(window), "the row read through a step is counted");
+    assert_eq!(host.kv_bytes, held.div_ceil(layers as u64) * layers as u64);
+}

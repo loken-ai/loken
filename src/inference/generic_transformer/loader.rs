@@ -90,6 +90,13 @@ struct RawGenericLayer {
     post_ffw_norm_2_qt: Option<QTensor>,
     /// Sigmoid router selection bias `[n_experts]`.
     moe_exp_probs_b_qt: Option<QTensor>,
+    /// The projections that narrow the routed experts' input and widen their sum back, on a
+    /// layer whose experts read a narrower width than the block.
+    routed_down_qt: Option<QTensor>,
+    routed_up_qt: Option<QTensor>,
+    /// The geodesic turns, in the order of `GEODESIC_TENSORS`, on a block that turns its
+    /// residual along its sphere.
+    geodesic: Option<Vec<QTensor>>,
     /// The recurrent mixer's own tensors; its output projection is `attn_output`.
     mixer: RawMixer,
     /// The block has a feed-forward sublayer.
@@ -214,6 +221,17 @@ enum RawMixer {
         dt_bias: QTensor,
         norm: QTensor,
     },
+    /// A Mamba-3 MIMO mixer's tensors on the host, each under the name its loader reads.
+    Mamba3 {
+        tensors: Vec<(&'static str, QTensor)>,
+        settings: super::mamba3::Mamba3Settings,
+    },
+    /// A differential attention's tensors on the host, each under the name its loader reads.
+    DiffAttention {
+        tensors: Vec<(&'static str, QTensor)>,
+        settings: super::diff_tpa::DiffTpaSettings,
+        gate: super::diff_tpa::GateSettings,
+    },
     Mla {
         query: RawMlaQuery,
         /// The projection to the latent row and its norm; `None` on a layer that reads
@@ -226,6 +244,251 @@ enum RawMixer {
         indexer: Option<RawSparseIndexer>,
     },
     Absent,
+}
+
+/// How a host mixer holds one of its tensors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// In the format the file stores it: a projection read through the quantised products.
+    AsStored,
+    /// In F32: a vector the mixer applies element by element.
+    F32,
+}
+
+/// The tensors of a Mamba-3 MIMO block: the stem the file stores, the name the mixer's loader
+/// reads, and how the mixer holds it.
+const MAMBA3_TENSORS: [(&str, &str, Held); 11] = [
+    ("ssm_in.weight", "in_proj.weight", Held::AsStored),
+    ("ssm_in_dyn.weight", "in_proj_dyn.weight", Held::AsStored),
+    ("ssm_b_bias", "B_bias", Held::F32),
+    ("ssm_c_bias", "C_bias", Held::F32),
+    ("ssm_b_norm.weight", "B_norm.norm.weight", Held::F32),
+    ("ssm_c_norm.weight", "C_norm.norm.weight", Held::F32),
+    ("ssm_dt_bias", "dt_bias", Held::F32),
+    ("ssm_d", "D", Held::F32),
+    ("ssm_mimo_x", "in_proj_mimo_x", Held::F32),
+    ("ssm_mimo_z", "in_proj_mimo_z", Held::F32),
+    ("ssm_mimo_o", "out_proj_mimo", Held::F32),
+];
+
+/// The tensors of a differential attention block: the stem the file stores, the name the
+/// mixer's loader reads, and how the mixer holds it.
+///
+/// The token shift, the query and key norms, the position scale and the output gate are read
+/// when the block holds them.
+const DIFF_ATTENTION_TENSORS: [(&str, &str, Held); 12] = [
+    ("attn_q.weight", "mixer.c_q.weight", Held::AsStored),
+    ("attn_wa_k.weight", "mixer.W_A_k.weight", Held::AsStored),
+    ("attn_wa_v.weight", "mixer.W_A_v.weight", Held::AsStored),
+    ("attn_wb_k.weight", "mixer.W_B_k.weight", Held::AsStored),
+    ("attn_wb_v.weight", "mixer.W_B_v.weight", Held::AsStored),
+    ("attn_lambda.weight", "mixer.lambda_proj.weight", Held::AsStored),
+    ("attn_shift_k.weight", "mixer.shift_proj_k.weight", Held::AsStored),
+    ("attn_shift_v.weight", "mixer.shift_proj_v.weight", Held::AsStored),
+    ("attn_q_norm.weight", "mixer.q_norm.norm.weight", Held::F32),
+    ("attn_k_norm.weight", "mixer.k_norm.norm.weight", Held::F32),
+    ("attn_softmax_scaler", "mixer.softmax_scaler", Held::F32),
+    ("attn_gate.weight", "gate_proj.weight", Held::AsStored),
+];
+
+/// The table of the host mixer `kind`, `None` for a mixer the host does not hold this way.
+fn host_mixer_table(
+    kind: super::mixer::MixerKind,
+) -> Option<&'static [(&'static str, &'static str, Held)]> {
+    match kind {
+        super::mixer::MixerKind::Mamba3 => Some(&MAMBA3_TENSORS),
+        super::mixer::MixerKind::DiffAttention => Some(&DIFF_ATTENTION_TENSORS),
+        _ => None,
+    }
+}
+
+/// What the host mixer of a block holds of its tensors: `(held, stored)` bytes, the bytes the
+/// mixer holds them in and the bytes the file stores them in.
+/// `(0, 0)` for a block of another mixer.
+pub(crate) fn host_mixer_tensor_bytes(content: &gguf_file::Content, il: usize) -> (u64, u64) {
+    let Some(table) = host_mixer_table(super::mixer::layer_mixer_kind(content, il)) else {
+        return (0, 0);
+    };
+    table
+        .iter()
+        .filter_map(|(stem, _, held)| {
+            let info = content.tensor_infos.get(&format!("blk.{il}.{stem}"))?;
+            let stored = info.size_in_bytes() as u64;
+            let kept = match held {
+                Held::AsStored => stored,
+                Held::F32 => (info.shape.elem_count() * std::mem::size_of::<f32>()) as u64,
+            };
+            Some((kept, stored))
+        })
+        .fold((0, 0), |(h, s), (kh, ks)| (h + kh, s + ks))
+}
+
+/// What the host mixers of the blocks of a file hold beyond their tensors' bytes in the file,
+/// read from its header.
+///
+/// A mixer holds an F32 copy of each vector the file stores in a narrower format.
+/// A Mamba-3 mixer holds its state, of the same size whatever the tokens read.
+/// A differential attention holds its cache of key and value rows, which grows with the tokens
+/// up to its window.
+pub struct HostMixerBytes {
+    /// The F32 copies beyond the stored bytes, and the Mamba-3 states.
+    fixed: u64,
+    /// Each differential attention's settings, and whether it shifts its keys and values.
+    caches: Vec<(super::diff_tpa::DiffTpaSettings, bool)>,
+}
+
+impl HostMixerBytes {
+    /// The host mixers of the blocks `layers` of `content`.
+    pub fn read(content: &gguf_file::Content, layers: std::ops::Range<usize>) -> Result<Self> {
+        use super::mixer::MixerKind;
+        let mut fixed = 0u64;
+        let mut caches = Vec::new();
+        let mut config: Option<GenericTransformerConfig> = None;
+        for il in layers {
+            let (held, stored) = host_mixer_tensor_bytes(content, il);
+            fixed += held.saturating_sub(stored);
+            let prefix = format!("blk.{il}");
+            let shape = |stem: &str| -> Result<(usize, usize, usize)> {
+                content
+                    .tensor_infos
+                    .get(&format!("{prefix}.{stem}"))
+                    .ok_or_else(|| {
+                        crate::tensor::Error::msg(format!("missing tensor: {prefix}.{stem}"))
+                    })?
+                    .shape
+                    .dims3()
+            };
+            match super::mixer::layer_mixer_kind(content, il) {
+                MixerKind::Mamba3 => {
+                    fixed += super::mamba3::Mamba3State::bytes_of(
+                        shape("ssm_mimo_x")?,
+                        shape("ssm_b_bias")?,
+                    );
+                }
+                MixerKind::DiffAttention => {
+                    if config.is_none() {
+                        let arch = content
+                            .metadata
+                            .get("general.architecture")
+                            .and_then(|v| v.to_string().ok())
+                            .ok_or_else(|| crate::tensor::Error::msg("no general.architecture"))?;
+                        config = Some(GenericTransformerConfig::from_gguf(content, arch)?);
+                    }
+                    let Some(config) = config.as_ref() else {
+                        continue;
+                    };
+                    let (settings, _) = diff_attention_settings(content, config, &prefix)?;
+                    let shift = content
+                        .tensor_infos
+                        .contains_key(&format!("{prefix}.attn_shift_k.weight"));
+                    caches.push((settings, shift));
+                }
+                _ => {}
+            }
+        }
+        Ok(Self { fixed, caches })
+    }
+
+    /// The bytes at a sequence of `tokens` positions.
+    pub fn at(&self, tokens: usize) -> u64 {
+        self.fixed
+            + self
+                .caches
+                .iter()
+                .map(|(s, shift)| super::diff_tpa::DiffKv::bytes_at(s, *shift, tokens))
+                .sum::<u64>()
+    }
+
+    /// The most bytes a forward of `rows` rows takes in a host mixer beyond what [`Self::at`]
+    /// counts, at a sequence of `tokens` positions.
+    /// The layers run one after the other: the largest layer's counts.
+    pub fn forward_at(&self, tokens: usize, rows: usize) -> u64 {
+        let tile = super::diff_tpa::query_tile_rows();
+        self.caches
+            .iter()
+            .map(|(s, _)| super::diff_tpa::DiffKv::forward_bytes_at(s, tokens, rows, tile))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// The geodesic turns of a block: the mixer's scale and bias, then the feed-forward's.
+const GEODESIC_TENSORS: [&str; 4] = [
+    "geo_mixer_scale",
+    "geo_mixer_bias",
+    "geo_mlp_scale",
+    "geo_mlp_bias",
+];
+
+/// The tensors of a host mixer as the file stores them, by the name its loader reads.
+/// The mixer decides which it holds as stored and which it reads as F32 vectors.
+fn host_mixer_tensors(
+    tensors: Vec<(&'static str, QTensor)>,
+) -> HashMap<&'static str, super::diff_tpa::Weight> {
+    tensors
+        .into_iter()
+        .map(|(name, qt)| (name, std::sync::Arc::new(qt)))
+        .collect()
+}
+
+/// Whether the norm gains the file of `arch` stores are offsets from 1.
+fn gains_are_offsets(content: &gguf_file::Content, arch: &str) -> bool {
+    let zero_centred = content
+        .metadata
+        .get(&format!("{arch}.zero_centered_gamma"))
+        .and_then(|v| v.to_bool().ok())
+        .unwrap_or(false);
+    zero_centred && !crate::inference::model_facts::facts_or_default(arch).norm_gains_folded
+}
+
+/// The settings of a differential attention block of `config`'s file: its heads and widths from
+/// the header and the tensors, its scales from the header and the architecture's facts.
+fn diff_attention_settings(
+    content: &gguf_file::Content,
+    config: &GenericTransformerConfig,
+    prefix: &str,
+) -> Result<(super::diff_tpa::DiffTpaSettings, super::diff_tpa::GateSettings)> {
+    let arch = config.arch.as_str();
+    let facts = crate::inference::model_facts::facts_or_default(arch);
+    // The noise heads are the key and value heads: 1 per group of signal heads.
+    let noise = config.n_kv_head;
+    let signal = meta_u32(content, arch, "num_signal_heads")
+        .map_or(config.n_head.saturating_sub(noise), |n| n as usize);
+    // Each key head is its head factor over the rank: the factor's rows are the key heads
+    // times the rank.
+    let factor_rows = content
+        .tensor_infos
+        .get(&format!("{prefix}.attn_wa_k.weight"))
+        .and_then(|t| t.shape.dims().first().copied())
+        .ok_or_else(|| {
+            crate::tensor::Error::msg(format!("missing tensor: {prefix}.attn_wa_k.weight"))
+        })?;
+    let rotary = match facts.rope {
+        crate::inference::model_facts::RopePairing::Unused => None,
+        _ => Some(super::diff_tpa::Rotary::Full {
+            theta: config.rope_freq_base,
+        }),
+    };
+    let settings = super::diff_tpa::DiffTpaSettings {
+        heads: config.n_head,
+        signal_heads: signal,
+        head_dim: config.head_dim,
+        rank: factor_rows / noise.max(1),
+        norm_eps: config.rms_norm_eps as f32,
+        zero_centered_gamma: gains_are_offsets(content, arch),
+        rotary,
+        window: config.sliding_window,
+        softcap: config.attn_logit_softcapping.map(|c| c as f32),
+        completed_p: facts.attention_scale_over_width,
+        // No converter writes the flag of the attention that drops each head's own value.
+        exclusive: false,
+    };
+    let gate = super::diff_tpa::GateSettings {
+        // No converter writes the gate's activation: the reference's default is SiLU.
+        act: super::diff_tpa::GateAct::Silu,
+        bias: meta_f32(content, arch, "gate_bias").unwrap_or(0.0),
+    };
+    Ok((settings, gate))
 }
 
 /// The projection of a latent attention layer from its latent to its keys and values.
@@ -1730,6 +1993,9 @@ fn tp_share(
         post_ffw_norm_1_qt: whole(&raw.post_ffw_norm_1_qt)?,
         post_ffw_norm_2_qt: whole(&raw.post_ffw_norm_2_qt)?,
         moe_exp_probs_b_qt: whole(&raw.moe_exp_probs_b_qt)?,
+        routed_down_qt: None,
+        routed_up_qt: None,
+        geodesic: None,
         mixer: RawMixer::Attention,
         has_ffn: raw.has_ffn,
         attn_gate: None,
@@ -2554,6 +2820,10 @@ fn build_generic_layer(
         (None, _) if raw.post_ffn_norm_qt.is_some() => Some(WeightedNorm::Identity(
             crate::tensor::Tensor::ones((1usize,), crate::tensor::DType::F32, device)?,
         )),
+        // A geodesic block normalises no sublayer input: the turn keeps the residual's length.
+        (None, _) if raw.geodesic.is_some() && raw.has_ffn => Some(WeightedNorm::Identity(
+            crate::tensor::Tensor::ones((1usize,), crate::tensor::DType::F32, device)?,
+        )),
         (None, _) => None,
     };
     let post_ffn_norm = build_norm_opt(raw.post_ffn_norm_qt)?;
@@ -2925,9 +3195,8 @@ fn build_generic_layer(
             local: None,
             n_experts_used: flags.n_experts_used,
             expert_ffn_dim: flags.expert_ffn_dim,
-            // The loader reads no narrower routed input yet, so every model keeps the router's.
-            routed_down: None,
-            routed_up: None,
+            routed_down: to_qmatmul(raw.routed_down_qt.take())?,
+            routed_up: to_qmatmul(raw.routed_up_qt.take())?,
             router_prenormed,
             use_silu,
             // Real activation, decoupled from the use_silu layout flag.
@@ -3231,9 +3500,54 @@ fn build_generic_layer(
                 false => mla,
             })
         }
+        RawMixer::Mamba3 { tensors, settings } => {
+            let held = host_mixer_tensors(tensors);
+            super::mixer::Mixer::Mamba3(super::mamba3::Mamba3Mimo::load(settings, |name| {
+                held.get(name).cloned()
+            })?)
+        }
+        RawMixer::DiffAttention {
+            tensors,
+            settings,
+            gate,
+        } => {
+            let held = host_mixer_tensors(tensors);
+            super::mixer::Mixer::DiffAttention(super::diff_tpa::DiffAttention::load(
+                settings,
+                gate,
+                |name| held.get(name).cloned(),
+            )?)
+        }
         RawMixer::Absent => super::mixer::Mixer::Absent,
     };
     let attends = matches!(mixer, super::mixer::Mixer::Attention);
+    let geodesic = match raw.geodesic.take() {
+        Some(turns) => {
+            // CONVERSION: a turn's scale and bias are single values, read as F32.
+            // MEMORY: bounded 1 value per turn.
+            let value = |qt: &QTensor| -> Result<f32> {
+                qt.dequantize(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .first()
+                    .copied()
+                    .ok_or_else(|| crate::tensor::Error::msg("a geodesic turn holds no value"))
+            };
+            let [mixer_scale, mixer_bias, mlp_scale, mlp_bias] = turns.as_slice() else {
+                return Err(crate::tensor::Error::msg(format!(
+                    "{} geodesic turns where a block holds {}",
+                    turns.len(),
+                    GEODESIC_TENSORS.len()
+                )));
+            };
+            Some(super::geodesic::GeodesicResidual {
+                mixer: (value(mixer_scale)?, value(mixer_bias)?),
+                mlp: (value(mlp_scale)?, value(mlp_bias)?),
+                layer: raw.layer_idx,
+            })
+        }
+        None => None,
+    };
 
     // gemma4: pre-allocate the unit-weight tensor used by the V-RMS-norm
     // pass (head_dim ones, F32). Built on the LAYER's device - CPU or GPU.
@@ -3320,6 +3634,7 @@ fn build_generic_layer(
         tp_comms: None,
         mixer,
         has_ffn: raw.has_ffn,
+        geodesic,
         attn_gate: to_qmatmul(raw.attn_gate)?,
         attn_q,
         attn_k,
@@ -4108,6 +4423,7 @@ fn build_awq_layer(
         tp_comms: None,
         mixer: super::mixer::Mixer::Attention,
         has_ffn: true,
+        geodesic: None,
         attn_gate: None,
         attn_q,
         attn_k,
@@ -4680,7 +4996,13 @@ impl GenericHeteroTransformer {
         // is a placeholder the forward never reads.
         // A dense checkpoint whose layout reads no final norm has none: its output is its last
         // block's.
-        let no_final_norm = source.dense.is_some_and(|ck| !ck.has_final_norm);
+        // A file whose header sets `final_norm` false has none either.
+        let header_final_norm = content
+            .metadata
+            .get(&format!("{}.final_norm", config.arch))
+            .and_then(|v| v.to_bool().ok());
+        let no_final_norm =
+            source.dense.is_some_and(|ck| !ck.has_final_norm) || header_final_norm == Some(false);
         let norm_weight_cpu = if (config.hyper.is_some() || no_final_norm)
             && !content.tensor_infos.contains_key("output_norm.weight")
         {
@@ -5161,11 +5483,18 @@ impl GenericHeteroTransformer {
                     )));
                 }
             }
-            if ti.contains_key(&format!("{prefix}.ffn_latent_down.weight")) {
-                return Err(crate::tensor::Error::msg(format!(
-                    "{prefix}: routed experts behind a latent projection are not supported"
-                )));
-            }
+            // A block that turns its residual along its sphere holds the 4 turns and no norm
+            // ahead of its sublayers.
+            let geodesic = match ti.contains_key(&format!("{prefix}.{}", GEODESIC_TENSORS[0])) {
+                true => {
+                    let mut turns = Vec::with_capacity(GEODESIC_TENSORS.len());
+                    for stem in GEODESIC_TENSORS {
+                        turns.push(source.read(&format!("{prefix}.{stem}"), &Device::Cpu)?);
+                    }
+                    Some(turns)
+                }
+                false => None,
+            };
             // Attention
             let mut attn_gate = None;
             let (attn_q, attn_k, attn_v, attn_qkv) = if !attends {
@@ -5381,6 +5710,40 @@ impl GenericHeteroTransformer {
                         "{prefix}: a latent attention over 1 key head is built with its wide residual"
                     )))
                 }
+                // The mixer runs on the host: its tensors are read there.
+                super::mixer::MixerKind::Mamba3 => {
+                    let mut tensors = Vec::with_capacity(MAMBA3_TENSORS.len());
+                    for (stem, name, _) in MAMBA3_TENSORS {
+                        tensors.push((name, req_cpu!(&format!("{prefix}.{stem}"))?));
+                    }
+                    (
+                        req!(&format!("{prefix}.{attn_output_stem}.weight"))?,
+                        RawMixer::Mamba3 {
+                            tensors,
+                            settings: super::mamba3::Mamba3Settings {
+                                norm_eps: config.rms_norm_eps as f32,
+                                zero_centered_gamma: gains_are_offsets(content, &config.arch),
+                            },
+                        },
+                    )
+                }
+                super::mixer::MixerKind::DiffAttention => {
+                    let mut tensors = Vec::with_capacity(DIFF_ATTENTION_TENSORS.len());
+                    for (stem, name, _) in DIFF_ATTENTION_TENSORS {
+                        if let Some(t) = opt_cpu!(&format!("{prefix}.{stem}"))? {
+                            tensors.push((name, t));
+                        }
+                    }
+                    let (settings, gate) = diff_attention_settings(content, &config, &prefix)?;
+                    (
+                        req!(&format!("{prefix}.{attn_output_stem}.weight"))?,
+                        RawMixer::DiffAttention {
+                            tensors,
+                            settings,
+                            gate,
+                        },
+                    )
+                }
             };
             // Phi2: attn_output bias
             let attn_output_bias_qt = if attends && f.has_attn_output_bias {
@@ -5438,7 +5801,7 @@ impl GenericHeteroTransformer {
             } else {
                 None
             };
-            let ffn_norm_qt = if !has_ffn {
+            let ffn_norm_qt = if !has_ffn || geodesic.is_some() {
                 None
             } else if mixer_kind == super::mixer::MixerKind::Absent {
                 // A block that is a feed-forward alone normalises its input with its one norm.
@@ -5644,8 +6007,22 @@ impl GenericHeteroTransformer {
             } else {
                 None
             };
+            // Experts that read a narrower width than the block: the projection to their width
+            // and the one back.
+            let (routed_down_qt, routed_up_qt) = if f.is_moe {
+                (
+                    opt_dev!(&format!("{prefix}.ffn_latent_down.weight"))?,
+                    opt_dev!(&format!("{prefix}.ffn_latent_up.weight"))?,
+                )
+            } else {
+                (None, None)
+            };
+            // The selection bias is stored bare or as a `.bias`.
             let moe_exp_probs_b_qt = if f.is_moe {
-                opt_cpu!(&format!("{prefix}.exp_probs_b.bias"))?
+                match opt_cpu!(&format!("{prefix}.exp_probs_b.bias"))? {
+                    Some(b) => Some(b),
+                    None => opt_cpu!(&format!("{prefix}.exp_probs_b"))?,
+                }
             } else {
                 None
             };
@@ -5811,6 +6188,9 @@ impl GenericHeteroTransformer {
                 post_ffw_norm_1_qt,
                 post_ffw_norm_2_qt,
                 moe_exp_probs_b_qt,
+                routed_down_qt,
+                routed_up_qt,
+                geodesic,
                 mixer,
                 has_ffn,
                 attn_gate,

@@ -80,6 +80,14 @@ pub struct ArchFacts {
     /// Attention scores are scaled by this instead of `1/sqrt(head_dim)` when the file gives
     /// no `attention.scale`.
     pub attention_scale: Option<f64>,
+    /// Attention scores are scaled by `1/head_dim` instead of `1/sqrt(head_dim)`.
+    pub attention_scale_over_width: bool,
+    /// The embeddings are scaled to unit length before the first block.
+    pub embed_l2_norm: bool,
+    /// The converter adds 1 to the zero-centred norm gains it writes.
+    ///
+    /// The stored gains are plain, whatever `zero_centered_gamma` says.
+    pub norm_gains_folded: bool,
     /// A quantised KV cache degrades the output; the cache stays unquantised.
     pub quantized_kv_degrades: bool,
     /// The delta rule's value heads are stored tiled: value head `h` reads key head
@@ -123,6 +131,9 @@ impl ArchFacts {
             mean_norm: false,
             embed_scale_sqrt_width: false,
             attention_scale: None,
+            attention_scale_over_width: false,
+            embed_l2_norm: false,
+            norm_gains_folded: false,
             quantized_kv_degrades: false,
             delta_v_heads_tiled: false,
             delta_output_gate_sigmoid: false,
@@ -311,6 +322,21 @@ const FACTS: &[(&str, ArchFacts)] = &[
         "mpt",
         ArchFacts {
             mean_norm: true,
+            ..UNUSED
+        },
+    ),
+    // The reference graph scales the attention scores by `1/head_dim`, scales the embeddings to
+    // unit length and rotates no head: the files carry none of the three.
+    // The converter writes the zero-centred norm gains with their offset added.
+    // The sigmoid router renormalises its chosen weights; the files carry no
+    // `expert_weights_norm`.
+    (
+        "olala",
+        ArchFacts {
+            attention_scale_over_width: true,
+            embed_l2_norm: true,
+            norm_gains_folded: true,
+            sigmoid_weights_norm: Some(true),
             ..UNUSED
         },
     ),
