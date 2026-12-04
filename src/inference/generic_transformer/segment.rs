@@ -124,6 +124,11 @@ impl GenericHeteroTransformer {
         self.ple_dim
     }
 
+    /// The count of token ids the model embeds.
+    pub fn vocab_size(&self) -> usize {
+        self.config.vocab_size
+    }
+
     /// The layers `[from, to)` of the stack this model holds, and the stack's length.
     pub fn segment_range(&self) -> (usize, usize, usize) {
         (

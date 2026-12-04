@@ -286,22 +286,35 @@ impl LlmEngine {
 
     /// Load the layers `[0, cut)` named by `config.layer_share` and make them the head of the
     /// pipeline whose next segment listens at `addr`.
-    pub async fn load_head(&self, addr: std::net::SocketAddr, cut: usize) -> Result<(), String> {
+    /// `chain` names the nodes and layer ranges of the cut, see
+    /// [`Self::connect_pipeline_tail`].
+    pub async fn load_head(
+        &self,
+        addr: std::net::SocketAddr,
+        cut: usize,
+        chain: &str,
+    ) -> Result<(), String> {
         if self.config.layer_share != Some((0, cut)) {
             return Err(format!("the share is not layers [0, {cut})"));
         }
         self.load_model_only(Warmup::Ahead)
             .await
             .map_err(|e| e.to_string())?;
-        self.connect_pipeline_tail(addr, cut).await
+        self.connect_pipeline_tail(addr, cut, chain).await
     }
 
     /// Make the loaded model the head of a cross-node pipeline, running `[0, cut)` here and handing
     /// `[cut, n)` to the tail at `addr`. Called when the cluster's auto-tune decides a split pays.
+    ///
+    /// The pipeline serves at once.
+    /// `chain` names the nodes and layer ranges of the cut.
+    /// With the model and the level, it keys the calibration of the boundaries.
+    /// That calibration runs between requests, unless this process already finished it.
     pub async fn connect_pipeline_tail(
         &self,
         addr: std::net::SocketAddr,
         cut: usize,
+        chain: &str,
     ) -> Result<(), String> {
         let mut state = self.model_state.lock().await;
         let s = state
@@ -322,8 +335,21 @@ impl LlmEngine {
                 match crate::inference::engine::pipeline_head::PipelineHeadBackend::connect(
                     model, addr, cut,
                 ) {
-                    Ok(head) => {
+                    Ok(mut head) => {
+                        // The boundaries narrow as the measured link needs, within the level.
+                        // A lossy form is calibrated on the text of the quality harness.
+                        use crate::inference::engine::pipeline_head::calibration_key;
+                        use crate::inference::generic_transformer::routing_calibration as harness;
+                        let ids = harness::calibration_prompt(&s.tokenizer);
+                        let model = format!("{}:{}", s.name, s.file_size);
+                        let fidelity = self.config.fidelity;
+                        let key = calibration_key(&model, chain, fidelity);
+                        head.size_boundaries(fidelity, ids, key);
+                        let pending = head.calibration_pending();
                         s.model = Box::new(head);
+                        if let Some(id) = pending {
+                            self.calibrate_boundaries_between_requests(id);
+                        }
                         Ok(())
                     }
                     Err((model, e)) => {

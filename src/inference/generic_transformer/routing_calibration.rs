@@ -83,7 +83,7 @@ fn dump_of(ids: &[u32]) -> Dump {
 }
 
 /// The exact run's top-20 at every position of `ids`, which other runs are scored against.
-fn reference(rows: &[Vec<f32>], ids: &[u32]) -> Result<Dump> {
+pub fn reference(rows: &[Vec<f32>], ids: &[u32]) -> Result<Dump> {
     let (flat, vocab) = flat_rows(rows, ids)?;
     let mut dump = dump_of(ids);
     score_rows(&flat, vocab, 0, ids, None, &mut Accum::default(), &mut dump);
@@ -127,23 +127,72 @@ fn worst_half(rows: &[Vec<f32>], ids: &[u32], reference: &Dump) -> Result<f64> {
     Ok(worst)
 }
 
+/// How far a run of a text strays from the exact run of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Divergence {
+    /// Mean KL(exact || run) over the exact run's top-20, nats.
+    pub kl: f64,
+    /// The larger of the mean KLs of the 2 halves of the text.
+    pub worst_half: f64,
+}
+
+impl Divergence {
+    /// Whether the divergence over the text and over each half of it stays within `budget`.
+    pub fn fits(&self, budget: f64) -> bool {
+        self.kl <= budget && self.worst_half <= budget
+    }
+}
+
+/// `run` over `ids` from position 0, the model's cache emptied first.
+fn from_empty(
+    model: &mut GenericHeteroTransformer,
+    ids: &[u32],
+    run: &mut Run<'_>,
+) -> Result<Vec<Vec<f32>>> {
+    model.trim_kv(0);
+    run(model, ids)
+}
+
+/// The divergence of each run of `others` against the run `run`, in the order of `others`.
+///
+/// Each run reads `ids` from an empty cache, with routing exact.
+pub fn diverge(
+    model: &mut GenericHeteroTransformer,
+    ids: &[u32],
+    run: &mut Run<'_>,
+    others: &mut [&mut Run<'_>],
+) -> Result<Vec<Divergence>> {
+    model.set_resident_override(None);
+    model.set_truncation(Truncation::default());
+    let reference = reference(&from_empty(model, ids, run)?, ids)?;
+    others
+        .iter_mut()
+        .map(|other| divergence(&from_empty(model, ids, other)?, ids, &reference))
+        .collect()
+}
+
+/// The divergence of `rows`, a run of `ids`, against the exact run `reference`.
+pub fn divergence(rows: &[Vec<f32>], ids: &[u32], reference: &Dump) -> Result<Divergence> {
+    Ok(Divergence {
+        kl: against(rows, ids, reference)?.kl().unwrap_or(0.0),
+        worst_half: worst_half(rows, ids, reference)?,
+    })
+}
+
 /// The model's own numerical noise: the mean KL of the exact run `other` against the exact
 /// run `run`.
 ///
 /// The 2 runs differ only in numerics the engine does not choose between, as a card's
 /// kernels and the host's.
+/// Each run reads `ids` from an empty cache.
 pub fn noise(
     model: &mut GenericHeteroTransformer,
     ids: &[u32],
     run: &mut Run<'_>,
     other: &mut Run<'_>,
 ) -> Result<f64> {
-    model.set_resident_override(None);
-    model.set_truncation(Truncation::default());
-    let first = run(model, ids)?;
-    let second = other(model, ids)?;
-    let reference = reference(&first, ids)?;
-    Ok(against(&second, ids, &reference)?.kl().unwrap_or(0.0))
+    let measured = diverge(model, ids, run, &mut [other])?;
+    Ok(measured.first().map_or(0.0, |d| d.kl))
 }
 
 /// One candidate truncation and what running the calibration text under it measured.
@@ -764,7 +813,7 @@ pub fn prefill_run(m: &mut GenericHeteroTransformer, toks: &[u32]) -> Result<Vec
 }
 
 /// The `n` rows of `logits` on the host, copied 1 row at a time.
-fn host_rows(logits: &crate::tensor::Tensor, n: usize) -> Result<Vec<Vec<f32>>> {
+pub(crate) fn host_rows(logits: &crate::tensor::Tensor, n: usize) -> Result<Vec<Vec<f32>>> {
     let vocab = logits.elem_count() / n.max(1);
     let rows = logits.reshape((n, vocab))?;
     (0..n)
@@ -792,6 +841,12 @@ pub fn calibration_ids(tokenizer: &tokenizers::Tokenizer, bos: Option<u32>) -> O
     )
 }
 
+/// [`CALIBRATION_TEXT`] as `tokenizer` encodes a prompt, with the special tokens it adds.
+pub fn calibration_prompt(tokenizer: &tokenizers::Tokenizer) -> Option<Vec<u32>> {
+    let encoded = tokenizer.encode(CALIBRATION_TEXT, true).ok()?;
+    Some(encoded.get_ids().to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,6 +858,43 @@ mod tests {
         let logits = crate::tensor::Tensor::from_vec_f32(values.clone(), (1, n, vocab)).unwrap();
         let whole: Vec<Vec<f32>> = values.chunks(vocab).map(<[f32]>::to_vec).collect();
         assert_eq!(host_rows(&logits, n).unwrap(), whole);
+    }
+
+    /// A run scored against itself diverges by no more than the rounding of the reference's
+    /// f32 log-probabilities, on a vocabulary narrower than the top-20 too.
+    #[test]
+    fn a_run_against_itself_diverges_by_rounding_alone_on_any_vocabulary() {
+        use crate::inference::engine::llm_engine::quality::TOP;
+        for vocab in [TOP / 2 + 1, TOP, 2 * TOP] {
+            let ids: Vec<u32> = (0..8u32).map(|i| i * 3 % vocab as u32).collect();
+            let rows: Vec<Vec<f32>> = (0..ids.len())
+                .map(|r| (0..vocab).map(|v| ((r * 7 + v * 5) % 13) as f32 * 0.3).collect())
+                .collect();
+            let exact = reference(&rows, &ids).unwrap();
+            let kl = against(&rows, &ids, &exact).unwrap().kl().unwrap_or(f64::NAN);
+            assert!(kl <= f64::from(f32::EPSILON), "vocabulary {vocab}: {kl}");
+        }
+    }
+
+    /// A model that read other tokens before measures the noise 2 models freshly loaded give,
+    /// each reading the text once.
+    #[test]
+    fn the_noise_reads_each_pass_from_an_empty_cache() {
+        use crate::inference::generic_transformer::tiny_model;
+        let layers = 2;
+        let path = tiny_model::write("noise-empty", layers);
+        let vocab = tiny_model::VOCAB as u32;
+        let ids: Vec<u32> = (0..24u32).map(|i| (i * 7 + 3) % vocab).collect();
+        let first = prefill_run(&mut tiny_model::load(&path, layers), &ids).unwrap();
+        let second = decode_run(&mut tiny_model::load(&path, layers), &ids).unwrap();
+        let exact = reference(&first, &ids).unwrap();
+        let want = against(&second, &ids, &exact).unwrap().kl().unwrap_or(0.0);
+        let mut model = tiny_model::load(&path, layers);
+        let before: Vec<u32> = ids.iter().rev().copied().collect();
+        prefill_run(&mut model, &before).unwrap();
+        let got = noise(&mut model, &ids, &mut prefill_run, &mut decode_run).unwrap();
+        assert_eq!(got.to_bits(), want.to_bits(), "noise {got}, of fresh models {want}");
+        tiny_model::remove(&path);
     }
 
     #[test]

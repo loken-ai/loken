@@ -10,6 +10,7 @@ The cluster measures what it needs.
 A node times its own layers and its own completed requests, and publishes them.
 
 Every link is priced by the round trip of the state poll.
+The wire of a cut pipeline is timed by probes of its own, see [Boundary forms](#boundary-forms).
 No operator gives a speed, a bandwidth or a topology.
 
 Any node accepts any request.
@@ -290,6 +291,8 @@ Pipeline frames:
 | Streamed chunk | Bit 30 set | A boundary of a prompt chunk that is not the last. No answer. |
 | PLE boundary | As a boundary | One `Q8` byte for the operation, the tokens and the hidden width, the hidden state, then the per-layer inputs of the later layers, f32. The answer is a boundary's. |
 | Positioned boundary | As a boundary | One `Q8` byte for the operation, the tokens and the hidden width, the hidden state, then the 3 rotary positions of each row, i32. The answer is a boundary's. |
+| Narrowed boundary | As a boundary | One `Q8` byte for the operation, 1 byte for the form, 1 byte for the dtype the stage computed, 1 byte set when the narrowing must be exact, the tokens and the hidden width as u32, then the rows in the form. The answer is a boundary's. |
+| Probe | 0 | One `Q8` byte for the operation, the count of segments crossed as u32, then bytes that only time the link. Each segment adds 1 to the count. The answer is a `Q8` frame of the count, its layer id `0xFFFFFFFF`. |
 | Cut | Length to cut the KV caches back to | One `Q8` byte for the operation. The answer is an empty `Q8` frame. |
 | End | none | One `Q8` byte. Every segment drops the KV of the sequence. The answer is an empty `Q8` frame. |
 | Failure | 1 when the sequence waits for room, else 0 | A non-empty `Q8` answer holding the message. |
@@ -299,6 +302,75 @@ The last segment answers it with the failure, so the answers keep the order of t
 
 A prefill chunk and a decode step are the same frame.  
 Each segment keeps the KV cache of its own layers, one per sequence.
+
+## Boundary forms
+
+The head sends each boundary in the narrowest form its link needs, within what `fidelity` allows.
+
+| Form | Bytes of a row of `hidden` values | Values read back |
+|---|---|---|
+| As computed | `hidden` times the size of the stage's dtype | Every value |
+| 16 bits | `2 * hidden` | F16 when every finite value stays finite in it, else BF16 |
+| 8 bits | `hidden + 4` | A signed byte a value and an f32 scale a row. The scale is the row's largest magnitude over 127. Each value is within half the scale. |
+
+The 8-bit form is the per-token absmax quantisation of activations that LLM.int8() and SmoothQuant use.
+The segment that reads a narrowed boundary widens it back to the dtype the stage computed.
+
+| `fidelity` | Forms allowed | Budget of a lossy form |
+|---|---|---|
+| `reference` | As computed, and 16 bits when every value reads back with the same bits | No lossy form |
+| `balanced` | As computed, and 16 bits within the budget | The model's noise |
+| `fast` | As computed, and 16 bits and 8 bits each within the budget | The multiple of the noise that `fast` accepts for streamed experts, see [Streamed mixtures](CONFIGURATION.md#streamed-mixtures-deepseek-v41) |
+
+The head times the link once the pipeline forms:
+
+1. It sends probes of 2 sizes: the smallest probe, and one as large as a prompt chunk's boundary in f32.
+2. Every segment hands a probe on and adds 1 to its count. The last segment answers with the count of cuts.
+3. The probes go in rounds of both sizes. A round that times neither size faster than before ends the probe.
+4. The difference of the 2 fastest times over the difference of their bytes is the time of a byte through every cut.
+   Each cut takes an equal share of it.
+5. The head logs the cuts, the bandwidth of a cut and the latency.
+
+The pipeline then serves at once, its boundaries in the forms that change no value.
+The head calibrates each lossy form the level allows on the bundled text the quality harness reads, 1 run at a time between requests:
+
+1. It prefills the text through the cut with every boundary as computed: the exact run.
+2. It runs the noise through the cut, every boundary as computed.
+   The first token goes as a decode step, and the others in batches of a draft verify.
+   A verified row computes as the decode step it stands for, so the run gives the tokens decoded 1 at a time.
+   The noise is the mean KL of this run against the exact run, as the quality harness measures it.
+3. It prefills the text through the cut with every boundary in each lossy form.
+4. A form is kept when its mean KL against the exact run fits the budget of the level, over the text and over each half of it.
+5. The head logs the noise, the budget, the divergence of each form and whether it is kept.
+   The boundaries then cross in the forms kept.
+
+A run takes the model only while no request runs.
+A request that arrives during a run waits for 1 forward of it at most.
+The run then gives way and keeps nothing, and it runs again once no request runs.
+Every run starts from an empty cache on every node, and leaves the caches empty.
+The text is cut to the context of the head.
+Without a text the model reads, no lossy form is kept.
+
+The forms a calibration kept stay in the process.
+Their key is the model file, the nodes and layer ranges of the cut, and `fidelity`.
+A pipeline formed again under the same key takes them without a calibration.
+
+The head times its own layers for each boundary.
+The form is the widest one kept whose bytes cross 1 cut within that time.
+When none does, the form is the narrowest one kept.
+
+A form that cannot hold the rows gives way to the next wider one:
+
+- 8 bits do not hold a row with a value that is not finite.
+- At `reference`, 16 bits do not hold a value they round.
+
+Every later segment hands its own rows on in the form it received, with the same fallback.
+The last segment answers with f32 logits, as for any boundary.
+A PLE, positioned or wide boundary crosses as computed.
+
+A segment of a build without narrowed forms answers the probe with a failure.
+The head then sends every boundary as computed.
+The frame version stays 3.
 
 ## Streamed prefill
 

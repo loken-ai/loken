@@ -7,6 +7,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 ### Added
 
 - Speculation: draft from the earlier answers of the same model.
+- Cluster: send the rows that cross a cut in the narrowest form the measured link needs.
 - API: answer typed questions about a state with /api/decide, the state read once.
 - Models: serve the Olala hybrid from the GGUF files of its llama.cpp fork.
 - Models: calibrate the conversion of any checkpoint the generic route serves.

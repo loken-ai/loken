@@ -21,14 +21,103 @@
 //! So while a segment runs the step of one sequence, the segment before it runs the next one's.
 //! A sequence ends on every node with [`PipelineHeadBackend::end_sequence`].
 //! The serial calls of the engine run the sequence [`SERIAL`].
+//!
+//! A boundary crosses in the narrowest form the measured link needs.
+//! A form that may change a value is kept only within the budget the quality harness gives
+//! the level.
+//! The pipeline serves at once with the forms that change no value.
+//! The lossy forms are calibrated between requests, 1 run at a time, see
+//! [`PipelineHeadBackend::calibration_step`].
+//! A calibration finished in this process is kept by what it depends on, and a pipeline formed
+//! again under the same key takes it without running it again.
 
 use super::model_backend::{BoxedModelBackend, Capabilities, ModelBackend, PrefillShape};
+use crate::inference::engine::llm_engine::quality::{chunk_sizes, Dump};
+use crate::inference::engine::llm_engine::Fidelity;
+use crate::inference::generic_transformer::routing_calibration::{self as calibration, Divergence};
 use crate::inference::generic_transformer::{GenericHeteroTransformer, Refusal, Sequences};
+use crate::inference::serve::pipeline_segment::{self as segment, Form, LinkSpeed};
 use crate::inference::serve::pipeline_segment::{Logits, SegmentLink};
 use crate::tensor::{Device, Tensor};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The sequence the serial calls of the engine run.
 pub(crate) const SERIAL: u32 = 0;
+
+/// What a run of a boundary calibration did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CalibrationStep {
+    /// A run measured and kept, and more remain.
+    Ran,
+    /// The run gave way to a request and kept nothing.
+    Yielded,
+    /// The calibration ended and the head narrows as it decided.
+    Done,
+}
+
+/// What a finished boundary calibration decided.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Kept {
+    /// The forms a boundary may cross in, widest first.
+    pub forms: Vec<Form>,
+    /// The model's noise through the cut, nats.
+    pub noise: f64,
+    /// The divergence each lossy form measured.
+    pub measured: Vec<(Form, Divergence)>,
+}
+
+/// The boundary calibrations finished in this process, by the key of what they depend on.
+// MEMORY: bounded by the pipelines formed in the process.
+static KEPT: std::sync::Mutex<Vec<(String, Kept)>> = std::sync::Mutex::new(Vec::new());
+
+/// The ids the boundary calibrations of this process take.
+static CALIBRATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// What the calibration kept under `key` in this process.
+pub(crate) fn kept_forms(key: &str) -> Option<Kept> {
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    kept.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+}
+
+/// Keeps `value` under `key` for the life of the process, in place of what it held.
+fn keep_forms(key: &str, value: Kept) {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(k, _)| k != key);
+    kept.push((key.to_string(), value));
+}
+
+/// The key of a boundary calibration: the model, the nodes and layer ranges of its cut, and
+/// the level.
+pub(crate) fn calibration_key(model: &str, chain: &str, fidelity: Fidelity) -> String {
+    format!("{model}|{chain}|{}", fidelity.name())
+}
+
+/// The names of `forms`, as the log reads them.
+fn names(forms: &[Form]) -> String {
+    let names: Vec<&str> = forms.iter().map(|f| f.name()).collect();
+    names.join(", or ")
+}
+
+/// A calibration of the lossy forms, run between requests.
+struct Calibration {
+    id: u64,
+    key: String,
+    fidelity: Fidelity,
+    speed: LinkSpeed,
+    /// The text, as token ids.
+    ids: Vec<u32>,
+    /// The forms measured, in order.
+    lossy: Vec<Form>,
+    /// The exact run's top-20, once run.
+    reference: Option<Dump>,
+    /// The model's noise through the cut, once run.
+    noise: Option<f64>,
+    /// The divergence of each form of `lossy` run so far.
+    measured: Vec<Divergence>,
+    /// The time the runs kept took.
+    spent: Duration,
+}
 
 pub(crate) struct PipelineHeadBackend {
     model: GenericHeteroTransformer,
@@ -42,6 +131,8 @@ pub(crate) struct PipelineHeadBackend {
     next_sequence: u32,
     /// The selection of adapters the segments after this head were last told to apply.
     sent_adapters: Vec<(String, f32)>,
+    /// The calibration of the lossy boundary forms waiting to run, if any.
+    calibration: Option<Calibration>,
 }
 
 /// 1 forward of a sequence among several.
@@ -117,6 +208,7 @@ impl PipelineHeadBackend {
             sequences: Sequences::default(),
             next_sequence: SERIAL + 1,
             sent_adapters: Vec::new(),
+            calibration: None,
         })
     }
 
@@ -239,13 +331,15 @@ impl PipelineHeadBackend {
             let b = self.model.wide_head_forward(x, index_pos, all_rows)?;
             return self.link.post_wide_boundary(&b, all_rows);
         }
+        let started = std::time::Instant::now();
         let (hidden, ple) = match all_rows {
             true => self.model.segment_head_forward_all(x, index_pos)?,
             false => self.model.segment_head_forward(x, index_pos)?,
         };
+        let took = started.elapsed();
         match ple {
             Some(rest) => self.link.post_ple_boundary(&hidden, rest, index_pos, all_rows),
-            None => self.link.post_boundary(&hidden, index_pos, all_rows),
+            None => self.link.post_boundary(&hidden, index_pos, all_rows, took),
         }
     }
 
@@ -256,11 +350,237 @@ impl PipelineHeadBackend {
             let b = self.model.wide_head_forward(x, index_pos, false)?;
             return self.link.wide_boundary_more(&b);
         }
+        let started = std::time::Instant::now();
         let (hidden, ple) = self.model.segment_head_forward(x, index_pos)?;
+        let took = started.elapsed();
         match ple {
             Some(rest) => self.link.post_ple_boundary_more(&hidden, rest, index_pos),
-            None => self.link.boundary_more(&hidden, index_pos),
+            None => self.link.boundary_more(&hidden, index_pos, took),
         }
+    }
+
+    /// Time the link to the segments and narrow the boundaries from then on, within what
+    /// `fidelity` allows.
+    ///
+    /// The probe is as large as the boundary of a prompt chunk in f32.
+    /// The lossy forms cross once a calibration on `ids` keeps them, see [`Self::plan_forms`].
+    /// `key` names what the calibration depends on, see [`calibration_key`].
+    /// A pipeline with a segment that does not read narrowed boundaries keeps them as
+    /// computed.
+    /// A probe the link does not carry ends the pipeline.
+    pub(crate) fn size_boundaries(
+        &mut self,
+        fidelity: Fidelity,
+        ids: Option<Vec<u32>>,
+        key: String,
+    ) {
+        if self.check().is_err() {
+            return;
+        }
+        let bytes = crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS
+            * self.model.hidden_size()
+            * std::mem::size_of::<f32>();
+        let speed = match self.link.measure(bytes) {
+            Ok(Some(speed)) => speed,
+            Ok(None) => {
+                tracing::info!(
+                    "pipeline head: a segment reads boundaries only as computed; they cross so"
+                );
+                return;
+            }
+            Err(e) => {
+                self.broken = Some(format!("the link probe did not come back: {e}"));
+                return;
+            }
+        };
+        tracing::info!(
+            "pipeline head: {} cuts, {:.0} MB/s a cut, {:.2} ms latency",
+            speed.cuts,
+            1e-6 / speed.secs_per_byte.max(f64::MIN_POSITIVE),
+            speed.latency_secs * 1e3,
+        );
+        self.plan_forms(fidelity, speed, ids, key, None);
+    }
+
+    /// Narrow the boundaries within `fidelity` over the link of `speed`.
+    ///
+    /// The forms the calibration of `key` kept in this process cross at once.
+    /// Without it, the forms that change no value cross.
+    /// A calibration of the lossy forms on `ids` then waits to run between requests.
+    /// `noise` stands for the measure of the model's noise when given.
+    /// Without a text the model reads, no lossy form crosses.
+    fn plan_forms(
+        &mut self,
+        fidelity: Fidelity,
+        speed: LinkSpeed,
+        ids: Option<Vec<u32>>,
+        key: String,
+        noise: Option<f64>,
+    ) {
+        self.calibration = None;
+        let (allowed, exact) = segment::allowed_forms(fidelity);
+        if let Some(kept) = kept_forms(&key) {
+            tracing::info!(
+                "pipeline head: boundaries cross {} within {}, as calibrated before",
+                names(&kept.forms),
+                fidelity.name()
+            );
+            self.link.narrow_on(&kept.forms, exact, speed);
+            return;
+        }
+        let (lossy, lossless): (Vec<Form>, Vec<Form>) =
+            allowed.iter().partition(|f| f.lossy(exact));
+        self.link.narrow_on(&lossless, exact, speed);
+        // A wide or PLE boundary crosses as computed whatever the forms.
+        if lossy.is_empty() || self.model.cuts_wide() || self.model.segment_ple_dim() > 0 {
+            tracing::info!(
+                "pipeline head: boundaries cross {} within {}",
+                names(&lossless),
+                fidelity.name()
+            );
+            return;
+        }
+        let vocab = self.model.vocab_size();
+        let capacity = self.model.kv_capacity();
+        let ids = ids
+            .map(|mut ids| {
+                ids.truncate(capacity);
+                ids
+            })
+            .filter(|ids| ids.len() > 1 && ids.iter().all(|&t| (t as usize) < vocab));
+        let Some(ids) = ids else {
+            tracing::info!("pipeline head: no calibration text the model reads; no lossy form");
+            return;
+        };
+        tracing::info!(
+            "pipeline head: boundaries cross {} within {} until the calibration of {} ends \
+             between requests",
+            names(&lossless),
+            fidelity.name(),
+            names(&lossy)
+        );
+        self.calibration = Some(Calibration {
+            id: CALIBRATIONS.fetch_add(1, Ordering::Relaxed),
+            key,
+            fidelity,
+            speed,
+            ids,
+            lossy,
+            reference: None,
+            noise,
+            measured: Vec::new(),
+            spent: Duration::ZERO,
+        });
+    }
+
+    /// The id of the boundary calibration waiting to run, if any.
+    pub(crate) fn calibration_pending(&self) -> Option<u64> {
+        self.calibration.as_ref().map(|c| c.id)
+    }
+
+    /// Runs the next run of the boundary calibration `id` through the cut.
+    ///
+    /// The runs are, in order: the exact prefill of the text, the run of the noise, then a
+    /// prefill with every boundary in each lossy form.
+    /// Each run starts from an empty cache on every node, and leaves the caches empty.
+    /// A run gives way before its next forward once `yielded` says so, and keeps nothing.
+    /// The last run sets the forms the calibration keeps.
+    /// A run that fails ends the calibration, and no lossy form crosses.
+    /// `None` when the head holds no calibration `id`.
+    pub(crate) fn calibration_step(
+        &mut self,
+        id: u64,
+        yielded: &dyn Fn() -> bool,
+    ) -> Option<CalibrationStep> {
+        if self.calibration.as_ref().map(|c| c.id) != Some(id) {
+            return None;
+        }
+        let mut c = self.calibration.take()?;
+        if self.check().is_err() {
+            return None;
+        }
+        let started = Instant::now();
+        let serving = self.link.as_computed();
+        let ran = self.run_next(&mut c, yielded);
+        self.link.narrow_as(serving);
+        self.cut(0);
+        c.spent += started.elapsed();
+        match ran {
+            Ok(true) => {
+                self.calibration = Some(c);
+                Some(CalibrationStep::Ran)
+            }
+            Ok(false) => {
+                self.finish(c);
+                Some(CalibrationStep::Done)
+            }
+            Err(_) if yielded() => {
+                self.calibration = Some(c);
+                Some(CalibrationStep::Yielded)
+            }
+            Err(e) => {
+                tracing::warn!("pipeline head: the calibration of the boundaries failed: {e}");
+                Some(CalibrationStep::Done)
+            }
+        }
+    }
+
+    /// The next run of `c`, every boundary as computed but in the form a run measures.
+    /// Whether more runs remain.
+    fn run_next(
+        &mut self,
+        c: &mut Calibration,
+        yielded: &dyn Fn() -> bool,
+    ) -> crate::tensor::Result<bool> {
+        self.serial()?;
+        let (model, link) = (&mut self.model, &mut self.link);
+        let Some(reference) = &c.reference else {
+            let rows = cut_run(model, link, &c.ids, Shape::Prefill, 1, yielded)?;
+            c.reference = Some(calibration::reference(&rows, &c.ids)?);
+            return Ok(true);
+        };
+        if c.noise.is_none() {
+            // A decode step per stage waits for its answer at once.
+            let stages = c.speed.cuts + 1;
+            let rows = cut_run(model, link, &c.ids, Shape::Decode, stages, yielded)?;
+            let noise = calibration::divergence(&rows, &c.ids, reference)?.kl;
+            c.noise = Some(noise);
+            return Ok(true);
+        }
+        let Some(&form) = c.lossy.get(c.measured.len()) else {
+            return Ok(false);
+        };
+        link.narrow_on(&[form], false, c.speed);
+        let rows = cut_run(model, link, &c.ids, Shape::Prefill, 1, yielded);
+        link.as_computed();
+        let measured = calibration::divergence(&rows?, &c.ids, reference)?;
+        c.measured.push(measured);
+        Ok(c.measured.len() < c.lossy.len())
+    }
+
+    /// Narrow the boundaries as the finished calibration `c` decides, and keep the decision
+    /// under its key.
+    fn finish(&mut self, c: Calibration) {
+        let noise = c.noise.unwrap_or(0.0);
+        let forms = decide(c.fidelity, noise, &c.lossy, &c.measured);
+        tracing::info!(
+            "pipeline head: boundaries cross {} within {}, calibrated on {} tokens in {:.1}s",
+            names(&forms),
+            c.fidelity.name(),
+            c.ids.len(),
+            c.spent.as_secs_f64()
+        );
+        let exact = segment::allowed_forms(c.fidelity).1;
+        self.link.narrow_on(&forms, exact, c.speed);
+        let measured = c.lossy.iter().copied().zip(c.measured).collect();
+        keep_forms(
+            &c.key,
+            Kept {
+                forms,
+                noise,
+                measured,
+            },
+        );
     }
 
     /// The rows of `x` from `from` to `seq_len`, in chunks of `chunk_tokens`, streamed down the
@@ -360,6 +680,151 @@ impl PipelineHeadBackend {
     }
 }
 
+/// The forms `fidelity` allows that a boundary may cross in, widest first.
+///
+/// A lossy form of `lossy` is kept when its divergence of `measured` fits the budget the
+/// quality harness gives the level for a model of `noise`, over the text and over each half.
+/// A zero budget keeps no lossy form.
+fn decide(fidelity: Fidelity, noise: f64, lossy: &[Form], measured: &[Divergence]) -> Vec<Form> {
+    let (allowed, exact) = segment::allowed_forms(fidelity);
+    let level = segment::boundary_quality(fidelity);
+    let budget = calibration::budget_for(level, Some(noise)).filter(|b| *b > 0.0);
+    tracing::info!(
+        "pipeline head: noise {noise:.3e} nats through the cut, budget {} at {}",
+        budget.map_or("none".to_string(), |b| format!("{b:.3e}")),
+        fidelity.name()
+    );
+    // MEMORY: bounded by the forms of a boundary.
+    let mut kept: Vec<Form> = allowed.iter().copied().filter(|f| !f.lossy(exact)).collect();
+    for (form, d) in lossy.iter().zip(measured) {
+        let fits = budget.is_some_and(|b| d.fits(b));
+        tracing::info!(
+            "pipeline head: boundaries in {} diverge by {:.3e} nats, {:.3e} on the worse half: \
+             {}",
+            form.name(),
+            d.kl,
+            d.worst_half,
+            if fits { "kept" } else { "refused" }
+        );
+        if fits {
+            kept.push(*form);
+        }
+    }
+    allowed
+        .iter()
+        .copied()
+        .filter(|f| kept.contains(f))
+        .collect()
+}
+
+/// How a calibration run feeds its text through the cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// In prompt chunks, with the logits of every row: the run the quality harness takes as
+    /// exact.
+    Prefill,
+    /// The first token as a decode step, then the others in batches of a draft verify.
+    /// A verified row computes as the decode step it stands for.
+    /// So the run gives the logits of the tokens decoded 1 at a time.
+    Decode,
+}
+
+impl Shape {
+    /// The tokens of each forward of a text of `n` tokens, in order.
+    fn forwards(self, n: usize) -> Vec<usize> {
+        match self {
+            Shape::Prefill => {
+                chunk_sizes(n, crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS)
+            }
+            Shape::Decode => {
+                let verify = crate::inference::engine::decode_step::VERIFY_ROWS;
+                // MEMORY: bounded by the forwards of the calibration text.
+                let mut sizes = vec![n.min(1)];
+                sizes.extend((1..n).step_by(verify).map(|at| verify.min(n - at)));
+                sizes
+            }
+        }
+    }
+
+    /// Whether the forward `k` of the run asks for the logits of every row.
+    /// The first decode step asks for its own row, as a decode step does.
+    fn all_rows(self, k: usize) -> bool {
+        self == Shape::Prefill || k > 0
+    }
+}
+
+/// The logits of every position of `ids` from position 0: the head's layers on `model`, the
+/// later ones through `link`, every node from an empty cache.
+///
+/// `shape` says how the tokens go in.
+/// Up to `window` forwards wait for their answer at once.
+/// The run gives way before its next forward once `yielded` says so, by failing.
+/// A failure reads the answers still awaited.
+fn cut_run(
+    model: &mut GenericHeteroTransformer,
+    link: &mut SegmentLink,
+    ids: &[u32],
+    shape: Shape,
+    window: usize,
+    yielded: &dyn Fn() -> bool,
+) -> crate::tensor::Result<Vec<Vec<f32>>> {
+    model.trim_kv(0);
+    link.cut(0)?;
+    let ran = cut_rows(model, link, ids, shape, window.max(1), yielded);
+    if ran.is_err() {
+        while link.awaited() > 0 && link.receive_logits().is_ok() {}
+    }
+    ran
+}
+
+/// The body of [`cut_run`], every node from an empty cache.
+fn cut_rows(
+    model: &mut GenericHeteroTransformer,
+    link: &mut SegmentLink,
+    ids: &[u32],
+    shape: Shape,
+    window: usize,
+    yielded: &dyn Fn() -> bool,
+) -> crate::tensor::Result<Vec<Vec<f32>>> {
+    // MEMORY: bounded by the logits of the calibration text, as the quality harness keeps them.
+    let mut rows = Vec::with_capacity(ids.len());
+    // MEMORY: bounded by `window` forwards.
+    let mut posted = std::collections::VecDeque::with_capacity(window);
+    let read = |link: &mut SegmentLink,
+                n: usize,
+                rows: &mut Vec<Vec<f32>>|
+     -> crate::tensor::Result<()> {
+        let logits = link.receive_logits()?.ready()?;
+        rows.extend(calibration::host_rows(&logits, n)?);
+        Ok(())
+    };
+    let mut at = 0;
+    for (k, n) in shape.forwards(ids.len()).into_iter().enumerate() {
+        if posted.len() >= window {
+            let done = posted.pop_front().unwrap_or(0);
+            read(link, done, &mut rows)?;
+        }
+        if yielded() {
+            crate::tensor::bail!("the calibration gave way to a request");
+        }
+        // MEMORY: bounded by 1 forward's token ids.
+        let x = Tensor::from_vec(ids[at..at + n].to_vec(), (1, n), &Device::Cpu)?;
+        let all_rows = shape.all_rows(k);
+        let started = Instant::now();
+        let (hidden, _) = match all_rows {
+            true => model.segment_head_forward_all(&x, at)?,
+            false => model.segment_head_forward(&x, at)?,
+        };
+        link.post_boundary(&hidden, at, all_rows, started.elapsed())?;
+        posted.push_back(n);
+        at += n;
+    }
+    while let Some(done) = posted.pop_front() {
+        read(link, done, &mut rows)?;
+    }
+    Ok(rows)
+}
+
 impl ModelBackend for PipelineHeadBackend {
     fn capabilities(&self) -> Capabilities {
         // A recurrent state is cut back only inside the verify just recorded, as on the whole
@@ -387,6 +852,10 @@ impl ModelBackend for PipelineHeadBackend {
 
     fn unusable(&self) -> Option<String> {
         self.broken.clone()
+    }
+
+    fn calibration_step(&mut self, id: u64, yielded: &dyn Fn() -> bool) -> Option<CalibrationStep> {
+        PipelineHeadBackend::calibration_step(self, id, yielded)
     }
 
     /// Select the adapters on this head's own layers, then tell the segments after it the
@@ -1343,6 +1812,193 @@ mod tests {
         drop(apart);
         drop(together);
         for t in apart_threads.into_iter().chain(together_threads) {
+            t.join().unwrap();
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// Token ids of the toy for a calibration, every id of its vocabulary among them.
+    fn calibration_ids() -> Vec<u32> {
+        let vocab = tiny_model::VOCAB as u32;
+        (0..48u32).map(|i| (i * 7 + 3) % vocab).collect()
+    }
+
+    /// The larger of the divergences of `d` over the text and over each half.
+    fn held(d: Divergence) -> f64 {
+        d.kl.max(d.worst_half)
+    }
+
+    /// Every run of the calibration `head` holds, none giving way, until it ends.
+    fn finish(head: &mut PipelineHeadBackend) {
+        let id = head.calibration_pending().expect("a calibration waits");
+        loop {
+            match head.calibration_step(id, &|| false) {
+                Some(CalibrationStep::Ran) => {}
+                Some(CalibrationStep::Done) => break,
+                other => panic!("the calibration stopped: {other:?}"),
+            }
+        }
+        assert_eq!(head.calibration_pending(), None);
+    }
+
+    /// The forms `head` sends after the calibration `key` within `fidelity`, the model's
+    /// noise taken as `noise` when given.
+    fn calibrated(
+        head: &mut PipelineHeadBackend,
+        speed: LinkSpeed,
+        fidelity: Fidelity,
+        noise: Option<f64>,
+        key: &str,
+    ) -> Vec<Form> {
+        head.plan_forms(fidelity, speed, Some(calibration_ids()), key.into(), noise);
+        if head.calibration_pending().is_some() {
+            finish(head);
+        }
+        let (forms, _) = head.link.narrowed_forms().expect("every segment narrows");
+        forms.to_vec()
+    }
+
+    /// At `fast`, the 8-bit form crosses only when its divergence through the cut fits the
+    /// budget of the noise given.
+    /// At `balanced`, the 16-bit form crosses only when it fits, and the 8-bit form never.
+    /// The runs leave every node's cache empty.
+    #[test]
+    fn a_lossy_form_crosses_only_within_the_harness_budget() {
+        let path = tiny_model::write("calibrate-forms", LAYERS);
+        let (mut head, threads) = chain(&path, unpaced(), unpaced());
+        let speed = head.link.measure(1 << 12).unwrap().expect("every segment narrows");
+        let (fast, balanced) = (Fidelity::Fast, Fidelity::Balanced);
+        calibrated(&mut head, speed, fast, Some(0.0), "budget measure");
+        let measured = kept_forms("budget measure").unwrap().measured;
+        let (half, int8) = (measured[0], measured[1]);
+        assert_eq!((half.0, int8.0), (Form::Half, Form::Int8));
+        let (half, int8) = (half.1, int8.1);
+        assert!(half.kl > 0.0 && int8.kl > 0.0, "{half:?} {int8:?}");
+        let short = int8.kl / calibration::FAST_NOISE_MULTIPLE / 2.0;
+        let forms = calibrated(&mut head, speed, fast, Some(short), "budget fast short");
+        assert!(!forms.contains(&Form::Int8), "{forms:?}");
+        let forms = calibrated(&mut head, speed, fast, Some(held(int8)), "budget fast held");
+        assert!(forms.contains(&Form::Int8), "{forms:?}");
+        let short = half.kl / 2.0;
+        let forms = calibrated(&mut head, speed, balanced, Some(short), "budget balanced short");
+        assert_eq!(forms, [Form::AsComputed]);
+        let forms = calibrated(&mut head, speed, balanced, Some(held(half)), "budget balanced");
+        assert_eq!(forms, [Form::AsComputed, Form::Half]);
+        let forms = calibrated(&mut head, speed, Fidelity::Reference, None, "budget reference");
+        assert_eq!(forms, [Form::AsComputed, Form::Half]);
+        // Every node's cache is empty: the prompt reads as on the whole model.
+        assert_eq!(head.kv_len(), Some(0));
+        let mut whole = GenericBackend(tiny_model::load(&path, LAYERS));
+        let prompt = ids(&[1, 4, 2, 9, 3, 5]);
+        let want = row(&whole.forward(&prompt, 0).unwrap());
+        assert_eq!(row(&head.forward(&prompt, 0).unwrap()), want);
+        drop(head);
+        for t in threads {
+            t.join().unwrap();
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// The toy's noise through the cut, measured on the host, gives `fast` a budget below what
+    /// 8 bits change in its answers, and the pipeline then sends no boundary in 8 bits.
+    /// Until the calibration ends, the boundaries cross as computed.
+    #[test]
+    fn fast_refuses_eight_bits_above_the_noise_it_measures() {
+        let path = tiny_model::write("calibrate-noise", LAYERS);
+        let (mut head, threads) = chain(&path, unpaced(), unpaced());
+        let key = "eight bits over the noise";
+        head.size_boundaries(Fidelity::Fast, Some(calibration_ids()), key.into());
+        let (forms, _) = head.link.narrowed_forms().expect("every segment narrows");
+        assert_eq!(forms, [Form::AsComputed]);
+        finish(&mut head);
+        let kept = kept_forms(key).unwrap();
+        let level = crate::inference::engine::llm_engine::QualityLevel::Fast;
+        let budget = calibration::budget_for(level, Some(kept.noise)).unwrap();
+        let (_, int8) = kept.measured.iter().find(|(f, _)| *f == Form::Int8).unwrap();
+        assert!(int8.kl > budget, "noise {}, 8 bits {int8:?}", kept.noise);
+        assert!(!kept.forms.contains(&Form::Int8), "{:?}", kept.forms);
+        let (forms, _) = head.link.narrowed_forms().unwrap();
+        assert_eq!(forms, kept.forms);
+        assert!(head.unusable().is_none());
+        drop(head);
+        for t in threads {
+            t.join().unwrap();
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// A pace that counts the boundaries a stage runs in `count`.
+    fn counting(count: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Pace {
+        let count = std::sync::Arc::clone(count);
+        Box::new(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
+    /// A pipeline formed again under the key of a finished calibration takes its forms at once
+    /// and runs no boundary.
+    /// A pipeline formed under another key calibrates.
+    #[test]
+    fn a_second_formation_with_the_same_key_does_not_calibrate_again() {
+        let path = tiny_model::write("calibrate-again", LAYERS);
+        let key = "formed again";
+        let (mut head, threads) = chain(&path, unpaced(), unpaced());
+        head.size_boundaries(Fidelity::Balanced, Some(calibration_ids()), key.into());
+        finish(&mut head);
+        let (first, _) = head.link.narrowed_forms().unwrap();
+        let first = first.to_vec();
+        drop(head);
+        for t in threads {
+            t.join().unwrap();
+        }
+        let ran = std::sync::Arc::default();
+        let (mut again, threads) = chain(&path, unpaced(), counting(&ran));
+        again.size_boundaries(Fidelity::Balanced, Some(calibration_ids()), key.into());
+        assert_eq!(again.calibration_pending(), None);
+        let (forms, _) = again.link.narrowed_forms().unwrap();
+        assert_eq!(forms, first);
+        assert_eq!(ran.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let other = "formed under another key";
+        again.size_boundaries(Fidelity::Balanced, Some(calibration_ids()), other.into());
+        assert!(again.calibration_pending().is_some());
+        drop(again);
+        for t in threads {
+            t.join().unwrap();
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// The run of the noise gives the logits of the tokens decoded 1 at a time, in 1 forward
+    /// and then 1 forward a verify batch.
+    #[test]
+    fn the_noise_run_gives_the_tokens_decoded_one_at_a_time() {
+        let path = tiny_model::write("calibrate-decode", LAYERS);
+        let (mut head, threads) = chain(&path, unpaced(), unpaced());
+        let text = calibration_ids();
+        head.serial().unwrap();
+        let shaped = cut_run(
+            &mut head.model,
+            &mut head.link,
+            &text,
+            Shape::Decode,
+            3,
+            &|| false,
+        )
+        .unwrap();
+        head.trim_kv(0);
+        let decoded: Vec<Vec<f32>> = text
+            .iter()
+            .enumerate()
+            .map(|(pos, &t)| row(&head.forward(&ids(&[t]), pos).unwrap()))
+            .collect();
+        assert_eq!(shaped, decoded);
+        let verify = crate::inference::engine::decode_step::VERIFY_ROWS;
+        let forwards = Shape::Decode.forwards(text.len());
+        assert_eq!(forwards.len(), 1 + (text.len() - 1).div_ceil(verify));
+        assert_eq!(forwards.iter().sum::<usize>(), text.len());
+        drop(head);
+        for t in threads {
             t.join().unwrap();
         }
         tiny_model::remove(&path);

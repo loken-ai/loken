@@ -257,8 +257,13 @@ pub fn score_rows(
         if let Some(refd) = reference {
             let row = &rows[r * vocab..(r + 1) * vocab];
             let rids = &refd.ids[p];
-            let at: [f64; TOP] = std::array::from_fn(|j| row[rids[j] as usize] as f64 - s.lse);
             let p_ref: [f64; TOP] = std::array::from_fn(|j| refd.lp[p][j] as f64);
+            // A slot the reference fills with no token, past a vocabulary narrower than `TOP`,
+            // holds no token in the row either.
+            let at: [f64; TOP] = std::array::from_fn(|j| match p_ref[j].is_finite() {
+                true => row[rids[j] as usize] as f64 - s.lse,
+                false => f64::NEG_INFINITY,
+            });
             acc.compared += 1;
             acc.top1_hits += (s.ids[0] == rids[0]) as usize;
             acc.kl_sum += kl_over_top(&p_ref, &at);

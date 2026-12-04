@@ -56,15 +56,30 @@
 //!    `layer_id` carries the position bits as a boundary's. Every segment rotates its rows at
 //!    those positions and hands the frame on with its own hidden state.
 //!    The answer is a boundary's answer.
+//!
+//! A boundary can cross in a form narrower than the stage computed it:
+//!  - narrowed boundary: a `Q8` frame, the operation byte, the form's tag, the dtype the stage
+//!    computed, 1 when the narrowing must be exact, the tokens and the hidden width as 2 u32,
+//!    then the rows in the form. `layer_id` carries the bits of a boundary's.
+//!    Every segment reads the rows back in the dtype named and hands its own rows on in the
+//!    same form. A form that cannot hold a segment's rows gives way to the next wider one.
+//!    The answer is a boundary's answer.
+//!  - probe: a `Q8` frame, the operation byte, the count of segments it crossed as a u32, then
+//!    bytes that only time the link. Every segment adds 1 to the count and hands the frame on.
+//!    The last answers a `Q8` frame of the count, its `layer_id` [`PROBED`].
+//!    A segment of a build without narrowed forms answers the probe with a failure, and the
+//!    head then sends every boundary as computed.
 
 use crate::distributed::wire::{read_frame, write_frame, FrameHeader, WireDType};
 use crate::distributed::wire_link::WireLink;
+use crate::inference::engine::llm_engine::{Fidelity, QualityLevel};
 use crate::inference::generic_transformer::wide_pipeline::{WideBoundary, WideSettle};
 use crate::inference::generic_transformer::{GenericHeteroTransformer, Refusal, Sequences};
 use crate::tensor::{DType, Device, Tensor};
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
 
 /// The operation of a `Q8` frame that cuts the KV caches back.
 const OP_CUT: u8 = 1;
@@ -94,6 +109,22 @@ const OP_PLE: u8 = 6;
 /// The operation of a `Q8` frame that carries a positioned boundary: the hidden state and the
 /// M-RoPE position of each of its rows, which a spliced image gives the rows of a prompt.
 const OP_POSITIONED: u8 = 7;
+
+/// The operation of a `Q8` frame that carries a boundary in a narrowed form.
+const OP_NARROW: u8 = 8;
+
+/// The operation of a `Q8` frame that times the link and counts the segments it crosses.
+const OP_PROBE: u8 = 9;
+
+/// The `layer_id` of the answer to a probe. No failure carries it.
+const PROBED: u32 = u32::MAX;
+
+/// The bytes of a probe before the bytes that time the link: the operation and the count.
+const PROBE_HEAD: usize = 5;
+
+/// The bytes of a narrowed boundary before its rows: the operation, the form's tag, the
+/// dtype, the exact flag, the tokens and the width.
+const NARROW_HEAD: usize = 12;
 
 /// The bit of a boundary's `layer_id` that asks for the logits of every token.
 const ALL_ROWS: u32 = 1 << 31;
@@ -330,6 +361,346 @@ fn decode_positioned_payload(payload: &[u8]) -> crate::tensor::Result<(Tensor, V
     Ok((hidden, pos))
 }
 
+/// A form the rows of a boundary cross a cut in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// The dtype the stage computed the rows in.
+    AsComputed,
+    /// 16 bits a value: F16 when every finite value stays finite in it, else BF16.
+    Half,
+    /// 1 signed byte a value and 1 f32 scale a row.
+    /// The scale is the row's largest magnitude over the largest signed byte, `i8::MAX`.
+    /// Each value rounds to its nearest multiple of the scale.
+    Int8,
+}
+
+/// The tag of a narrowed boundary in F16.
+const TAG_F16: u8 = 1;
+
+/// The tag of a narrowed boundary in BF16.
+const TAG_BF16: u8 = 2;
+
+/// The tag of a narrowed boundary in signed bytes with a scale per row.
+const TAG_INT8: u8 = 3;
+
+impl Form {
+    /// The form as the log names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Form::AsComputed => "as computed",
+            Form::Half => "16 bits",
+            Form::Int8 => "8 bits",
+        }
+    }
+
+    /// Whether the form may change a value: any form narrower than the stage computed, unless
+    /// the narrowing must be `exact`.
+    pub fn lossy(self, exact: bool) -> bool {
+        self != Form::AsComputed && !exact
+    }
+
+    /// The next wider form, `None` for the form the stage computed.
+    fn wider(self) -> Option<Form> {
+        match self {
+            Form::AsComputed => None,
+            Form::Half => Some(Form::AsComputed),
+            Form::Int8 => Some(Form::Half),
+        }
+    }
+
+    /// The bytes of `rows` rows of `width` values the stage computed in `computed` bytes each.
+    pub fn bytes(self, rows: usize, width: usize, computed: usize) -> usize {
+        match self {
+            Form::AsComputed => rows * width * computed,
+            Form::Half => rows * width * computed.min(2),
+            Form::Int8 => rows * (width + 4),
+        }
+    }
+}
+
+/// The forms `fidelity` lets a boundary cross in, widest first, and whether a narrowing must
+/// give back every value exactly.
+///
+/// `reference` keeps every value.
+/// `balanced` takes 16 bits.
+/// `fast` takes 8 bits.
+pub fn allowed_forms(fidelity: Fidelity) -> (&'static [Form], bool) {
+    match fidelity {
+        Fidelity::Reference => (&[Form::AsComputed, Form::Half], true),
+        Fidelity::Balanced => (&[Form::AsComputed, Form::Half], false),
+        Fidelity::Fast => (&[Form::AsComputed, Form::Half, Form::Int8], false),
+    }
+}
+
+/// The level whose budget in the quality harness bounds what the lossy forms `fidelity`
+/// allows may change in the answers.
+///
+/// `reference` takes no lossy form.
+/// `balanced` takes 1 times the model's noise.
+/// `fast` takes the multiple of the noise the harness gives it.
+pub fn boundary_quality(fidelity: Fidelity) -> QualityLevel {
+    match fidelity {
+        Fidelity::Reference => QualityLevel::Exact,
+        Fidelity::Balanced => QualityLevel::Balanced,
+        Fidelity::Fast => QualityLevel::Fast,
+    }
+}
+
+/// What the links of a pipeline carry, as the head timed them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinkSpeed {
+    /// The seconds 1 byte takes to cross 1 cut.
+    pub secs_per_byte: f64,
+    /// The seconds the smallest frame takes through every cut and back.
+    pub latency_secs: f64,
+    /// The cuts a boundary crosses.
+    pub cuts: usize,
+}
+
+impl LinkSpeed {
+    /// The speed a probe of `extra` bytes more than the smallest one gives, from the fastest
+    /// round trip of each and the cuts they crossed.
+    ///
+    /// A frame takes a fixed latency plus its bytes over the bandwidth.
+    /// The difference of the 2 times over `extra` is the time of a byte through every cut.
+    /// Each cut takes its share of it.
+    fn of_probes(small: Duration, large: Duration, extra: usize, cuts: usize) -> Self {
+        let span = large.saturating_sub(small).as_secs_f64();
+        Self {
+            secs_per_byte: span / extra.max(1) as f64 / cuts.max(1) as f64,
+            latency_secs: small.as_secs_f64(),
+            cuts,
+        }
+    }
+}
+
+/// The form a boundary of `rows` rows of `width` values, computed in `computed` bytes each,
+/// crosses in after `compute` spent in the stage's layers.
+///
+/// It is the widest of `forms`, widest first, whose bytes cross 1 cut of `speed` within
+/// `compute`.
+/// When none does, it is the narrowest of `forms`.
+/// No form leaves the rows as computed.
+pub fn choose_form(
+    forms: &[Form],
+    speed: &LinkSpeed,
+    rows: usize,
+    width: usize,
+    computed: usize,
+    compute: Duration,
+) -> Form {
+    let budget = compute.as_secs_f64();
+    forms
+        .iter()
+        .copied()
+        .find(|f| f.bytes(rows, width, computed) as f64 * speed.secs_per_byte <= budget)
+        .or(forms.last().copied())
+        .unwrap_or(Form::AsComputed)
+}
+
+/// The wire dtype of a tensor's dtype, `None` for a dtype no frame carries.
+fn wire_dtype(dtype: DType) -> Option<WireDType> {
+    match dtype {
+        DType::F32 => Some(WireDType::F32),
+        DType::F16 => Some(WireDType::F16),
+        DType::BF16 => Some(WireDType::BF16),
+        _ => None,
+    }
+}
+
+/// The 16-bit encoding of `values` as its tag and its bytes, `None` when no 16-bit form
+/// holds them.
+///
+/// F16 keeps more bits of each value, and is taken when every finite value stays finite.
+/// BF16 keeps the range of F32.
+/// With `exact`, a form is taken only when each value reads back with the same bits.
+fn encode_half(values: &[f32], exact: bool) -> Option<(u8, Vec<u8>)> {
+    let f16_fits = values.iter().all(|&v| {
+        let h = half::f16::from_f32(v);
+        match exact {
+            true => h.to_f32().to_bits() == v.to_bits(),
+            false => h.is_finite() || !v.is_finite(),
+        }
+    });
+    if f16_fits {
+        // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
+        let bytes = values
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        return Some((TAG_F16, bytes));
+    }
+    let bf16_fits = !exact
+        || values
+            .iter()
+            .all(|&v| half::bf16::from_f32(v).to_f32().to_bits() == v.to_bits());
+    if !bf16_fits {
+        return None;
+    }
+    // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
+    let bytes = values
+        .iter()
+        .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+        .collect();
+    Some((TAG_BF16, bytes))
+}
+
+/// The 8-bit encoding of `values`, in rows of `width`: each row's scale as f32, then its
+/// signed bytes.
+/// `None` when a row holds a value that is not finite.
+fn encode_int8(values: &[f32], width: usize) -> Option<Vec<u8>> {
+    let width = width.max(1);
+    let rows = values.len() / width;
+    // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
+    let mut bytes = Vec::with_capacity(Form::Int8.bytes(rows, width, 4));
+    for row in values.chunks_exact(width) {
+        let top = row.iter().fold(0f32, |a, v| a.max(v.abs()));
+        if !top.is_finite() {
+            return None;
+        }
+        let top_byte = f32::from(i8::MAX);
+        let scale = top / top_byte;
+        bytes.extend(scale.to_le_bytes());
+        for &v in row {
+            let q = match scale > 0.0 {
+                true => (v / scale).round().clamp(-top_byte, top_byte) as i8,
+                false => 0,
+            };
+            bytes.extend(q.to_le_bytes());
+        }
+    }
+    Some(bytes)
+}
+
+/// The bytes of a narrowed boundary frame of `hidden`, `[1, tokens, width]`, in `form`.
+///
+/// `None` when `form` is not narrower than the dtype computed.
+/// `None` when `form` cannot hold the rows: a value out of its range, or a narrowing that
+/// `exact` asks to be exact and is not.
+fn encode_narrow(
+    hidden: &Tensor,
+    form: Form,
+    exact: bool,
+) -> crate::tensor::Result<Option<Vec<u8>>> {
+    let Some(dtype) = wire_dtype(hidden.dtype()) else {
+        return Ok(None);
+    };
+    let narrows = match form {
+        Form::AsComputed => false,
+        Form::Half => dtype == WireDType::F32,
+        Form::Int8 => !exact,
+    };
+    if !narrows {
+        return Ok(None);
+    }
+    let (_, tokens, width) = hidden.dims3()?;
+    let h = hidden.to_device(&Device::Cpu)?.contiguous()?;
+    // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
+    let values = h.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let encoded = match form {
+        Form::Half => encode_half(&values, exact),
+        _ => encode_int8(&values, width).map(|b| (TAG_INT8, b)),
+    };
+    let Some((tag, rows)) = encoded else {
+        return Ok(None);
+    };
+    let dim = |n: usize| {
+        u32::try_from(n).map_err(|_| invalid("pipeline segment: boundary too wide"))
+    };
+    // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
+    let mut bytes = Vec::with_capacity(NARROW_HEAD + rows.len());
+    bytes.extend([OP_NARROW, tag, dtype as u8, u8::from(exact)]);
+    bytes.extend(dim(tokens)?.to_le_bytes());
+    bytes.extend(dim(width)?.to_le_bytes());
+    bytes.extend(rows);
+    Ok(Some(bytes))
+}
+
+/// The rows of a narrowed boundary frame on the host, in the dtype the stage computed them,
+/// with the form they crossed in and whether it had to be exact.
+/// A payload whose length does not match its shape and its form is an error.
+fn decode_narrow(payload: &[u8]) -> crate::tensor::Result<(Tensor, Form, bool)> {
+    let short = || invalid("pipeline segment: narrowed boundary does not match its shape");
+    let head = payload.get(..NARROW_HEAD).ok_or_else(short)?;
+    let word = |at: usize| {
+        u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]) as usize
+    };
+    let (tokens, width) = (word(4), word(8));
+    let rows = &payload[NARROW_HEAD..];
+    let values = tokens.checked_mul(width).ok_or_else(short)?;
+    let (form, f32s): (Form, Vec<f32>) = match head[1] {
+        TAG_F16 | TAG_BF16 => {
+            if values.checked_mul(2) != Some(rows.len()) {
+                return Err(short());
+            }
+            let read = |c: &[u8]| match head[1] {
+                TAG_F16 => half::f16::from_le_bytes([c[0], c[1]]).to_f32(),
+                _ => half::bf16::from_le_bytes([c[0], c[1]]).to_f32(),
+            };
+            // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
+            (Form::Half, rows.chunks_exact(2).map(read).collect())
+        }
+        TAG_INT8 => {
+            let row_bytes = width.checked_add(4).ok_or_else(short)?;
+            if width == 0 || tokens.checked_mul(row_bytes) != Some(rows.len()) {
+                return Err(short());
+            }
+            // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
+            let mut out = Vec::with_capacity(values);
+            for row in rows.chunks_exact(row_bytes) {
+                let scale = f32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+                out.extend(row[4..].iter().map(|&q| f32::from(q as i8) * scale));
+            }
+            (Form::Int8, out)
+        }
+        other => {
+            return Err(invalid(format!(
+                "pipeline segment: unknown boundary form {other}"
+            )))
+        }
+    };
+    let dtype = match head[2] {
+        t if t == WireDType::F32 as u8 => DType::F32,
+        t if t == WireDType::F16 as u8 => DType::F16,
+        t if t == WireDType::BF16 as u8 => DType::BF16,
+        other => {
+            return Err(invalid(format!(
+                "pipeline segment: unknown boundary dtype {other}"
+            )))
+        }
+    };
+    let hidden = Tensor::from_vec(f32s, vec![1, tokens, width], &Device::Cpu)?.to_dtype(dtype)?;
+    Ok((hidden, form, head[3] != 0))
+}
+
+/// `hidden` as a frame's parts in `form`, or in the first wider form that holds its rows.
+/// The form the stage computed holds every row.
+fn narrowed_frame(
+    hidden: &Tensor,
+    form: Form,
+    exact: bool,
+) -> crate::tensor::Result<(WireDType, Vec<u32>, Vec<u8>)> {
+    let mut at = Some(form);
+    while let Some(f) = at {
+        if let Some(bytes) = encode_narrow(hidden, f, exact)? {
+            let len = u32::try_from(bytes.len()).map_err(|_| invalid("boundary above u32"))?;
+            return Ok((WireDType::Q8, vec![len], bytes));
+        }
+        at = f.wider();
+    }
+    to_frame(hidden)
+}
+
+/// How a head narrows its boundaries: the forms it may send, the link it timed, and whether a
+/// narrowing must give back every value.
+#[derive(Debug, Clone)]
+pub struct Narrowing {
+    /// Widest first.
+    forms: Vec<Form>,
+    exact: bool,
+    speed: LinkSpeed,
+}
+
 /// What comes back to the head for a frame, as a frame's parts.
 struct Reply {
     layer_id: u32,
@@ -388,6 +759,8 @@ pub enum Logits {
 pub struct SegmentLink {
     link: WireLink,
     sequence: u32,
+    /// How boundaries narrow, `None` while every boundary crosses as computed.
+    narrowing: Option<Narrowing>,
 }
 
 impl SegmentLink {
@@ -396,6 +769,7 @@ impl SegmentLink {
         Ok(Self {
             link: WireLink::from_stream(crate::distributed::cluster_auth::connect_wire(addr)?)?,
             sequence: 0,
+            narrowing: None,
         })
     }
 
@@ -404,10 +778,110 @@ impl SegmentLink {
         self.sequence = sequence;
     }
 
+    /// Time the link with probes of 0 and `bytes` bytes to time, and count its cuts.
+    ///
+    /// Each size is sent in rounds, and a round that times neither faster than before ends
+    /// the probe.
+    /// The fastest time of each size gives the speed.
+    /// `None` when a segment does not read narrowed boundaries.
+    pub fn measure(&mut self, bytes: usize) -> crate::tensor::Result<Option<LinkSpeed>> {
+        let small = [OP_PROBE, 0, 0, 0, 0];
+        // MEMORY: bounded by 1 prompt chunk's boundary, the largest frame a head sends.
+        let mut large = vec![0u8; PROBE_HEAD + bytes];
+        large[0] = OP_PROBE;
+        let mut best = [Duration::MAX; 2];
+        let mut cuts = 0;
+        loop {
+            let mut faster = false;
+            for (k, probe) in [&small[..], &large[..]].into_iter().enumerate() {
+                let started = Instant::now();
+                let Some(counted) = self.probe(probe)? else {
+                    return Ok(None);
+                };
+                let took = started.elapsed();
+                cuts = counted;
+                if took < best[k] {
+                    best[k] = took;
+                    faster = true;
+                }
+            }
+            if !faster {
+                break;
+            }
+        }
+        Ok(Some(LinkSpeed::of_probes(best[0], best[1], bytes, cuts)))
+    }
+
+    /// The cuts the probe `bytes` crossed, `None` when a segment answered it with a failure.
+    fn probe(&mut self, bytes: &[u8]) -> crate::tensor::Result<Option<usize>> {
+        let shape = vec![u32::try_from(bytes.len()).map_err(|_| invalid("probe above u32"))?];
+        let (h, payload) = self
+            .link
+            .request(self.sequence, 0, WireDType::Q8, shape, bytes)
+            .map_err(link_error)?;
+        match (h.dtype, h.layer_id, payload.len()) {
+            (WireDType::Q8, PROBED, 4) => {
+                let cuts = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                Ok(Some(cuts as usize))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Send the boundaries from now on in the narrowest of `forms`, widest first, that
+    /// `speed` needs.
+    /// With `exact`, a narrowing that changes a value gives way to the next wider form.
+    pub fn narrow_on(&mut self, forms: &[Form], exact: bool, speed: LinkSpeed) {
+        self.narrowing = Some(Narrowing {
+            // MEMORY: bounded by the forms of a boundary.
+            forms: forms.to_vec(),
+            exact,
+            speed,
+        });
+    }
+
+    /// Send every boundary from now on in the form the stage computed, and return how they
+    /// narrowed before.
+    pub fn as_computed(&mut self) -> Option<Narrowing> {
+        self.narrowing.take()
+    }
+
+    /// Narrow the boundaries from now on as `narrowing` says, as computed for `None`.
+    pub fn narrow_as(&mut self, narrowing: Option<Narrowing>) {
+        self.narrowing = narrowing;
+    }
+
+    /// The forms the boundaries may cross in, widest first, and whether a narrowing must be
+    /// exact; `None` while every boundary crosses as computed.
+    pub fn narrowed_forms(&self) -> Option<(&[Form], bool)> {
+        self.narrowing.as_ref().map(|n| (&n.forms[..], n.exact))
+    }
+
+    /// `hidden` as a boundary frame's parts, in the form its link needs after `compute`.
+    fn boundary_frame(
+        &self,
+        hidden: &Tensor,
+        compute: Duration,
+    ) -> crate::tensor::Result<(WireDType, Vec<u32>, Vec<u8>)> {
+        let Some(n) = &self.narrowing else {
+            return to_frame(hidden);
+        };
+        let (_, rows, width) = hidden.dims3()?;
+        let computed = hidden.dtype().size_in_bytes();
+        let form = choose_form(&n.forms, &n.speed, rows, width, computed, compute);
+        narrowed_frame(hidden, form, n.exact)
+    }
+
     /// Hand `hidden`, the boundary of the tokens that start at `index_pos`, to the next
     /// segment and return the logits of the last token, `[1, vocab]`.
-    pub fn boundary(&mut self, hidden: &Tensor, index_pos: usize) -> crate::tensor::Result<Tensor> {
-        self.post_boundary(hidden, index_pos, false)?;
+    /// `compute` is the time the layers before the link took for it.
+    pub fn boundary(
+        &mut self,
+        hidden: &Tensor,
+        index_pos: usize,
+        compute: Duration,
+    ) -> crate::tensor::Result<Tensor> {
+        self.post_boundary(hidden, index_pos, false, compute)?;
         self.receive_logits()?.ready()
     }
 
@@ -417,20 +891,23 @@ impl SegmentLink {
         &mut self,
         hidden: &Tensor,
         index_pos: usize,
+        compute: Duration,
     ) -> crate::tensor::Result<Tensor> {
-        self.post_boundary(hidden, index_pos, true)?;
+        self.post_boundary(hidden, index_pos, true, compute)?;
         self.receive_logits()?.ready()
     }
 
     /// Hand `hidden`, the boundary of the tokens that start at `index_pos`, to the next segment.
     /// [`Self::receive_logits`] reads the answer, after the answers of the frames posted before.
+    /// `compute` is the time the layers before the link took for it.
     pub fn post_boundary(
         &mut self,
         hidden: &Tensor,
         index_pos: usize,
         all_rows: bool,
+        compute: Duration,
     ) -> crate::tensor::Result<()> {
-        let (dtype, shape, bytes) = to_frame(hidden)?;
+        let (dtype, shape, bytes) = self.boundary_frame(hidden, compute)?;
         let pos = position(index_pos)?;
         let pos = if all_rows { pos | ALL_ROWS } else { pos };
         self.link
@@ -517,12 +994,14 @@ impl SegmentLink {
 
     /// Hand `hidden`, a chunk of a prompt that is not its last, to the next segment, with no
     /// answer awaited. The prompt's last chunk goes by [`Self::boundary`].
+    /// `compute` is the time the layers before the link took for it.
     pub fn boundary_more(
         &mut self,
         hidden: &Tensor,
         index_pos: usize,
+        compute: Duration,
     ) -> crate::tensor::Result<()> {
-        let (dtype, shape, bytes) = to_frame(hidden)?;
+        let (dtype, shape, bytes) = self.boundary_frame(hidden, compute)?;
         let pos = position(index_pos)? | MORE;
         self.link
             .send(self.sequence, pos, dtype, shape, &bytes)
@@ -740,7 +1219,14 @@ fn handle(seg: &mut Segment<'_>, h: &FrameHeader, payload: &[u8]) -> Option<Repl
             };
             return answer_or_hand_on(seg, h, reply);
         }
-        Some(Some(OP_WIDE)) | Some(Some(OP_PLE)) | Some(Some(OP_POSITIONED)) | None => {}
+        Some(Some(OP_PROBE)) => {
+            return match probe(seg, h, payload) {
+                Ok(reply) => reply,
+                Err(e) => answer_or_hand_on(seg, h, Reply::failure(&e.to_string())),
+            };
+        }
+        Some(Some(OP_WIDE)) | Some(Some(OP_PLE)) | Some(Some(OP_POSITIONED))
+        | Some(Some(OP_NARROW)) | None => {}
         Some(_) => {
             // A cut or an end gives up any streamed prompt of the sequence.
             seg.streams.remove(&seq);
@@ -795,6 +1281,32 @@ fn answer_or_hand_on(seg: &mut Segment<'_>, h: &FrameHeader, reply: Reply) -> Op
         Ok(()) => None,
         Err(e) => Some(Reply::failure(&e.to_string())),
     }
+}
+
+/// A probe of the head: its count of segments, with this one added, handed on unchanged
+/// otherwise.
+/// Returns the answer on the last segment, `None` once handed on.
+fn probe(
+    seg: &mut Segment<'_>,
+    h: &FrameHeader,
+    payload: &[u8],
+) -> crate::tensor::Result<Option<Reply>> {
+    let count = payload
+        .get(1..PROBE_HEAD)
+        .ok_or_else(|| invalid("a probe misses its count"))?;
+    let count = u32::from_le_bytes([count[0], count[1], count[2], count[3]]).saturating_add(1);
+    let Some(down) = seg.down.as_mut() else {
+        let bytes = count.to_le_bytes().to_vec();
+        return Ok(Some(Reply {
+            layer_id: PROBED,
+            ..Reply::of(WireDType::Q8, vec![4], bytes)
+        }));
+    };
+    // MEMORY: bounded by 1 prompt chunk's boundary, the largest frame a head sends.
+    let mut relay = payload.to_vec();
+    relay[1..PROBE_HEAD].copy_from_slice(&count.to_le_bytes());
+    down.forward(h, h.layer_id, WireDType::Q8, vec![relay.len() as u32], &relay)?;
+    Ok(None)
 }
 
 /// A `Q8` frame of the head that carries no boundary: a cut or an end of the sequence's caches.
@@ -919,6 +1431,9 @@ fn run_boundary(
         }
         None => {
             let positioned = h.dtype == WireDType::Q8 && payload.first() == Some(&OP_POSITIONED);
+            let narrowed = h.dtype == WireDType::Q8 && payload.first() == Some(&OP_NARROW);
+            // The form the rows crossed in, which this segment's rows cross in after it.
+            let mut form = None;
             let (hidden, ple_in, pos) = match (ple_in, positioned) {
                 (true, _) => {
                     let (h, p) = decode_ple_payload(payload, ple_dim)?;
@@ -927,6 +1442,11 @@ fn run_boundary(
                 (false, true) => {
                     let (h, p) = decode_positioned_payload(payload)?;
                     (h, None, Some(p))
+                }
+                (false, false) if narrowed => {
+                    let (h, f, exact) = decode_narrow(payload)?;
+                    form = Some((f, exact));
+                    (h, None, None)
                 }
                 (false, false) => (from_frame(h, payload)?, None, None),
             };
@@ -970,6 +1490,10 @@ fn run_boundary(
                     let bytes = encode_positioned_payload(&out, &pos)?;
                     (WireDType::Q8, vec![bytes.len() as u32], bytes)
                 }
+                (true, None, None) => match form {
+                    Some((f, exact)) => narrowed_frame(&out, f, exact)?,
+                    None => to_frame(&out)?,
+                },
                 _ => to_frame(&out)?,
             };
             (out, end)
@@ -1223,7 +1747,7 @@ mod tests {
                    pos: usize| {
             let want = row(&whole.forward(&ids(toks), pos).unwrap());
             let (h, _) = head.segment_head_forward(&ids(toks), pos).unwrap();
-            let got = row(&link.boundary(&h, pos).unwrap());
+            let got = row(&link.boundary(&h, pos, Duration::ZERO).unwrap());
             assert_eq!(got, want, "tokens {toks:?} at {pos} over cuts {cuts:?}");
         };
         run(&mut whole, &mut head, &mut link, &[1, 4, 2, 9, 3, 5], 0);
@@ -1233,7 +1757,7 @@ mod tests {
         let batch = ids(&[5, 1]);
         let want = row(&whole.forward_all(&batch, 8).unwrap());
         let (h, _) = head.segment_head_forward_all(&batch, 8).unwrap();
-        let got = row(&link.boundary_all(&h, 8).unwrap());
+        let got = row(&link.boundary_all(&h, 8, Duration::ZERO).unwrap());
         assert_eq!(got, want, "verify over cuts {cuts:?}");
         whole.trim_kv(8);
         head.trim_kv(8);
@@ -1272,12 +1796,319 @@ mod tests {
         let mut link = SegmentLink::connect(addr).unwrap();
         // A boundary of the wrong width.
         let bad = Tensor::zeros((1usize, 1usize, 3usize), DType::F32).unwrap();
-        let err = link.boundary(&bad, 0).unwrap_err().to_string();
+        let err = link.boundary(&bad, 0, Duration::ZERO).unwrap_err().to_string();
         assert!(err.contains("pipeline segment"), "{err}");
         // The link still answers.
         link.cut(0).unwrap();
         drop(link);
         thread.join().unwrap();
+        tiny_model::remove(&path);
+    }
+
+    /// The f32 values of `t` and the rows of a decoded narrowed frame of it in `form`.
+    fn through(t: &Tensor, form: Form, exact: bool) -> (Vec<f32>, Vec<f32>, u8, DType) {
+        let bytes = encode_narrow(t, form, exact).unwrap().expect("the form holds the rows");
+        let (back, got, _) = decode_narrow(&bytes).unwrap();
+        assert_eq!(got, form);
+        let dtype = back.dtype();
+        let f32s = |t: &Tensor| row(&t.to_dtype(DType::F32).unwrap());
+        (f32s(t), f32s(&back), bytes[1], dtype)
+    }
+
+    /// Rows of `width` values of a pattern with a large and a small value in each row.
+    fn rows_of(tokens: usize, width: usize, large: f32) -> Tensor {
+        let values: Vec<f32> = (0..tokens * width)
+            .map(|i| match i % width {
+                0 => large * (1.0 + (i / width) as f32),
+                1 => -1e-4,
+                k => (k as f32 * 0.37).sin() * (1.0 + (i / width) as f32),
+            })
+            .collect();
+        Tensor::from_vec(values, (1usize, tokens, width), &Device::Cpu).unwrap()
+    }
+
+    /// Each form reads back in the dtype computed: 16 bits within their rounding, exact
+    /// narrowings bit for bit, 8 bits within half the scale of each row.
+    #[test]
+    fn each_form_reads_back_within_its_bound() {
+        let t = rows_of(3, 16, 5.0);
+        let (want, got, tag, dtype) = through(&t, Form::Half, false);
+        assert_eq!((tag, dtype), (TAG_F16, DType::F32));
+        for (w, g) in want.iter().zip(&got) {
+            assert_eq!(*g, half::f16::from_f32(*w).to_f32());
+        }
+        // Past the range of F16, BF16 carries the rows.
+        let wide = rows_of(2, 16, 1e6);
+        let (want, got, tag, _) = through(&wide, Form::Half, false);
+        assert_eq!(tag, TAG_BF16);
+        for (w, g) in want.iter().zip(&got) {
+            assert_eq!(*g, half::bf16::from_f32(*w).to_f32());
+        }
+        // Values F16 holds exactly cross bit for bit at reference.
+        let quarters: Vec<f32> = (0..32).map(|i| i as f32 * 0.25 - 4.0).collect();
+        let exact = Tensor::from_vec(quarters, (1usize, 2usize, 16usize), &Device::Cpu).unwrap();
+        let (want, got, _, _) = through(&exact, Form::Half, true);
+        assert_eq!(bits(&got), bits(&want));
+        // A value F16 and BF16 round is not narrowed at reference: the rows cross as computed.
+        assert!(encode_narrow(&t, Form::Half, true).unwrap().is_none());
+        let (dtype, _, _) = narrowed_frame(&t, Form::Int8, true).unwrap();
+        assert_eq!(dtype, WireDType::F32);
+        // 8 bits: each value within half the scale of its row.
+        // The f32 rounding of the scale and of its product adds 1 ulp of the row's largest.
+        let (want, got, tag, _) = through(&t, Form::Int8, false);
+        assert_eq!(tag, TAG_INT8);
+        for (w, g) in want.chunks(16).zip(got.chunks(16)) {
+            let top = w.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let bound = 0.5 * top / f32::from(i8::MAX) + f32::EPSILON * top;
+            for (a, b) in w.iter().zip(g) {
+                assert!((a - b).abs() <= bound, "{a} {b}");
+            }
+        }
+        // A row that is not finite takes the next wider form.
+        let mut values = row(&t);
+        values[3] = f32::INFINITY;
+        let inf = Tensor::from_vec(values, (1usize, 3usize, 16usize), &Device::Cpu).unwrap();
+        let (_, _, bytes) = narrowed_frame(&inf, Form::Int8, false).unwrap();
+        assert_eq!((bytes[0], bytes[1]), (OP_NARROW, TAG_F16));
+        // A stage that computes in BF16 gets BF16 rows back, and 16 bits do not narrow them.
+        let b = t.to_dtype(DType::BF16).unwrap();
+        assert_eq!(through(&b, Form::Int8, false).3, DType::BF16);
+        assert!(encode_narrow(&b, Form::Half, false).unwrap().is_none());
+        // A frame cut short is refused.
+        let bytes = encode_narrow(&t, Form::Int8, false).unwrap().unwrap();
+        assert!(decode_narrow(&bytes[..bytes.len() - 1]).is_err());
+        assert!(decode_narrow(&bytes[..NARROW_HEAD - 1]).is_err());
+    }
+
+    /// The form is the widest the level allows whose bytes cross 1 cut within the stage's
+    /// compute, else the narrowest allowed.
+    #[test]
+    fn the_form_follows_the_link_and_the_level() {
+        // 2 probes 2 MB apart, 2 ms apart, through 2 cuts: 0.5 ns a byte on each cut.
+        let speed = LinkSpeed::of_probes(
+            Duration::from_millis(1),
+            Duration::from_millis(3),
+            2_000_000,
+            2,
+        );
+        assert!((speed.secs_per_byte - 5e-10).abs() < 1e-18);
+        // A prompt chunk of 512 rows of 4096 f32: 4.2 ms as computed, 2.1 ms in 16 bits and
+        // 1.05 ms in 8 bits.
+        let form = |fidelity, ms: f64| {
+            let forms = allowed_forms(fidelity).0;
+            choose_form(forms, &speed, 512, 4096, 4, Duration::from_secs_f64(ms * 1e-3))
+        };
+        use Fidelity::{Balanced, Fast, Reference};
+        for level in [Reference, Balanced, Fast] {
+            assert_eq!(form(level, 5.0), Form::AsComputed, "{level:?}");
+            assert_eq!(form(level, 3.0), Form::Half, "{level:?}");
+        }
+        assert_eq!(form(Reference, 1.5), Form::Half);
+        assert_eq!(form(Balanced, 1.5), Form::Half);
+        assert_eq!(form(Fast, 1.5), Form::Int8);
+        assert_eq!(form(Fast, 0.1), Form::Int8);
+        assert_eq!(form(Balanced, 0.1), Form::Half);
+        // A decode step of 1 row crosses as computed within the time of its layers.
+        let step = choose_form(
+            allowed_forms(Fast).0,
+            &speed,
+            1,
+            4096,
+            4,
+            Duration::from_millis(1),
+        );
+        assert_eq!(step, Form::AsComputed);
+        // Only the reference level asks a narrowing to be exact.
+        assert!(allowed_forms(Reference).1);
+        assert!(!allowed_forms(Balanced).1 && !allowed_forms(Fast).1);
+        // Without a form, the rows cross as computed.
+        let none = choose_form(&[], &speed, 512, 4096, 4, Duration::ZERO);
+        assert_eq!(none, Form::AsComputed);
+        // Only a narrowing that need not be exact is lossy.
+        let lossy = |level| {
+            let (forms, exact) = allowed_forms(level);
+            forms.iter().filter(|f| f.lossy(exact)).count()
+        };
+        assert_eq!((lossy(Reference), lossy(Balanced), lossy(Fast)), (0, 1, 2));
+    }
+
+    /// A segment of a build without narrowed forms answers the probe with a failure, and the
+    /// head then sends every boundary as computed.
+    #[test]
+    fn a_segment_without_narrowed_forms_gets_boundaries_as_computed() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        // The answers of a segment that knows no probe and no narrowed boundary.
+        let server = std::thread::spawn(move || {
+            crate::distributed::wire_link::serve_once(listener, |h, payload| {
+                seen_tx.send(h.dtype).unwrap();
+                let reply = match h.dtype {
+                    WireDType::Q8 if payload.first().is_some_and(|op| *op > OP_POSITIONED) => {
+                        Reply::failure("unknown pipeline operation")
+                    }
+                    _ => Reply::of(WireDType::F32, vec![1, 1], vec![0; 4]),
+                };
+                let out = FrameHeader {
+                    request_id: h.request_id,
+                    sequence: h.sequence,
+                    layer_id: reply.layer_id,
+                    dtype: reply.dtype,
+                    shape: reply.shape,
+                };
+                Some((out, reply.bytes))
+            })
+            .unwrap();
+        });
+        let mut link = SegmentLink::connect(addr).unwrap();
+        assert_eq!(link.measure(64).unwrap(), None);
+        let t = rows_of(2, 16, 5.0);
+        link.boundary(&t, 0, Duration::ZERO).unwrap();
+        drop(link);
+        server.join().unwrap();
+        let dtypes: Vec<WireDType> = seen.iter().collect();
+        assert_eq!(dtypes, vec![WireDType::Q8, WireDType::F32]);
+    }
+
+    /// The probe crosses every cut of a chain, and the last segment answers with their count.
+    #[test]
+    fn the_probe_counts_the_cuts() {
+        let path = tiny_model::write("probe", LAYERS);
+        let cuts = [1, 2, 3];
+        let (mut link, threads) = chain(&path, &cuts);
+        let speed = link.measure(1 << 16).unwrap().expect("every segment reads the probe");
+        assert_eq!(speed.cuts, cuts.len());
+        assert!(speed.secs_per_byte >= 0.0 && speed.latency_secs > 0.0);
+        drop(link);
+        for t in threads {
+            t.join().unwrap();
+        }
+        tiny_model::remove(&path);
+    }
+
+    /// A chain of segments over `cuts` of the model at `path`, and the link of its head.
+    fn chain(
+        path: &std::path::Path,
+        cuts: &[usize],
+    ) -> (SegmentLink, Vec<std::thread::JoinHandle<()>>) {
+        let mut bounds = vec![0];
+        bounds.extend_from_slice(cuts);
+        bounds.push(LAYERS);
+        let mut next = None;
+        let mut threads = Vec::new();
+        for w in bounds.windows(2).skip(1).rev() {
+            let (addr, t) = serve(share(path, w[0], w[1]), next);
+            next = Some(addr);
+            threads.push(t);
+        }
+        (SegmentLink::connect(next.unwrap()).unwrap(), threads)
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The index of the largest value of `v`.
+    fn argmax(v: &[f32]) -> u32 {
+        (0..v.len()).fold(0, |b, i| if v[i] > v[b] { i } else { b }) as u32
+    }
+
+    /// The prompt the greedy runs read.
+    const PROMPT: [u32; 6] = [1, 4, 2, 9, 3, 5];
+
+    /// Tokens the greedy runs decode after the prompt.
+    const STEPS: usize = 8;
+
+    /// The logits of the prompt and of each decode step of `tokens` after it, through
+    /// `forward` at each position.
+    fn run_tokens(
+        tokens: &[u32],
+        forward: &mut dyn FnMut(&[u32], usize) -> Vec<f32>,
+    ) -> Vec<Vec<f32>> {
+        let mut rows = vec![forward(&PROMPT, 0)];
+        for (k, &t) in tokens.iter().enumerate() {
+            rows.push(forward(&[t], PROMPT.len() + k));
+        }
+        rows
+    }
+
+    /// The tokens the whole model picks greedily after the prompt, and its logits for them.
+    fn whole_greedy(path: &std::path::Path) -> (Vec<u32>, Vec<Vec<f32>>) {
+        let mut whole = tiny_model::load(path, LAYERS);
+        let mut tokens = Vec::new();
+        let mut rows = vec![row(&whole.forward(&ids(&PROMPT), 0).unwrap())];
+        for k in 0..STEPS {
+            let t = argmax(rows.last().unwrap());
+            tokens.push(t);
+            rows.push(row(&whole.forward(&ids(&[t]), PROMPT.len() + k).unwrap()));
+        }
+        (tokens, rows)
+    }
+
+    /// The logits a chain over `cuts` gives for `tokens` after the prompt, its boundaries
+    /// narrowed within `fidelity` over a link too slow for any wider form.
+    fn cut_rows(
+        path: &std::path::Path,
+        cuts: &[usize],
+        fidelity: Fidelity,
+        tokens: &[u32],
+    ) -> Vec<Vec<f32>> {
+        let (mut link, threads) = chain(path, cuts);
+        let measured = link.measure(1 << 12).unwrap().expect("every segment narrows");
+        let slow = LinkSpeed {
+            secs_per_byte: f64::INFINITY,
+            ..measured
+        };
+        let (forms, exact) = allowed_forms(fidelity);
+        link.narrow_on(forms, exact, slow);
+        let mut head = share(path, 0, cuts[0]);
+        let rows = run_tokens(tokens, &mut |toks, pos| {
+            let started = Instant::now();
+            let (h, _) = head.segment_head_forward(&ids(toks), pos).unwrap();
+            row(&link.boundary(&h, pos, started.elapsed()).unwrap())
+        });
+        drop(link);
+        for t in threads {
+            t.join().unwrap();
+        }
+        rows
+    }
+
+    /// The worst error of `got` against `want`, as a share of the largest logit of `want`.
+    fn worst_share(got: &[Vec<f32>], want: &[Vec<f32>]) -> f32 {
+        let scale = want.iter().flatten().fold(0f32, |a, v| a.max(v.abs()));
+        let err = got
+            .iter()
+            .flatten()
+            .zip(want.iter().flatten())
+            .fold(0f32, |a, (g, w)| a.max((g - w).abs()));
+        err / scale.max(f32::MIN_POSITIVE)
+    }
+
+    /// Over a link too slow for any wider form, a cut gives the bits of the whole model at
+    /// reference and its greedy text at balanced.
+    /// At fast, the logits stay within the share of the largest logit that 8 bits leave each
+    /// value of a row, once per cut.
+    #[test]
+    fn narrowed_boundaries_keep_the_answers_of_their_level() {
+        let path = tiny_model::write("narrow", LAYERS);
+        let (tokens, want) = whole_greedy(&path);
+        for cuts in [&[2][..], &[1, 2, 3][..]] {
+            let got = cut_rows(&path, cuts, Fidelity::Reference, &tokens);
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(bits(g), bits(w), "reference over cuts {cuts:?}");
+            }
+            let got = cut_rows(&path, cuts, Fidelity::Balanced, &tokens);
+            let picked: Vec<u32> = got.iter().map(|r| argmax(r)).collect();
+            let wanted: Vec<u32> = want.iter().map(|r| argmax(r)).collect();
+            assert_eq!(picked, wanted, "balanced over cuts {cuts:?}");
+            let got = cut_rows(&path, cuts, Fidelity::Fast, &tokens);
+            let share = worst_share(&got, &want);
+            assert!(
+                share <= cuts.len() as f32 * 0.5 / f32::from(i8::MAX),
+                "fast over cuts {cuts:?}: logits off by {share} of the largest"
+            );
+        }
         tiny_model::remove(&path);
     }
 }

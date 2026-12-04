@@ -135,7 +135,7 @@ fn run_step(state: &mut LoadedModelState, id: u64, yielded: &dyn Fn() -> bool) -
 
 /// Drops what the model and the engine keep of the resident KV: the KV, the logits of the
 /// last prefill and the graphs kept between requests.
-fn forget_resident(state: &mut LoadedModelState) {
+pub(super) fn forget_resident(state: &mut LoadedModelState) {
     #[cfg(feature = "gpu")]
     state.kept_graphs.clear();
     state.model.note_graphs_kept(None);

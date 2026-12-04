@@ -2833,7 +2833,8 @@ impl APIServer {
         let mut share = config.clone();
         share.layer_share = Some((0, cut));
         let head = Arc::new(LlmEngine::with_config(share));
-        match head.load_head(first, cut).await {
+        let chain = crate::distributed::cut_plan::chain_of(&plan.segments);
+        match head.load_head(first, cut, &chain).await {
             Ok(()) => {
                 info!(
                     "auto-tune {model_id}: pipeline formed across {} nodes, head [0,{cut}) here",
@@ -2940,7 +2941,7 @@ impl APIServer {
         let first = self.start_tails(cluster, model_id, plan, window).await?;
         let cut = segs[0].end;
         engine
-            .connect_pipeline_tail(first, cut)
+            .connect_pipeline_tail(first, cut, &crate::distributed::cut_plan::chain_of(segs))
             .await
             .map_err(|e| format!("connect tail: {e}"))?;
         Ok(format!(

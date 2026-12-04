@@ -632,6 +632,16 @@ pub(crate) trait ModelBackend: Send {
         None
     }
 
+    /// Runs the next run of the calibration `id`, giving way once `yielded` says so.
+    /// `None` when the backend holds no calibration `id`.
+    fn calibration_step(
+        &mut self,
+        _id: u64,
+        _yielded: &dyn Fn() -> bool,
+    ) -> Option<crate::inference::engine::pipeline_head::CalibrationStep> {
+        None
+    }
+
     // --- Core forwards --------------------------------------------------
     fn forward(&mut self, x: &Tensor, index_pos: usize) -> crate::tensor::Result<Tensor>;
 

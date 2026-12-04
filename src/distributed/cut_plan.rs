@@ -105,6 +105,15 @@ impl Segment {
     }
 }
 
+/// The nodes and layer ranges of `segments`, in order, as 1 line.
+pub fn chain_of(segments: &[Segment]) -> String {
+    let parts: Vec<String> = segments
+        .iter()
+        .map(|s| format!("{}[{},{})", s.node, s.start, s.end))
+        .collect();
+    parts.join(" ")
+}
+
 /// A plan and what it is predicted to cost.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CutPlan {
