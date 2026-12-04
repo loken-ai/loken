@@ -820,10 +820,11 @@ pub(crate) async fn ollama_pull_model(
         let model = model_name.clone();
         let peers = state.model_holders(&model_name);
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
+        use crate::inference::load::fetch::Phase;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Phase, u64, u64)>();
         let progress: crate::inference::load::model_manager::ProgressCallback =
-            Arc::new(move |dl, total| {
-                let _ = tx.send((dl, total));
+            Arc::new(move |phase, done, total| {
+                let _ = tx.send((phase, done, total));
             });
 
         // Spawn the actual download; when it finishes the progress Arc
@@ -837,24 +838,31 @@ pub(crate) async fn ollama_pull_model(
 
         let model_for_err = model_name.clone();
         let stream = async_stream::stream! {
-            // Throttle: only emit when completed advances >=1% or >=8MB.
+            // Throttle: only emit when completed advances >=1% or >=8MB, or the phase
+            // changes.
             const MIN_BYTES_STEP: u64 = 8 * 1024 * 1024;
-            let mut last_emitted: u64 = 0;
+            let mut last_emitted: Option<(Phase, u64)> = None;
             let mut last_dl: u64 = 0;
             let mut last_total: u64 = 0;
 
-            while let Some((dl, total)) = rx.recv().await {
-                last_dl = dl;
-                last_total = total;
+            while let Some((phase, done, total)) = rx.recv().await {
+                if phase == Phase::Downloading {
+                    last_dl = done;
+                    last_total = total;
+                }
                 let pct_step = if total > 0 { total / 100 } else { MIN_BYTES_STEP };
-                if dl >= last_emitted.saturating_add(pct_step)
-                    || dl >= last_emitted.saturating_add(MIN_BYTES_STEP)
-                {
-                    last_emitted = dl;
+                let due = match last_emitted {
+                    Some((shown, at)) if shown == phase => {
+                        done >= at.saturating_add(pct_step.min(MIN_BYTES_STEP))
+                    }
+                    _ => true,
+                };
+                if due {
+                    last_emitted = Some((phase, done));
                     let line = serde_json::json!({
-                        "status": "downloading",
+                        "status": phase.status(),
                         "total": total,
-                        "completed": dl,
+                        "completed": done,
                     }).to_string() + "\n";
                     yield Ok::<_, std::io::Error>(axum::body::Bytes::from(line));
                 }

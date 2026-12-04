@@ -16,11 +16,10 @@ use crate::inference::load::ollama_manager::OllamaManager;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Arc;
 use tracing::info;
 
-/// Progress callback for download tracking (bytes_downloaded, total_bytes)
-pub type ProgressCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+/// Progress callback for download tracking: the phase, the bytes done and the bytes in all.
+pub type ProgressCallback = super::fetch::ProgressCallback;
 
 /// Model metadata stored in each model directory
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,7 +371,7 @@ impl ModelManager {
                         tag,
                         peers,
                         progress.clone(),
-                        crate::distributed::cluster_auth::current().as_deref(),
+                        crate::distributed::cluster_auth::current().as_ref(),
                     )
                     .await
                     .map_err(|e| tracing::warn!("{e}; pulling from the registry"))

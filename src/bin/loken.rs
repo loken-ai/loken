@@ -308,8 +308,49 @@ async fn launch(
 /// the frames seen so far: the window follows the throughput the job itself shows.
 const STALL_FACTOR: u32 = 8;
 
+/// The stream of a daemon job ended before the job's outcome: it stalled or broke.
+#[derive(Debug)]
+struct Lost {
+    why: String,
+    /// The status and count of the last frame the stream carried.
+    last: Option<(String, Option<u64>)>,
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Lost {}
+
+/// Sends the pull `body` and follows it.
+/// A lost stream is followed again by sending the pull once more: the daemon joins the download
+/// under way.
+/// The pull fails when a stream is lost at the same frame as the stream before it.
+async fn pull_following(
+    client: &Client,
+    body: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut lost_at = None;
+    loop {
+        let Err(e) = follow(client.post_streaming("/api/pull", body).await?, true).await else {
+            return Ok(());
+        };
+        let Some(lost) = e.downcast_ref::<Lost>() else {
+            return Err(e);
+        };
+        if lost_at.is_some() && lost_at == lost.last {
+            return Err(e);
+        }
+        eprintln!("{lost}; following the pull again");
+        lost_at = lost.last.clone();
+    }
+}
+
 /// Print a daemon job's NDJSON progress as it arrives, one line per step of the status or of a
 /// hundredth of its count, and fail on the job's own error.
+/// A stall or a broken stream answers [`Lost`].
 async fn follow(
     response: reqwest::Response,
     stall_guard: bool,
@@ -320,14 +361,23 @@ async fn follow(
     // longest gap between frames seen so far.
     let (mut last_frame, mut longest_gap) =
         (std::time::Instant::now(), None::<std::time::Duration>);
+    // The status and count of the last frame.
+    let mut last = None::<(String, Option<u64>)>;
     loop {
         let next = match longest_gap.filter(|_| stall_guard) {
             Some(gap) => tokio::time::timeout(gap * STALL_FACTOR, response.chunk())
                 .await
-                .map_err(|_| format!("stalled: no progress for {:?}", gap * STALL_FACTOR))?,
+                .map_err(|_| Lost {
+                    why: format!("stalled: no progress for {:?}", gap * STALL_FACTOR),
+                    last: last.clone(),
+                })?,
             None => response.chunk().await,
         };
-        let Some(chunk) = next? else { break };
+        let next = next.map_err(|e| Lost {
+            why: format!("the progress stream broke: {e}"),
+            last: last.clone(),
+        })?;
+        let Some(chunk) = next else { break };
         let now = std::time::Instant::now();
         let gap = now - last_frame;
         last_frame = now;
@@ -339,6 +389,7 @@ async fn follow(
                 continue;
             };
             let status = v["status"].as_str().unwrap_or_default().to_string();
+            last = Some((status.clone(), v["completed"].as_u64()));
             if status == "error" {
                 return Err(v["error"].as_str().unwrap_or("the job failed").into());
             }
@@ -468,7 +519,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             let body = serde_json::json!({ "name": model, "source": source, "stream": true });
-            follow(client.post_streaming("/api/pull", &body).await?, true).await?;
+            pull_following(&client, &body).await?;
         }
 
         Commands::Load { model } => {
@@ -758,6 +809,95 @@ mod tests {
     #[test]
     fn verify_cli() {
         Cli::command().debug_assert()
+    }
+
+    /// A stub daemon whose pull answers the `n`th request with `streams[n]`, the last one to
+    /// any later request: each frame after `pause`, then the end of the stream or, without
+    /// `ends`, silence.
+    /// Answers its URL and the count of pull requests.
+    async fn daemon(
+        streams: Vec<(Vec<serde_json::Value>, bool)>,
+        pause: std::time::Duration,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, streams) = (asked.clone(), std::sync::Arc::new(streams));
+        let pull = move || {
+            let (count, streams) = (count.clone(), streams.clone());
+            async move {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let (frames, ends) = streams[n.min(streams.len() - 1)].clone();
+                let body = async_stream::stream! {
+                    for frame in frames {
+                        tokio::time::sleep(pause).await;
+                        yield Ok::<_, std::io::Error>(frame.to_string() + "\n");
+                    }
+                    if !ends {
+                        futures::future::pending::<()>().await;
+                    }
+                };
+                axum::body::Body::from_stream(body)
+            }
+        };
+        let app = axum::Router::new().route("/api/pull", axum::routing::post(pull));
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", port.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(port, app).await.unwrap() });
+        (url, asked)
+    }
+
+    fn frame(status: &str, completed: u64) -> serde_json::Value {
+        serde_json::json!({ "status": status, "total": 10, "completed": completed })
+    }
+
+    /// A stalled stream is followed again, and the pull ends with the outcome of the second
+    /// stream.
+    #[tokio::test]
+    async fn a_stalled_pull_is_followed_again() {
+        let pause = std::time::Duration::from_millis(20);
+        let (url, asked) = daemon(
+            vec![
+                (
+                    vec![frame("downloading", 1), frame("downloading", 2)],
+                    false,
+                ),
+                (
+                    vec![
+                        frame("downloading", 2),
+                        frame("verifying", 5),
+                        serde_json::json!({ "status": "success" }),
+                    ],
+                    true,
+                ),
+            ],
+            pause,
+        )
+        .await;
+        let body = serde_json::json!({ "name": "o/r", "source": "huggingface", "stream": true });
+
+        pull_following(&Client::new(url), &body).await.unwrap();
+
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A pull whose second stream stalls at the frame the first one stalled at fails.
+    #[tokio::test]
+    async fn a_pull_stalled_twice_at_one_frame_fails() {
+        let pause = std::time::Duration::from_millis(20);
+        let (url, asked) = daemon(
+            vec![(
+                vec![frame("downloading", 1), frame("downloading", 1)],
+                false,
+            )],
+            pause,
+        )
+        .await;
+        let body = serde_json::json!({ "name": "o/r", "source": "huggingface", "stream": true });
+
+        let err = pull_following(&Client::new(url), &body).await.unwrap_err();
+
+        assert!(err.to_string().contains("stalled"), "{err}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

@@ -90,7 +90,7 @@ impl ImageEngine {
                     local_path.clone()
                 } else {
                     send_progress("Local GGUF not found, downloading from HF Hub (~6GB)...");
-                    let flux_repo = api.repo(hf_hub::Repo::model("lmz/candle-flux".to_string()));
+                    let flux_repo = api.model("lmz/candle-flux".to_string());
                     flux_repo.get("flux1-schnell.gguf").map_err(|e| {
                         error!("Failed to download Flux GGUF: {}", e);
                         e
@@ -98,7 +98,7 @@ impl ImageEngine {
                 }
             } else {
                 send_progress("Downloading Flux Schnell transformer (~6GB)...");
-                let flux_repo = api.repo(hf_hub::Repo::model("lmz/candle-flux".to_string()));
+                let flux_repo = api.model("lmz/candle-flux".to_string());
                 flux_repo.get("flux1-schnell.gguf").map_err(|e| {
                     error!("Failed to download Flux GGUF: {}", e);
                     e
@@ -302,11 +302,7 @@ impl ImageEngine {
 
             // 1. T5 encoder (always from HF Hub, cached locally)
             send_progress("Downloading T5-v1.1-XXL encoder (~5GB, cached after first download)...");
-            let t5_repo = api.repo(hf_hub::Repo::with_revision(
-                "google/t5-v1_1-xxl".to_string(),
-                hf_hub::RepoType::Model,
-                "refs/pr/2".to_string(),
-            ));
+            let t5_repo = api.model_at("google/t5-v1_1-xxl", "refs/pr/2");
             let t5_model_file = t5_repo.get("model.safetensors").map_err(|e| {
                 error!("Failed to download T5 model: {}", e);
                 e
@@ -369,7 +365,7 @@ impl ImageEngine {
 
             // 2. CLIP text encoder (always from HF Hub, cached locally)
             send_progress("Downloading CLIP-ViT-Large (~400MB, cached)...");
-            let clip_repo = api.repo(hf_hub::Repo::model("openai/clip-vit-large-patch14".to_string()));
+            let clip_repo = api.model("openai/clip-vit-large-patch14".to_string());
             let clip_model_file = clip_repo.get("model.safetensors").map_err(|e| {
                 error!("Failed to download CLIP model: {}", e);
                 e
@@ -465,13 +461,9 @@ impl ImageEngine {
                     // clear auth-required error and tell the user how
                     // to fix it.
                     send_progress("Downloading VAE AutoEncoder (~200MB, cached)...");
-                    let bf_repo = api.repo(hf_hub::Repo::model("black-forest-labs/FLUX.1-schnell".to_string()));
+                    let bf_repo = api.model("black-forest-labs/FLUX.1-schnell".to_string());
                     bf_repo.get("ae.safetensors").map_err(|e| {
-                        let s = e.to_string();
-                        let symlink_failure = s.contains("Operation not permitted")
-                            || s.contains("symlink")
-                            || s.contains("os error 1");
-                        if s.contains("401") {
+                        if e.to_string().contains("401") {
                             error!("VAE download failed (401 Unauthorized): \
                                 The FLUX.1-schnell model is gated.");
                             anyhow!(
@@ -480,16 +472,6 @@ impl ImageEngine {
                                  https://huggingface.co/black-forest-labs/FLUX.1-schnell, \
                                  2) `huggingface-cli login` or `export HF_TOKEN=hf_...`, \
                                  3) restart the server."
-                            )
-                        } else if symlink_failure {
-                            error!("VAE download failed at symlink step (exFAT HF cache).");
-                            anyhow!(
-                                "Flux VAE download succeeded but hf-hub could not \
-                                 create the snapshot symlink on this filesystem \
-                                 (exFAT). Either (a) move HF_HOME to a Linux-native \
-                                 FS (ext4/xfs/btrfs), or (b) manually place \
-                                 ae.safetensors next to the flux1-schnell.gguf in \
-                                 the snapshot dir."
                             )
                         } else {
                             error!("Failed to download Flux VAE: {e}");

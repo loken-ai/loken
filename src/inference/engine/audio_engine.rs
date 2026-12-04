@@ -25,7 +25,6 @@ use byteorder::{ByteOrder, LittleEndian};
 // Whisper encoder/decoder on the NATIVE tensor substrate (inference/model/whisper/model.rs);
 // audio front-end / Config / constants are shared from inference/model/whisper/mod.rs.
 use crate::inference::model::whisper::model::Whisper as WhisperF32;
-use hf_hub::api::sync::ApiBuilder;
 use std::sync::Arc;
 use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
@@ -437,13 +436,7 @@ impl Default for AudioEngine {
 /// `narrows` says whether the fidelity level lets a card hold the projections in half
 /// precision.
 fn load_whisper_blocking(model_id: &str, narrows: bool) -> AnyResult<WhisperModelState> {
-    let api = {
-        let mut b = ApiBuilder::new();
-        if let Ok(tok) = std::env::var("HF_TOKEN") {
-            b = b.with_token(Some(tok));
-        }
-        b.build().context("hf-hub api build")?
-    };
+    let api = crate::inference::load::hub::HubApi::new(None);
     let repo = api.model(model_id.to_string());
 
     let config_path = repo.get("config.json").context("download config.json")?;
@@ -567,7 +560,10 @@ fn load_whisper_blocking(model_id: &str, narrows: bool) -> AnyResult<WhisperMode
 ///
 /// A pair outside the decoder is dropped.
 /// A checkpoint without the file or the list has none.
-fn alignment_heads_of(repo: &hf_hub::api::sync::ApiRepo, config: &Config) -> Vec<(usize, usize)> {
+fn alignment_heads_of(
+    repo: &crate::inference::load::hub::HubRepo,
+    config: &Config,
+) -> Vec<(usize, usize)> {
     let generation = repo
         .get("generation_config.json")
         .ok()

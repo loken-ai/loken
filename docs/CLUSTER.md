@@ -239,8 +239,9 @@ So does a swap to a model the node lacks, and a create from a base the node lack
 | Holders | The live peers whose `serves` lists the model. The peer with the shortest measured round trip comes first. A peer without a measured round trip comes after, in the order of `/api/cluster/peers`. |
 | Manifest | The node asks the holder for the manifest on `/api/cluster/manifest`. |
 | Blobs | Each blob the node lacks comes from `/api/cluster/blobs/{digest}` into `<blob>.partial` in the store. |
-| Cut | A connection that drops after bytes arrived is resumed at once with a `Range` request from the bytes held. A partial file left by an earlier pull is resumed the same way. A source that ignores the `Range` sends the whole blob again. |
-| Digest | The sha256 of the partial file must equal the digest. A match renames it under the digest. A mismatch deletes it and fails the copy from that peer. |
+| Cut | A blob comes the way [a pull](MODELS.md#pull-a-selection) brings a file: spans over several connections, resumed after a cut, a stall or a slow connection. A partial file left by an earlier pull is resumed the same way. A source that ignores the `Range` sends the whole blob again. |
+| Shared | 1 download runs per blob. A copy or a pull of a blob under download joins it. |
+| Digest | The sha256 of the partial file must equal the digest. A match renames it under the digest. A mismatch deletes it and fetches the blob once more. A second mismatch fails the copy from that peer. |
 | Manifest written | Once every blob is in, the node writes the manifest, and the model is listed. |
 | Failover | A failed copy moves to the next holder, which resumes a partial file left by the last one. With no holder left, the pull goes to the registry. |
 

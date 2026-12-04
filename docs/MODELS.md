@@ -68,8 +68,23 @@ Without a selector, every file is pulled.
 
 Each file is checked against its listed size and its sha256.
 
+| Step | Behaviour |
+|---|---|
+| Shared | 1 download runs per file. A pull of a file under download joins it and streams its bytes. |
+| Client gone | A download goes on when its client leaves. A later pull joins it, or finds the file in place. |
+| Partial | The bytes go to `<file>.partial`. The spans held are kept in `<file>.partial.spans`, written before the first byte. A later pull resumes each span with a `Range` request. A partial file without its spans file starts over from the first byte. |
+| Connections | A pull starts with 1 connection. While the source answers ranges, it adds 1 connection at a time, as long as the last one raised the total rate. A connection that ends takes a span nobody fetches, or the upper half of the largest span left. |
+| Cut | A connection that drops after bytes arrived is resumed at once with a `Range` request from the bytes held. |
+| Stall | A connection that brings no byte for 8 times its longest gap, and for at least a measuring window, is replaced the same way. |
+| Slow | A connection under 1/8 of the best connection rate of the download is replaced the same way. |
+| Retry | A request that fails, or a server error, is sent again after a wait that doubles. A pull fails once the wait passes its bound with no byte arrived. |
+| Refused | A file answered 401 or 403 names the repository gated: accept its terms and give the hub token. A pull that fails leaves no empty repository directory in the store. |
+| Check | The file is hashed in order while it arrives. The bytes left are hashed once every byte is in, and the progress frames then have the status `verifying` and count the bytes hashed. The file takes its name once its size and its sha256 match. A mismatch fetches the file once more. |
+
 A pull follows the daemon's streamed progress.
-It stops when no frame arrives for 8 times the longest gap seen.  
+It stops when no frame arrives for 8 times the longest gap seen.
+A lost stream is followed again: the CLI sends the pull once more, and the daemon joins the download under way.
+The pull fails when 2 streams in a row are lost at the same frame.  
 A repository that holds a model GGUF and its `mmproj` resolves to the model file.
 
 ### Split GGUF

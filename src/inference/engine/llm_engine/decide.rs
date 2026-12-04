@@ -466,7 +466,7 @@ fn option_rows(offsets: &[(usize, usize)], lines: &[(usize, usize)]) -> AnyResul
                 .enumerate()
                 .filter(|(_, &(lo, hi))| hi > lo && lo >= a && hi <= b)
                 .map(|(j, _)| j)
-                .last()
+                .next_back()
                 .ok_or_else(|| anyhow!("decide: the option line at bytes {a}..{b} holds no token"))
         })
         .collect()

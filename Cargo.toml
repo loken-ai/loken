@@ -107,7 +107,7 @@ cudarc = { version = "0.19.10", package = "cudarc", optional = true, default-fea
 tokenizers = "0.21"
 # The blocking client only: it carries its own TLS stack and certificate roots, so the binary
 # links no OpenSSL and needs no system certificate store.
-hf-hub = { version = "0.4", default-features = false, features = ["ureq"] }
+hf-hub = { version = "0.4", default-features = false }
 
 # Grammar-constrained decoding. Used to compile JSON schemas /
 # Lark grammars into per-token logit masks. Lazy: only used when a request

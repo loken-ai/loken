@@ -249,7 +249,7 @@ pub fn istft_polar(magnitude: &[f32], phase: &[f32], n_fft: usize, hop: usize) -
     let mut env = vec![0f64; total];
     let mut re = vec![0f64; bins];
     let mut im = vec![0f64; bins];
-    let nyquist = n_fft % 2 == 0;
+    let nyquist = n_fft.is_multiple_of(2);
     for f in 0..frames {
         for k in 0..bins {
             let m = magnitude[k * frames + f] as f64;

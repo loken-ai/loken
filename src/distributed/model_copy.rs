@@ -4,6 +4,8 @@
 //! A blob is served with Range support, so a copy that was cut resumes where it stopped.
 //! A node copies a model blob by blob, checks each against its digest, then writes the manifest.
 
+use std::sync::Arc;
+
 use anyhow::{anyhow, Result};
 
 use super::cluster::PeerView;
@@ -99,7 +101,7 @@ pub async fn copy_from_peer(
     tag: &str,
     peer: &str,
     progress: Option<ProgressCallback>,
-    auth: Option<&ClusterAuth>,
+    auth: Option<&Arc<ClusterAuth>>,
 ) -> Result<()> {
     let base = peer.trim_end_matches('/');
     let client = reqwest::Client::new();
@@ -107,7 +109,7 @@ pub async fn copy_from_peer(
         client
             .post(format!("{base}{MANIFEST_ROUTE}"))
             .json(&serde_json::json!({ "model": format!("{name}:{tag}") })),
-        auth,
+        auth.map(Arc::as_ref),
     )
     .await
     .map_err(|e| anyhow!("{peer}: manifest of {name}:{tag} not fetched: {e}"))?;
@@ -139,7 +141,7 @@ pub async fn copy_from_peers(
     tag: &str,
     peers: &[String],
     progress: Option<ProgressCallback>,
-    auth: Option<&ClusterAuth>,
+    auth: Option<&Arc<ClusterAuth>>,
 ) -> Result<String> {
     let mut failures = Vec::new();
     for peer in peers {
@@ -315,14 +317,19 @@ mod tests {
         assert!(copy_from_peers(&node, NAME, TAG, peers, None, None)
             .await
             .is_err());
-        assert!(
-            copy_from_peers(&node, NAME, TAG, peers, None, Some(&secret("other")))
-                .await
-                .is_err()
-        );
+        assert!(copy_from_peers(
+            &node,
+            NAME,
+            TAG,
+            peers,
+            None,
+            Some(&Arc::new(secret("other")))
+        )
+        .await
+        .is_err());
         assert!(node.get_model_path(NAME, TAG).is_none());
 
-        let from = copy_from_peers(&node, NAME, TAG, peers, None, Some(&secret("s3")))
+        let from = copy_from_peers(&node, NAME, TAG, peers, None, Some(&Arc::new(secret("s3"))))
             .await
             .unwrap();
         assert_eq!(from, url);

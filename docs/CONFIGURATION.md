@@ -518,7 +518,7 @@ The caps follow the decoder's allocation budget: a request past 1 is answered 40
 
 | Key | Default | What it does |
 |---|---|---|
-| `image_fetch_hosts` | none | Hosts, or `host:port` pairs, an image given by URL on the Messages API or `/v1/embeddings` is fetched from. Redirects are followed only to them. Empty fetches nothing. |
+| `image_fetch_hosts` | none | Hosts, or `host:port` pairs, an image given by URL on the Messages API or `/v1/embeddings` is fetched from. Redirects are followed only to them. A failed connection, a server error or a cut body is asked once more. Empty fetches nothing. |
 
 ## `[energy]`
 

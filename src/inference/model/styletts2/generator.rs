@@ -128,7 +128,7 @@ impl Generator {
                 let stride: usize = cfg.upsample_rates[i + 1..].iter().product();
                 Conv1dConfig {
                     stride,
-                    padding: (stride + 1) / 2,
+                    padding: stride.div_ceil(2),
                     ..Default::default()
                 }
             } else {

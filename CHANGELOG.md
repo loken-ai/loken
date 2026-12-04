@@ -49,6 +49,8 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Changed
 
+- Models: fetch the hub files of image and speech models the way a pull does.
+- API: ask an image URL once more after a failed connection or a server error.
 - Generation: decode up to 4 times faster with layers on the host.
 - Kernels: time each kernel choice on the card and keep it for the next start.
 - Placement: size host headroom and out-of-memory steps from measured memory.
@@ -64,6 +66,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Pull: download each file once, over resumable ranges checked by their sha256.
 - API: keep the space where a continued assistant message meets its continuation.
 - Cluster: send a conversation to the node that keeps its state, even while it serves.
 - Cluster: send a conversation to a node where it writes over no other one's cache.

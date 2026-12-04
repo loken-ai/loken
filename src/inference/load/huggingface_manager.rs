@@ -1,13 +1,16 @@
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use tracing::{debug, info};
 
+use super::fetch::Phase;
 use super::model_dirs;
 
-/// Progress callback for download tracking (bytes_downloaded, total_bytes)
-pub type ProgressCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+/// The Hugging Face hub.
+pub(crate) const HUB: &str = "https://huggingface.co";
+
+/// Progress callback for download tracking: the phase, the bytes done and the bytes in all.
+pub type ProgressCallback = super::fetch::ProgressCallback;
 
 /// HuggingFace Manager for native HF cache directory structure, over one cache or several
 /// read as one catalogue. A repository lives whole in one cache.
@@ -25,10 +28,8 @@ pub struct HuggingFaceManager {
 /// truncated May conversion of T5 broke every FLUX render exactly that way while the
 /// good copy's location was in the config all along. `None` keeps the environment
 /// default for callers that have no configured directory yet.
-pub fn hf_api(
-    hf_models_dir: Option<&str>,
-) -> Result<hf_hub::api::sync::Api, hf_hub::api::sync::ApiError> {
-    let mut b = hf_hub::api::sync::ApiBuilder::new();
+pub fn hf_api(hf_models_dir: Option<&str>) -> Result<super::hub::HubApi> {
+    let mut cache = None;
     if let Some(dir) = hf_models_dir {
         // A models directory that does not exist is not one. This argument has been handed a
         // MODEL NAME by a caller whose parameters were in the other order, and because a
@@ -48,12 +49,9 @@ pub fn hf_api(
                  Check the caller's argument order - this takes a directory, not a model name."
             );
         }
-        b = b.with_cache_dir(root.join("hub"));
+        cache = Some(root.join("hub"));
     }
-    if let Ok(token) = std::env::var("HF_TOKEN") {
-        b = b.with_token(Some(token));
-    }
-    b.build()
+    Ok(super::hub::HubApi::new(cache))
 }
 
 /// Matches HuggingFace's `HF_HOME` convention where `$HF_HOME/hub` is the
@@ -491,6 +489,17 @@ impl HuggingFaceManager {
         model_id: &str,
         progress: Option<ProgressCallback>,
     ) -> Result<()> {
+        self.pull_from(HUB, model_id, progress).await
+    }
+
+    /// Pulls `model_id` from the hub at `hub`.
+    /// Each file comes through the shared download of [`super::fetch`].
+    async fn pull_from(
+        &self,
+        hub: &str,
+        model_id: &str,
+        progress: Option<ProgressCallback>,
+    ) -> Result<()> {
         // `repo:SELECTOR` keeps one quantisation of a GGUF repository.
         let (model_id, selector) = split_selector(model_id);
         info!("🔽 Pulling HuggingFace model: {}", model_id);
@@ -508,7 +517,7 @@ impl HuggingFaceManager {
         let client = reqwest::Client::new();
 
         // Fetch model info from HuggingFace API
-        let api_url = format!("https://huggingface.co/api/models/{}?blobs=true", model_id);
+        let api_url = format!("{hub}/api/models/{model_id}?blobs=true");
         info!("   📋 Fetching model info from {}", api_url);
 
         let mut req = client.get(&api_url);
@@ -543,6 +552,14 @@ impl HuggingFaceManager {
             rfilename: String,
             #[serde(default)]
             size: Option<u64>,
+            #[serde(default)]
+            lfs: Option<HFLfs>,
+        }
+
+        #[derive(Deserialize)]
+        struct HFLfs {
+            #[serde(default)]
+            sha256: Option<String>,
         }
 
         let model_info: HFModelInfo = resp
@@ -580,6 +597,7 @@ impl HuggingFaceManager {
         let dest = self.destination(&dir_name, &revision, &wanted, total_size)?;
         info!("   ✓ {} goes to {}", model_id, dest.display());
         let model_dir = dest.join(&dir_name);
+        let fresh = !model_dir.exists();
 
         // Ensure directories exist
         std::fs::create_dir_all(&model_dir)?;
@@ -593,115 +611,79 @@ impl HuggingFaceManager {
         let mut downloaded_size: u64 = 0;
 
         // Download each file
-        for (i, file) in files_to_download.iter().enumerate() {
-            let file_url = format!(
-                "https://huggingface.co/{}/resolve/{}/{}",
-                model_id, revision, file.rfilename
-            );
+        let pulled = async {
+            for (i, file) in files_to_download.iter().enumerate() {
+                let file_url =
+                    format!("{hub}/{}/resolve/{}/{}", model_id, revision, file.rfilename);
 
-            // A file already in the snapshot at its listed size is kept: a pull that was
-            // interrupted resumes at the first file it has not finished.
-            let present = snapshots_dir.join(&file.rfilename);
-            if let (Some(want), Ok(meta)) = (file.size, std::fs::metadata(&present)) {
-                if meta.len() == want {
-                    info!("   ✓ {} already present", file.rfilename);
-                    downloaded_size += want;
-                    if let Some(ref cb) = progress {
-                        cb(downloaded_size, total_size);
-                    }
-                    continue;
-                }
-            }
-
-            info!("   ⬇ Downloading file {} ({})...", i + 1, file.rfilename);
-
-            let mut req = client.get(&file_url);
-            if let Some(token) = &self.hf_token {
-                req = req.header("Authorization", format!("Bearer {}", token));
-            }
-
-            let mut file_resp = req
-                .send()
-                .await
-                .map_err(|e| anyhow!("Failed to download file {}: {}", file.rfilename, e))?;
-
-            if !file_resp.status().is_success() {
-                return Err(anyhow!(
-                    "Failed to download {}: {}",
-                    file.rfilename,
-                    file_resp.status()
-                ));
-            }
-
-            let file_path = snapshots_dir.join(&file.rfilename);
-            if let Some(parent) = file_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-
-            // Streamed to a partial file as it arrives, hashed on the way, and renamed into
-            // the snapshot only once it is complete: a file is never held whole in memory,
-            // and an interrupted or corrupted download never lands under its final name.
-            // A large file carries its sha256 in `x-linked-etag`; its size is known from the
-            // listing.
-            let expected_sha = file_resp
-                .headers()
-                .get("x-linked-etag")
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.trim_matches('"').to_ascii_lowercase())
-                .filter(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit()));
-            let partial_path = file_path.with_file_name(format!(
-                "{}.partial",
-                file_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            ));
-            let mut out = std::fs::File::create(&partial_path)
-                .map_err(|e| anyhow!("Failed to create {}: {e}", partial_path.display()))?;
-            let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-            let mut received: u64 = 0;
-            let report_step = (total_size / 1000).max(1);
-            let mut reported = downloaded_size;
-            while let Some(chunk) = file_resp
-                .chunk()
-                .await
-                .map_err(|e| anyhow!("Failed to read file {}: {}", file.rfilename, e))?
-            {
-                std::io::Write::write_all(&mut out, &chunk)
-                    .map_err(|e| anyhow!("Failed to write {}: {e}", partial_path.display()))?;
-                sha2::Digest::update(&mut hasher, &chunk);
-                received += chunk.len() as u64;
-                if downloaded_size + received - reported >= report_step {
-                    reported = downloaded_size + received;
-                    if let Some(ref cb) = progress {
-                        cb(reported, total_size);
+                // A file already in the snapshot at its listed size is kept: a pull that was
+                // interrupted resumes at the first file it has not finished.
+                let present = snapshots_dir.join(&file.rfilename);
+                if let (Some(want), Ok(meta)) = (file.size, std::fs::metadata(&present)) {
+                    if meta.len() == want {
+                        info!("   ✓ {} already present", file.rfilename);
+                        downloaded_size += want;
+                        if let Some(ref cb) = progress {
+                            cb(Phase::Downloading, downloaded_size, total_size);
+                        }
+                        continue;
                     }
                 }
-            }
-            std::io::Write::flush(&mut out)
-                .map_err(|e| anyhow!("Failed to flush {}: {e}", partial_path.display()))?;
-            drop(out);
-            let digest = hex::encode(sha2::Digest::finalize(hasher));
-            let size_ok = file.size.is_none_or(|s| s == received);
-            let digest_ok = expected_sha.as_ref().is_none_or(|e| *e == digest);
-            if !size_ok || !digest_ok {
-                let _ = std::fs::remove_file(&partial_path);
-                return Err(anyhow!(
-                    "{} arrived damaged ({received} bytes, sha256 {digest}); discarded",
-                    file.rfilename
-                ));
-            }
-            std::fs::rename(&partial_path, &file_path)
-                .map_err(|e| anyhow!("Failed to store {}: {e}", file_path.display()))?;
 
-            let file_size = received;
-            downloaded_size += file_size;
+                info!("   ⬇ Downloading file {} ({})...", i + 1, file.rfilename);
 
-            if let Some(ref cb) = progress {
-                cb(downloaded_size, total_size);
+                if let Some(parent) = present.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+
+                // The listing's sha256 checks the file, else the `x-linked-etag` of the answer.
+                let check = match file.lfs.as_ref().and_then(|l| l.sha256.as_deref()) {
+                    Some(sha) if super::fetch::is_sha256_hex(sha) => {
+                        super::fetch::Check::Sha256(sha.to_ascii_lowercase())
+                    }
+                    _ => super::fetch::Check::LinkedEtag,
+                };
+                let source = super::fetch::Source {
+                    client: client.clone(),
+                    url: file_url,
+                    bearer: self.hf_token.clone(),
+                    auth: None,
+                };
+                let target = super::fetch::Target {
+                    dest: present.clone(),
+                    size: file.size,
+                    check,
+                };
+                let base = downloaded_size;
+                let size = file.size.unwrap_or_default();
+                super::fetch::fetch(source, target, |phase, done| {
+                    if let Some(ref cb) = progress {
+                        match phase {
+                            Phase::Downloading => cb(phase, base + done, total_size),
+                            Phase::Verifying => cb(phase, done, size),
+                        }
+                    }
+                })
+                .await
+                .map_err(|e| gated(model_id, e))?;
+
+                let file_size = std::fs::metadata(&present).map_or(0, |m| m.len());
+                downloaded_size += file_size;
+
+                if let Some(ref cb) = progress {
+                    cb(Phase::Downloading, downloaded_size, total_size);
+                }
+
+                info!("   ✓ Downloaded {} ({} bytes)", file.rfilename, file_size);
             }
-
-            info!("   ✓ Downloaded {} ({} bytes)", file.rfilename, file_size);
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        if let Err(e) = pulled {
+            if fresh {
+                remove_empty_dirs(&model_dir);
+            }
+            return Err(e);
         }
 
         // Write refs/main with revision hash
@@ -709,14 +691,15 @@ impl HuggingFaceManager {
         std::fs::write(&refs_main, &revision)?;
 
         if let Some(ref cb) = progress {
-            cb(total_size, total_size);
+            cb(Phase::Downloading, total_size, total_size);
         }
 
         info!(
             "   ✅ Successfully pulled {} (revision: {})",
             model_id, revision
         );
-        self.pull_named_text_model(&snapshots_dir, progress).await
+        self.pull_named_text_model(hub, &snapshots_dir, progress)
+            .await
     }
 
     /// A speech tower that names its text model (`text_model_id` beside an `audio_config` in
@@ -724,6 +707,7 @@ impl HuggingFaceManager {
     /// holds it, so one pull leaves both halves of the model in place.
     async fn pull_named_text_model(
         &self,
+        hub: &str,
         snapshot: &Path,
         progress: Option<ProgressCallback>,
     ) -> Result<()> {
@@ -741,7 +725,7 @@ impl HuggingFaceManager {
             return Ok(());
         }
         info!("   🔗 The checkpoint names its text model {text_id}; pulling it");
-        Box::pin(self.pull_model(text_id, progress))
+        Box::pin(self.pull_from(hub, text_id, progress))
             .await
             .map_err(|e| {
                 anyhow!(
@@ -902,6 +886,30 @@ fn pulls_file(rfilename: &str, listing: &[&str], selector: Option<&str>) -> bool
         || name.contains("tokenizer")
         || file == "merges.txt"
         || name.ends_with(".json") && !name.ends_with(".gitattributes")
+}
+
+/// A refusal of the hub with 401 or 403, named for what it means: the repository `model_id` is
+/// gated.
+pub(crate) fn gated(model_id: &str, e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<super::fetch::Refused>() {
+        Some(refused) if matches!(refused.status.as_u16(), 401 | 403) => anyhow!(
+            "{model_id} is gated: accept the repository's terms and give the hub token ({})",
+            refused.status
+        ),
+        _ => e,
+    }
+}
+
+/// Removes the empty directories under `dir`, then `dir` when it is left empty.
+fn remove_empty_dirs(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_empty_dirs(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// Whether `name` is a vendor's native weight file (`consolidated*.safetensors`).
@@ -1275,5 +1283,173 @@ mod several_caches_tests {
             .is_err());
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+}
+
+#[cfg(test)]
+mod pull_tests {
+    use super::*;
+    use crate::inference::load::fetch::tests::{content, fast, respond, served, sha, Reply};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    const REVISION: &str = "rev1";
+
+    /// A stub hub serving the repository `o/r` of `files`, or refusing them with 401 when
+    /// `gated`.
+    /// It counts the requests for each file.
+    async fn hub(
+        files: Vec<(String, Vec<u8>)>,
+        gated: bool,
+    ) -> (String, Arc<Mutex<HashMap<String, usize>>>) {
+        let siblings: Vec<serde_json::Value> = files
+            .iter()
+            .map(|(name, bytes)| {
+                let lfs = name
+                    .ends_with(".gguf")
+                    .then(|| serde_json::json!({ "sha256": sha(bytes), "size": bytes.len() }));
+                serde_json::json!({ "rfilename": name, "size": bytes.len(), "lfs": lfs })
+            })
+            .collect();
+        let listing = serde_json::json!({ "sha": REVISION, "siblings": siblings });
+        let asked: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let (count, files) = (asked.clone(), Arc::new(files));
+        let file = move |axum::extract::Path((_, _, _, path)): axum::extract::Path<(
+            String,
+            String,
+            String,
+            String,
+        )>,
+                         request: axum::extract::Request| {
+            let (count, files) = (count.clone(), files.clone());
+            async move {
+                *count.lock().unwrap().entry(path.clone()).or_default() += 1;
+                let bytes = &files.iter().find(|(name, _)| *name == path).unwrap().1;
+                let range = request
+                    .headers()
+                    .get(axum::http::header::RANGE)
+                    .map(|v| v.to_str().unwrap().to_string());
+                let rest = served(bytes, range.as_deref(), true);
+                let reply = match gated {
+                    true => Reply::Fail(axum::http::StatusCode::UNAUTHORIZED),
+                    false => fast(rest),
+                };
+                respond(bytes, range.as_deref(), true, reply)
+            }
+        };
+        let app = axum::Router::new()
+            .route(
+                "/api/models/{owner}/{repo}",
+                axum::routing::get(move || {
+                    let listing = listing.clone();
+                    async move { axum::Json(listing) }
+                }),
+            )
+            .route(
+                "/{owner}/{repo}/resolve/{rev}/{*path}",
+                axum::routing::get(file),
+            );
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", port.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(port, app).await.unwrap() });
+        (url, asked)
+    }
+
+    /// The progress a pull reports, as `(phase, bytes done, total)`.
+    type Seen = Arc<Mutex<Vec<(Phase, u64, u64)>>>;
+
+    fn recorder() -> (ProgressCallback, Seen) {
+        let seen: Seen = Arc::default();
+        let record = seen.clone();
+        let callback: ProgressCallback =
+            Arc::new(move |phase, done, total| record.lock().unwrap().push((phase, done, total)));
+        (callback, seen)
+    }
+
+    /// 2 pulls of 1 repository at once ask each file once.
+    /// Each pull reports the bytes of all files, never going back, up to their total.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_pulls_of_a_repository_share_each_file_and_report_all_bytes() {
+        let dir = model_dirs::tests::scratch("hf-pull");
+        let files = vec![
+            (
+                "config.json".to_string(),
+                br#"{"model_type":"tiny"}"#.to_vec(),
+            ),
+            ("Q/m-00001-of-00002.gguf".to_string(), content(3 << 20)),
+            (
+                "Q/m-00002-of-00002.gguf".to_string(),
+                content((2 << 20) + 7),
+            ),
+        ];
+        let total: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
+        let (url, asked) = hub(files.clone(), false).await;
+        let manager = HuggingFaceManager::with_dirs(vec![dir.clone()]);
+        let ((first, first_seen), (second, second_seen)) = (recorder(), recorder());
+
+        let (a, b) = tokio::join!(
+            manager.pull_from(&url, "o/r", Some(first)),
+            manager.pull_from(&url, "o/r", Some(second)),
+        );
+
+        a.unwrap();
+        b.unwrap();
+        let asked = asked.lock().unwrap().clone();
+        for (name, _) in &files {
+            assert_eq!(asked.get(name), Some(&1), "{name}: {asked:?}");
+        }
+        for seen in [first_seen, second_seen] {
+            let seen = seen.lock().unwrap().clone();
+            let held: Vec<(u64, u64)> = seen
+                .iter()
+                .filter(|(p, _, _)| *p == Phase::Downloading)
+                .map(|&(_, done, all)| (done, all))
+                .collect();
+            assert!(held.windows(2).all(|w| w[0].0 <= w[1].0), "{held:?}");
+            assert!(held.iter().all(|&(_, t)| t == total), "{held:?}");
+            assert_eq!(held.last(), Some(&(total, total)));
+            assert!(
+                seen.iter()
+                    .all(|&(p, done, all)| p == Phase::Downloading || done <= all),
+                "{seen:?}"
+            );
+        }
+        let snapshot = dir.join("models--o--r").join("snapshots").join(REVISION);
+        for (name, bytes) in &files {
+            assert_eq!(
+                sha(&std::fs::read(snapshot.join(name)).unwrap()),
+                sha(bytes)
+            );
+        }
+        let left: Vec<_> = std::fs::read_dir(snapshot.join("Q"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".partial"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A gated repository fails the pull with a message that says so, and leaves no directory
+    /// in the store.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gated_repository_fails_and_leaves_nothing() {
+        let dir = model_dirs::tests::scratch("hf-gated");
+        let files = vec![(
+            "config.json".to_string(),
+            br#"{"model_type":"tiny"}"#.to_vec(),
+        )];
+        let (url, _) = hub(files, true).await;
+        let manager = HuggingFaceManager::with_dirs(vec![dir.clone()]);
+
+        let err = manager.pull_from(&url, "o/r", None).await.unwrap_err();
+
+        let message = err.to_string();
+        assert!(
+            message.contains("o/r is gated: accept the repository's terms and give the hub token"),
+            "{message}"
+        );
+        assert!(!dir.join("models--o--r").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

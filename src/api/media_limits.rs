@@ -160,44 +160,81 @@ impl MediaLimits {
             }))
             .build()
             .map_err(|e| format!("image fetch client: {e}"))?;
-        let mut resp = client
-            .get(parsed)
-            .send()
-            .await
-            .map_err(|e| format!("fetching image '{url}': {}", error_chain(&e)))?;
-        if !resp.status().is_success() {
-            return Err(format!("fetching image '{url}' answered {}", resp.status()));
-        }
         let max = self.max_image_bytes();
-        if let Some(len) = resp.content_length().filter(|&l| l > max) {
-            return Err(format!(
-                "image '{url}' is {len} bytes and `max_image_pixels` allows files of {max}"
-            ));
-        }
-        let media_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("fetching image '{url}': {}", error_chain(&e)))?
-        {
-            if (bytes.len() + chunk.len()) as u64 > max {
-                return Err(format!(
-                    "image '{url}' is over {max} bytes, the file size `max_image_pixels` allows"
-                ));
+        let (bytes, media_type) = match read_image(&client, &parsed, url, max).await {
+            Err(Failure::Transient(why)) => {
+                tracing::warn!("{why}; asking once more");
+                read_image(&client, &parsed, url, max).await
             }
-            bytes.extend_from_slice(&chunk);
+            first => first,
         }
+        .map_err(|(Failure::Transient(why) | Failure::Refused(why))| why)?;
         self.check_image_bytes(1, &bytes)?;
         Ok((
             base64::engine::general_purpose::STANDARD.encode(&bytes),
             media_type,
         ))
     }
+}
+
+/// Why a fetch of an image failed.
+enum Failure {
+    /// A connection that failed, a server error or a cut body: worth 1 more request.
+    Transient(String),
+    Refused(String),
+}
+
+/// The bytes of the image at `parsed`, held to `max`, and the media type the host gave.
+async fn read_image(
+    client: &reqwest::Client,
+    parsed: &reqwest::Url,
+    url: &str,
+    max: u64,
+) -> Result<(Vec<u8>, Option<String>), Failure> {
+    let failed = |e: &reqwest::Error| format!("fetching image '{url}': {}", error_chain(e));
+    let mut resp = client.get(parsed.clone()).send().await.map_err(|e| {
+        if e.is_redirect() {
+            Failure::Refused(failed(&e))
+        } else {
+            Failure::Transient(failed(&e))
+        }
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        let why = format!("fetching image '{url}' answered {status}");
+        let transient = status.is_server_error()
+            || status == reqwest::StatusCode::REQUEST_TIMEOUT
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        return Err(if transient {
+            Failure::Transient(why)
+        } else {
+            Failure::Refused(why)
+        });
+    }
+    if let Some(len) = resp.content_length().filter(|&l| l > max) {
+        return Err(Failure::Refused(format!(
+            "image '{url}' is {len} bytes and `max_image_pixels` allows files of {max}"
+        )));
+    }
+    let media_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| Failure::Transient(failed(&e)))?
+    {
+        if (bytes.len() + chunk.len()) as u64 > max {
+            return Err(Failure::Refused(format!(
+                "image '{url}' is over {max} bytes, the file size `max_image_pixels` allows"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((bytes, media_type))
 }
 
 /// Whether `url`'s host, or its `host:port`, is one of `hosts`, compared without case.
@@ -409,6 +446,54 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("bytes"), "{err}");
+    }
+
+    /// A server error is asked once more, and a second one fails the fetch.
+    #[tokio::test]
+    async fn a_server_error_is_asked_once_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bytes = png(16, 16);
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let serve_failing = |failures: usize| {
+            let (bytes, asked) = (bytes.clone(), asked.clone());
+            async move {
+                asked.store(0, Ordering::SeqCst);
+                let app = axum::Router::new().route(
+                    "/img.png",
+                    axum::routing::get(move || {
+                        let (bytes, asked) = (bytes.clone(), asked.clone());
+                        async move {
+                            use axum::response::IntoResponse;
+                            if asked.fetch_add(1, Ordering::SeqCst) < failures {
+                                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                            }
+                            ([(axum::http::header::CONTENT_TYPE, "image/png")], bytes)
+                                .into_response()
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                addr
+            }
+        };
+
+        let addr = serve_failing(1).await;
+        let (data, _) = allowing("127.0.0.1")
+            .fetch_image(&format!("http://{addr}/img.png"))
+            .await
+            .unwrap();
+        assert_eq!(data, b64(&bytes));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+
+        let addr = serve_failing(2).await;
+        let err = allowing("127.0.0.1")
+            .fetch_image(&format!("http://{addr}/img.png"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("503"), "{err}");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

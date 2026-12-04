@@ -47,6 +47,7 @@ const SLOT_BYTES: usize = std::mem::size_of::<Slot>();
 const KEY_BYTES: usize = std::mem::size_of::<(u64, Vec<Slot>)>() + 1;
 
 /// The earlier answers of one model and the keys that find them.
+#[derive(Default)]
 pub struct SuffixIndex {
     /// Oldest first.
     answers: VecDeque<Answer>,
@@ -58,18 +59,6 @@ pub struct SuffixIndex {
     answer_bytes: u64,
     /// Bytes of the keys' lists.
     slot_bytes: u64,
-}
-
-impl Default for SuffixIndex {
-    fn default() -> Self {
-        Self {
-            answers: VecDeque::new(),
-            first_seq: 0,
-            keys: HashMap::new(),
-            answer_bytes: 0,
-            slot_bytes: 0,
-        }
-    }
 }
 
 /// How many tokens a match is counted over: a longer match cannot draft more.

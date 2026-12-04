@@ -271,7 +271,7 @@ fn the_checkpoint_speaks_as_the_reference() {
         let voice = case["voice"].as_str().unwrap();
         let seed = case["seed"].as_u64().unwrap();
         let speed = case["speed"].as_f64().unwrap_or(1.0) as f32;
-        let v = unsafe { MmapedSafetensors::new(&fixtures().join(format!("{name}.safetensors"))) }
+        let v = unsafe { MmapedSafetensors::new(fixtures().join(format!("{name}.safetensors"))) }
             .unwrap();
         let get = |k: &str| v.load(k, &Device::Cpu).unwrap();
         let tokens: Vec<u32> = get("tokens")

@@ -42,7 +42,6 @@ use crate::inference::model::qwen3_tts::{
     Request as Qwen3Request,
 };
 use crate::inference::token::sentencepiece::SentencePiece;
-use hf_hub::api::sync::ApiBuilder;
 use std::sync::Arc;
 use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
@@ -765,13 +764,7 @@ impl Default for TtsEngine {
 // ------------------------------------------------------------
 
 fn load_parler_blocking(model_id: &str, fidelity: Fidelity) -> AnyResult<TtsModelState> {
-    let api = {
-        let mut b = ApiBuilder::new();
-        if let Ok(tok) = std::env::var("HF_TOKEN") {
-            b = b.with_token(Some(tok));
-        }
-        b.build().context("hf-hub api build")?
-    };
+    let api = crate::inference::load::hub::HubApi::new(None);
     let repo = api.model(model_id.to_string());
 
     let config_path = repo.get("config.json").context("download config.json")?;

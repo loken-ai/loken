@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
+use super::fetch::Phase;
 use super::model_dirs;
 
-/// Progress callback for download tracking (bytes_downloaded, total_bytes)
-pub type ProgressCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+/// Progress callback for download tracking: the phase, the bytes done and the bytes in all.
+pub type ProgressCallback = super::fetch::ProgressCallback;
 
 /// Ollama Manager for native Ollama model directory structure, over one directory or several
 /// read as one catalogue. A model's manifest and every blob it names live in one directory.
@@ -420,7 +421,7 @@ impl OllamaManager {
         client: &reqwest::Client,
         blob_url: impl Fn(&str) -> String,
         progress: Option<ProgressCallback>,
-        auth: Option<&crate::distributed::cluster_auth::ClusterAuth>,
+        auth: Option<&Arc<crate::distributed::cluster_auth::ClusterAuth>>,
     ) -> Result<()> {
         let layers_count = manifest
             .layers
@@ -461,30 +462,39 @@ impl OllamaManager {
                 info!("   ✓ Blob {} already cached", blob_filename);
                 downloaded_size += blob.size as u64;
                 if let Some(ref cb) = progress {
-                    cb(downloaded_size, total_size);
+                    cb(Phase::Downloading, downloaded_size, total_size);
                 }
                 continue;
             }
 
             info!("   ⬇ Downloading blob {} ({} bytes)...", i + 1, blob.size);
-            let sink = Progress {
-                callback: progress.as_ref(),
-                base: downloaded_size,
-                total: total_size,
+            let source = super::fetch::Source {
+                client: client.clone(),
+                url: blob_url(&blob.digest),
+                bearer: None,
+                auth: auth.cloned(),
             };
-            fetch_blob(
-                client,
-                &blob_url(&blob.digest),
-                blob,
-                &blobs_dir,
-                &sink,
-                auth,
-            )
+            let target = super::fetch::Target {
+                dest: blob_path.clone(),
+                size: Some(blob.size as u64),
+                check: super::fetch::Check::Sha256(
+                    blob.digest.trim_start_matches("sha256:").to_string(),
+                ),
+            };
+            let base = downloaded_size;
+            super::fetch::fetch(source, target, |phase, done| {
+                if let Some(ref cb) = progress {
+                    match phase {
+                        Phase::Downloading => cb(phase, base + done, total_size),
+                        Phase::Verifying => cb(phase, done, blob.size as u64),
+                    }
+                }
+            })
             .await?;
 
             downloaded_size += blob.size as u64;
             if let Some(ref cb) = progress {
-                cb(downloaded_size, total_size);
+                cb(Phase::Downloading, downloaded_size, total_size);
             }
 
             info!("   ✓ Downloaded {}", blob_filename);
@@ -496,7 +506,7 @@ impl OllamaManager {
         self.drop_other_copies(&dest, name, tag);
 
         if let Some(ref cb) = progress {
-            cb(total_size, total_size);
+            cb(Phase::Downloading, total_size, total_size);
         }
         Ok(())
     }
@@ -841,126 +851,6 @@ pub fn is_blob_digest(digest: &str) -> bool {
 
 /// Where a blob download reports its bytes: the bytes of the pull before this blob and the
 /// bytes of the whole pull.
-struct Progress<'a> {
-    callback: Option<&'a ProgressCallback>,
-    base: u64,
-    total: u64,
-}
-
-/// Fetches `blob` from `url` into `blobs_dir`, under its digest.
-///
-/// The bytes go to `<blob>.partial`.
-/// A partial file left by an earlier call is resumed with a Range request.
-/// A cut resumes at once, as long as each attempt brings bytes.
-/// A source that ignores the Range sends the whole blob, and the partial file restarts.
-///
-/// The partial file is renamed under the digest once its sha256 matches.
-/// A mismatch deletes the partial file.
-async fn fetch_blob(
-    client: &reqwest::Client,
-    url: &str,
-    blob: &OllamaDescriptor,
-    blobs_dir: &Path,
-    progress: &Progress<'_>,
-    auth: Option<&crate::distributed::cluster_auth::ClusterAuth>,
-) -> Result<()> {
-    use sha2::Digest;
-    let file_name = blob.digest.replace(':', "-");
-    let blob_path = blobs_dir.join(&file_name);
-    let partial_path = blobs_dir.join(format!("{file_name}.partial"));
-    let size = blob.size as u64;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&partial_path)
-        .map_err(|e| anyhow!("Failed to open {}: {e}", partial_path.display()))?;
-    let mut hasher = sha2::Sha256::new();
-    let mut held = std::io::copy(&mut std::fs::File::open(&partial_path)?, &mut hasher)
-        .map_err(|e| anyhow!("Failed to read {}: {e}", partial_path.display()))?;
-    if held > 0 {
-        info!(
-            "   ↻ Resuming blob {} at {held} of {size} bytes",
-            blob.digest
-        );
-    }
-    // One report per thousandth of the whole pull keeps a progress bar live without a
-    // frame per network chunk.
-    let report_step = (progress.total / 1000).max(1);
-    let mut reported = progress.base + held;
-    while held < size {
-        let mut request = client.get(url);
-        if held > 0 {
-            request = request.header(reqwest::header::RANGE, format!("bytes={held}-"));
-        }
-        let mut resp = crate::distributed::cluster_auth::send_with(request, auth)
-            .await
-            .map_err(|e| anyhow!("Failed to download blob {}: {e}", blob.digest))?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "Failed to download blob {}: {}",
-                blob.digest,
-                resp.status()
-            ));
-        }
-        if held > 0 && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            file.set_len(0)
-                .map_err(|e| anyhow!("Failed to truncate {}: {e}", partial_path.display()))?;
-            hasher = sha2::Sha256::new();
-            held = 0;
-        }
-        let mut received: u64 = 0;
-        let cut = loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    std::io::Write::write_all(&mut file, &chunk)
-                        .map_err(|e| anyhow!("Failed to write {}: {e}", partial_path.display()))?;
-                    hasher.update(&chunk);
-                    received += chunk.len() as u64;
-                    held += chunk.len() as u64;
-                    if progress.base + held >= reported + report_step {
-                        reported = progress.base + held;
-                        if let Some(cb) = progress.callback {
-                            cb(reported, progress.total);
-                        }
-                    }
-                }
-                Ok(None) => break None,
-                Err(e) => break Some(e),
-            }
-        };
-        std::io::Write::flush(&mut file)
-            .map_err(|e| anyhow!("Failed to flush {}: {e}", partial_path.display()))?;
-        match cut {
-            Some(e) if received == 0 => {
-                return Err(anyhow!("Failed to read blob {}: {e}", blob.digest));
-            }
-            None if received == 0 && held < size => {
-                return Err(anyhow!(
-                    "Blob {} ended at {held} of {size} bytes",
-                    blob.digest
-                ));
-            }
-            Some(e) => warn!(
-                "   Blob {} cut at {held} of {size} bytes ({e}); resuming",
-                blob.digest
-            ),
-            None => {}
-        }
-    }
-    drop(file);
-    let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
-    if digest != blob.digest {
-        let _ = std::fs::remove_file(&partial_path);
-        return Err(anyhow!(
-            "Blob {} arrived with digest {digest}; discarded",
-            blob.digest
-        ));
-    }
-    std::fs::rename(&partial_path, &blob_path)
-        .map_err(|e| anyhow!("Failed to store {}: {e}", blob_path.display()))?;
-    Ok(())
-}
-
 /// Every digest a manifest names: its config and its layers.
 fn manifest_digests(manifest: &serde_json::Value) -> Vec<String> {
     let config = manifest

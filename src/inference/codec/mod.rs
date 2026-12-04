@@ -7,5 +7,4 @@
 pub mod dac;
 #[cfg(feature = "audio")]
 pub mod melband;
-#[cfg(feature = "audio")]
 pub mod stft;
