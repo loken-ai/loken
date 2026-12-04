@@ -410,6 +410,7 @@ Say <phoneme alphabet="ipa" ph="lˈoʊkən">loken</phoneme> or [loken](/lˈoʊk�
 ```
 
 - A model that takes phonemes, such as a Piper voice, takes the IPA as written.
+- A style-vector model takes the IPA in misaki's symbols: `oʊ` becomes `O`, `eɪ` becomes `A`. A pronunciation already written in misaki's symbols is kept.
 - A model that reads text takes an English respelling of the IPA: `lˈoʊkən` is read as `lohkuhn`.
 - A word written in capitals is spelt. Write it in small letters, or give it a lexicon entry, to have it read as a word.
 - A markup that does not parse is read as text.

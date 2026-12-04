@@ -243,7 +243,8 @@ pub(crate) fn media_capabilities(facts: &crate::inference::media_facts::MediaFac
             | SpeechModel::Kyutai
             | SpeechModel::PocketTts
             | SpeechModel::Piper
-            | SpeechModel::Qwen3Tts,
+            | SpeechModel::Qwen3Tts
+            | SpeechModel::StyleVocoderTts,
         ) => &["tts"],
         // A model this build runs no engine for can do nothing here.
         MediaKind::Transcription(TranscriptionModel::Converted)

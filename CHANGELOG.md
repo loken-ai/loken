@@ -6,6 +6,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Added
 
+- Speech: speak the voice files of a StyleTTS2 iSTFTNet checkpoint in 6 languages.
 - Speculation: draft from the earlier answers of the same model.
 - Cluster: send the rows that cross a cut in the narrowest form the measured link needs.
 - Cluster: encrypt peer calls and pipeline wires, and join from behind NAT.

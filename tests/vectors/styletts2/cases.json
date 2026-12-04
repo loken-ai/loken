@@ -1,0 +1,168 @@
+{
+ "model": [
+  {
+   "name": "en_heart",
+   "lang": "a",
+   "text": "A token reaches a layer, and the router picks its experts.",
+   "voice": "af_heart",
+   "seed": 7,
+   "phonemes": "ɐ tˈOkᵊn ɹˈiʧᵻz ɐ lˈAəɹ, ænd ðə ɹˈWTəɹ pˈɪks ɪts ˈɛkspˌɜɹts.",
+   "samples": 91200,
+   "frames": 152
+  },
+  {
+   "name": "en_michael_speed",
+   "lang": "a",
+   "text": "The page cache keeps the experts routed last.",
+   "voice": "am_michael",
+   "seed": 11,
+   "speed": 1.3,
+   "phonemes": "ðə pˈAʤ kˈæʃ kˈips ði ˈɛkspˌɜɹts ɹˈuTᵻd lˈæst.",
+   "samples": 67800,
+   "frames": 113
+  },
+  {
+   "name": "gb_emma",
+   "lang": "b",
+   "text": "The schedule is full.",
+   "voice": "bf_emma",
+   "seed": 3,
+   "phonemes": "ðə ʃˈɛdjuːl ɪz fˈʊl.",
+   "samples": 49200,
+   "frames": 82
+  },
+  {
+   "name": "fr_siwis",
+   "lang": "f",
+   "text": "Un jeton arrive dans une couche.",
+   "voice": "ff_siwis",
+   "seed": 5,
+   "phonemes": "œ̃ ʒətˈɔ̃ aʁˈiv dɑ̃z yn kˈuʃ.",
+   "samples": 55800,
+   "frames": 93
+  },
+  {
+   "name": "es_heart",
+   "lang": "e",
+   "text": "El modelo habla español.",
+   "voice": "af_heart",
+   "seed": 5,
+   "phonemes": "el moðˈelo ˈaβla ˌespaɲˈol.",
+   "samples": 51600,
+   "frames": 86
+  },
+  {
+   "name": "hi_heart",
+   "lang": "h",
+   "text": "यह मॉडल हिंदी बोलता है।",
+   "voice": "af_heart",
+   "seed": 5,
+   "phonemes": "jˌəh mˈɔɖəl hˈĩdi bˈoːltˌaː hɛː",
+   "samples": 53400,
+   "frames": 89
+  },
+  {
+   "name": "it_heart",
+   "lang": "i",
+   "text": "Il modello parla italiano.",
+   "voice": "af_heart",
+   "seed": 5,
+   "phonemes": "il modˈɛllo pˈarla italiˈano.",
+   "samples": 55200,
+   "frames": 92
+  },
+  {
+   "name": "pt_heart",
+   "lang": "p",
+   "text": "O modelo fala português.",
+   "voice": "af_heart",
+   "seed": 5,
+   "phonemes": "ʊ mˌodˈelʊ fˈalæ pˌoɾətuɡˈes.",
+   "samples": 54600,
+   "frames": 91
+  }
+ ],
+ "g2p": [
+  {
+   "lang": "a",
+   "text": "A token reaches a layer.",
+   "phonemes": "ɐ tˈOkᵊn ɹˈiʧᵻz ɐ lˈAəɹ."
+  },
+  {
+   "lang": "a",
+   "text": "The router picks its experts.",
+   "phonemes": "ðə ɹˈWTəɹ pˈɪks ɪts ˈɛkspˌɜɹts."
+  },
+  {
+   "lang": "a",
+   "text": "When the VRAM is full, a newcomer takes the place of the least frequently routed expert.",
+   "phonemes": "wˌɛn ðə vˈiɹˌæm ɪz fˈʊl, ɐ nˈukˌʌməɹ tˈAks ðə plˈAs ʌv ðə lˈist fɹˈikwəntli ɹˈuTᵻd ˈɛkspˌɜɹt."
+  },
+  {
+   "lang": "a",
+   "text": "The KV cache lives in host memory, and an OOM kills the session.",
+   "phonemes": "ðə kˌAvˈi kˈæʃ lˈɪvz ɪn hˈOst mˈɛməɹi, ænd ɐn ˌOˌOˈɛm kˈɪlz ðə sˈɛʃən."
+  },
+  {
+   "lang": "a",
+   "text": "MoE models use TP across two cards.",
+   "phonemes": "mˈOˌi mˈɑdᵊlz jˈuz tˌipˈi əkɹˈɔs tˈu kˈɑɹdz."
+  },
+  {
+   "lang": "a",
+   "text": "Read 4096 tokens in 3.5 seconds.",
+   "phonemes": "ɹˈid fˈɔɹTi nˈIndi sˈɪks tˈOkᵊnz ɪn θɹˈi pYnt fˈIv sˈɛkəndz."
+  },
+  {
+   "lang": "a",
+   "text": "Please object to the object.",
+   "phonemes": "plˈiz əbʤˈɛkt tə ði ˈɑbʤəkt."
+  },
+  {
+   "lang": "a",
+   "text": "She said: \"I can't go there; it's too far!\" Then she left.",
+   "phonemes": "ʃˌi sˈɛd: “ˌI kˈænt ɡˌO ðˈɛɹ; ɪts tˈu fˈɑɹ!” ðˈɛn ʃi lˈɛft."
+  },
+  {
+   "lang": "b",
+   "text": "The schedule is full, and the colour is grey.",
+   "phonemes": "ðə ʃˈɛdjuːl ɪz fˈʊl, and ðə kˈʌlə ɪz ɡɹˈA."
+  },
+  {
+   "lang": "f",
+   "text": "Un jeton arrive dans une couche. Le routeur choisit ses experts.",
+   "phonemes": "œ̃ ʒətˈɔ̃ aʁˈiv dɑ̃z yn kˈuʃ. lə ʁutˈœʁ ʃwazˈi sez ɛkspˈɛʁ."
+  },
+  {
+   "lang": "f",
+   "text": "La mémoire vive est pleine, et l'expert le moins utilisé laisse sa place.",
+   "phonemes": "la memwˈaʁ vˈiv ɛ plˈɛn, e lɛkspˈɛʁ lə mwˈɛ̃z ytilizˈe lˈɛs sa plˈas."
+  },
+  {
+   "lang": "e",
+   "text": "El modelo habla español con una voz clara. ¿Cómo estás?",
+   "phonemes": "el moðˈelo ˈaβla ˌespaɲˈol kon ˈuna βˈoθ klˈaɾa. ¿kˈomo estˈas?"
+  },
+  {
+   "lang": "h",
+   "text": "यह मॉडल हिंदी बोलता है।",
+   "phonemes": "jˌəh mˈɔɖəl hˈĩdi bˈoːltˌaː hɛː"
+  },
+  {
+   "lang": "i",
+   "text": "Il modello parla italiano con una voce chiara.",
+   "phonemes": "il modˈɛllo pˈarla italiˈano kon ˌʊna vˈoʧe kjˈaɾa."
+  },
+  {
+   "lang": "p",
+   "text": "O modelo fala português com uma voz clara.",
+   "phonemes": "ʊ mˌodˈelʊ fˈalæ pˌoɾətuɡˈes koŋ ˌumæ vˈɔs klˈaɾæ."
+  }
+ ],
+ "uniforms_seed_7": [
+  0.38982969522476196,
+  0.016788244247436523,
+  0.9007606506347656,
+  0.5829302668571472
+ ]
+}

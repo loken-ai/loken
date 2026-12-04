@@ -42,6 +42,8 @@ family qwen_image
 family reranker
 family sdxl
 family stable_audio
+# A style-vector speech model has no stack of layers: it places one whole block through the ladder.
+family styletts2
 family t5
 family timestral
 family ultravox

@@ -15,12 +15,14 @@ mod conv;
 mod embedding;
 pub mod held;
 mod linear;
+mod lstm;
 mod norm;
 pub mod qlinear;
 
 pub use conv::*;
 pub use embedding::*;
 pub use linear::*;
+pub use lstm::{BiLstm, LstmWeights};
 pub use norm::*;
 fn _assert_dim_used<I: Dim>(_: I) {}
 

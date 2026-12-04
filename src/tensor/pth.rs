@@ -531,7 +531,31 @@ fn bytes_to_storage(data: &[u8], dt: DType) -> Result<CpuStorage> {
 /// Read a torch `.pt`/`.pth` checkpoint to a name -> host native `Tensor` map.
 /// Honors each tensor's `storage_offset` (tensors saved as views share one storage);
 /// assumes contiguous (row-major) layout from that offset.
+///
+/// A value that is itself a dict of tensors is read under `outer.inner` names.
+/// A checkpoint that holds no tensor at all is refused.
 pub fn read_pt(path: &str) -> Result<HashMap<String, Tensor>> {
+    let (zip, root, obj) = open_pickle(path)?;
+    // Top-level may be the state_dict OrderedDict, or {'state_dict': {...}} / {'model': {...}}.
+    let dict = unwrap_state_dict(obj).ok_or_else(|| Error("pth: no state_dict dict".into()))?;
+    let mut out = HashMap::new();
+    read_dict(&zip, &root, "", dict, &mut out)?;
+    if out.is_empty() {
+        return Err(Error(format!("pth: {path} holds no tensor")));
+    }
+    Ok(out)
+}
+
+/// Read a torch file whose pickle is one bare tensor, as a voice or an embedding file is.
+pub fn read_pt_tensor(path: &str) -> Result<Tensor> {
+    let (zip, root, obj) = open_pickle(path)?;
+    let ti = tensor_info("", obj)
+        .ok_or_else(|| Error(format!("pth: {path} does not hold one bare tensor")))?;
+    read_tensor(&zip, &root, ti)
+}
+
+/// The archive of `path`, the prefix of its entries and the object its pickle builds.
+fn open_pickle(path: &str) -> Result<(Zip, String, Obj)> {
     let zip = Zip::open(path)?;
     let pkl_name = zip
         .find_suffix("data.pkl")
@@ -541,26 +565,62 @@ pub fn read_pt(path: &str) -> Result<HashMap<String, Tensor>> {
         zip.read(&pkl_name)
             .ok_or_else(|| Error("pth: data.pkl unreadable".into()))?,
     )?;
-    // Top-level may be the state_dict OrderedDict, or {'state_dict': {...}} / {'model': {...}}.
-    let dict = unwrap_state_dict(obj).ok_or_else(|| Error("pth: no state_dict dict".into()))?;
-    let mut out = HashMap::new();
+    Ok((zip, root, obj))
+}
+
+/// Reads the tensors of `dict` into `out` under `prefix`, and the dicts it holds under
+/// `prefix.key`.
+fn read_dict(
+    zip: &Zip,
+    root: &str,
+    prefix: &str,
+    dict: Vec<(Obj, Obj)>,
+    out: &mut HashMap<String, Tensor>,
+) -> Result<()> {
     for (k, v) in dict {
         let name = if let Obj::Str(s) = k { s } else { continue };
+        let name = format!("{prefix}{name}");
+        if let Some(inner) = nested_dict(&v) {
+            read_dict(zip, root, &format!("{name}."), inner, out)?;
+            continue;
+        }
         if let Some(ti) = tensor_info(&name, v) {
-            let raw = zip
-                .read(&format!("{root}data/{}", ti.storage_key))
-                .ok_or_else(|| Error(format!("pth: storage {} missing", ti.storage_key)))?;
-            let nelem: usize = ti.shape.iter().product();
-            let esz = ti.dtype.size_in_bytes();
-            // honor storage_offset: tensors saved as views share one storage at byte
-            // `offset.elem_size`; reading from 0 would corrupt every non-first view.
-            let start = ti.offset * esz;
-            let end = (start + nelem * esz).min(raw.len());
-            let storage = bytes_to_storage(&raw[start.min(raw.len())..end], ti.dtype)?;
-            out.insert(name, Tensor::from_storage(storage, Shape::from(ti.shape))?);
+            out.insert(name, read_tensor(zip, root, ti)?);
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// The entries of `v` when it is a dict, an ordered dict included.
+fn nested_dict(v: &Obj) -> Option<Vec<(Obj, Obj)>> {
+    match v {
+        Obj::Dict(d) => Some(d.clone()),
+        Obj::Build(o, _) => nested_dict(o),
+        _ => None,
+    }
+}
+
+/// The tensor `ti` describes, read from its storage blob.
+fn read_tensor(zip: &Zip, root: &str, ti: TInfo) -> Result<Tensor> {
+    let raw = zip
+        .read(&format!("{root}data/{}", ti.storage_key))
+        .ok_or_else(|| Error(format!("pth: storage {} missing", ti.storage_key)))?;
+    let nelem: usize = ti.shape.iter().product();
+    let esz = ti.dtype.size_in_bytes();
+    // honor storage_offset: tensors saved as views share one storage at byte
+    // `offset.elem_size`; reading from 0 would corrupt every non-first view.
+    let start = ti.offset * esz;
+    let end = (start + nelem * esz).min(raw.len());
+    if end - start.min(end) != nelem * esz {
+        return Err(Error(format!(
+            "pth: storage {} holds {} bytes past offset {start}, the tensor needs {}",
+            ti.storage_key,
+            raw.len().saturating_sub(start),
+            nelem * esz
+        )));
+    }
+    let storage = bytes_to_storage(&raw[start.min(raw.len())..end], ti.dtype)?;
+    Tensor::from_storage(storage, Shape::from(ti.shape))
 }
 
 fn unwrap_state_dict(obj: Obj) -> Option<Vec<(Obj, Obj)>> {

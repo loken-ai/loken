@@ -25,6 +25,16 @@ allow = [
     "MIT-0",
     "NCSA",
 ]
+# misaki-rs depends on language-tokenizer, which states its licence in a file only: WTFPL 2,
+# a permissive licence that sets no condition.
+exceptions = [
+    { crate = "language-tokenizer", allow = ["WTFPL"] },
+]
+
+[[licenses.clarify]]
+crate = "language-tokenizer"
+expression = "WTFPL"
+license-files = []
 
 [bans]
 multiple-versions = "allow"

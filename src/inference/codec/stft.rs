@@ -182,9 +182,138 @@ pub fn istft(frames: &[Frame], n_fft: usize, hop: usize, out_len: usize) -> Vec<
     out
 }
 
+/// The magnitude and the phase of the STFT of `signal` at any `n_fft`, as `torch.stft`
+/// gives them with `center=True`, reflect padding and a periodic Hann window of `n_fft`.
+///
+/// Both are `[n_fft / 2 + 1, frames]` row-major, `frames = 1 + signal.len() / hop`.
+/// The transform is a direct DFT summed in F64.
+/// The signal must be longer than `n_fft / 2`, which reflect padding needs.
+pub fn stft_polar(signal: &[f32], n_fft: usize, hop: usize) -> (Vec<f32>, Vec<f32>) {
+    let pad = n_fft / 2;
+    let bins = n_fft / 2 + 1;
+    let frames = 1 + signal.len() / hop;
+    let win = hann_window(n_fft);
+    let len = signal.len() as isize;
+    let at = |i: isize| -> f32 {
+        let r = if i < 0 {
+            -i
+        } else if i >= len {
+            2 * (len - 1) - i
+        } else {
+            i
+        };
+        signal[r.clamp(0, len - 1) as usize]
+    };
+    let (cos, sin) = dft_basis(n_fft);
+    // MEMORY: bounded by the frames of 1 chunk of the request.
+    let mut mag = vec![0f32; bins * frames];
+    // MEMORY: bounded by the frames of 1 chunk of the request.
+    let mut phase = vec![0f32; bins * frames];
+    let mut frame = vec![0f64; n_fft];
+    for f in 0..frames {
+        let start = (f * hop) as isize - pad as isize;
+        for (n, x) in frame.iter_mut().enumerate() {
+            *x = (at(start + n as isize) * win[n]) as f64;
+        }
+        for k in 0..bins {
+            let (mut re, mut im) = (0f64, 0f64);
+            for (n, x) in frame.iter().enumerate() {
+                re += x * cos[(k * n) % n_fft];
+                im -= x * sin[(k * n) % n_fft];
+            }
+            mag[k * frames + f] = (re * re + im * im).sqrt() as f32;
+            phase[k * frames + f] = (im as f32).atan2(re as f32);
+        }
+    }
+    (mag, phase)
+}
+
+/// The signal whose STFT has `magnitude` and `phase`, as `torch.istft` rebuilds it with
+/// `center=True` and a periodic Hann window of `n_fft`.
+///
+/// Both inputs are `[n_fft / 2 + 1, frames]` row-major.
+/// The overlap-add is divided by the summed squared window, where it is not zero.
+/// The output holds `hop * (frames - 1)` samples, the centre padding cut from both ends.
+/// The imaginary parts of the first and the last bin are not read, as a real inverse
+/// transform does.
+pub fn istft_polar(magnitude: &[f32], phase: &[f32], n_fft: usize, hop: usize) -> Vec<f32> {
+    let bins = n_fft / 2 + 1;
+    let frames = magnitude.len() / bins;
+    let win = hann_window(n_fft);
+    let pad = n_fft / 2;
+    let total = n_fft + hop * frames.saturating_sub(1);
+    let (cos, sin) = dft_basis(n_fft);
+    // MEMORY: bounded by the samples of 1 chunk of the request.
+    let mut acc = vec![0f64; total];
+    // MEMORY: bounded by the samples of 1 chunk of the request.
+    let mut env = vec![0f64; total];
+    let mut re = vec![0f64; bins];
+    let mut im = vec![0f64; bins];
+    let nyquist = n_fft % 2 == 0;
+    for f in 0..frames {
+        for k in 0..bins {
+            let m = magnitude[k * frames + f] as f64;
+            let p = phase[k * frames + f] as f64;
+            re[k] = m * p.cos();
+            im[k] = m * p.sin();
+        }
+        for n in 0..n_fft {
+            let mut x = re[0];
+            for k in 1..bins {
+                let c = cos[(k * n) % n_fft];
+                let s = sin[(k * n) % n_fft];
+                if nyquist && k == bins - 1 {
+                    x += re[k] * c;
+                } else {
+                    x += 2.0 * (re[k] * c - im[k] * s);
+                }
+            }
+            let w = win[n] as f64;
+            acc[f * hop + n] += x / n_fft as f64 * w;
+            env[f * hop + n] += w * w;
+        }
+    }
+    let len = total - 2 * pad;
+    (0..len)
+        .map(|i| {
+            let e = env[i + pad];
+            if e > 1e-11 {
+                (acc[i + pad] / e) as f32
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+/// `cos(2 pi j / n)` and `sin(2 pi j / n)` for `j` in `0..n`, in F64.
+fn dft_basis(n: usize) -> (Vec<f64>, Vec<f64>) {
+    let step = 2.0 * std::f64::consts::PI / n as f64;
+    (0..n).map(|j| ((j as f64 * step).cos(), (j as f64 * step).sin())).unzip()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polar_stft_of_any_size_round_trips() {
+        let len = 600;
+        let sig: Vec<f32> = (0..len)
+            .map(|i| (0.07 * i as f32).sin() + 0.3 * (0.23 * i as f32).cos())
+            .collect();
+        let (n_fft, hop) = (20, 5);
+        let (mag, phase) = stft_polar(&sig, n_fft, hop);
+        assert_eq!(mag.len(), (n_fft / 2 + 1) * (1 + len / hop));
+        let rec = istft_polar(&mag, &phase, n_fft, hop);
+        assert_eq!(rec.len(), len);
+        let worst = rec
+            .iter()
+            .zip(&sig)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-5, "round trip error {worst}");
+    }
 
     #[test]
     fn fft_roundtrip_identity() {

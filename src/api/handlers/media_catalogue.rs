@@ -354,7 +354,13 @@ pub(crate) struct SpeechRequest {
 
 impl SpeechRequest {
     /// The name the engine holds this request's checkpoint and voice under.
+    ///
+    /// A style-vector checkpoint loads every voice it holds, so its name is the checkpoint's
+    /// alone.
     pub(crate) fn canonical(&self) -> String {
+        if self.model == crate::inference::media_facts::SpeechModel::StyleVocoderTts {
+            return self.id.clone();
+        }
         match &self.voice {
             Some(v) => format!("{}/{v}", self.id),
             None => self.id.clone(),

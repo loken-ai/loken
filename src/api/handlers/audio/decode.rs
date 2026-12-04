@@ -1965,7 +1965,20 @@ pub(crate) async fn audio_speech(
         .filter(|s| s.model == crate::inference::media_facts::SpeechModel::Qwen3Tts)
         .and_then(|s| crate::inference::engine::tts_engine::speech_talker_voice(&s.path).ok())
         .is_some_and(|v| v.names);
-    if req.voice_description.is_none() && stored.is_none() && !names_voices {
+    // A style-vector checkpoint speaks one of its voice files, in the language `language`
+    // names or the voice's name gives.
+    let style = requested_model
+        .as_deref()
+        .and_then(|m| speech_request(state.huggingface_models_dir.as_str(), m))
+        .filter(|s| s.model == crate::inference::media_facts::SpeechModel::StyleVocoderTts);
+    let style_voice = match &style {
+        Some(s) => match style_voice_of(s, req.voice.as_deref(), req.language.as_deref()) {
+            Ok(v) => Some(v),
+            Err(e) => return err_resp(axum::http::StatusCode::BAD_REQUEST, e),
+        },
+        None => None,
+    };
+    if req.voice_description.is_none() && stored.is_none() && !names_voices && style.is_none() {
         if let Some(v) = req.voice.as_deref() {
             let lower = v.to_lowercase();
             if !KNOWN_VOICES.contains(&lower.as_str()) {
@@ -2127,6 +2140,9 @@ pub(crate) async fn audio_speech(
         }
         _ => None,
     };
+    let named = named.or_else(|| style_voice.as_ref().map(|(v, _)| v.clone()));
+    let language = language.or_else(|| style_voice.as_ref().map(|(_, l)| l.clone()));
+    let takes_speed = style.is_some();
     let style = capped(&req.instructions)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -2195,7 +2211,10 @@ pub(crate) async fn audio_speech(
         language,
         speaker,
         named,
+        speed: if takes_speed { speed } else { 1.0 },
     };
+    // A model that takes the pace speaks at it; the speech of any other is resampled.
+    let speed = if takes_speed { 1.0 } else { speed };
 
     // The event stream owns its load: it has to START before the checkpoint is read, or
     // the phase it exists to report has already happened by the time the client is
@@ -2409,10 +2428,86 @@ pub(super) async fn ensure_tts_model_loaded_reporting(
             .load_qwen3_tts_reporting(speech.path.clone(), canonical, watch)
             .await
             .map_err(|e| format!("qwen3-tts load: {e:#}")),
+        // Every voice file loads with the checkpoint: the voice is chosen per request.
+        SpeechModel::StyleVocoderTts => state
+            .tts_engine
+            .load_style_vocoder_reporting(speech.path.clone(), canonical, watch)
+            .await
+            .map_err(|e| format!("style-vector speech load: {e:#}")),
         SpeechModel::Unserved => Err(format!(
             "'{requested}' is a speech model this build runs no engine for"
         )),
     }
+}
+
+/// The voice a request to a style-vector checkpoint speaks when it names none, when the
+/// checkpoint holds it: the voice its documentation grades highest.
+const DEFAULT_STYLE_VOICE: &str = "af_heart";
+
+/// The voice and the language a request to the style-vector checkpoint `s` speaks.
+///
+/// A voice named after the checkpoint's name wins over `voice`, which an OpenAI client always
+/// sends.
+/// A voice that is not a file of the checkpoint is refused with the voices it holds.
+/// The language is `language` when given, else the one the voice's name gives.
+/// A language the checkpoint's front ends do not speak is refused.
+pub(super) fn style_voice_of(
+    s: &crate::api::handlers::media_catalogue::SpeechRequest,
+    voice: Option<&str>,
+    language: Option<&str>,
+) -> Result<(String, String), String> {
+    use crate::inference::model::styletts2;
+    let names = styletts2::voice_names(&s.path);
+    let asked = s.voice.as_deref().or(voice);
+    let voice = styletts2::resolve_voice(&names, asked, DEFAULT_STYLE_VOICE)?;
+    let language = match language.map(str::trim).filter(|l| !l.is_empty() && *l != "auto") {
+        Some(l) => l.to_string(),
+        None => styletts2::voice_language(&voice)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                format!("the name of voice '{voice}' gives no language: pass `language`")
+            })?,
+    };
+    styletts2::front(&language)?;
+    Ok((voice, language))
+}
+
+/// The voices of each style-vector checkpoint of the store `hf`, as entries of the voices list.
+///
+/// `family` and `model` are the checkpoint's id.
+/// `accent` and `gender` come from the voice's name, the convention of the checkpoint.
+pub(super) fn style_voices(hf: &str) -> Vec<serde_json::Value> {
+    use crate::inference::model::styletts2;
+    let base = std::path::PathBuf::from(hf);
+    let mut ids: Vec<String> = [base.clone(), base.join("hub")]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|d| d.flatten())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.strip_prefix("models--").map(|s| s.replace("--", "/"))
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids.iter()
+        .filter_map(|id| speech_request(hf, id))
+        .filter(|s| s.model == crate::inference::media_facts::SpeechModel::StyleVocoderTts)
+        .flat_map(|s| {
+            let names = styletts2::voice_names(&s.path);
+            names.into_iter().map(move |v| {
+                serde_json::json!({
+                    "voice": v,
+                    "description": format!("a voice file of the checkpoint '{}'", s.id),
+                    "gender": styletts2::voice_gender(&v),
+                    "family": s.id,
+                    "accent": styletts2::voice_language(&v),
+                    "is_default": v == DEFAULT_STYLE_VOICE,
+                    "model": s.id,
+                })
+            })
+        })
+        .collect()
 }
 
 /// The refusal of `model` when it names a voice after the speech talker checkpoint at `dir`.
@@ -3073,6 +3168,7 @@ pub(crate) async fn audio_voices(
     let voices: Vec<serde_json::Value> = voices
         .into_iter()
         .chain(named_voices(&state.huggingface_models_dir))
+        .chain(style_voices(&state.huggingface_models_dir))
         .collect();
     // Report the *loaded* checkpoint's name + sample_rate when a model
     // is warm; fall back to the default mini-v1 / 44.1 kHz otherwise so

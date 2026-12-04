@@ -563,6 +563,7 @@ The hash depends on the placement, see [Status](STATUS.md).
 | Speech | Piper | `piper/<voice>`, as in `piper/fr_FR-tom-medium` |
 | Speech | Pocket-TTS, Kyutai | `pocket-tts`, `kyutai` |
 | Speech | Qwen3-TTS | `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`, `Qwen/Qwen3-TTS-12Hz-1.7B-Base`, `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`, by their repository |
+| Speech | StyleTTS2 with an iSTFTNet decoder (Kokoro) | `hexgrad/Kokoro-82M`, or `hexgrad/Kokoro-82M-<voice>` |
 | Music | ACE-Step, Stable Audio | `acestep`, `stable-audio` |
 | Sound effects | EzAudio | `ezaudio` |
 | Separation | Mel-Band RoFormer | `/v1/audio/separate` |
@@ -589,6 +590,23 @@ It takes a clip under a consent, or a description that the VoiceDesign checkpoin
 A stored voice keeps the speaker embedding of its clip, not the clip.
 The same request without `seed` gives the same audio.
 [API](API.md#speech-requests) lists the fields each kind of checkpoint takes.
+
+### A voice that is a style vector
+
+A StyleTTS2 checkpoint with an iSTFTNet decoder is known by the `istftnet` and `plbert` objects of its `config.json`.
+Its voices are the files of its `voices/` directory, all read at load.
+
+| Field | Reads |
+|---|---|
+| `voice` | A file of `voices/` by its stem, as `af_heart`. An OpenAI name such as `nova` takes the file that ends in `_nova`. Absent, `af_heart`. A voice named after `model` wins. |
+| `language` | `en`, `en-gb`, `es`, `fr`, `hi`, `it` or `pt`. Absent, the first letter of the voice gives it. |
+| `speed` | The pace of the model itself, not a resampling. |
+| `seed` | Absent, a hash of the voice name. The same request gives the same audio. |
+
+English is phonemised by misaki's lexicons, rules and tagger, built into loken.
+The other languages need `espeak-ng` installed: it runs as a separate program.
+A long text is cut at its line breaks, then at the punctuation that keeps each chunk within what the encoder reads.
+Nothing is cut off.
 
 ## Time series
 

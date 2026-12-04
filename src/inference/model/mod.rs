@@ -58,6 +58,8 @@ pub mod sdpa;
 pub mod sdxl;
 #[cfg(feature = "audio")]
 pub mod stable_audio;
+/// StyleTTS2 with an iSTFTNet decoder: speech whose voice is a style vector.
+pub mod styletts2;
 pub mod t5;
 /// The patched time series transformer with attention across series and covariates.
 pub mod timestral;

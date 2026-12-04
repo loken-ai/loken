@@ -82,6 +82,10 @@ The codec decoder in `src/inference/model/qwen3_tts/decoder/` follows the layers
 
 The log-mel front end in `src/inference/model/whisper/mod.rs` follows the audio code of [ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT). The code is written for loken.
 
+## Data files
+
+The English pronunciation lexicons in `src/inference/media/misaki/` are the `us_gold`, `us_silver`, `gb_gold` and `gb_silver` files of [hexgrad/misaki](https://github.com/hexgrad/misaki) 0.9.4 (Apache-2.0), compressed and otherwise unchanged.
+
 ## Model weights
 
 Model *weights* are not distributed with this repository. Downloading and using a model is subject to that model's own license and terms of use.
@@ -89,7 +93,9 @@ The references each model implementation was written against are architecture at
 
 ## Notable dependencies and their licenses
 
-Permissive (MIT, Apache-2.0, BSD), among others: `tokio`, `axum`, `serde`, `reqwest`, `tokenizers`, `hf-hub`, `nvml-wrapper`, `opencl3`, `llguidance`, `toktrie_hf_tokenizers`, `image`, `rayon`, `half`, `safetensors`, `bytemuck`, `opus-pure` (Opus encoder, BSD-3-Clause), `oxideav-aac` (AAC encoder, MIT).
+Permissive (MIT, Apache-2.0, BSD), among others: `tokio`, `axum`, `serde`, `reqwest`, `tokenizers`, `hf-hub`, `nvml-wrapper`, `opencl3`, `llguidance`, `toktrie_hf_tokenizers`, `image`, `rayon`, `half`, `safetensors`, `bytemuck`, `opus-pure` (Opus encoder, BSD-3-Clause), `oxideav-aac` (AAC encoder, MIT), `misaki-rs` (English phonemes, MIT, built without its espeak feature).
+
+espeak-ng (GPL-3.0) is not linked: the speech models that read phonemes run it as a separate program when it is installed.
 
 Weak copyleft (file-level), used unmodified as a dependency:
 

@@ -82,6 +82,9 @@ pub enum SpeechModel {
     /// A talker over the codes of a speech codec, with its code predictor and its codec
     /// decoder (`qwen3_tts`).
     Qwen3Tts,
+    /// A phoneme encoder and a decoder conditioned on a style vector, whose voices are files
+    /// of style rows: an `istftnet` generator and a `plbert` encoder (StyleTTS2).
+    StyleVocoderTts,
     /// A speech model this build runs no engine for: a cloning synthesiser, a converter.
     Unserved,
 }
@@ -419,6 +422,10 @@ fn from_config(config: &serde_json::Value) -> Option<MediaFacts> {
     }
     if text("model").is_some_and(coqui_model) {
         return Some(MediaFacts::of(MediaKind::Speech(SpeechModel::Unserved)));
+    }
+    // A style-vector speech model: its inverse-STFT generator and its phoneme encoder.
+    if crate::inference::model::styletts2::declares(config) {
+        return Some(MediaFacts::of(MediaKind::Speech(SpeechModel::StyleVocoderTts)));
     }
     // A Piper voice: the phoneme table its ONNX graph is driven by.
     if config.get("phoneme_id_map").is_some() && config.get("espeak").is_some() {
@@ -897,6 +904,10 @@ mod tests {
             (
                 serde_json::json!({"phoneme_id_map": {}, "espeak": {}}),
                 MediaKind::Speech(SpeechModel::Piper),
+            ),
+            (
+                serde_json::json!({"istftnet": {"gen_istft_n_fft": 20}, "plbert": {}, "n_token": 178}),
+                MediaKind::Speech(SpeechModel::StyleVocoderTts),
             ),
             (
                 serde_json::json!({"model_type": "clip"}),

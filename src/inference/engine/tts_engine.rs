@@ -36,6 +36,7 @@ use crate::inference::model::pocket_tts::{
     MimiEncoder, PocketTts,
 };
 use crate::inference::model::qwen3_tts::decoder::CodecDecoder;
+use crate::inference::model::styletts2::{StyleTts2, Voices as StyleVoices};
 use crate::inference::model::qwen3_tts::{
     Blocks as Qwen3Blocks, ClonePrompt, Overrides as Qwen3Overrides, Qwen3Tts,
     Request as Qwen3Request,
@@ -78,8 +79,12 @@ pub struct TtsSynthParams {
     pub language: Option<String>,
     /// The speaker embedding a Base checkpoint clones, `None` for every other voice.
     pub speaker: Option<Vec<f32>>,
-    /// The name of the speaker a CustomVoice checkpoint names, `None` for every other voice.
+    /// The name of the speaker a CustomVoice checkpoint names, or of the voice file a style
+    /// vector checkpoint holds, `None` for every other voice.
     pub named: Option<String>,
+    /// The pace a model that takes one speaks at, 1 for its own.
+    /// The route resamples the speech of a model that does not take it.
+    pub speed: f32,
 }
 
 impl Default for TtsSynthParams {
@@ -95,6 +100,7 @@ impl Default for TtsSynthParams {
             language: None,
             speaker: None,
             named: None,
+            speed: 1.0,
         }
     }
 }
@@ -232,16 +238,70 @@ struct Qwen3TtsInner {
     blocks: Qwen3Blocks,
 }
 
+/// A speech model whose voice is a style vector: the model and the voice files of its
+/// checkpoint, read at load.
+struct StyleVocoderInner {
+    model: StyleTts2,
+    voices: StyleVoices,
+}
+
+/// Speaks `text` in the voice `params.named` names, one chunk of phonemes at a time, each
+/// waveform given to `emit` as soon as it is drawn.
+///
+/// The language is `params.language`, else the one the voice's name gives.
+/// A chunk holds at most the phonemes the encoder reads, cut at punctuation.
+/// One stream of draws runs through every chunk, seeded by `params.seed`.
+fn style_speak(
+    inner: &StyleVocoderInner,
+    prepared: &crate::inference::media::speech_text::Prepared,
+    params: &TtsSynthParams,
+    mut emit: impl FnMut(Vec<f32>) -> AnyResult<()>,
+) -> AnyResult<()> {
+    use crate::inference::model::styletts2;
+    let voice = params
+        .named
+        .as_deref()
+        .ok_or_else(|| anyhow!("style-vector speech: the request names no voice"))?;
+    if !inner.voices.has(voice) {
+        return Err(anyhow!(
+            "style-vector speech: '{voice}' is not a voice of the loaded checkpoint; its voices: {}",
+            inner.voices.names().join(", ")
+        ));
+    }
+    let language = params
+        .language
+        .clone()
+        .or_else(|| styletts2::voice_language(voice).map(str::to_string))
+        .ok_or_else(|| anyhow!("style-vector speech: name the language of voice '{voice}'"))?;
+    let front = styletts2::front(&language).map_err(|e| anyhow!("{e}"))?;
+    let segments = styletts2::phonemes_of(&front, prepared.pieces()).map_err(|e| anyhow!("{e}"))?;
+    if segments.is_empty() {
+        return Err(anyhow!("style-vector speech: the text holds nothing to say"));
+    }
+    let budget = inner.model.phoneme_budget();
+    let mut draws = styletts2::generator::Draws::new(params.seed);
+    for segment in segments {
+        for chunk in styletts2::chunks(&segment, budget) {
+            let row = inner.voices.row(voice, chunk.chars().count())?;
+            let spoken = inner.model.speak(&chunk, row, params.speed, &mut draws)?;
+            emit(spoken.audio)?;
+        }
+    }
+    Ok(())
+}
+
 /// Loaded TTS backend. Parler-TTS is the English HF codec model; Piper is the
 /// full-Rust native VITS voice; PocketTts is the flow-matching TTS;
 /// Kyutai is the multilingual en/fr Delayed-Streams TTS.
 /// Qwen3Tts speaks a voice described in words.
+/// StyleVocoderTts speaks the voice files of its checkpoint.
 enum Backend {
     Parler(ParlerInner),
     Piper(PiperVoice),
     PocketTts(PocketTtsInner),
     Kyutai(KyutaiInner),
     Qwen3Tts(Box<Qwen3TtsInner>),
+    StyleVocoderTts(Box<StyleVocoderInner>),
 }
 
 pub struct TtsModelState {
@@ -356,16 +416,18 @@ impl TtsEngine {
                     part("codec-decoder", whole(q.decoder.device(), 1)),
                 ]
             }
+            Backend::StyleVocoderTts(s) => vec![part("", whole(s.model.device(), 1))],
         })
     }
 
     /// Whether the resident model streams its speech while it draws it.
     ///
     /// pocket-tts sends each chunk as soon as it is drawn.
+    /// A style-vector model sends each chunk of phonemes as soon as it is drawn.
     pub async fn streams_frames(&self) -> bool {
         matches!(
             self.model_state.lock().await.as_ref().map(|s| &s.backend),
-            Some(Backend::Qwen3Tts(_) | Backend::PocketTts(_))
+            Some(Backend::Qwen3Tts(_) | Backend::PocketTts(_) | Backend::StyleVocoderTts(_))
         )
     }
 
@@ -375,10 +437,11 @@ impl TtsEngine {
     /// A model that splits a text within the call takes the whole text.
     /// pocket-tts cuts the text into its reference's chunks within the call, as each chunk hears
     /// the end of the one before it.
+    /// A style-vector model cuts the phonemes of the text at the length its encoder reads.
     /// None when the route cuts the text into sentences.
     pub async fn own_chunks(&self, text: &str) -> Option<Vec<String>> {
         match self.model_state.lock().await.as_ref().map(|s| &s.backend) {
-            Some(Backend::Qwen3Tts(_) | Backend::PocketTts(_)) => {
+            Some(Backend::Qwen3Tts(_) | Backend::PocketTts(_) | Backend::StyleVocoderTts(_)) => {
                 Some(vec![text.trim().to_string()])
             }
             _ => None,
@@ -553,6 +616,30 @@ impl TtsEngine {
         Ok(())
     }
 
+    /// Load the style-vector speech model of the checkpoint at `dir` with every voice file it
+    /// holds, the weights it reads counted into `watch`.
+    pub async fn load_style_vocoder_reporting(
+        &self,
+        dir: std::path::PathBuf,
+        canonical_name: String,
+        watch: LoadWatch,
+    ) -> AnyResult<()> {
+        info!("Loading TTS model: {canonical_name} ({dir:?})");
+        let free_before_load = crate::inference::place::vram_manager::free_total();
+        let (state, running_format) = watched_load("style-vector speech", watch, move || {
+            load_style_vocoder_blocking(&dir)
+        })
+        .await?;
+        let resident =
+            free_before_load.saturating_sub(crate::inference::place::vram_manager::free_total());
+        let mut guard = self.model_state.lock().await;
+        *guard = Some(state);
+        *self.name.lock().await = Some(canonical_name);
+        *self.running_format.lock().await = running_format;
+        *self.resident_bytes.lock().await = resident;
+        Ok(())
+    }
+
     /// Synthesise `text` into `out`, mono PCM at the loaded checkpoint's rate, in pieces sent
     /// as they are decoded.
     ///
@@ -590,6 +677,10 @@ impl TtsEngine {
                         stream_qwen3_tts(inner, &text, &params, clone.as_ref(), &out)
                     }
                     Backend::PocketTts(inner) => pocket_speak(inner, &text, params.seed, |pcm| {
+                        out.send(pcm)
+                            .map_err(|_| anyhow!("tts: the listener is gone"))
+                    }),
+                    Backend::StyleVocoderTts(inner) => style_speak(inner, &prepared, &params, |pcm| {
                         out.send(pcm)
                             .map_err(|_| anyhow!("tts: the listener is gone"))
                     }),
@@ -829,6 +920,40 @@ fn load_piper_blocking(onnx_path: &std::path::Path) -> AnyResult<TtsModelState> 
         backend: Backend::Piper(voice),
         device,
         sample_rate,
+    })
+}
+
+/// Load the style-vector speech model of the checkpoint at `dir`, placed whole through the
+/// ladder on the size of its weights, and its voice files on the host.
+///
+/// Every part runs in F32 at every fidelity level, as the reference does.
+fn load_style_vocoder_blocking(dir: &std::path::Path) -> AnyResult<TtsModelState> {
+    use crate::inference::model::styletts2;
+    let weights = styletts2::weights_file(dir).map_err(|e| anyhow!("{e}"))?;
+    let bytes = std::fs::metadata(&weights)
+        .map(|m| m.len())
+        .with_context(|| format!("size {weights:?}"))?;
+    let reserve = crate::inference::place::runtime_demand::load_runtime_floor(bytes);
+    let (device, model) = crate::inference::place::ladder::load_whole(
+        "style-vector speech model",
+        bytes,
+        reserve,
+        |device| StyleTts2::load(dir, device).map(|m| (device.clone(), m)),
+    )
+    .map_err(|e| anyhow!("load style-vector speech model {dir:?}: {e}"))?;
+    let voices = StyleVoices::read(dir, model.style_width())
+        .map_err(|e| anyhow!("read the voices of {dir:?}: {e}"))?;
+    info!(
+        "TTS loaded: style-vector speech ({} Hz, {:?}, {} voices, {} phonemes a chunk)",
+        styletts2::SAMPLE_RATE,
+        device.location(),
+        voices.names().len(),
+        model.phoneme_budget()
+    );
+    Ok(TtsModelState {
+        backend: Backend::StyleVocoderTts(Box::new(StyleVocoderInner { model, voices })),
+        device,
+        sample_rate: styletts2::SAMPLE_RATE,
     })
 }
 
@@ -1373,6 +1498,14 @@ fn synthesize_blocking(
         Backend::Qwen3Tts(inner) => {
             let clone = speaker_prompt(params);
             synthesize_qwen3_tts(inner, sample_rate, text, params, clone.as_ref())
+        }
+        Backend::StyleVocoderTts(inner) => {
+            let mut pcm = Vec::new();
+            style_speak(inner, prepared, params, |p| {
+                pcm.extend(p);
+                Ok(())
+            })?;
+            Ok(TtsResult { pcm, sample_rate })
         }
     }
 }
