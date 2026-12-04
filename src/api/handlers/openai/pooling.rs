@@ -338,7 +338,7 @@ pub(crate) fn score_pairs(
 
 /// The engine serving the body's `model`, loaded when it is not, with the name it is served
 /// under.
-async fn serving_engine(
+pub(crate) async fn serving_engine(
     state: &APIServer,
     body: &serde_json::Value,
 ) -> Result<(String, Arc<LlmEngine>), Response> {

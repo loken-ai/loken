@@ -711,6 +711,90 @@ A call whose text repeats itself ends the answer: the generation stops, no call 
 
 A client that follows the SSE specification ignores comment lines.
 
+## Decisions
+
+`POST /api/decide` answers typed questions about a block of state.
+Each option of each question gets 1 probability.
+A question's probabilities sum to 1.
+
+```json
+{
+  "model": "<model>",
+  "state": "Help! My payouts have been failing for 3 days!",
+  "questions": [
+    {"name": "team", "type": "choice", "question": "Which team should handle this?", "options": ["billing", "sales", "retail"]},
+    {"name": "urgent", "type": "yes_no", "question": "Does this convey urgency?"},
+    {"name": "mood", "type": "score", "question": "How frustrated is the writer?", "options": ["calm", "frustrated", "furious"]}
+  ]
+}
+```
+
+| Field | What it holds |
+|---|---|
+| `state` | The text the questions are about. Other JSON is written as indented text. |
+| `questions[].type` | `choice` for 1 option of a list, `score` for 1 level of a scale listed lowest first, `yes_no` for `yes` or `no`. |
+| `questions[].question` | What is asked. |
+| `questions[].options` | The options of a `choice` or the levels of a `score`, at least 2, each listed once. A `yes_no` question takes none. |
+| `questions[].name` | The name its answer carries back. Its index in the list by default. |
+
+The answer lists the questions in the request's order:
+
+| Field | What it holds |
+|---|---|
+| `answers[].options[]` | Each option in the request's order, with its `probability` and its `logprob`. |
+| `answers[].answer` | The most probable option. |
+| `answers[].expected_level` | For a `score`, the sum of each level's index times its probability, the lowest level counted 0. |
+| `usage.prompt_tokens` | The rows the model read. |
+| `usage.shared_tokens` | The tokens at the start of every question's prompt, read once. |
+
+Each question is a prompt that begins with the state:
+
+```
+<state>
+{state}
+</state>
+<question type="{type}">
+{the line of the type}
+{question}
+<options>
+1. {option}
+2. {option}
+</options>
+</question>
+<answer>
+```
+
+The line of the type is:
+
+| Type | Line |
+|---|---|
+| `choice` | `Select exactly one option.` |
+| `score` | `Rate the state against the ordered levels below (lowest first).` |
+| `yes_no` | `Decide whether the statement is true of the state.` |
+
+The tokens every prompt shares are read once.
+Each question then reads its own tokens from there.
+
+An option is the text that follows `<answer>`.
+Its `logprob` is the sum of the log-probabilities of its tokens, each read after the prompt and the option's tokens before it.
+An option of 1 token costs no read beyond its question's prompt.
+An option of several tokens costs 1 forward of its tokens but the last.
+The probabilities are the softmax of the options' `logprob`.
+They are the model's own distribution over the options: no temperature is applied.
+
+Between 2 questions, the model goes back to the state:
+
+| Model | How it goes back |
+|---|---|
+| Its cache is its whole state | The rows past the state are cut. |
+| It has recurrent states | The copy made after the state comes back, and the attention rows past the state are cut. |
+| Any other, such as one with a sliding-window layer | The state is read again. |
+
+The model goes back to the end of a question's prompt between 2 options of several tokens in the same way.
+
+The route writes over the model's cache.
+The prompt a later request shares with an earlier one is then read again.
+
 ## Server, models and cluster
 
 | Route | What it does |

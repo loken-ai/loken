@@ -1995,6 +1995,8 @@ pub use batching::Arrived;
 mod beam;
 pub use beam::{BeamAnswer, BeamOutcome, BeamSearch, EarlyStopping};
 mod classify;
+mod decide;
+pub use decide::{DecisionAnswer, DecisionKind, DecisionOutcome, DecisionQuestion};
 pub(crate) mod discover;
 mod embed;
 mod end_tokens;

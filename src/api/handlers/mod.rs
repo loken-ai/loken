@@ -69,6 +69,7 @@ mod media_catalogue;
 pub(crate) use media_catalogue::*;
 mod cluster_catalogue;
 mod convert;
+mod decide;
 #[cfg(feature = "image")]
 pub(crate) mod media;
 #[cfg(feature = "metrics")]
@@ -3196,6 +3197,7 @@ impl APIServer {
                 "/v1/classify",
                 axum::routing::post(openai::pooling::classify),
             )
+            .route("/api/decide", axum::routing::post(decide::decide))
             .route("/api/create", axum::routing::post(ollama_create_model))
             .route(
                 "/api/calibrate",
