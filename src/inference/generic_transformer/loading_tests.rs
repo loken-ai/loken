@@ -123,6 +123,9 @@ struct Recipe {
     expert_bias: bool,
     /// A learned table of absolute positions in place of the rotation.
     positions: bool,
+    /// The latent attention's key and value projections are 2 tensors, `attn_k_b` and
+    /// `attn_v_b`, in place of the 1 `attn_kv_b`.
+    split_kv_b: bool,
 }
 
 impl Recipe {
@@ -157,6 +160,7 @@ impl Recipe {
             window: false,
             expert_bias: false,
             positions: false,
+            split_kv_b: false,
         }
     }
 
@@ -456,7 +460,12 @@ impl Recipe {
                     put("attn_q_b.weight", &[HEADS * (NOPE + ROPE), Q_LORA]);
                     put("attn_kv_a_mqa.weight", &[KV_LORA + ROPE, HIDDEN]);
                     put("attn_kv_a_norm.weight", &[KV_LORA]);
-                    put("attn_kv_b.weight", &[HEADS * (NOPE + V_DIM), KV_LORA]);
+                    if self.split_kv_b {
+                        put("attn_k_b.weight", &[HEADS, KV_LORA, NOPE]);
+                        put("attn_v_b.weight", &[HEADS, V_DIM, KV_LORA]);
+                    } else {
+                        put("attn_kv_b.weight", &[HEADS * (NOPE + V_DIM), KV_LORA]);
+                    }
                     put("attn_output.weight", &[HIDDEN, HEADS * V_DIM]);
                     if il % 2 == 0 {
                         put(
@@ -842,10 +851,20 @@ fn a_short_convolution_hybrid_cut_back_after_a_verify_keeps_the_decoded_state() 
     hybrid_verifies_keep_the_decoded_state("lfm2");
 }
 
-/// An `F16` expert stack the host rebuilds in `Q8_0` is named in the running formats, after
-/// the other projections, and goes in the conversion ledger.
+/// An `F16` expert stack a card holds is rebuilt in `Q8_0`, since no card expert kernel reads
+/// `F16`.
+/// The rebuilt stack is named in the running formats, after the other projections, and goes in
+/// the conversion ledger.
+///
+/// A stack kept in host memory stays as stored, so the plan keeps the experts on the card.
+#[cfg(feature = "gpu")]
 #[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_rebuilt_expert_stack_is_named_and_declared() {
+    use crate::inference::place::layer_executor::{DeviceKind, HeteroSegment};
+    let Ok(card) = Device::new_cuda(0) else {
+        return;
+    };
     let recipe = dense("qwen3moe").qk().moe();
     let mut replaced = Replaced::new();
     for (name, dims) in recipe.tensors() {
@@ -857,7 +876,20 @@ fn a_rebuilt_expert_stack_is_named_and_declared() {
             replaced.insert(name, (GgmlDType::F16, data));
         }
     }
-    let model = build_gguf_with(&recipe, None, &replaced).unwrap();
+    let layers = recipe.mixers.len();
+    let plan = HeteroPlan {
+        segments: vec![HeteroSegment {
+            kind: DeviceKind::Cuda(0),
+            layer_start: 0,
+            layer_end: layers,
+            free_memory_bytes: u64::MAX,
+        }],
+        tp_cards: None,
+        total_layers: layers,
+        host_experts_from: None,
+    };
+    let cards = HashMap::from([(0, card)]);
+    let model = build_gguf_placed(&recipe, None, &replaced, &cards, &plan).unwrap();
     let declared = crate::tensor::conversion::entries()
         .iter()
         .any(|e| e.class == "experts" && e.from == "f16" && e.to == "q8_0");
@@ -1026,6 +1058,19 @@ gguf_loads! {
         dense_blocks: vec![0],
         shared_expert: true,
         ..hybrid("mistral_large4", vec![Mix::Mla; 4]).moe()
+    };
+    glm_dsa_loads_from_gguf: Recipe {
+        dense_blocks: vec![0, 1],
+        shared_expert: true,
+        sigmoid_router: true,
+        split_kv_b: true,
+        ..hybrid("glm-dsa", vec![Mix::Mla; 4]).moe()
+    };
+    mistral_large4_loads_from_llama_cpp_gguf: Recipe {
+        dense_blocks: vec![0],
+        shared_expert: true,
+        split_kv_b: true,
+        ..hybrid("mistral-large4", vec![Mix::Mla; 4]).moe()
     };
     nemotron_h_moe_loads_from_gguf: Recipe {
         ffn_blocks: vec![1],
@@ -3690,11 +3735,17 @@ const FAMILY_TESTED: [&str; 5] = ["llama", "mistral", "mistral3", "qwen2", "qwen
 
 /// Architectures whose publisher ships safetensors under a class the loader reads as another
 /// tag: the architecture, the tag its class gives, and the class.
-const READ_AS: [(&str, &str, &str); 4] = [
+const READ_AS: [(&str, &str, &str); 6] = [
     ("granite3", "granite", "GraniteForCausalLM"),
     ("phi", "phi2", "PhiForCausalLM"),
     ("phi4", "phi3", "Phi3ForCausalLM"),
     ("falcon3", "llama", "LlamaForCausalLM"),
+    ("glm-dsa", "glm_moe_dsa", "GlmMoeDsaForCausalLM"),
+    (
+        "mistral-large4",
+        "mistral_large4",
+        "MistralLarge4ForConditionalGeneration",
+    ),
 ];
 
 /// Architectures whose safetensors are tested only against the reference's logits, in

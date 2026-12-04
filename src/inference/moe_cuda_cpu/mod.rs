@@ -73,10 +73,13 @@ pub(crate) fn cpu_qmatmul_supported(dtype: GgmlDType) -> bool {
 /// Expert `e` of a stack `[E, R, C]` as an F32 `[R, C]` matrix, the other experts untouched.
 ///
 /// A stack no host kernel reads in place costs 1 expert of F32 at a time, never the stack.
+/// A 16-bit float expert decodes at its own width on the host, and is widened to F32.
 // CONVERSION: a stack no host kernel reads in place runs as F32 matrices, 1 expert at a time.
 // MEMORY: bounded 1 expert: only expert `e` of the stack becomes an F32 matrix, never the stack.
 fn expert_f32(weights: &Arc<QTensor>, e: usize, dev: &crate::tensor::Device) -> Result<Tensor> {
-    crate::tensor::quant_view::expert_view(weights, e)?.dequantize(dev)
+    crate::tensor::quant_view::expert_view(weights, e)?
+        .dequantize(dev)?
+        .to_dtype(DType::F32)
 }
 
 /// Slice a 3-D expert stack `[E, R, C]` into `E` per-expert `[R, C]` `QMatMul`s.

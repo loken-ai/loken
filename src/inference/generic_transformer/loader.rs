@@ -1289,7 +1289,7 @@ pub(super) fn fused_gate_up_q8(
             let values = crate::tensor::quant_view::expert_view(stack, e)?
                 .dequantize(&Device::Cpu)?
                 .flatten_all()?
-                .to_vec1::<f32>()?;
+                .to_vec1_f32()?;
             crate::tensor::quant_cpu::from_float_bytes(q8, &values)
         };
         for e in 0..experts {
@@ -2698,7 +2698,7 @@ fn build_generic_layer(
                         .dequantize(&Device::Cpu)?,
                     _ => parent.dequantize(&Device::Cpu)?,
                 };
-                let values = one.flatten_all()?.to_vec1::<f32>()?;
+                let values = one.flatten_all()?.to_vec1_f32()?;
                 let blocks = crate::tensor::quant_cpu::from_float_bytes(q8, &values)?;
                 out[e * per..(e + 1) * per].copy_from_slice(&blocks);
             }

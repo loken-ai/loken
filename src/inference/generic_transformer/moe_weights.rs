@@ -2307,7 +2307,10 @@ impl MoeWeights {
         let dense = |stack: &std::sync::Arc<crate::tensor::quantized::QTensor>| -> Result<Tensor> {
             // MEMORY: bounded by 1 expert of the stack.
             // CONVERSION: one routed expert is decoded to F32 for the call and dropped.
-            crate::tensor::quant_view::expert_view(stack, e)?.dequantize(&Device::Cpu)
+            // A 16-bit float expert decodes at its own width, and is widened to F32.
+            crate::tensor::quant_view::expert_view(stack, e)?
+                .dequantize(&Device::Cpu)?
+                .to_dtype(crate::tensor::DType::F32)
         };
         Ok((dense(gu)?, dense(&self.down_exps)?))
     }
