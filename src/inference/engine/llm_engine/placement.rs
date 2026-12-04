@@ -161,6 +161,7 @@ impl LlmEngine {
         let model_file = self.placed_file()?;
         if crate::inference::model::clip::pair::claims_checkpoint_dir(&model_file)
             || crate::inference::model::encoder_decoder::claims_checkpoint_dir(&model_file)
+            || crate::inference::model::bert::claims_checkpoint_dir(&model_file)
             || crate::inference::generic_transformer::wide_sparse_config::WideSparseMeta::claims_checkpoint(&model_file)
         {
             return Err(format!(
@@ -214,6 +215,9 @@ pub(super) fn preview_file(model_file: &std::path::Path, ask: &Ask) -> AnyResult
     }
     if crate::inference::model::encoder_decoder::claims_checkpoint_dir(model_file) {
         return encoder_decoder_preview(model_file, ask);
+    }
+    if crate::inference::model::bert::claims_checkpoint_dir(model_file) {
+        return encoder_preview(model_file, ask);
     }
     if crate::inference::generic_transformer::wide_sparse_config::WideSparseMeta::claims_checkpoint(
         model_file,
@@ -324,6 +328,29 @@ fn encoder_decoder_preview(dir: &std::path::Path, ask: &Ask) -> AnyResult<Placem
         crate::inference::place::ladder::planned_on(&demand, &cards).as_ref(),
         &demand,
         context_length,
+        "f32",
+        offered_by(&cards),
+    ))
+}
+
+/// The preview of the encoder in `dir`: the plan its load builds from the same demand, on the
+/// cards the ladder reads, with what `ask` says other models give back.
+/// It keeps no cache.
+fn encoder_preview(dir: &std::path::Path, ask: &Ask) -> AnyResult<PlacementPreview> {
+    let (demand, positions) =
+        crate::inference::model::bert::placement_demand(dir, ask.fidelity.narrows())
+            .map_err(|e| anyhow!("{}: {e}", dir.display()))?;
+    let cards = crate::inference::place::ladder::cards(0);
+    let cards = match ask.given_back.is_empty() {
+        true => cards,
+        false => with_given_back(&cards, &ask.given_back, None),
+    };
+    Ok(crate::inference::place::preview::component(
+        &ask.model_id,
+        &declared_type(dir),
+        crate::inference::place::ladder::planned_on(&demand, &cards).as_ref(),
+        &demand,
+        positions,
         "f32",
         offered_by(&cards),
     ))

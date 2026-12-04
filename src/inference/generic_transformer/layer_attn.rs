@@ -425,7 +425,7 @@ impl GenericTransformerLayer {
         if !(seq == 1 && b == 1 && x_norm.device().is_cuda()) {
             return Ok((None, None));
         }
-        if !(self.flags.is_phi2_simple_ffn && self.flags.parallel_attn) {
+        if !(self.flags.is_phi2_simple_ffn && self.flags.parallel_attn && self.ffn_norm.is_none()) {
             return Ok((None, None));
         }
         if !self.flags.fused_qkv {

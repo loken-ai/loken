@@ -111,6 +111,7 @@ The `Verified` column says how the safetensors layout is checked:
 | `moondream` | none: custom code only, tensor names that change with each revision, no transformers class | GGUF | `moondream_loads_from_gguf` | no transformers class (custom code) |
 | `falcon` | `FalconForCausalLM` | GGUF, HF safetensors | `falcon_loads_from_gguf`, `falcon_loads_from_safetensors` | reference (multi-query decoder), synthetic |
 | `falcon3` | `LlamaForCausalLM`, read as `llama` | GGUF | `falcon3_loads_from_gguf` | through `llama` |
+| `gptneox` | `GPTNeoXForCausalLM`, attention and feed-forward side by side or in turn | GGUF, HF safetensors | `gptneox_loads_from_gguf`, `gpt_neox_matches_reference`, `gpt_neox_serial_matches_reference` | reference (`gpt_neox`, `gpt_neox_serial`), synthetic |
 | `dbrx` | `DbrxForCausalLM` | GGUF, HF safetensors | `dbrx_loads_from_gguf`, `dbrx_loads_from_safetensors` | reference, synthetic |
 | `orion` | `OrionForCausalLM` | GGUF, HF safetensors | `orion_loads_from_gguf`, `orion_loads_from_safetensors` | synthetic, no transformers class (custom code) |
 | `mpt` | `MPTForCausalLM`, `MptForCausalLM` | GGUF, HF safetensors | `mpt_loads_from_gguf`, `mpt_loads_from_safetensors` | reference, synthetic |
@@ -346,6 +347,25 @@ A text-image checkpoint is served as such when it holds:
 - A text longer than the position table is cut, keeping the end-of-text token.
 - Images are resized, cropped, rescaled and normalised as `preprocessor_config.json` states, with the Pillow resampling filter of the same number (`src/inference/model/clip/preprocess.rs`).
 - The model runs on the host in f32.
+
+## Encoder classifiers
+
+A BERT encoder checkpoint is served as a classifier when it holds:
+
+- `tokenizer.json` and `config.json`
+- the token table, the position table and a first layer under `embeddings.` and `encoder.layer.`, with or without the `bert.` prefix
+- a `classifier` head
+
+`src/inference/model/bert/mod.rs` makes the check and reads the model.
+
+- The token, position and segment rows are summed and normed.
+- Each layer attends over the whole input, adds its output to the stream and norms the sum, then does the same with its feed-forward.
+- The head reads the first row through `pooler.dense` and tanh, then `classifier`.
+- The layers are placed through `HeteroPlan` and the ladder.
+- The head runs on the host.
+- Positions other than `absolute` are refused, as is an input longer than the position table.
+
+`encoder_vectors.py` writes the reference tests of `tests/vectors/bert`.
 
 ## Decode step from an embedding
 

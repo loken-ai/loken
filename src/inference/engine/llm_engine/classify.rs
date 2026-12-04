@@ -48,7 +48,12 @@ pub(super) fn read_classifier(
                 .ok()
                 .and_then(|t| serde_json::from_str(&t).ok());
         let labels = config.as_ref().and_then(head::id2label);
-        return Some(ClassifierHead::new(layers, labels, Pool::Last, None));
+        let activation = config
+            .as_ref()
+            .map_or_else(Default::default, head::Activation::of_config);
+        return Some(
+            ClassifierHead::new(layers, labels, Pool::Last, None).with_activation(activation),
+        );
     }
     let fetch = |n: &str| -> Option<(Vec<f32>, Vec<usize>)> {
         let q = match split {
@@ -104,6 +109,13 @@ impl LlmEngine {
             .classifier
             .as_ref()
             .map(|h| h.labels.clone())
+    }
+
+    /// What turns the loaded model's head logits into the scores the routes answer.
+    /// `None` when no model is loaded or the model has no head.
+    pub async fn classifier_activation(&self) -> Option<head::Activation> {
+        let guard = self.model_state.lock().await;
+        guard.as_ref()?.classifier.as_ref().map(|h| h.activation)
     }
 
     /// The head's logits for `input`, read at the positions the head pools.
@@ -177,6 +189,8 @@ impl LlmEngine {
                 .classifier
                 .clone()
                 .ok_or_else(|| anyhow!("the model has no classification head"))?;
+            // The segment of each token, for a pair the tokenizer encodes as one.
+            let mut segments: Option<Vec<u32>> = None;
             let ids: Vec<u32> = match &input {
                 HeadInput::Text(t) => super::encode_prompt(&state.tokenizer, t)
                     .map_err(|e| anyhow!("classify encode: {e}"))?
@@ -187,12 +201,14 @@ impl LlmEngine {
                         .map_err(|e| anyhow!("classify encode: {e}"))?
                         .get_ids()
                         .to_vec(),
-                    None => state
-                        .tokenizer
-                        .encode((q.as_str(), d.as_str()), true)
-                        .map_err(|e| anyhow!("classify encode: {e}"))?
-                        .get_ids()
-                        .to_vec(),
+                    None => {
+                        let encoding = state
+                            .tokenizer
+                            .encode((q.as_str(), d.as_str()), true)
+                            .map_err(|e| anyhow!("classify encode: {e}"))?;
+                        segments = Some(encoding.get_type_ids().to_vec());
+                        encoding.get_ids().to_vec()
+                    }
                 },
                 HeadInput::Ids(ids) => ids.clone(),
             };
@@ -200,10 +216,14 @@ impl LlmEngine {
                 return Err(anyhow!("classify: empty token sequence"));
             }
             let x = Tensor::new(ids.as_slice(), &state.device)?.unsqueeze(0)?;
-            let rows = if !per_token && head.pool == Pool::Last {
-                vec![state.model.embed_last_hidden(&x)?]
-            } else {
-                state.model.embed_all_hidden(&x)?
+            let rows = match &segments {
+                Some(s) if s.iter().any(|s| *s != 0) => {
+                    state.model.embed_all_hidden_segments(&x, s)?
+                }
+                _ if !per_token && head.pool == Pool::Last => {
+                    vec![state.model.embed_last_hidden(&x)?]
+                }
+                _ => state.model.embed_all_hidden(&x)?,
             };
             if per_token {
                 return rows

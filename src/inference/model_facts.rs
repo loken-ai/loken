@@ -308,6 +308,7 @@ const FACTS: &[(&str, ArchFacts)] = &[
     ("moondream", HALF_SPLIT),
     ("falcon", HALF_SPLIT),
     ("falcon3", HALF_SPLIT),
+    ("gptneox", HALF_SPLIT),
     // Routed, but half-split; layer norms without a bias.
     (
         "dbrx",

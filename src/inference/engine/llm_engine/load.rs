@@ -350,7 +350,15 @@ pub(crate) fn awq_checkpoint(dir: &str) -> AnyResult<(gguf_file::Content, Vec<St
 
 pub(super) fn resolve_awq_dir(candidate: &str) -> Option<String> {
     use crate::inference::load::awq_loader::{find_awq_model_dir, find_dense_model_dir};
-    let is_checkpoint = |dir: &str| find_awq_model_dir(dir).or_else(|| find_dense_model_dir(dir));
+    // An encoder classifier is a checkpoint its own load reads.
+    let is_checkpoint = |dir: &str| {
+        find_awq_model_dir(dir)
+            .or_else(|| find_dense_model_dir(dir))
+            .or_else(|| {
+                crate::inference::model::bert::claims_checkpoint_dir(std::path::Path::new(dir))
+                    .then(|| dir.to_string())
+            })
+    };
     if candidate.is_empty() {
         return None;
     }

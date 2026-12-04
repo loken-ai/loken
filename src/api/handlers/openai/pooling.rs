@@ -425,10 +425,15 @@ pub(crate) async fn in_vllm_shape(response: Response) -> Response {
     (parts, Json(shaped)).into_response()
 }
 
-/// One classified input: the probabilities of the head's `logits` and the label of the most
-/// probable class.
-pub(crate) fn classification(index: usize, logits: &[f32], labels: &[String]) -> serde_json::Value {
-    let probs = head::probabilities(logits);
+/// One classified input: the scores `activation` makes of the head's `logits` and the label of
+/// the highest.
+pub(crate) fn classification(
+    index: usize,
+    logits: &[f32],
+    labels: &[String],
+    activation: head::Activation,
+) -> serde_json::Value {
+    let probs = activation.scores(logits);
     let label = labels.get(head::argmax(&probs)).cloned();
     serde_json::json!({
         "index": index,
@@ -464,6 +469,7 @@ async fn classify_texts(state: APIServer, body: serde_json::Value) -> Response {
     let Some(labels) = engine.classifier_labels().await else {
         return no_head(&model_name, "classify").into_response();
     };
+    let activation = engine.classifier_activation().await.unwrap_or_default();
     if let Some(why) = no_hidden_states(&engine, &model_name, "classify").await {
         return ApiError::Validation(why).into_response();
     }
@@ -496,7 +502,7 @@ async fn classify_texts(state: APIServer, body: serde_json::Value) -> Response {
             };
             tokens += kept.len();
             match engine.classify_ids(kept).await {
-                Ok(logits) => data.push(classification(i, &logits, &labels)),
+                Ok(logits) => data.push(classification(i, &logits, &labels, activation)),
                 Err(e) => {
                     return ApiError::Internal(format!("classify (idx={i}): {e}")).into_response();
                 }
@@ -504,7 +510,7 @@ async fn classify_texts(state: APIServer, body: serde_json::Value) -> Response {
         } else {
             tokens += engine.count_tokens(text).await.unwrap_or(0);
             match engine.classify(text).await {
-                Ok(logits) => data.push(classification(i, &logits, &labels)),
+                Ok(logits) => data.push(classification(i, &logits, &labels, activation)),
                 Err(e) => {
                     return ApiError::Internal(format!("classify (idx={i}): {e}")).into_response();
                 }
@@ -546,9 +552,9 @@ pub(crate) async fn pooled_classes(
     } else {
         "classify"
     };
-    if engine.classifier_labels().await.is_none() {
+    let Some(activation) = engine.classifier_activation().await else {
         return no_head(&model_name, task).into_response();
-    }
+    };
     if let Some(why) = no_hidden_states(&engine, &model_name, task).await {
         return ApiError::Validation(why).into_response();
     }
@@ -560,7 +566,7 @@ pub(crate) async fn pooled_classes(
                 tokens += rows.len();
                 serde_json::json!(rows
                     .iter()
-                    .map(|r| head::probabilities(r))
+                    .map(|r| activation.scores(r))
                     .collect::<Vec<_>>())
             })
         } else {
@@ -568,7 +574,7 @@ pub(crate) async fn pooled_classes(
             engine
                 .classify(text)
                 .await
-                .map(|logits| serde_json::json!(head::probabilities(&logits)))
+                .map(|logits| serde_json::json!(activation.scores(&logits)))
         };
         match pooled {
             Ok(v) => data.push(serde_json::json!({"index": i, "object": "pooling", "data": v})),
@@ -653,6 +659,7 @@ async fn score_pairs_of(state: APIServer, body: serde_json::Value) -> Response {
         Err(refused) => return refused,
     };
     let labels = engine.classifier_labels().await.map(|l| l.len());
+    let activation = engine.classifier_activation().await.unwrap_or_default();
     let embeds = engine.pools().await || engine.embeds_images();
     let scorer = match scorer(
         labels,
@@ -738,7 +745,7 @@ async fn score_pairs_of(state: APIServer, body: serde_json::Value) -> Response {
             Scorer::Head => engine
                 .classify_pair(&query, &document)
                 .await
-                .map(|l| head::sigmoid(l[0]))
+                .map(|l| activation.scores(&l)[0])
                 .map_err(|e| e.to_string()),
             Scorer::YesNo => engine
                 .rerank_score(query, document, String::new())
@@ -851,7 +858,7 @@ mod tests {
     #[test]
     fn a_classification_names_the_most_probable_label() {
         let labels = vec!["neg".to_string(), "pos".to_string()];
-        let c = classification(3, &[0.0, 2.0], &labels);
+        let c = classification(3, &[0.0, 2.0], &labels, Default::default());
         assert_eq!(c["index"], 3);
         assert_eq!(c["label"], "pos");
         assert_eq!(c["num_classes"], 2);
@@ -863,7 +870,7 @@ mod tests {
             .collect();
         let e = 2f64.exp();
         assert!((probs[1] - e / (1.0 + e)).abs() < 1e-6, "{probs:?}");
-        let one = classification(0, &[-1.0], &["yes".to_string()]);
+        let one = classification(0, &[-1.0], &["yes".to_string()], Default::default());
         assert_eq!(one["label"], "yes");
         let p = one["probs"][0].as_f64().unwrap();
         assert!((p - 1.0 / (1.0 + 1f64.exp())).abs() < 1e-6);

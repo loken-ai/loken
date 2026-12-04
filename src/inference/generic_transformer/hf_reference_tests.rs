@@ -286,6 +286,8 @@ reference_logits! {
     olmo2_matches_reference: "olmo2";
     olmoe_matches_reference: "olmoe";
     falcon_matches_reference: "falcon";
+    gpt_neox_matches_reference: "gpt_neox";
+    gpt_neox_serial_matches_reference: "gpt_neox_serial";
     dbrx_matches_reference: "dbrx";
     mpt_matches_reference: "mpt";
     gemma_matches_reference: "gemma";
@@ -1062,4 +1064,102 @@ fn the_released_layers_match_the_reference() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The published checkpoint `snapshot`, built as the server builds a dense safetensors
+/// checkpoint on a host-only plan.
+fn load_snapshot(snapshot: &std::path::Path) -> GenericHeteroTransformer {
+    use crate::inference::load::awq_loader as awql;
+    let dir = snapshot.to_string_lossy().to_string();
+    assert_eq!(
+        awql::find_dense_model_dir(&dir).as_deref(),
+        Some(dir.as_str()),
+        "{dir} is read as a dense checkpoint"
+    );
+    let (_, shards) = awql::checkpoint_shards(snapshot).unwrap();
+    let layers = awql::parse_config_json(&dir).unwrap().n_layers;
+    GenericWeights::Awq {
+        dir: &dir,
+        shards: &shards,
+    }
+    .build(
+        &HashMap::new(),
+        &host_plan(layers),
+        crate::inference::engine::llm_engine::KvQuant::Off,
+        None,
+        false,
+        false,
+    )
+    .unwrap_or_else(|e| panic!("{dir}: load failed: {e}"))
+}
+
+/// The published translators give the logits of the reference's dump over each prompt and at
+/// each next token, the reference's greedy ids fed back in turn, and its greedy ids wherever its
+/// 2 top logits are further apart than the rounding error.
+///
+/// `scripts/hf_checkpoint_reference.py generate SNAPSHOT
+/// tests/references/fintranslate/<size>.json TEXT...` writes each dump.
+#[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the published checkpoints in the model store"
+)]
+fn the_published_translators_match_the_reference() {
+    const SIZES: [&str; 6] = ["70M", "160M", "410M", "Bronze", "Silver", "Gold"];
+    let mut read = 0;
+    for size in SIZES {
+        let repo = format!("models--OVHaiLLM--FinTranslate-{size}");
+        let Some(snapshot) = crate::inference::load::hf_config::tests::speech_snapshot_of(&repo)
+        else {
+            eprintln!("{repo} is not in the test store");
+            continue;
+        };
+        let dump = crate::test_reference("fintranslate", &format!("{size}.json"));
+        let reference: Json =
+            serde_json::from_str(&std::fs::read_to_string(dump).unwrap()).unwrap();
+        let mut model = load_snapshot(&snapshot);
+        for input in reference["inputs"].as_array().unwrap() {
+            let (prompt, next) = prompt_and_next(input);
+            let margins = floats(input, "next_margins");
+            let steps = input["step_logits"].as_array().unwrap();
+            let mut tie = 0f32;
+            for (i, want) in steps.iter().enumerate() {
+                let want: Vec<f32> = want
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_f64().unwrap() as f32)
+                    .collect();
+                let got = match i {
+                    0 => logits(&mut model, &prompt, 0),
+                    _ => logits(&mut model, &[next[i - 1]], prompt.len() + i - 1),
+                };
+                let cos = cosine(&got, &want);
+                let error = got
+                    .iter()
+                    .zip(&want)
+                    .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+                if i == 0 {
+                    tie = TIE_FACTOR * error;
+                }
+                eprintln!(
+                    "{size} step {i}: cosine {cos:.6}, largest logit gap {error:.4}, greedy {} \
+                     (reference {}, gap {:.4})",
+                    argmax(&got),
+                    next[i],
+                    margins[i]
+                );
+                assert!(cos >= MIN_COSINE, "{size}: step {i}: cosine {cos}");
+                if margins[i] > tie {
+                    assert_eq!(
+                        argmax(&got) as u32,
+                        next[i],
+                        "{size}: greedy id of step {i}"
+                    );
+                }
+            }
+        }
+        read += 1;
+    }
+    eprintln!("{read} published translators compared");
 }

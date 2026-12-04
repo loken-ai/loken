@@ -1020,6 +1020,17 @@ pub(crate) trait ModelBackend: Send {
         crate::tensor::bail!("embeddings require a dense llama-arch (GenericHetero) model")
     }
 
+    /// [`Self::embed_all_hidden`] with token `i` read in segment `segments[i]`.
+    ///
+    /// A model without a segment table reads every token alike.
+    fn embed_all_hidden_segments(
+        &mut self,
+        x: &Tensor,
+        _segments: &[u32],
+    ) -> crate::tensor::Result<Vec<Vec<f32>>> {
+        self.embed_all_hidden(x)
+    }
+
     /// Reads `x` `[1, seq]` at `index_pos` after the rows the cache holds, and returns the hidden
     /// state of its last row after the final norm, `[hidden]`.
     /// The cache keeps the rows read.

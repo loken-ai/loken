@@ -488,6 +488,36 @@ const FALCON: Layout = Layout {
     rooted: false,
 };
 
+/// The rows of the fused attention projection are grouped by head: each head's query, key and
+/// value rows in turn.
+const GPT_NEOX: Layout = Layout {
+    embed: &["embed_in.weight"],
+    layers: "layers",
+    top: &[
+        ("final_layer_norm.weight", Same("output_norm.weight")),
+        ("final_layer_norm.bias", Same("output_norm.bias")),
+    ],
+    head: &[("embed_out.weight", Same("output.weight"))],
+    layer: &[&[
+        ("input_layernorm.weight", Same("attn_norm.weight")),
+        ("input_layernorm.bias", Same("attn_norm.bias")),
+        ("post_attention_layernorm.weight", Same("ffn_norm.weight")),
+        ("post_attention_layernorm.bias", Same("ffn_norm.bias")),
+        (
+            "attention.query_key_value.weight",
+            Grouped("attn_qkv.weight"),
+        ),
+        ("attention.query_key_value.bias", Grouped("attn_qkv.bias")),
+        ("attention.dense.weight", Same("attn_output.weight")),
+        ("attention.dense.bias", Same("attn_output.bias")),
+        ("mlp.dense_h_to_4h.weight", Same("ffn_up.weight")),
+        ("mlp.dense_h_to_4h.bias", Same("ffn_up.bias")),
+        ("mlp.dense_4h_to_h.weight", Same("ffn_down.weight")),
+        ("mlp.dense_4h_to_h.bias", Same("ffn_down.bias")),
+    ]],
+    rooted: false,
+};
+
 const DBRX: Layout = Layout {
     embed: &["wte.weight"],
     layers: "blocks",
@@ -1065,6 +1095,7 @@ pub(super) fn layout(kind: LayoutKind) -> &'static Layout {
         LayoutKind::Glm4 => &GLM4,
         LayoutKind::Olmo2 => &OLMO2,
         LayoutKind::Falcon => &FALCON,
+        LayoutKind::GptNeoX => &GPT_NEOX,
         LayoutKind::Dbrx => &DBRX,
         LayoutKind::Mpt => &MPT,
         LayoutKind::Gemma => &GEMMA,

@@ -226,6 +226,7 @@ impl GenericTransformerLayer {
         if self.flags.parallel_attn {
             #[cfg(feature = "gpu")]
             let phi2_fast = self.flags.is_phi2_simple_ffn
+                && self.ffn_norm.is_none()
                 && rs.is_none()
                 && self.attn_output_bias.is_some()
                 && self.ffn_down_bias.is_some()
@@ -247,7 +248,12 @@ impl GenericTransformerLayer {
             // - graph_q_buffer is the *projected* Q, not x_norm. For
             // parallel_attn we use the residual `x` (graph_hidden_buffer
             // input) re-normed here. attn_norm is graph-safe (LayerNorm).
-            let x_norm = self.attn_norm.forward(residual)?;
+            // A block with a feed-forward norm of its own norms the input with it.
+            let x_norm = self
+                .ffn_norm
+                .as_ref()
+                .unwrap_or(&self.attn_norm)
+                .forward(residual)?;
 
             #[cfg(feature = "gpu")]
             let out = if phi2_fast {
@@ -600,6 +606,7 @@ impl GenericTransformerLayer {
         if self.flags.parallel_attn {
             #[cfg(feature = "gpu")]
             let phi2_fast = self.flags.is_phi2_simple_ffn
+                && self.ffn_norm.is_none()
                 && rs.is_none()
                 && self.attn_output_bias.is_some()
                 && self.ffn_down_bias.is_some()
@@ -615,6 +622,11 @@ impl GenericTransformerLayer {
             if let Some(s) = rs {
                 attn_out = (attn_out * s)?;
             }
+            // A block with a feed-forward norm of its own norms the input with it.
+            let x_norm = match &self.ffn_norm {
+                Some(norm) => norm.forward(residual)?,
+                None => x_norm,
+            };
 
             #[cfg(feature = "gpu")]
             let x = if phi2_fast {
@@ -1574,7 +1586,11 @@ impl GenericTransformerLayer {
         #[cfg(feature = "gpu")]
         let alt_ffn_up: Option<(Tensor, crate::tensor::cuda_ext::CudaEvent)> = {
             let enabled = true;
-            if enabled && self.flags.parallel_attn && self.flags.is_phi2_simple_ffn {
+            if enabled
+                && self.flags.parallel_attn
+                && self.flags.is_phi2_simple_ffn
+                && self.ffn_norm.is_none()
+            {
                 if let Some(buf) = shared_q8_1_buf.as_ref() {
                     // Record event on default stream so alt stream can wait
                     // for the q8_1 quantize to be done.
@@ -1638,6 +1654,7 @@ impl GenericTransformerLayer {
         #[cfg(feature = "gpu")]
         let phi2_residual_fast = self.flags.parallel_attn
             && self.flags.is_phi2_simple_ffn
+            && self.ffn_norm.is_none()
             && rs.is_none()
             && self.attn_layer_scale.is_none()
             && self.ffn_layer_scale.is_none()
@@ -1666,6 +1683,11 @@ impl GenericTransformerLayer {
         // the SAME x_norm (computed above), then their outputs are summed
         // into the residual.
         let (mut x, prof_t_attn_res, prof_t_ffn, prof_t_ffn_res) = if self.flags.parallel_attn {
+            // A block with a feed-forward norm of its own norms the input with it.
+            let ffn_in = match &self.ffn_norm {
+                Some(norm) => norm.forward(residual)?,
+                None => x_norm.clone(),
+            };
             #[cfg(feature = "gpu")]
             let x = if phi2_residual_fast {
                 // 5-input fused merge: residual + (attn + attn_bias) + (ffn_pre + ffn_bias)
@@ -1710,7 +1732,7 @@ impl GenericTransformerLayer {
                     residual, &attn_out, attn_bias, &ffn_pre, ffn_bias,
                 )?
             } else {
-                let mut ffn_out = self.forward_ffn(&x_norm)?;
+                let mut ffn_out = self.forward_ffn(&ffn_in)?;
                 if let Some(s) = rs {
                     ffn_out = (ffn_out * s)?;
                 }
@@ -1719,7 +1741,7 @@ impl GenericTransformerLayer {
             };
             #[cfg(not(feature = "gpu"))]
             let x = {
-                let mut ffn_out = self.forward_ffn(&x_norm)?;
+                let mut ffn_out = self.forward_ffn(&ffn_in)?;
                 if let Some(s) = rs {
                     ffn_out = (ffn_out * s)?;
                 }
@@ -2243,6 +2265,8 @@ impl GenericTransformerLayer {
             || self.ffn_layer_scale.is_some()
             || self.attn_v.is_none() && self.attn_qkv.is_none()
             || self.flags.is_phi2_simple_ffn
+            // Nor does it run attention and the feed-forward side by side.
+            || self.flags.parallel_attn
             || self.rope_dim != 0 && self.rope_dim != hd
             // gemma needs post-norm weights + gelu; if it's gemma-shaped but
             // missing those, bail (don't half-apply the sandwich norm).

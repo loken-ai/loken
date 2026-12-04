@@ -499,6 +499,29 @@ impl LlmEngine {
             return Ok(());
         }
 
+        // An encoder with a classification head answers the classify, score and pooling routes.
+        if crate::inference::model::bert::claims_checkpoint_dir(&model_file) {
+            let (dir, id, defaults) = (
+                model_file.clone(),
+                model_id_clone.clone(),
+                generation_defaults.clone(),
+            );
+            let narrows = fidelity.narrows();
+            let state = tokio::task::spawn_blocking(move || {
+                super::encoder_classifier::load_encoder_classifier(&dir, &id, narrows, defaults)
+            })
+            .await??;
+            let size = state.file_size;
+            let mut guard = model_state.lock().await;
+            crate::inference::place::vram_manager::residency_changed();
+            *guard = Some(state);
+            *listing.lock().unwrap_or_else(|e| e.into_inner()) =
+                super::query::ModelListing::of(guard.as_ref(), configured_window);
+            drop(guard);
+            *cached_model_size.lock().await = size;
+            return Ok(());
+        }
+
         // An encoder-decoder checkpoint is served as a text-to-text model, beside no language
         // model.
         if crate::inference::model::encoder_decoder::claims_checkpoint_dir(&model_file) {

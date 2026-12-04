@@ -17,9 +17,12 @@ backend TakenBackend
 backend SplicedToy
 backend ReadyToy
 backend InWorker
+backend EncoderBackend
 debt-backend MoondreamBackend
 family acestep
 family audio_in
+# An encoder places its layers through HeteroPlan and the ladder, as the encoder-decoder does.
+family bert
 family boogu
 family chronos2
 family clip

@@ -211,7 +211,7 @@ impl Ffn {
 /// An F32 weight on a card, where the level narrows, is held in half precision: in BF16 when
 /// the layout keeps it out of F16, and in the narrowest half its values fit otherwise.
 /// Every other weight is held in F32.
-pub(super) fn hold(t: Tensor, device: &Device, narrows: bool, never_f16: bool) -> Result<Tensor> {
+pub(crate) fn hold(t: Tensor, device: &Device, narrows: bool, never_f16: bool) -> Result<Tensor> {
     let held = match t.dtype() {
         DType::BF16 => t,
         DType::F16 if never_f16 => t.to_dtype(DType::F32)?,

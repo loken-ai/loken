@@ -27,6 +27,7 @@ pub enum LayoutKind {
     Glm4,
     Olmo2,
     Falcon,
+    GptNeoX,
     Dbrx,
     Mpt,
     Gemma,
@@ -99,6 +100,9 @@ pub struct HfClass {
     pub window_every_layer: bool,
     /// The router scores experts by sigmoid, which the configuration does not say.
     pub sigmoid_router: bool,
+    /// Attention and the feed-forward read the same block input when the configuration does
+    /// not say `use_parallel_residual`.
+    pub parallel_residual: bool,
     /// The dotted path of the object that holds the text model's fields.
     pub text_config: &'static str,
     /// The route that serves a checkpoint of the class.
@@ -117,6 +121,7 @@ const fn class(class: &'static str, arch: &'static str, layout: LayoutKind) -> H
         window_period: None,
         window_every_layer: false,
         sigmoid_router: false,
+        parallel_residual: false,
         text_config: "text_config",
         route: Route::Text,
     }
@@ -157,6 +162,13 @@ const fn windowed_everywhere(c: HfClass) -> HfClass {
 const fn sigmoid(c: HfClass) -> HfClass {
     HfClass {
         sigmoid_router: true,
+        ..c
+    }
+}
+
+const fn parallel_residual(c: HfClass) -> HfClass {
+    HfClass {
+        parallel_residual: true,
         ..c
     }
 }
@@ -257,6 +269,10 @@ pub const CLASSES: &[HfClass] = &[
     class("Olmo2ForCausalLM", "olmo2", LayoutKind::Olmo2),
     class("OlmoeForCausalLM", "olmoe", LayoutKind::QwenMoe),
     class("FalconForCausalLM", "falcon", LayoutKind::Falcon),
+    parallel_residual(partial(
+        erf_gelu(class("GPTNeoXForCausalLM", "gptneox", LayoutKind::GptNeoX)),
+        0.25,
+    )),
     class("DbrxForCausalLM", "dbrx", LayoutKind::Dbrx),
     class("OrionForCausalLM", "orion", LayoutKind::Llama),
     class("MPTForCausalLM", "mpt", LayoutKind::Mpt),
@@ -527,6 +543,14 @@ pub fn hf_metadata(cfg: &AwqConfigJson) -> Vec<(String, Value)> {
     if let Some(share) = share.filter(|s| *s < 1.0) {
         let dims = ((head_dim as f32 * share) as usize) & !1;
         put("rope.dimension_count", Value::U32(dims as u32));
+    }
+
+    // Attention and the feed-forward of a block read its input side by side, each through its
+    // own norm.
+    let parallel = lookup_b(root, &["use_parallel_residual"])
+        .unwrap_or(class.is_some_and(|c| c.parallel_residual));
+    if parallel {
+        put("use_parallel_residual", Value::Bool(true));
     }
 
     if let Some(n) = lookup_u(

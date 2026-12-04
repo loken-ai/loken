@@ -18,7 +18,7 @@ use super::dense_layouts::{layout, Layout, Rule};
 use crate::inference::load::awq_loader::{frequency_factors, AwqConfigJson};
 use crate::inference::load::bnb;
 use crate::inference::load::gptq::{GptqPacking, StoredGptq, WORD_BITS};
-use crate::inference::load::hf_config::{hf_class, lookup_b, lookup_u, LayoutKind};
+use crate::inference::load::hf_config::{hf_class, lookup, lookup_b, lookup_u, LayoutKind};
 use crate::tensor::quantized::gguf_file::{Content, TensorInfo, Value, VersionedMagic};
 use crate::tensor::quantized::GgmlDType;
 use crate::tensor::{Error, Result, Shape};
@@ -1774,7 +1774,13 @@ impl DenseCheckpoint {
         };
         fix_metadata(&mut content, cfg);
         let adjacent_rope = cfg.native || hf_class(&cfg.hf_arch).is_some_and(|c| c.adjacent_rope);
-        let erf_gelu = !cfg.native && hf_class(&cfg.hf_arch).is_some_and(|c| c.erf_gelu);
+        // A configuration that names the tanh form of GELU runs it, whatever the class runs
+        // by default.
+        let tanh_named = lookup(&cfg.root, &["hidden_act"])
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|a| matches!(a, "gelu_new" | "gelu_fast" | "gelu_pytorch_tanh"));
+        let erf_gelu =
+            !cfg.native && !tanh_named && hf_class(&cfg.hf_arch).is_some_and(|c| c.erf_gelu);
         Ok(Self {
             parts,
             computed: (computed, bytes),

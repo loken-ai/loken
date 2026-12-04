@@ -103,6 +103,42 @@ pub struct ClassifierHead {
     pub pool: Pool,
     /// The prompt of a pair, with `{query}` and `{document}` in it.
     pub pair_template: Option<String>,
+    /// What turns the logits into the scores the routes answer.
+    pub activation: Activation,
+}
+
+/// What turns a head's logits into the scores the routes answer, as the configuration's
+/// `problem_type` says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Activation {
+    /// The sigmoid of a single logit, the softmax of several.
+    #[default]
+    Classify,
+    /// The sigmoid of each logit.
+    MultiLabel,
+    /// The logits themselves.
+    Regression,
+}
+
+impl Activation {
+    /// The activation a transformers configuration's `problem_type` names, the default for
+    /// none.
+    pub fn of_config(config: &serde_json::Value) -> Self {
+        match config.get("problem_type").and_then(|p| p.as_str()) {
+            Some("regression") => Self::Regression,
+            Some("multi_label_classification") => Self::MultiLabel,
+            _ => Self::Classify,
+        }
+    }
+
+    /// The scores of `logits`.
+    pub fn scores(self, logits: &[f32]) -> Vec<f32> {
+        match self {
+            Self::Classify => probabilities(logits),
+            Self::MultiLabel => logits.iter().map(|x| sigmoid(*x)).collect(),
+            Self::Regression => logits.to_vec(),
+        }
+    }
 }
 
 impl ClassifierHead {
@@ -119,7 +155,14 @@ impl ClassifierHead {
             layers,
             pool,
             pair_template,
+            activation: Activation::Classify,
         }
+    }
+
+    /// The head with the scores `activation` makes of its logits.
+    pub fn with_activation(mut self, activation: Activation) -> Self {
+        self.activation = activation;
+        self
     }
 
     /// The labels the head tells apart.

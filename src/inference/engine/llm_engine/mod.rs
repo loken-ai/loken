@@ -2031,6 +2031,7 @@ mod sequential;
 mod step_graph;
 pub use query::SegmentInputs;
 pub(crate) mod draft_mark;
+mod encoder_classifier;
 mod spec;
 mod stream;
 mod text_to_text;

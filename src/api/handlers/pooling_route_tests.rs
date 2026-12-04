@@ -445,3 +445,61 @@ async fn a_classification_has_the_fields_vllm_gives() {
     assert_eq!(keys, ["index", "label", "num_classes", "probs"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An encoder classifier answers `/classify` with the labels its configuration names and the
+/// scores its reference gives: the logits of a regression head, the softmax of several labels.
+/// It loads at the reference fidelity, which computes on a card as the reference does.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encoder_classifier_answers_classify_as_its_reference() {
+    for name in ["labels", "regression"] {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/vectors/bert")
+            .join(name);
+        let config: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        let reference: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("reference.json")).unwrap())
+                .unwrap();
+        let engine = Arc::new(LlmEngine::with_config(InferenceConfig {
+            model_id: dir.to_string_lossy().to_string(),
+            fidelity: crate::inference::engine::llm_engine::Fidelity::Reference,
+            ..InferenceConfig::default()
+        }));
+        engine.load_model().await.expect("the encoder loads");
+        let state = APIServer::new(
+            "/nonexistent-ollama-models".to_string(),
+            "/nonexistent-hf-models".to_string(),
+        );
+        state.engines.write().await.push(LoadedModelEntry::new(
+            HEAD_MODEL.to_string(),
+            engine,
+            Some(1),
+        ));
+        let inputs = reference["inputs"].as_array().unwrap();
+        let texts: Vec<&str> = inputs.iter().map(|i| i["text"].as_str().unwrap()).collect();
+        let (status, v) = classify(&state, json!({"model": HEAD_MODEL, "input": texts})).await;
+        assert!(status.is_success(), "{name}: {v}");
+        for (i, input) in inputs.iter().enumerate() {
+            let got = floats(&v["data"][i]["probs"]);
+            let want = floats(&input["scores"]);
+            assert!(
+                got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4),
+                "{name}: input {i}: {got:?} against {want:?}"
+            );
+            let best = want
+                .iter()
+                .enumerate()
+                .fold(
+                    (0, f32::NEG_INFINITY),
+                    |b, (j, &x)| if x > b.1 { (j, x) } else { b },
+                )
+                .0;
+            assert_eq!(
+                v["data"][i]["label"],
+                config["id2label"][best.to_string()],
+                "{name}: input {i}"
+            );
+        }
+    }
+}

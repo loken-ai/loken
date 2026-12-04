@@ -2200,10 +2200,10 @@ pub(crate) async fn openai_rerank(
             }
         }
         if scores_with_head {
-            use crate::inference::model::reranker::head::sigmoid;
+            let activation = engine.classifier_activation().await.unwrap_or_default();
             for (i, doc) in texts.iter().enumerate() {
                 match engine.classify_pair(&query, doc).await {
-                    Ok(l) => scored.push((i, sigmoid(l[0]))),
+                    Ok(l) => scored.push((i, activation.scores(&l)[0])),
                     Err(e) => {
                         return err(
                             axum::http::StatusCode::INTERNAL_SERVER_ERROR,

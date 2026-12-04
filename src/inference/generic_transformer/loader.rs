@@ -5827,8 +5827,12 @@ impl GenericHeteroTransformer {
             } else if mixer_kind == super::mixer::MixerKind::Absent {
                 // A block that is a feed-forward alone normalises its input with its one norm.
                 Some(req_cpu!(&format!("{prefix}.attn_norm.weight"))?)
-            } else if f.parallel_attn || config.hyper.is_some() {
+            } else if config.hyper.is_some() {
                 None
+            } else if f.parallel_attn {
+                // A block that runs attention and the feed-forward side by side may norm the
+                // feed-forward's input on its own.
+                opt_cpu!(&format!("{prefix}.{}.weight", config.ffn_norm_stem))?
             } else if f.has_post_ffn_norm {
                 // OLMo2 post-norm-only: pre-ffn-norm absent -> Identity at build.
                 opt_cpu!(&format!("{prefix}.ffn_norm.weight"))?

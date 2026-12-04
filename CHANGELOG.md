@@ -12,6 +12,8 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Cluster: encrypt peer calls and pipeline wires, and join from behind NAT.
 - API: answer typed questions about a state with /api/decide, the state read once.
 - Models: serve the Olala hybrid from the GGUF files of its llama.cpp fork.
+- Models: serve GPT-NeoX checkpoints, their residuals side by side or in turn.
+- API: classify texts with BERT encoder classifiers, scored as their problem type says.
 - Models: serve Qwen4 from its GGUF files, its sparse attention and n-gram table included.
 - Models: calibrate the conversion of any checkpoint the generic route serves.
 - Models: run a checkpoint with the PEFT adapter its directory carries.

@@ -2057,6 +2057,9 @@ impl GenericHeteroTransformer {
             if !split && l.attn_qkv.is_none() {
                 return Some("no Q/K/V");
             }
+            if c.flags.parallel_attn {
+                return Some("attention and feed-forward side by side");
+            }
             if l.ffn_gate.is_none() && c.flags.is_phi2_simple_ffn {
                 return Some("Phi2 gate-less FFN");
             }

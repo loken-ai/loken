@@ -213,6 +213,33 @@ ARCHS = {
             bias=False,
         ),
     ),
+    "gpt_neox": (
+        "GPTNeoXConfig",
+        "GPTNeoXForCausalLM",
+        dict(
+            vocab_size=VOCAB,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            max_position_embeddings=256,
+            rotary_pct=0.25,
+        ),
+    ),
+    "gpt_neox_serial": (
+        "GPTNeoXConfig",
+        "GPTNeoXForCausalLM",
+        dict(
+            vocab_size=VOCAB,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            max_position_embeddings=256,
+            rotary_pct=0.25,
+            use_parallel_residual=False,
+        ),
+    ),
     "dbrx": (
         "DbrxConfig",
         "DbrxForCausalLM",

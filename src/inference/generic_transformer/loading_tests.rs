@@ -95,6 +95,9 @@ struct Recipe {
     post_attention_as_ffn_norm: bool,
     /// The feed-forward norm is absent: one norm feeds attention and feed-forward.
     parallel: bool,
+    /// Attention and the feed-forward read the block input side by side, each through its own
+    /// norm, as the file's `use_parallel_residual` declares.
+    parallel_residual: bool,
     layer_norm: bool,
     ffn_bias: bool,
     tied_head: bool,
@@ -143,6 +146,7 @@ impl Recipe {
             post_norms: false,
             post_attention_as_ffn_norm: false,
             parallel: false,
+            parallel_residual: false,
             layer_norm: false,
             ffn_bias: false,
             tied_head: false,
@@ -316,6 +320,9 @@ impl Recipe {
         }
         if let Some(lanes) = self.rotary {
             meta.push(u("rope.dimension_count", lanes));
+        }
+        if self.parallel_residual {
+            meta.push((format!("{a}.use_parallel_residual"), Value::Bool(true)));
         }
         if self.scales {
             for (key, v) in [
@@ -1016,6 +1023,7 @@ gguf_loads! {
     moondream_loads_from_gguf: dense("moondream").classic().parallel().fused().bias();
     falcon_loads_from_gguf: Recipe { ffn_bias: false, out_bias: false, ..dense("falcon").classic().parallel().fused() };
     falcon3_loads_from_gguf: dense("falcon3");
+    gptneox_loads_from_gguf: Recipe { rotary: Some(8), parallel_residual: true, ..dense("gptneox").classic().fused().bias() };
     dbrx_loads_from_gguf: dense("dbrx").fused().moe();
     orion_loads_from_gguf: Recipe { ffn_bias: false, out_bias: false, ..dense("orion").classic().ffn(Ffn::Gated) };
     mpt_loads_from_gguf: Recipe { ffn_bias: false, out_bias: false, ..dense("mpt").classic().fused() };
@@ -3753,9 +3761,10 @@ const READ_AS: [(&str, &str, &str); 6] = [
 
 /// Architectures whose safetensors are tested only against the reference's logits, in
 /// `hf_reference_tests.rs`: the architecture and its folder under `tests/vectors/hf`.
-const REFERENCE_TESTED: [(&str, &str); 3] = [
+const REFERENCE_TESTED: [(&str, &str); 4] = [
     ("gemma4", "gemma4"),
     ("glm_moe_dsa", "glm_moe_dsa"),
+    ("gptneox", "gpt_neox"),
     ("mistral_large4", "mistral_large4"),
 ];
 

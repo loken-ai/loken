@@ -13,6 +13,7 @@ pub mod attention;
 /// Audio as a prompt's input: the speech encoder, projector and features.
 #[cfg(feature = "audio")]
 pub mod audio_in;
+pub mod bert;
 pub mod block;
 pub mod boogu;
 /// The patched time series encoder with a quantile head.

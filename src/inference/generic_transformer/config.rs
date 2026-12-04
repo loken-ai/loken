@@ -206,12 +206,19 @@ impl GenericLayerFlags {
             erf_gelu: false,
             // The same marker stands for the value norm of that build.
             value_rms_norm: facts.value_rms_norm || has("blk.0.layer_output_scale.weight"),
-            // parallel-attn (phi2/gpt-neox): one input norm feeds both attn+ffn, so
+            // parallel-attn (phi2): one input norm feeds both attn+ffn, so
             // there is no separate ffn_norm. OLMo2 ALSO lacks ffn_norm but is SERIAL
             // post-norm (it has post_ffw_norm) - exclude it so it isn't mis-routed.
-            parallel_attn: !has(&format!("blk.0.{ffn_norm}.weight"))
+            // A file that declares `use_parallel_residual` runs both side by side, each
+            // through its own norm.
+            parallel_attn: (!has(&format!("blk.0.{ffn_norm}.weight"))
                 && has("blk.0.ffn_up.weight")
-                && !has("blk.0.post_ffw_norm.weight"),
+                && !has("blk.0.post_ffw_norm.weight"))
+                || content
+                    .metadata
+                    .get(&format!("{arch}.use_parallel_residual"))
+                    .and_then(|v| v.to_bool().ok())
+                    == Some(true),
             layer_norm_with_bias: has("blk.0.attn_norm.bias"),
             layer_norm: has("blk.0.attn_norm.bias") || facts.mean_norm,
             has_attn_output_bias: has_attn(&format!("{}.bias", attn_output_name(content))),

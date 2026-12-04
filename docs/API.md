@@ -44,7 +44,7 @@ With `[server] require_auth` on, every route needs a key, as `Authorization: Bea
 | `POST /v2/rerank` | Cohere's shape. `documents` are strings or `{text}` objects, with `top_n` and `return_documents`. Answers `{id, results, meta}`. |
 | `POST /v2/embed` | Cohere's shape. Takes exactly 1 of `texts`, `images` (data URIs) or `inputs` (`content` lists of `text` and `image_url` parts), and `output_dimension`. Answers `embeddings.float`, `embeddings.base64`, `embeddings.int8`, `embeddings.uint8`, `embeddings.binary`, `embeddings.ubinary` as `embedding_types` asks, `float` by default. Images need a CLIP or SigLIP model. |
 | `POST /score`, `POST /v1/score` | vLLM's pair scoring: `text_1` against `text_2`, 1 score per pair in `data[].score`. A string is scored against each entry of a list, 2 lists of the same length pair by position. A model with a 1-label [classification head](#classification-heads) scores as a cross-encoder: the pair is read together and the score is the sigmoid of the logit. A [multi-vector model](#multi-vector-models) scores by late interaction, for texts and page images. An embedding model scores the cosine of the 2 embeddings. Another model scores the probability of `yes` against `no` after the reranker prompt. A head with several labels answers 400, as does a model with no head, no pooling and no `yes` and `no` tokens. |
-| `POST /classify`, `POST /v1/classify` | vLLM's classification. Takes `model` and `input`, a string or a list of strings. Answers `data[]` with `index`, `label`, `probs` and `num_classes`, from the model's [classification head](#classification-heads). `probs` is the softmax of the logits, the sigmoid for a single label. `label` names the most probable class. A model without a head answers 400, as the other kinds in [Pooling by kind of model](#pooling-by-kind-of-model). `truncate_prompt_tokens` keeps the last k tokens of each input, -1 the model's context. |
+| `POST /classify`, `POST /v1/classify` | vLLM's classification. Takes `model` and `input`, a string or a list of strings. Answers `data[]` with `index`, `label`, `probs` and `num_classes`, from the model's [classification head](#classification-heads). `probs` is the softmax of the logits, the sigmoid for a single label, as the head's [problem type](#classification-heads) says. `label` names the most probable class. A model without a head answers 400, as the other kinds in [Pooling by kind of model](#pooling-by-kind-of-model). `truncate_prompt_tokens` keeps the last k tokens of each input, -1 the model's context. |
 | `POST /pooling` | vLLM's pooling shape. `task` is `embed` (the default), `token_embed`, `classify` or `token_classify`. `input` is a string or a list of strings. `embed` answers the pooled vector in `data[].data`, from the embeddings route. `token_embed` answers 1 vector per token as `[[...], ...]`, with `usage.total_tokens` the number of vectors. It also takes `messages`, as `/v1/embeddings` reads them. `classify` answers the class probabilities of each input, as `/classify` gives them. `token_classify` answers the class probabilities of each token. Another task answers 400. [Pooling by kind of model](#pooling-by-kind-of-model) gives what each model serves. |
 | `POST /v1/multi-vector` | Jina's multi-vector shape. Takes `model` and `input` (a list of strings, or a list of `{text: ...}` or `{image: ...}` objects). Answers `data[].embeddings` as `[[...], ...]` vectors, one per token. `usage.total_tokens` is the total number of vectors. |
 | `POST /tokenize` | vLLM's tokenizer. Takes a `prompt`, or chat `messages` rendered by the model's template (`add_generation_prompt`, `continue_final_message`, `chat_template_kwargs`, `tools`), with `add_special_tokens` and `return_token_strs`. Answers `count`, `max_model_len`, `tokens`, `token_strs`. |
@@ -128,8 +128,21 @@ It runs on the final hidden states of the loaded model.
 |---|---|---|---|
 | GGUF | `cls` followed by tanh, then `cls.output`, either one alone | `{architecture}.classifier.output_labels` | `{architecture}.pooling_type`: the mean for 1, the first token for 2, the last token otherwise |
 | safetensors | `score` or `classifier` | `id2label` of `config.json` | the last token |
+| BERT encoder, safetensors | `pooler.dense` followed by tanh, then `classifier` | `id2label` of `config.json` | the first token |
 
 A label without a name is called `LABEL_0`, `LABEL_1` and so on.
+
+The `problem_type` of `config.json` turns the logits into the scores of `probs` and `/score`, as vLLM does:
+
+| `problem_type` | Scores |
+|---|---|
+| `regression` | the logits |
+| `multi_label_classification` | the sigmoid of each logit |
+| `single_label_classification`, or none | the softmax of the logits, the sigmoid of a single logit |
+
+A BERT encoder checkpoint is claimed by its tensors and its `tokenizer.json`.
+Its layers attend over the whole input and are placed through `HeteroPlan` and the ladder.
+It answers the classify, score and pooling routes and writes no tokens.
 A `{base}ForSequenceClassification` checkpoint loads as `{base}ForCausalLM` with its head.
 
 A pair is written in the GGUF template `tokenizer.chat_template.rerank` when the file has one, with `{query}` and `{document}` replaced.
@@ -182,7 +195,8 @@ The same shape carries the 404 of a model that is not found.
 |---|---|---|---|---|
 | Language model without a head, GGUF or safetensors | 400, no head | cosine when it declares a pooling type, else `yes` against `no` when its vocabulary has both, else 400 | the last token's state | 1 vector per token |
 | Embedding model | 400, no head | cosine of the 2 embeddings | the pooled vector | 1 vector per token |
-| Model with a classification head | the head's classes | 1 label: the sigmoid of the logit, the pair read together. Several labels: 400 | the last token's state | 1 vector per token |
+| Model with a classification head | the head's classes | 1 label: the score of the logit, the pair read together. Several labels: 400 | the last token's state | 1 vector per token |
+| BERT encoder with a classification head | the head's classes | 1 label: the score of the logit, the pair read together. Several labels: 400 | the last token's state | 1 vector per token |
 | Generative reranker | 400, no head | `yes` against `no` | the last token's state | 1 vector per token |
 | [Multi-vector model](#multi-vector-models) | 400, no head | late interaction, for texts and page images | 1 vector per token | 1 vector per token |
 | Text-image pair (CLIP, SigLIP) | 400, no head | cosine of the texts | the text vector, or the image vector for an image | 400 |
