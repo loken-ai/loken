@@ -6,14 +6,15 @@
 //! | Traffic | Proof | A replay is refused by |
 //! |---|---|---|
 //! | Announcement | HMAC-SHA256 of the datagram and its time | a time outside the window, or not later than the last one of that node |
-//! | Peer HTTP call | HMAC-SHA256 of the method, the path, the forwarded marker, the body digest, the time and a nonce, in [`HEADER`] | a time outside the window, or a nonce seen within it |
-//! | Pipeline wire | a challenge and a response each way when the link opens | the fresh challenges of each side |
+//! | Peer HTTP call | the encrypted link, then HMAC-SHA256 of the method, the path, the forwarded marker, the body digest, the time and a nonce, in [`HEADER`] | a time outside the window, or a nonce seen within it |
+//! | Pipeline wire | the encrypted link | the fresh ephemeral keys of each side |
 //!
 //! The window is one gossip interval on each side of the receiving node's clock.
-//! A node without a secret signs nothing and checks nothing.
+//! A node without a secret signs nothing, checks nothing and encrypts nothing.
+//! [`super::cluster_link`] opens the encrypted links.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,6 +24,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 use super::cluster::FORWARDED_HEADER;
+use super::cluster_link::{self, Purpose, SealedPeer, WireStream};
 use super::model_copy::{BLOB_ROUTE, MANIFEST_ROUTE};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -30,13 +32,17 @@ type HmacSha256 = Hmac<Sha256>;
 /// The header that carries the proof of a peer HTTP call.
 pub const HEADER: &str = "x-loken-cluster-auth";
 
-/// The bytes of a key, a tag, a nonce and a challenge alike: the SHA-256 output size.
+/// The bytes of a key, a tag and a nonce alike: the SHA-256 output size.
 const LEN: usize = 32;
+
+/// The route a node asks a peer to reach it on.
+pub const REACH_ROUTE: &str = "/api/cluster/reach";
 
 /// The routes only nodes call.
 /// A request to one of them, or one carrying [`FORWARDED_HEADER`], is a peer call.
-pub const PEER_ROUTES: [&str; 7] = [
+pub const PEER_ROUTES: [&str; 8] = [
     "/api/cluster/state",
+    REACH_ROUTE,
     "/api/cluster/prefix",
     "/api/cluster/measure",
     "/api/cluster/prefill",
@@ -49,7 +55,8 @@ pub const PEER_ROUTES: [&str; 7] = [
 pub struct ClusterAuth {
     announce: [u8; LEN],
     call: [u8; LEN],
-    wire: [u8; LEN],
+    /// The pre-shared key of the encrypted links.
+    link: [u8; LEN],
     /// How far a message time may be from this node's clock, milliseconds.
     window_ms: u64,
     /// The time of the last announcement accepted from each node id.
@@ -159,12 +166,23 @@ impl ClusterAuth {
         Self {
             announce: derive(b"loken cluster announce", cluster, secret),
             call: derive(b"loken cluster call", cluster, secret),
-            wire: derive(b"loken cluster wire", cluster, secret),
+            link: derive(b"loken cluster link", cluster, secret),
             window_ms: gossip_interval_ms,
             announced: Mutex::new(HashMap::new()),
             nonces: Mutex::new(HashMap::new()),
             clock_warned: AtomicBool::new(false),
         }
+    }
+
+    /// The pre-shared key of the encrypted links.
+    pub fn link_key(&self) -> &[u8; LEN] {
+        &self.link
+    }
+
+    /// How far a message time may be from this node's clock.
+    /// It also bounds a handshake.
+    pub fn window(&self) -> Duration {
+        Duration::from_millis(self.window_ms)
     }
 
     /// Whether a message dated `time_ms` is within the window of `now_ms`.
@@ -335,58 +353,6 @@ impl ClusterAuth {
             req.headers_mut().insert(HEADER, v);
         }
     }
-
-    // -- Pipeline wire --------------------------------------------------------------------
-
-    /// Bound the reads of a handshake on `stream` to one window.
-    fn bound(&self, stream: &TcpStream) -> io::Result<()> {
-        let limit = Some(Duration::from_millis(self.window_ms)).filter(|d| !d.is_zero());
-        stream.set_read_timeout(limit)
-    }
-
-    /// Prove the secret to the node accepting `stream`, and check its proof.
-    ///
-    /// | Step | Bytes |
-    /// |---|---|
-    /// | to the acceptor | the challenge of this side |
-    /// | from the acceptor | its challenge, then the tag of `server` and both challenges |
-    /// | to the acceptor | the tag of `client` and both challenges |
-    pub fn open_wire(&self, stream: &mut TcpStream) -> io::Result<()> {
-        self.bound(stream)?;
-        let mine: [u8; LEN] = rand::random();
-        stream.write_all(&mine)?;
-        let mut answer = [0u8; 2 * LEN];
-        stream.read_exact(&mut answer)?;
-        let (theirs, tag) = answer.split_at(LEN);
-        if !verify(&self.wire, &[b"server", &mine, theirs], tag) {
-            return Err(refused("the peer does not hold the cluster secret"));
-        }
-        stream.write_all(&mac(&self.wire, &[b"client", &mine, theirs]))?;
-        stream.flush()?;
-        stream.set_read_timeout(None)
-    }
-
-    /// Check the proof of the node that opened `stream`, and prove the secret to it.
-    pub fn answer_wire(&self, stream: &mut TcpStream) -> io::Result<()> {
-        self.bound(stream)?;
-        let mut theirs = [0u8; LEN];
-        stream.read_exact(&mut theirs)?;
-        let mine: [u8; LEN] = rand::random();
-        let mut answer = mine.to_vec();
-        answer.extend_from_slice(&mac(&self.wire, &[b"server", &theirs, &mine]));
-        stream.write_all(&answer)?;
-        stream.flush()?;
-        let mut tag = [0u8; LEN];
-        stream.read_exact(&mut tag)?;
-        if !verify(&self.wire, &[b"client", &theirs, &mine], &tag) {
-            return Err(refused("the peer does not hold the cluster secret"));
-        }
-        stream.set_read_timeout(None)
-    }
-}
-
-fn refused(why: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, why)
 }
 
 fn forwarded_of(headers: &reqwest::header::HeaderMap) -> &str {
@@ -396,57 +362,112 @@ fn forwarded_of(headers: &reqwest::header::HeaderMap) -> &str {
         .unwrap_or("")
 }
 
-/// Send `builder`, signed when this process has a cluster secret.
-pub async fn send(builder: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+/// Why a call to a peer failed.
+#[derive(Debug)]
+pub enum SendError {
+    /// The HTTP request failed.
+    Request(reqwest::Error),
+    /// The encrypted link failed.
+    Link(io::Error),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SendError::Request(e) => e.fmt(f),
+            SendError::Link(e) => write!(f, "encrypted cluster link: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SendError {}
+
+impl From<reqwest::Error> for SendError {
+    fn from(e: reqwest::Error) -> Self {
+        SendError::Request(e)
+    }
+}
+
+/// Send `builder`, signed and encrypted when this process has a cluster secret.
+pub async fn send(builder: reqwest::RequestBuilder) -> Result<reqwest::Response, SendError> {
     let auth = current();
     send_with(builder, auth.as_deref()).await
 }
 
-/// Send `builder`, signed with `auth` when there is one.
+/// Send `builder`, signed and encrypted with `auth` when there is one.
 pub async fn send_with(
     builder: reqwest::RequestBuilder,
     auth: Option<&ClusterAuth>,
-) -> reqwest::Result<reqwest::Response> {
+) -> Result<reqwest::Response, SendError> {
     let (client, request) = builder.build_split();
     let mut request = request?;
-    if let Some(auth) = auth {
-        auth.sign_request(&mut request);
-    }
-    client.execute(request).await
+    let Some(auth) = auth else {
+        return Ok(client.execute(request).await?);
+    };
+    auth.sign_request(&mut request);
+    cluster_link::execute(auth, request)
+        .await
+        .map_err(SendError::Link)
 }
 
 /// [`send`] for a blocking request.
 pub fn send_blocking(
     builder: reqwest::blocking::RequestBuilder,
-) -> reqwest::Result<reqwest::blocking::Response> {
+) -> Result<reqwest::blocking::Response, SendError> {
     let (client, request) = builder.build_split();
     let mut request = request?;
-    if let Some(auth) = current() {
-        auth.sign_blocking(&mut request);
+    let Some(auth) = current() else {
+        return Ok(client.execute(request)?);
+    };
+    auth.sign_blocking(&mut request);
+    let mut sealed = reqwest::Request::new(request.method().clone(), request.url().clone());
+    *sealed.headers_mut() = request.headers().clone();
+    *sealed.timeout_mut() = request.timeout().copied();
+    if let Some(body) = request.body().and_then(|b| b.as_bytes()) {
+        *sealed.body_mut() = Some(reqwest::Body::from(body.to_vec()));
     }
-    client.execute(request)
+    let answer = futures::executor::block_on(cluster_link::execute(&auth, sealed))
+        .map_err(SendError::Link)?;
+    let answer: axum::http::Response<reqwest::Body> = answer.into();
+    Ok(reqwest::blocking::Response::from(answer))
 }
 
-/// Open a wire link to `addr`, authenticated when this process has a cluster secret.
-pub fn connect_wire(addr: std::net::SocketAddr) -> io::Result<TcpStream> {
+/// Open a wire link to `addr`, encrypted when this process has a cluster secret.
+pub fn connect_wire(addr: std::net::SocketAddr) -> io::Result<WireStream> {
+    connect_wire_with(addr, current().as_deref())
+}
+
+/// Open a wire link to `addr`, encrypted with `auth` when there is one.
+pub fn connect_wire_with(
+    addr: std::net::SocketAddr,
+    auth: Option<&ClusterAuth>,
+) -> io::Result<WireStream> {
     let mut stream = TcpStream::connect(addr)?;
-    if let Some(auth) = current() {
-        auth.open_wire(&mut stream)?;
-    }
-    Ok(stream)
+    let Some(auth) = auth else {
+        return Ok(WireStream::plain(stream));
+    };
+    let transport = cluster_link::open(&mut stream, Purpose::Wire, &auth.link, auth.window())?;
+    Ok(WireStream::sealed(stream, transport))
 }
 
-/// The next connection on `listener` whose peer holds the secret of `auth`.
-/// Without a secret, the next connection.
+/// The next connection on `listener` whose peer holds the secret of `auth`, encrypted.
+/// Without a secret, the next connection, in clear.
 /// A connection that fails the handshake is closed and the next one is awaited.
-pub fn accept_peer(listener: &TcpListener, auth: Option<&ClusterAuth>) -> io::Result<TcpStream> {
+pub fn accept_peer(listener: &TcpListener, auth: Option<&ClusterAuth>) -> io::Result<WireStream> {
     loop {
         let (mut stream, from) = listener.accept()?;
         let Some(auth) = auth else {
-            return Ok(stream);
+            return Ok(WireStream::plain(stream));
         };
-        match auth.answer_wire(&mut stream) {
-            Ok(()) => return Ok(stream),
+        let opened = cluster_link::answer(
+            &mut stream,
+            &[Purpose::Wire],
+            &auth.link,
+            auth.window(),
+            false,
+        );
+        match opened {
+            Ok((_, transport)) => return Ok(WireStream::sealed(stream, transport)),
             Err(e) => tracing::warn!("cluster wire: {from} refused: {e}"),
         }
     }
@@ -461,6 +482,9 @@ pub fn is_peer_call(path: &str, headers: &axum::http::HeaderMap) -> bool {
         })
 }
 
+/// Set once a peer call in clear was refused, so the next ones log at debug level.
+static IN_CLEAR_WARNED: AtomicBool = AtomicBool::new(false);
+
 /// The state of the layer that checks peer calls.
 #[derive(Clone)]
 struct PeerGuard {
@@ -469,7 +493,9 @@ struct PeerGuard {
     body_limit: usize,
 }
 
-/// `router` refusing every unsigned peer call when `auth` is set, unchanged otherwise.
+/// `router` refusing, when `auth` is set, every peer call that did not arrive on an encrypted
+/// link or carries no valid signature.
+/// Without `auth`, `router` unchanged.
 /// A body of a peer call is read whole, up to `body_limit` bytes, to check its digest.
 pub fn guard<S>(
     router: axum::Router<S>,
@@ -505,6 +531,19 @@ async fn check_peer_call(
         )
             .into_response()
     };
+    if request.extensions().get::<SealedPeer>().is_none() {
+        let why = "sent in clear: this node takes cluster calls only on the encrypted cluster \
+                   link, so the calling node runs a version without it and must be upgraded";
+        if !IN_CLEAR_WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!("cluster: a peer call was refused: {why}");
+        }
+        tracing::debug!("cluster: call refused: {why}");
+        return (
+            axum::http::StatusCode::UPGRADE_REQUIRED,
+            axum::Json(serde_json::json!({ "error": format!("cluster call refused: {why}") })),
+        )
+            .into_response();
+    }
     let now = wall_ms();
     let Some(proof) = request
         .headers()
@@ -557,8 +596,8 @@ mod tests {
     fn each_purpose_has_its_own_key() {
         let a = auth("s");
         assert_ne!(a.announce, a.call);
-        assert_ne!(a.call, a.wire);
-        assert_ne!(a.announce, a.wire);
+        assert_ne!(a.call, a.link);
+        assert_ne!(a.announce, a.link);
         assert_ne!(a.call, ClusterAuth::new("dev", "s", 1000).call);
         assert_ne!(a.call, auth("t").call);
     }
@@ -675,97 +714,46 @@ mod tests {
         assert!(found >= 5, "found only {found} routes");
     }
 
-    /// A forwarded request needs the signature, a client's own request does not, and a
-    /// signed request sent twice is refused the second time.
+    /// On the encrypted link, a forwarded request needs the signature, a client's own request
+    /// does not, and a signed request sent twice is refused the second time.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_forwarded_request_is_served_only_when_signed() {
         let echo = |body: axum::body::Bytes| async move { body };
+        let secret = Arc::new(auth("s"));
         let app = guard(
             axum::Router::new().route("/api/generate", axum::routing::post(echo)),
-            Some(Arc::new(auth("s"))),
+            Some(secret.clone()),
             1 << 20,
         );
         let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api/generate", port.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(port, app).await.unwrap() });
+        let server = Arc::new(cluster_link::LinkServer {
+            router: app.clone(),
+            auth: secret.clone(),
+            cluster: None,
+        });
+        let listener = cluster_link::ClusterListener::new(port, server).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::new();
         let post = || client.post(&url).body("{\"prompt\":\"hi\"}");
 
         let own = post().send().await.unwrap();
         assert_eq!(own.status(), reqwest::StatusCode::OK);
-        let unsigned = post().header(FORWARDED_HEADER, "1").send().await.unwrap();
-        assert_eq!(unsigned.status(), reqwest::StatusCode::UNAUTHORIZED);
-        let wrong = send_with(post().header(FORWARDED_HEADER, "1"), Some(&auth("t")))
+        let (_, unsigned) = post().header(FORWARDED_HEADER, "1").build_split();
+        let unsigned = cluster_link::execute(&secret, unsigned.unwrap())
             .await
             .unwrap();
-        assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(unsigned.status(), reqwest::StatusCode::UNAUTHORIZED);
 
         let (_, signed) = post().header(FORWARDED_HEADER, "1").build_split();
         let mut signed = signed.unwrap();
-        auth("s").sign_request(&mut signed);
+        secret.sign_request(&mut signed);
         let replay = signed.try_clone().unwrap();
-        let first = client.execute(signed).await.unwrap();
+        let first = cluster_link::execute(&secret, signed).await.unwrap();
         assert_eq!(first.status(), reqwest::StatusCode::OK);
         assert_eq!(first.text().await.unwrap(), "{\"prompt\":\"hi\"}");
-        let again = client.execute(replay).await.unwrap();
+        let again = cluster_link::execute(&secret, replay).await.unwrap();
         assert_eq!(again.status(), reqwest::StatusCode::UNAUTHORIZED);
-    }
-
-    #[test]
-    fn the_wire_opens_between_nodes_that_share_the_secret() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            auth("s").answer_wire(&mut s).map(|_| s)
-        });
-        let mut client = TcpStream::connect(addr).unwrap();
-        auth("s").open_wire(&mut client).unwrap();
-        let mut accepted = server.join().unwrap().unwrap();
-        client.write_all(b"frame").unwrap();
-        let mut got = [0u8; 5];
-        accepted.read_exact(&mut got).unwrap();
-        assert_eq!(&got, b"frame");
-    }
-
-    #[test]
-    fn the_wire_refuses_a_wrong_secret_on_both_ends() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            auth("s").answer_wire(&mut s)
-        });
-        let mut client = TcpStream::connect(addr).unwrap();
-        let opened = auth("wrong").open_wire(&mut client);
-        assert_eq!(opened.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        drop(client);
-        assert!(server.join().unwrap().is_err());
-    }
-
-    /// A connection without the secret is closed, and the node that holds it is served next.
-    #[test]
-    fn a_segment_waits_for_a_node_that_holds_the_secret() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let mut s = accept_peer(&listener, Some(&auth("s"))).unwrap();
-            let mut got = [0u8; 4];
-            s.read_exact(&mut got).unwrap();
-            got
-        });
-        // A node without the secret sends a frame at once.
-        let mut stranger = TcpStream::connect(addr).unwrap();
-        stranger.write_all(&[0u8; 2 * LEN]).unwrap();
-        let mut answer = Vec::new();
-        let _ = stranger.read_to_end(&mut answer);
-        let mut wrong = TcpStream::connect(addr).unwrap();
-        assert!(auth("t").open_wire(&mut wrong).is_err());
-        drop(wrong);
-        let mut right = TcpStream::connect(addr).unwrap();
-        auth("s").open_wire(&mut right).unwrap();
-        right.write_all(b"ok!!").unwrap();
-        assert_eq!(&server.join().unwrap(), b"ok!!");
     }
 
     /// A call signed by lokpit for fixed inputs is accepted.

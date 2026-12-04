@@ -37,6 +37,9 @@ memmap2 = "0.9"
 
 # Networking
 reqwest = { version = "0.13", features = ["json", "blocking", "stream", "multipart"] }
+# The HTTP/2 connections the encrypted cluster link carries.
+hyper = { version = "1", features = ["client", "server", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 # Time
 jiff = { version = "0.2.39", default-features = false, features = ["std"] }
@@ -51,6 +54,10 @@ rand = "0.10"
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
+# X25519, ChaCha20-Poly1305 and BLAKE2s, for the encrypted cluster link.
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+blake2 = "0.10.6"
 
 # CLI
 clap = { version = "4.5", features = ["derive"] }

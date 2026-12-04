@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use super::cluster::{Cluster, FORWARDED_HEADER};
 use super::cluster_auth::{self, ClusterAuth};
+use super::cluster_link;
 use super::discovery::{self, Announcement, PeerBook};
 use super::membership::NodeState;
 use super::routing::NodeRates;
@@ -186,21 +187,103 @@ pub fn spawn_discovery(
     });
 }
 
+/// Whether the node `node_id` answers at `endpoint`, asked by that node.
+/// A node that answers is polled from now on.
+pub async fn answer_reach(
+    auth: &ClusterAuth,
+    cluster: &Cluster,
+    node_id: &str,
+    endpoint: &str,
+) -> bool {
+    let reached = cluster_link::probe(auth, endpoint, node_id).await;
+    if reached {
+        cluster.adopt_peer(node_id, endpoint);
+    }
+    reached
+}
+
+/// Ask the peer at `peer` to reach this node at `endpoint`.
+/// A peer that cannot gets a tunnel from this node, held until it closes.
+async fn reach_out(
+    auth: Arc<ClusterAuth>,
+    peer: String,
+    me: String,
+    endpoint: String,
+    interval: Duration,
+) {
+    // The peer probes for at most one interval, and the call takes one more.
+    let asked = cluster_auth::send_with(
+        reqwest::Client::new()
+            .post(format!(
+                "{}{}",
+                peer.trim_end_matches('/'),
+                cluster_auth::REACH_ROUTE
+            ))
+            .timeout(2 * interval)
+            .json(&serde_json::json!({ "node_id": me, "endpoint": endpoint })),
+        Some(&auth),
+    )
+    .await;
+    let reachable = match asked {
+        Ok(r) if r.status().is_success() => r
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("reachable")?.as_bool()),
+        Ok(r) => {
+            tracing::debug!("cluster: {peer} answered the reach check {}", r.status());
+            None
+        }
+        Err(e) => {
+            tracing::debug!("cluster: {peer} not asked to reach this node: {e}");
+            None
+        }
+    };
+    match reachable {
+        // The peer polls this node on its next round; 2 rounds cover the one in flight.
+        Some(true) => tokio::time::sleep(2 * interval).await,
+        Some(false) => {
+            let Some(server) = cluster_link::server() else {
+                return;
+            };
+            tracing::info!(
+                "cluster: {peer} cannot reach this node at {endpoint}; holding a tunnel to it"
+            );
+            match cluster_link::hold_tunnel(&auth, &peer, &me, &endpoint, server.router.clone())
+                .await
+            {
+                Ok(()) => tracing::info!("cluster: the tunnel to {peer} closed"),
+                Err(e) => tracing::warn!("cluster: the tunnel to {peer} failed: {e}"),
+            }
+        }
+        None => {}
+    }
+}
+
 /// Poll every known peer on a timer.
+///
+/// A peer whose report does not list this node is asked to reach it at `advertise`.
+/// A peer that cannot gets a tunnel from this node.
+/// This needs a cluster secret.
 pub fn spawn_gossip(
     cluster: Arc<Cluster>,
     book: Arc<std::sync::Mutex<PeerBook>>,
     started: Instant,
+    advertise: String,
 ) {
     let interval = Duration::from_millis(cluster.config.gossip_interval_ms);
+    cluster.attach_book(book.clone());
     tokio::spawn(async move {
         let client = reqwest::Client::new();
+        // The reach check, then the tunnel, of each peer, by its endpoint.
+        let mut reaching: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
         loop {
             tokio::time::sleep(interval).await;
             let urls = book.lock().unwrap_or_else(|e| e.into_inner()).endpoints();
             for url in urls {
                 match poll_peer(&client, &url).await {
                     Ok((report, rtt)) => {
+                        let lists_me = report.peer_rtt_ms.contains_key(&cluster.config.node_id);
                         let per_model: std::collections::HashMap<String, NodeRates> = report
                             .rates_by_model
                             .iter()
@@ -235,6 +318,21 @@ pub fn spawn_gossip(
                             cost_by_model,
                             rtt,
                         );
+                        let Some(auth) = cluster_auth::current() else {
+                            continue;
+                        };
+                        let busy = reaching.get(&url).is_some_and(|t| !t.is_finished());
+                        if lists_me || busy || advertise.is_empty() {
+                            continue;
+                        }
+                        let task = tokio::spawn(reach_out(
+                            auth,
+                            url.clone(),
+                            cluster.config.node_id.clone(),
+                            advertise.clone(),
+                            interval,
+                        ));
+                        reaching.insert(url, task);
                     }
                     // Not an error to report loudly: a peer that is down is exactly what the
                     // detector is for, and it will notice through the silence.

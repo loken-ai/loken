@@ -273,8 +273,8 @@ mod tests {
         }
     }
 
-    /// A node with a cluster secret refuses a peer call without its signature, or signed with
-    /// another secret, and serves a signed one.
+    /// A node with a cluster secret refuses a peer call in clear, or on a link of another
+    /// secret, and serves one on a link of its secret.
     /// A route that is not a peer route stays open.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_peer_route_serves_only_calls_signed_with_the_secret() {
@@ -290,21 +290,27 @@ mod tests {
             hf.to_string_lossy().into_owned(),
         );
         let secret = |s: &str| ClusterAuth::new("prod", s, 1000);
-        let guarded = cluster_auth::guard(
-            state.create_router(),
-            Some(Arc::new(secret("s3"))),
-            usize::MAX,
-        );
-        let url = serve(guarded).await;
+        let auth = Arc::new(secret("s3"));
+        let guarded = cluster_auth::guard(state.create_router(), Some(auth.clone()), usize::MAX);
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", port.local_addr().unwrap());
+        let server = Arc::new(crate::distributed::cluster_link::LinkServer {
+            router: guarded.clone(),
+            auth,
+            cluster: None,
+        });
+        let listener =
+            crate::distributed::cluster_link::ClusterListener::new(port, server).unwrap();
+        tokio::spawn(async move { axum::serve(listener, guarded).await.unwrap() });
         let node = OllamaManager::with_dirs(vec![empty.clone()]);
 
-        let unsigned = reqwest::Client::new()
+        let in_clear = reqwest::Client::new()
             .post(format!("{url}{MANIFEST_ROUTE}"))
             .json(&serde_json::json!({ "model": format!("{NAME}:{TAG}") }))
             .send()
             .await
             .unwrap();
-        assert_eq!(unsigned.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(in_clear.status(), reqwest::StatusCode::UPGRADE_REQUIRED);
         let peers = std::slice::from_ref(&url);
         assert!(copy_from_peers(&node, NAME, TAG, peers, None, None)
             .await

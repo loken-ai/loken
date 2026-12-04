@@ -86,7 +86,7 @@ Major, by state then by priority:
 | Speech from a style vector | Audio | A speech model whose voice is a style tensor and whose decoder is an inverse STFT speaks English, French, Spanish, Hindi, Italian and Portuguese through the speech route, its voice the same from one request to the next and its output within the bounds of the acceptance table. | Planned |
 | A cluster that survives a node | Cluster | When a machine drops out mid-request, the others finish the request. | Done |
 | Routing across loken nodes | Cluster | One model name sends each request to the loken node that serves it best by load, speed and energy, to the node that already holds its conversation's KV, and to another node when one fails. | Planned |
-| A cluster across networks | Cluster | Machines on different networks, even behind NAT, form one cluster over an encrypted link. | Planned |
+| A cluster across networks | Cluster | Machines on different networks, even behind NAT, form one cluster over an encrypted link. | Partial |
 | Tensor parallelism across machines | Cluster | A layer split across the cards of several machines runs faster than the layer cut alone. | Planned |
 | More weight formats | Models | GPTQ, AWQ and BitsAndBytes checkpoints load and answer as the reference implementation does. | Done |
 | Mistral 4 Large | Models | The published Mistral 4 Large checkpoint loads and answers as the reference implementation does. | Partial |

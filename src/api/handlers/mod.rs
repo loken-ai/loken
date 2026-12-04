@@ -2602,7 +2602,7 @@ impl APIServer {
                         .json(&serde_json::json!({ "model": model_id })),
                 )
                 .await
-                .and_then(|r| r.error_for_status());
+                .and_then(|r| r.error_for_status().map_err(Into::into));
                 match reply {
                     Ok(_) => info!("cluster auto-tune {model_id}: {node} measured its layers"),
                     Err(e) => {
@@ -3332,6 +3332,7 @@ impl APIServer {
             .route("/api/distributed/devices", axum::routing::get(list_devices))
             .route("/api/cluster/state", axum::routing::get(cluster_state))
             .route("/api/cluster/prefix", axum::routing::post(cluster_prefix))
+            .route("/api/cluster/reach", axum::routing::post(cluster_reach))
             .route("/api/cluster/peers", axum::routing::get(cluster_peers))
             .route(
                 crate::distributed::model_copy::MANIFEST_ROUTE,

@@ -33,7 +33,7 @@ Without a `[cluster]` section no cluster path runs.
 | `join` | `[]` | Seed URLs of peers. Discovery adds to the list. A node routes and plans only when `join` is not empty. |
 | `gossip_interval_ms` | `1000` | Period of the state poll and of the multicast announcement. |
 | `min_speedup` | `1.15` | A request moves to a peer only when the peer's predicted completion is this many times faster. |
-| `secret` | unset | The secret every node of the cluster holds. See [Authentication](#authentication). |
+| `secret` | unset | The secret every node of the cluster holds. See [Authentication](#authentication) and [Encryption](#encryption). |
 
 ## Authentication
 
@@ -44,8 +44,8 @@ A node with a secret sends and accepts no unsigned cluster traffic.
 | Traffic | Proof | Refused |
 |---|---|---|
 | Announcement | 2 fields after `endpoint`: the time in milliseconds and an HMAC-SHA256 of the datagram up to that time | A missing or wrong tag. A time more than one `gossip_interval_ms` from the receiver's clock. A time not later than the last announcement of the same `node_id`. |
-| Peer HTTP call | The header `x-loken-cluster-auth`: the time in milliseconds, a random nonce and an HMAC-SHA256 of the method, the path, the `x-loken-forwarded` value, the SHA-256 of the body, the time and the nonce | `401` for a missing or wrong header, a time more than one `gossip_interval_ms` from the receiver's clock, or a nonce already accepted within that window. |
-| Pipeline wire | A challenge and a response each way when the link opens, before any frame | The link is closed. A segment then waits for the next connection. |
+| Peer HTTP call | The [encrypted link](#encryption), then the header `x-loken-cluster-auth`: the time in milliseconds, a random nonce and an HMAC-SHA256 of the method, the path, the `x-loken-forwarded` value, the SHA-256 of the body, the time and the nonce | `426` for a call in clear. `401` for a missing or wrong header, a time more than one `gossip_interval_ms` from the receiver's clock, or a nonce already accepted within that window. |
+| Pipeline wire | The [encrypted link](#encryption), before any frame | The link is closed. A segment then waits for the next connection. |
 
 A peer call is a request to a route between nodes, or a request that carries `x-loken-forwarded`.
 `GET /api/cluster/peers` and the other routes stay as they are.
@@ -61,7 +61,59 @@ The first signed message refused for its time logs the offset once.
 |---|---|
 | `secret` in a file that others can read | The node does not start and asks for `chmod 600`. |
 | An empty secret | The node does not start. |
-| No secret | The cluster works unauthenticated, and the node logs a warning at start. |
+| No secret | The cluster works unauthenticated and in clear, and the node logs a warning at start. |
+
+## Encryption
+
+A cluster with a secret encrypts every peer call and every pipeline wire.
+The key of the link comes from the secret, and nothing else is configured.
+
+| Part | Behaviour |
+|---|---|
+| Construction | The pattern `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s` of the Noise Protocol Framework, revision 34. |
+| Pre-shared key | The SHA-256 of `loken cluster link`, the cluster name and the secret. |
+| Handshake | Each side sends 1 message with a fresh X25519 key. The pre-shared key and the agreement of both keys derive the keys of the link. |
+| Messages | ChaCha20-Poly1305, with a key and a counter for each direction. A message is at most 65535 bytes, behind a 2-byte length. |
+| Peer calls | HTTP/2 on a link to the HTTP port of the peer. A node keeps 1 link per peer and sends every call on it. |
+| Pipeline wire | The frames travel on a link to the wire port of the next segment. |
+| Announcements | Signed as before, and sent in clear. |
+
+A link opens with the 8 bytes `LOKENLK1` and 1 byte that names what it carries.
+The HTTP port reads them to tell a link from the request of a client.
+The request of a client reaches the API as before.
+
+| Refused | What the nodes log or answer |
+|---|---|
+| A peer call in clear to a node with a secret | `426`: the call was sent in clear, and the calling node runs a version without the link. The called node logs it once as a warning. |
+| A link of another secret | The node that opened it logs that the peer holds another cluster secret. |
+| A call to a node without the link | The calling node logs that the peer answered in clear HTTP. |
+| A wire opened in clear | The segment logs that the peer opened the link in clear, closes it and waits for the next connection. |
+| A message changed on the way | Its tag does not match, and the link is closed. |
+
+A tool that polls `/api/cluster/state` in clear gets `426` from a node with a secret.
+
+## Behind NAT
+
+A node that its peers cannot reach still joins the cluster.
+It needs the cluster secret and a reachable peer in `join`.
+
+1. The node polls each peer, as every node does.
+   The report of a peer lists the nodes that peer polls, in its round trips.
+2. The node asks a peer that does not list it to reach it, on `POST /api/cluster/reach`, at its `advertise` endpoint.
+3. The peer opens a link to that endpoint and asks `/api/cluster/state` within one `gossip_interval_ms`.
+   The `node_id` of the answer must be the node's.
+4. A peer that reaches the node polls it from then on.
+5. A peer that cannot answers `reachable: false`.
+   The node then opens a tunnel: a link from the node to the HTTP port of the peer.
+6. On the tunnel, the peer sends its calls to the node, and the node serves them with its own API.
+   The peer sends every call for the host and port of the node's endpoint on the tunnel: its polls, the requests it forwards and the calls of a cut.
+7. A tunnel that closes opens again after the next poll that does not list the node.
+
+| Case | Behaviour |
+|---|---|
+| No secret | No reach check and no tunnel. |
+| Several peers | Each peer in the node's `join` that cannot reach it gets a tunnel of its own. A peer that the node does not poll does not reach it. |
+| A pipeline segment behind NAT | The wire to it is not opened: the head connects to the wire port of the next segment. The head logs `pipeline not formed` and serves alone. |
 
 ## Routes
 
@@ -73,14 +125,15 @@ Peers send no key, so a node with `require_auth` on refuses their polls.
 | `GET /api/cluster/state` | none | What this node publishes: `node_id`, `models` resident, `serves` (what it could load), `load`, `busy`, `lanes`, `devices`, `cards` (bytes each card admits whole), measured rates, `prefix_blocks`, the cost of a layer per model, the bytes its cards carry per model, the round trips it timed to its peers, the tokens of the sequence its resident cache holds per model, and how many of them a kept copy brings back. |
 | `GET /api/cluster/peers` | none | `clustered` and `peers`. Each peer has `node_id`, `endpoint`, `alive`, `phi`, `rtt_ms`, `is_self` and `state`. |
 | `POST /api/cluster/prefix` | `model`, `prompt` | `cached_tokens`: how many tokens of the prompt this node holds, in its resident cache or in a conversation state it keeps. `resident_shared_tokens`: how many tokens the prompt shares with the sequence its resident cache holds. A model that is not resident answers 0 for both. |
+| `POST /api/cluster/reach` | `node_id`, `endpoint` | `reachable`: whether this node reached that node at that endpoint within one `gossip_interval_ms`. A node reached is polled from then on. A node without a secret answers `400`. See [Behind NAT](#behind-nat). |
 | `POST /api/cluster/measure` | `model` | `card_ms`, `host_ms`, `card_bytes`: what a layer of the model costs on this node. A head that plans the cut of a dense model asks it of a peer that has no cost for the model yet. |
 | `POST /api/cluster/prefill` | `model`, `prompt` | `application/octet-stream`: the KV cache after reading the prompt, which the asking node imports and decodes from. A node whose `Accept` names `application/vnd.loken.prefill-stream` gets lines of JSON instead: `done` and `total` as the reading goes, then `handover` with the byte length of the KV cache that follows. A failed reading sends `error`. |
 | `POST /api/cluster/manifest` | `model` | The manifest of an Ollama model this node lists. A model it does not list answers `404`. |
 | `GET /api/cluster/blobs/{digest}` | an optional `Range` | The bytes of a blob that a listed model's manifest names. A `Range` answers `206` with the bytes asked for. A digest that is not `sha256:` and 64 hex digits, or that no listed manifest names, answers `404`. |
 | `POST /api/pipeline/tail` | `model`, `from`, `to`, `next`, `context` | `port`: the wire port. The node serves layers `[from, to)` and relays to `next`, a `host:port`, unless it holds the last segment. |
 
-`state`, `prefix`, `measure`, `prefill`, `manifest`, `blobs` and `pipeline/tail` are calls between nodes.  
-With a cluster secret, they answer `401` to a call without its signature, see [Authentication](#authentication).  
+`state`, `reach`, `prefix`, `measure`, `prefill`, `manifest`, `blobs` and `pipeline/tail` are calls between nodes.  
+With a cluster secret, they answer `426` to a call in clear and `401` to a call without its signature, see [Authentication](#authentication).  
 `GET /api/tags` lists the models of the peers beside the local ones, each under `node`.
 
 ## Discovery and membership
@@ -256,7 +309,7 @@ A cut model gives up its block draft and decodes without it.
 Control traffic is HTTP and JSON.  
 Activations travel on a persistent TCP connection in binary frames.
 A tail opens its wire port on every interface at a port the system assigns, and returns it from `/api/pipeline/tail`.
-With a cluster secret, a link opens with a challenge and a response each way, see [Authentication](#authentication).
+With a cluster secret, the connection is an encrypted link, see [Encryption](#encryption).
 
 A frame is little endian:
 

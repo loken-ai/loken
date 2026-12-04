@@ -203,6 +203,7 @@ pub(super) fn pull_prompt_from_peer(
     let reply = reqwest::blocking::Client::builder()
         .timeout(None)
         .build()
+        .map_err(crate::distributed::cluster_auth::SendError::from)
         .and_then(|client| {
             crate::distributed::cluster_auth::send_blocking(
                 client
@@ -217,7 +218,7 @@ pub(super) fn pull_prompt_from_peer(
                     .json(&serde_json::json!({ "model": model_name, "prompt": prompt })),
             )
         })
-        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.error_for_status().map_err(Into::into))
         .map_err(|e| e.to_string())
         .and_then(|r| {
             let streamed = r

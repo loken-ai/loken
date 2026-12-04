@@ -70,6 +70,7 @@
 //!    A segment of a build without narrowed forms answers the probe with a failure, and the
 //!    head then sends every boundary as computed.
 
+use crate::distributed::cluster_link::WireStream;
 use crate::distributed::wire::{read_frame, write_frame, FrameHeader, WireDType};
 use crate::distributed::wire_link::WireLink;
 use crate::inference::engine::llm_engine::{Fidelity, QualityLevel};
@@ -78,7 +79,7 @@ use crate::inference::generic_transformer::{GenericHeteroTransformer, Refusal, S
 use crate::tensor::{DType, Device, Tensor};
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener};
 use std::time::{Duration, Instant};
 
 /// The operation of a `Q8` frame that cuts the KV caches back.
@@ -1135,8 +1136,8 @@ enum Stream {
 /// The link to the segment after this one: frames go down it, and their answers come back on it
 /// to the thread that relays them to the head.
 struct Down {
-    writer: BufWriter<TcpStream>,
-    closer: TcpStream,
+    writer: BufWriter<WireStream>,
+    closer: WireStream,
 }
 
 impl Down {
@@ -1517,7 +1518,7 @@ fn run_boundary(
 ///
 /// A thread of its own reads the answers as they come and queues them.
 /// So the segment after this one never waits on a head that reads its answers late.
-fn relay_answers(from: TcpStream, to: TcpStream) {
+fn relay_answers(from: WireStream, to: WireStream) {
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut reader = BufReader::new(from);

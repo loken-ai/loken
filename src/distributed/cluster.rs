@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use super::discovery::PeerBook;
 use super::membership::{Membership, NodeId, NodeState};
 use super::routing::{choose, NodeRates, PrefixAnswer, RequestShape};
 
@@ -113,9 +114,34 @@ pub struct Cluster {
     /// still is - it gossips, it publishes fine rates, and being fast at failing makes it
     /// the MOST attractive candidate. So a refusal is remembered separately from a silence.
     penalised: Mutex<HashMap<NodeId, u64>>,
+    /// The peers the gossip polls, once the gossip runs.
+    book: std::sync::OnceLock<Arc<Mutex<PeerBook>>>,
 }
 
 impl Cluster {
+    /// Make `book` the peers the gossip polls and [`Self::adopt_peer`] adds to.
+    pub fn attach_book(&self, book: Arc<Mutex<PeerBook>>) {
+        let _ = self.book.set(book);
+    }
+
+    /// Poll the node `node_id` at `endpoint` from now on.
+    /// A node that asks to be reached, or opens a tunnel, is taken in this way.
+    pub fn adopt_peer(&self, node_id: &str, endpoint: &str) {
+        if node_id == self.config.node_id {
+            return;
+        }
+        let Some(book) = self.book.get() else {
+            return;
+        };
+        if book
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adopt(node_id, endpoint)
+        {
+            tracing::info!("cluster: {node_id} joined at {endpoint}");
+        }
+    }
+
     pub fn new(config: ClusterConfig) -> Arc<Self> {
         Arc::new(Self {
             members: Mutex::new(Membership::new(config.gossip_interval_ms as f64)),
@@ -127,6 +153,7 @@ impl Cluster {
             urls: Mutex::new(HashMap::new()),
             sent_since_report: Mutex::new(HashMap::new()),
             local: Mutex::new(NodeState::default()),
+            book: std::sync::OnceLock::new(),
             config,
         })
     }

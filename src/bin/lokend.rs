@@ -367,6 +367,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             //
             // Absent section = this node runs alone and nothing below happens, which is what
             // keeps the single-machine path exactly what it was.
+            // The cluster the HTTP port hands the tunnels of its peers to.
+            let mut cluster_of_links = None;
             if let Some(cc) = config.cluster.clone() {
                 use loken::distributed::{cluster, cluster_auth, cluster_runtime, discovery};
                 // A node id nobody had to type: the hostname is already unique on a network
@@ -423,7 +425,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::time::Duration::from_millis(cc.gossip_interval_ms),
                     auth,
                 );
-                cluster_runtime::spawn_gossip(handle, book, api_server.cluster_started());
+                cluster_of_links = Some(handle.clone());
+                cluster_runtime::spawn_gossip(
+                    handle,
+                    book,
+                    api_server.cluster_started(),
+                    advertise.clone(),
+                );
                 info!(
                     "🌐 Cluster '{}' as {node_id}, advertising {advertise}, {} seed(s), \
                      hand-over above {:.2}x",
@@ -531,13 +539,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 took.as_millis()
             );
 
-            let listener = tokio::net::TcpListener::bind(format!("{host}:{}", port))
-                .await?
-                .tap_io(|stream| {
-                    if let Err(e) = stream.set_nodelay(true) {
-                        tracing::debug!("set_nodelay on incoming connection failed: {e:#}");
-                    }
-                });
+            let bound = tokio::net::TcpListener::bind(format!("{host}:{}", port)).await?;
+            // A node with a cluster secret takes the encrypted links of its peers on this port.
+            // Every other connection reaches the router as before.
+            use std::future::IntoFuture;
+            let serving: std::pin::Pin<
+                Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>,
+            > = match loken::distributed::cluster_auth::current() {
+                Some(auth) => {
+                    use loken::distributed::cluster_link;
+                    let server = std::sync::Arc::new(cluster_link::LinkServer {
+                        router: router.clone(),
+                        auth,
+                        cluster: cluster_of_links,
+                    });
+                    cluster_link::install_server(server.clone());
+                    let listener = cluster_link::ClusterListener::new(bound, server)?;
+                    Box::pin(
+                        axum::serve(listener, router)
+                            .with_graceful_shutdown(shutdown_signal())
+                            .into_future(),
+                    )
+                }
+                None => {
+                    let listener = bound.tap_io(|stream| {
+                        if let Err(e) = stream.set_nodelay(true) {
+                            tracing::debug!("set_nodelay on incoming connection failed: {e:#}");
+                        }
+                    });
+                    Box::pin(
+                        axum::serve(listener, router)
+                            .with_graceful_shutdown(shutdown_signal())
+                            .into_future(),
+                    )
+                }
+            };
 
             info!("Server listening on http://{host}:{}", port);
             info!("Ollama-compatible endpoints:");
@@ -590,8 +626,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let drained = drain_when_idle(api_server.clone());
             tokio::pin!(drained);
             tokio::select! {
-                r = axum::serve(listener, router)
-                    .with_graceful_shutdown(shutdown_signal()) => r?,
+                r = serving => r?,
                 () = &mut drained => info!(
                     "no work left in flight; exiting without waiting for open connections"
                 ),

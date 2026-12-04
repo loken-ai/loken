@@ -6,6 +6,8 @@
 pub mod auto_tune;
 pub mod cluster;
 pub mod cluster_auth;
+pub mod cluster_link;
+pub mod cluster_noise;
 pub mod cluster_runtime;
 pub mod cut_plan;
 pub mod device_manager;
@@ -59,10 +61,12 @@ mod wiring_gate {
     ///
     /// One table, not two: a module that appears in neither list is the case a pair of tables
     /// lets through.
-    const MODULES: [(&str, &str, bool); 24] = [
+    const MODULES: [(&str, &str, bool); 26] = [
         ("auto_tune", "auto_distribution", true),
         ("cluster", "distributed::cluster::", true),
         ("cluster_auth", "cluster_auth::", true),
+        ("cluster_link", "cluster_link::", true),
+        ("cluster_noise", "cluster_noise::", true),
         ("cluster_runtime", "cluster_runtime::", true),
         ("cut_plan", "CutPlan", false),
         ("device_manager", "DeviceManager", true),

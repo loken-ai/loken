@@ -804,6 +804,39 @@ pub(crate) async fn cluster_peers(
 }
 
 #[derive(serde::Deserialize)]
+pub(crate) struct ClusterReachRequest {
+    pub node_id: String,
+    pub endpoint: String,
+}
+
+/// Whether this node reaches the asking node at the endpoint it announces
+/// (POST /api/cluster/reach).
+/// A node that is reached is polled from now on.
+/// A node that is not opens a tunnel to this one.
+/// Not an operator endpoint: it is the cluster talking to itself.
+pub(crate) async fn cluster_reach(
+    State(state): State<APIServer>,
+    Json(req): Json<ClusterReachRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(cluster) = state.cluster_handle() else {
+        return Err(ApiError::NotFound("this node is in no cluster".into()));
+    };
+    let Some(auth) = crate::distributed::cluster_auth::current() else {
+        return Err(ApiError::Validation(
+            "this node has no cluster secret, and a tunnel needs one".into(),
+        ));
+    };
+    let reachable = crate::distributed::cluster_runtime::answer_reach(
+        &auth,
+        cluster,
+        &req.node_id,
+        &req.endpoint,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "reachable": reachable })))
+}
+
+#[derive(serde::Deserialize)]
 pub(crate) struct ClusterManifestRequest {
     pub model: String,
 }

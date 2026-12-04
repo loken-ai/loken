@@ -25,12 +25,13 @@ use std::collections::VecDeque;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
 
+use super::cluster_link::WireStream;
 use super::wire::{read_frame, write_frame, FrameHeader};
 
 /// One end of a persistent link to a peer.
 pub struct WireLink {
-    reader: BufReader<TcpStream>,
-    writer: BufWriter<TcpStream>,
+    reader: BufReader<WireStream>,
+    writer: BufWriter<WireStream>,
     next_request_id: u64,
     /// The ids of the frames posted whose reply is not received yet, oldest first.
     awaited: VecDeque<u64>,
@@ -43,8 +44,9 @@ impl WireLink {
         Self::from_stream(s)
     }
 
-    /// Adopt an accepted or connected socket.
-    pub fn from_stream(s: TcpStream) -> io::Result<Self> {
+    /// Adopt an accepted or connected socket, in clear or encrypted.
+    pub fn from_stream(s: impl Into<WireStream>) -> io::Result<Self> {
+        let s = s.into();
         // An activation is small and latency-bound: waiting 40 ms for the kernel to fill a
         // segment would dominate a round trip that should take microseconds.
         s.set_nodelay(true)?;
@@ -176,10 +178,11 @@ impl WireLink {
 /// `handler` receives what arrived and returns what to send back; it keeps the request id, so
 /// the correlation is the transport's business rather than the caller's.
 /// A handler that returns `None` sends nothing back for that frame.
-pub fn serve_connection<F>(stream: TcpStream, mut handler: F) -> io::Result<()>
+pub fn serve_connection<F>(stream: impl Into<WireStream>, mut handler: F) -> io::Result<()>
 where
     F: FnMut(&FrameHeader, &[u8]) -> Option<(FrameHeader, Vec<u8>)>,
 {
+    let stream = stream.into();
     stream.set_nodelay(true)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = BufWriter::new(stream);

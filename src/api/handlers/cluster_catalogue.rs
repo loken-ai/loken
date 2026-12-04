@@ -36,16 +36,17 @@ pub(crate) async fn peer_models(
     if peers.is_empty() {
         return Vec::new();
     }
-    let client = match reqwest::Client::builder().timeout(PEER_TIMEOUT).build() {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
+    let client = reqwest::Client::new();
     let asks = peers.into_iter().map(|(node, endpoint)| {
         let client = client.clone();
         async move {
             let url = format!("{}/api/tags", endpoint.trim_end_matches('/'));
+            // The encrypted link applies a timeout set on the request.
             let answer = crate::distributed::cluster_auth::send(
-                client.get(&url).header(FORWARDED_HEADER, "1"),
+                client
+                    .get(&url)
+                    .timeout(PEER_TIMEOUT)
+                    .header(FORWARDED_HEADER, "1"),
             )
             .await
             .ok()?
