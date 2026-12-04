@@ -3647,6 +3647,8 @@ fn publisher_model(
 /// The relative distance between the logits of the publisher's checkpoint, loaded as the server
 /// loads one, and of the same weights in the recipe's GGUF file.
 fn publisher_error(tag: &str, p: &Publisher) -> f32 {
+    // Both loads run at the default level: no test sets another level until they end.
+    let _level = super::LEVEL_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let (built, replaced) = publisher_model(tag, p, None);
     let mut model = built.unwrap_or_else(|e| panic!("{tag}: load failed: {e}"));
     let got = assert_runs(tag, &mut model, VOCAB);
@@ -4133,3 +4135,5 @@ mod awq_shares {
         assert!(awq_slice(&w, &z, &s, GROUP, AwqSlice::Inputs(16, 32)).is_err());
     }
 }
+
+mod bnb_tests;

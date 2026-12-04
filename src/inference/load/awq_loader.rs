@@ -55,8 +55,8 @@ pub struct AwqConfigJson {
 
 /// Whether a `quantization_config` sends the checkpoint down the quantised route: any but one
 /// whose method the dense layouts read.
-/// The dense layouts read MXFP4 blocks and scales, fp8 values with a scale per square tile, and
-/// GPTQ codes with their zeros and scales.
+/// The dense layouts read MXFP4 blocks and scales, fp8 values with a scale per square tile,
+/// GPTQ codes with their zeros and scales, and BitsAndBytes codes with their scales.
 pub fn quantized_route(qc: Option<&serde_json::Value>) -> bool {
     qc.is_some_and(|q| {
         let method = q.get("quant_method").and_then(|m| m.as_str());
@@ -69,7 +69,7 @@ pub fn quantized_route(qc: Option<&serde_json::Value>) -> bool {
                 || m.eq_ignore_ascii_case("gptq")
                 || (m.eq_ignore_ascii_case("fp8") && tiles)
         };
-        !method.is_some_and(dense_reads)
+        !method.is_some_and(dense_reads) && !super::bnb::is_bnb(q)
     })
 }
 
@@ -820,6 +820,9 @@ mod layout_tests {
         ));
         assert!(!route(r#"{"quant_method": "mxfp4"}"#));
         assert!(!route(r#"{"quant_method": "gptq", "bits": 4}"#));
+        assert!(!route(
+            r#"{"quant_method": "bitsandbytes", "load_in_4bit": true}"#
+        ));
         assert!(route(r#"{"quant_method": "fp8"}"#));
         assert!(route(
             r#"{"quant_method": "fp8", "weight_block_size": [128, 64]}"#

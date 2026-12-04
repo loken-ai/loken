@@ -10,6 +10,7 @@ The loader decides from tensors and metadata:
 - A checkpoint's `architectures[0]` selects a GGUF tag through the class table in `src/inference/load/hf_config.rs`.
   AWQ checkpoints are read by `src/inference/load/awq_loader.rs`.
   GPTQ projections are unpacked by `src/inference/load/gptq.rs` for the dense layouts.
+  BitsAndBytes projections are decoded by `src/inference/load/bnb.rs` for the dense layouts.
 - A GGUF file whose residual mixes through Sinkhorn projections loads as a wide-residual model, before any row is read.
   `WideSparseMeta::claims` in `src/inference/generic_transformer/wide_sparse_config.rs` decides from the stream mix tensors and the `hyper_connection` keys.
   A checkpoint directory of the same family is claimed by `WideSparseMeta::claims_checkpoint` and read by the block-scaled reader.
@@ -150,6 +151,15 @@ The loader reads:
   Any other projection is held in the width of its scales.
   The `gptq_*_load_as_their_reference` tests load a `llama` checkpoint of each packing beside its dequantised twin.
 - The vendor's native layout (`params.json` and `consolidated*.safetensors`), dense or with routed experts.
+- BitsAndBytes safetensors, read by the dense layouts: NF4 or FP4 codes with their block scales, double-quantised or not, and 8-bit rows with their row scales.
+  At the `reference` fidelity level a 4-bit projection is held in the width its state names, which holds each value as the reference rounds it.
+  At the `balanced` and `fast` levels a 4-bit projection is encoded from those values in Q4_K, or in IQ4_NL when its rows are not whole Q4_K blocks.
+  Of the 4-bit block formats, these 2 give the least error against those values.
+  A projection whose rows are not whole IQ4_NL blocks either keeps the width its state names.
+  An 8-bit projection is held in Q8_0 blocks, which hold its codes exactly and its row scales in F16.
+  An 8-bit projection whose rows are not whole blocks, or whose row scale F16 holds only as a subnormal, is held F16.
+  The `bnb_*_loads_as_its_reference` tests load a `llama` checkpoint of each format beside its dequantised twin.
+  The `bnb_*_loads_in_4_bits` tests load the 4-bit checkpoints at the `balanced` and `fast` levels.
 
 ### IQ1, ternary and NVFP4 weights
 
@@ -307,6 +317,7 @@ It reads 4 kinds of quantised checkpoint:
 - GPTQ, for every class the dense layouts read, from `quantization_config` or `quantize_config.json`.
 - MXFP4 blocks and their scales.
 - fp8 weights with a scale per square tile of `quantization_config.weight_block_size`.
+- BitsAndBytes, 4-bit and 8-bit, for every class the dense layouts read.
 
 It refuses any other quantised checkpoint.
 

@@ -89,6 +89,7 @@ What each level chooses:
 | Choice | `reference` | `balanced` | `fast` |
 |---|---|---|---|
 | Float projections of an F32, F16 or BF16 checkpoint | As stored | As stored when the plan fits with them. Otherwise Q8_0, or Q4_K (Q6_K for the feed-forward output) when Q8_0 does not fit. As stored, read from the file's mapping, when neither fits. The float matrices of a checkpoint that also holds block-format projections take Q8_0 when its stack sits on 1 kind of memory and fits, Q4_K otherwise | Q4_K (Q6_K for the feed-forward output) |
+| 4-bit projections of a BitsAndBytes checkpoint | In the width the state names, each value as the reference rounds it | Q4_K, about the size of the stored codes. IQ4_NL when the rows are not whole Q4_K blocks. In the width the state names when they are not whole IQ4_NL blocks either | Q4_K, about the size of the stored codes. IQ4_NL when the rows are not whole Q4_K blocks. In the width the state names when they are not whole IQ4_NL blocks either |
 | KV cache format | Full width, on the cards and on the host, attention sinks and gemma4 included | Q8 for a model the quantised kernels serve. F16 on a card and on the host for attention sinks and gemma4 | Q8 for a model the quantised kernels serve. F16 on a card and on the host for attention sinks and gemma4 |
 | Float output head on a card | As stored | F16 | F16 |
 | Float GEMMs on a CUDA card | IEEE F32 reduction | TF32 and fast BF16 | TF32 and fast BF16 |

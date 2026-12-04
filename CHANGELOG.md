@@ -9,6 +9,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - API: answer typed questions about a state with /api/decide, the state read once.
 - Models: serve the Olala hybrid from the GGUF files of its llama.cpp fork.
 - Models: calibrate the conversion of any checkpoint the generic route serves.
+- Models: serve BitsAndBytes checkpoints in NF4, FP4 and 8 bits, NF4 and FP4 held in 4 bits at balanced and fast.
 - Cluster: finish a chat answer here when the peer serving it drops out.
 - Models: convert any safetensors checkpoint the generic route serves to GGUF.
 - Models: serve GLM-5.3 from the GGUF files llama.cpp writes.

@@ -90,6 +90,7 @@ impl Fidelity {
     /// At `reference` a card keeps a float output head in its stored format.
     /// At `reference` an F16 weight on the host reads the rows in F32.
     /// At `reference` the host keeps the block projections of a float video checkpoint as stored.
+    /// At `reference` a 4-bit BitsAndBytes projection is held in the width its state names.
     pub fn narrows(self) -> bool {
         self != Fidelity::Reference
     }

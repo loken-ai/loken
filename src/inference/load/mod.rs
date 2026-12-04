@@ -6,6 +6,7 @@
 pub mod awq;
 pub mod awq_loader;
 pub mod block_scaled_convert;
+pub mod bnb;
 pub mod calibrated;
 pub mod calibration;
 pub mod compensate;

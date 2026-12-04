@@ -16,6 +16,7 @@
 
 use super::dense_layouts::{layout, Layout, Rule};
 use crate::inference::load::awq_loader::{frequency_factors, AwqConfigJson};
+use crate::inference::load::bnb;
 use crate::inference::load::gptq::{GptqPacking, StoredGptq, WORD_BITS};
 use crate::inference::load::hf_config::{hf_class, lookup_b, lookup_u, LayoutKind};
 use crate::tensor::quantized::gguf_file::{Content, TensorInfo, Value, VersionedMagic};
@@ -82,6 +83,9 @@ enum Op {
         scales: GgmlDType,
         g_idx: bool,
     },
+    /// Each run of sources is one BitsAndBytes projection of `projections`, its codes first.
+    /// The projections are written one after another as rows of the assembly's type.
+    Bnb { projections: Vec<bnb::Projection> },
 }
 
 /// A tensor stored as fp8 matrices with tile scales, read in place from the mapping: 1 pair for a
@@ -244,6 +248,8 @@ struct Shapes {
     fp8_block: Option<usize>,
     /// How the checkpoint packs its GPTQ projections.
     gptq: Option<GptqPacking>,
+    /// The checkpoint's BitsAndBytes projections, by the name of their weight.
+    bnb: BnbProjections,
 }
 
 impl Shapes {
@@ -275,6 +281,7 @@ impl Shapes {
                 || lookup_b(r, &["multi_query"]) == Some(false),
             fp8_block: fp8_block_of(r),
             gptq: None,
+            bnb: BnbProjections::new(),
         }
     }
 }
@@ -292,7 +299,7 @@ fn gptq_of(root: &serde_json::Value) -> Result<Option<GptqPacking>> {
 }
 
 /// Bytes of one value of a stored type, `None` for a type no GPTQ tensor takes.
-fn stored_width(dtype: &str) -> Option<usize> {
+fn gptq_width(dtype: &str) -> Option<usize> {
     match dtype {
         "I32" | "U32" | "F32" => Some(4),
         "F16" | "BF16" => Some(2),
@@ -344,6 +351,117 @@ impl GptqParts {
             _ => None,
         }
     }
+}
+
+/// The type a BitsAndBytes projection's listing carries: its stored tensors are named beside
+/// it.
+const BNB_LISTING: &str = "BNB";
+
+/// The BitsAndBytes projections of a checkpoint, by the name of their weight.
+type BnbProjections = HashMap<String, bnb::Projection>;
+
+/// Bytes of one value of a stored type, `None` for a type no rule reads.
+fn stored_width(dtype: &str) -> Option<usize> {
+    match dtype {
+        "U8" | "I8" | "BOOL" | "F8_E4M3" | "F8_E5M2" => Some(1),
+        "F16" | "BF16" | "I16" | "U16" => Some(2),
+        "F32" | "I32" | "U32" => Some(4),
+        "F64" | "I64" | "U64" => Some(8),
+        _ => None,
+    }
+}
+
+/// `items` with each BitsAndBytes weight listed as the `[n, k]` matrix it holds, and what each
+/// one is.
+/// The layout's rules then name the projection as they name a float one.
+///
+/// `read` gives the stored bytes of a listing.
+/// Only small tensors are read: the state of a 4-bit weight, the row scales and the layout of
+/// an 8-bit one.
+/// A 4-bit projection takes the format [`bnb::four_bit_held`] gives at the level of the load.
+/// A checkpoint whose `quantization_config` is not a BitsAndBytes one is returned as listed.
+fn with_bnb<'a>(
+    items: Vec<Listed>,
+    cfg: &AwqConfigJson,
+    read: impl Fn(&Listed) -> Option<&'a [u8]>,
+) -> Result<(Vec<Listed>, BnbProjections)> {
+    let quantised = crate::inference::load::hf_config::lookup(&cfg.root, &["quantization_config"])
+        .is_some_and(bnb::is_bnb);
+    if !quantised {
+        return Ok((items, BnbProjections::new()));
+    }
+    let by_name: HashMap<&str, &Listed> = items.iter().map(|l| (l.name.as_str(), l)).collect();
+    let bytes = |l: &Listed| {
+        read(l).ok_or_else(|| Error(format!("{}: its stored bytes do not read", l.name)))
+    };
+    // The fidelity level of the load decides the format of a 4-bit projection.
+    let narrows = super::loader::narrows();
+    let mut found = BnbProjections::new();
+    for l in &items {
+        let Some(stem) = l.name.strip_suffix(".weight") else {
+            continue;
+        };
+        let state = bnb::state_names(&l.name).find_map(|n| by_name.get(n.as_str()).copied());
+        let projection = if let Some(blob) = state {
+            let s = bnb::QuantState::parse(bytes(blob)?)
+                .map_err(|e| Error(format!("{}: {e}", blob.name)))?;
+            if l.dtype != "U8" || l.shape.iter().product::<usize>() != s.packed_bytes() {
+                return Err(Error(format!(
+                    "{}: stored {:?} {}, {} bytes of 4-bit codes wanted for [{}, {}]",
+                    l.name,
+                    l.shape,
+                    l.dtype,
+                    s.packed_bytes(),
+                    s.n,
+                    s.k
+                )));
+            }
+            bnb::Projection::FourBit {
+                held: bnb::four_bit_held(&s, narrows),
+                state: s,
+            }
+        } else if let Some(scb) = by_name.get(bnb::row_scales_name(stem).as_str()) {
+            let [n, k] = l.shape[..] else {
+                return Err(Error(format!("{}: 8-bit codes are a matrix", l.name)));
+            };
+            if !matches!(l.dtype.as_str(), "I8" | "U8") || scb.dtype != "F32" || scb.shape != [n]
+            {
+                return Err(Error(format!(
+                    "{}: stored {} beside {} {:?}: I8 codes and {n} F32 row scales wanted",
+                    l.name, l.dtype, scb.name, scb.shape
+                )));
+            }
+            if let Some(layout) = by_name.get(bnb::layout_name(stem).as_str()) {
+                let rows = bnb::rows_layout(bytes(layout)?);
+                if !rows {
+                    return Err(Error(format!(
+                        "{}: 8-bit codes not stored as rows",
+                        layout.name
+                    )));
+                }
+            }
+            bnb::Projection::EightBit {
+                n,
+                k,
+                held: bnb::eight_bit_held(k, bytes(scb)?),
+            }
+        } else {
+            continue;
+        };
+        found.insert(l.name.clone(), projection);
+    }
+    let items = items
+        .into_iter()
+        .map(|l| match found.get(&l.name) {
+            Some(p) => Listed {
+                dtype: BNB_LISTING.to_string(),
+                shape: p.dims().to_vec(),
+                ..l
+            },
+            None => l,
+        })
+        .collect();
+    Ok((items, found))
 }
 
 /// Side of the square tiles an fp8 `quantization_config` scales its weights in; `None` for a
@@ -540,7 +658,7 @@ impl Translation {
             let Some(t) = by_name.get(name.as_str()) else {
                 return Ok(None);
             };
-            let width = stored_width(&t.dtype).ok_or_else(|| {
+            let width = gptq_width(&t.dtype).ok_or_else(|| {
                 Error(format!("{name} is {}, which GPTQ does not store", t.dtype))
             })?;
             if t.shape != want {
@@ -620,6 +738,73 @@ impl Translation {
         Ok(())
     }
 
+    /// The stored tensors of the BitsAndBytes projection listed as `l`, its codes first, and
+    /// what the projection is.
+    fn bnb_parts(
+        l: &Listed,
+        by_name: &HashMap<&str, &Listed>,
+        shapes: &Shapes,
+    ) -> Result<(Vec<(usize, TensorInfo)>, bnb::Projection)> {
+        let projection = *shapes
+            .bnb
+            .get(&l.name)
+            .ok_or_else(|| Error(format!("{}: BitsAndBytes codes without a state", l.name)))?;
+        let raw = |t: &Listed, bytes: usize| {
+            let info = TensorInfo {
+                ggml_dtype: GgmlDType::I8,
+                shape: Shape::from(vec![bytes]),
+                offset: t.start,
+            };
+            (t.part, info)
+        };
+        let mut srcs = vec![raw(l, projection.code_bytes())];
+        for (part, dtype) in bnb::stored_parts(&l.name, &projection) {
+            let t = by_name
+                .get(part.as_str())
+                .ok_or_else(|| Error(format!("{} has no {part}", l.name)))?;
+            let width = stored_width(&t.dtype).filter(|_| t.dtype == dtype);
+            let Some(width) = width else {
+                return Err(Error(format!("{part} is {}: {dtype} wanted", t.dtype)));
+            };
+            srcs.push(raw(t, t.shape.iter().product::<usize>() * width));
+        }
+        Ok((srcs, projection))
+    }
+
+    /// A BitsAndBytes projection read whole: decoded into the format it is held in.
+    fn apply_bnb(
+        &mut self,
+        rule: Rule,
+        l: &Listed,
+        by_name: &HashMap<&str, &Listed>,
+        shapes: &Shapes,
+        name: &dyn Fn(&str) -> String,
+    ) -> Result<()> {
+        let t = match rule {
+            Rule::Same(t) => t,
+            Rule::Qkv(t) if !shapes.grouped_qkv => t,
+            other => {
+                return Err(Error(format!(
+                    "{} is BitsAndBytes, which is read whole and cannot be read by {other:?}",
+                    l.name
+                )))
+            }
+        };
+        let (srcs, projection) = Self::bnb_parts(l, by_name, shapes)?;
+        self.put_assembly(
+            name(t),
+            Assembly {
+                dtype: projection.held(),
+                dims: l.shape.clone(),
+                srcs,
+                op: Op::Bnb {
+                    projections: vec![projection],
+                },
+            },
+        );
+        Ok(())
+    }
+
     /// `rule` applied to the stored tensor `l`, its results named `name(tail)`.
     fn apply(
         &mut self,
@@ -634,6 +819,9 @@ impl Translation {
         }
         if l.dtype == GPTQ_LISTING {
             return self.apply_gptq(rule, l, by_name, shapes, name);
+        }
+        if l.dtype == BNB_LISTING {
+            return self.apply_bnb(rule, l, by_name, shapes, name);
         }
         let dims = &l.shape;
         let cols = if dims.len() >= 2 {
@@ -882,19 +1070,23 @@ fn blocks_prefix(items: &[Listed], layers: &str) -> Result<String> {
 }
 
 /// What a layout makes of the tensors listed, or why it cannot.
+#[cfg(test)]
 fn translate(items: &[Listed], layout: &Layout, cfg: &AwqConfigJson) -> Result<Translation> {
-    translate_under(items, layout, layout.layers, cfg)
+    translate_under(items, layout, layout.layers, cfg, BnbProjections::new())
 }
 
-/// [`translate`] with the blocks under `layers` in place of the layout's own path.
+/// [`translate`] with the blocks under `layers` in place of the layout's own path, and the
+/// BitsAndBytes projections [`with_bnb`] found in `items`.
 fn translate_under(
     items: &[Listed],
     layout: &Layout,
     layers: &str,
     cfg: &AwqConfigJson,
+    bnb: BnbProjections,
 ) -> Result<Translation> {
     let mut shapes = Shapes::of(cfg);
     shapes.gptq = gptq_of(&cfg.root)?;
+    shapes.bnb = bnb;
     let gptq_items;
     let items = match &shapes.gptq {
         Some(packing) => {
@@ -1013,6 +1205,35 @@ fn translate_under(
             );
             continue;
         }
+        if first.dtype == BNB_LISTING {
+            // Each expert is decoded in turn into one stack of a format that holds them all.
+            let (mut srcs, mut projections, mut held) = (Vec::new(), Vec::new(), None);
+            for l in experts.values() {
+                let (s, p) = Translation::bnb_parts(l, &by_name, &shapes)?;
+                let common = match held {
+                    None => Some(p.held()),
+                    Some(h) => bnb::common_held(h, p.held()),
+                };
+                if l.shape != first.shape || common.is_none() {
+                    return Err(Error(format!("{name}: experts differ in shape or type")));
+                }
+                held = common;
+                srcs.extend(s);
+                projections.push(p);
+            }
+            let mut dims = vec![count];
+            dims.extend(first.shape.iter());
+            out.put_assembly(
+                name,
+                Assembly {
+                    dtype: held.expect("a stack has an expert"),
+                    dims,
+                    srcs,
+                    op: Op::Bnb { projections },
+                },
+            );
+            continue;
+        }
         if first.dtype == "F8_E4M3" {
             // The experts stay fp8 in the mapping: each is read in place, never widened.
             let mut pairs = Vec::new();
@@ -1124,8 +1345,10 @@ pub fn text_bytes_under(
             })
         })
         .collect();
+    let (items, bnb) =
+        with_bnb(items, cfg, |l| st.stored_bytes(&l.name).ok().map(|(b, _, _)| b)).ok()?;
     let layout = layout_of(cfg).ok()?;
-    let t = translate_under(&items, layout, layers.unwrap_or(layout.layers), cfg).ok()?;
+    let t = translate_under(&items, layout, layers.unwrap_or(layout.layers), cfg, bnb).ok()?;
     let size = |dtype: GgmlDType, dims: &[usize]| {
         let dtype = match (wide_floats, dtype) {
             (true, GgmlDType::F16 | GgmlDType::BF16) => GgmlDType::F32,
@@ -1306,6 +1529,29 @@ impl Assembly {
                 }
                 out
             }
+            Op::Bnb { projections } => {
+                let format = self.dtype;
+                let matrix = |p: &bnb::Projection| {
+                    let [n, k] = p.dims();
+                    n * (k / format.block_size() * format.type_size())
+                };
+                // MEMORY: bounded by 1 weight of 1 layer: one projection, or the stack of one
+                // layer's experts.
+                let mut out = vec![0u8; projections.iter().map(matrix).sum()];
+                let (mut at, mut from) = (0, 0);
+                for p in projections {
+                    let (size, count) = (matrix(p), p.sources());
+                    let srcs = sources
+                        .get(from..from + count)
+                        .ok_or_else(|| Error("a BitsAndBytes projection lacks a tensor".into()))?;
+                    // CONVERSION: the codes are decoded into a format the host and card kernels
+                    // read, which holds the reference's values.
+                    bnb::write_rows(p, srcs, format, &mut out[at..at + size])
+                        .map_err(|e| Error(format!("a BitsAndBytes projection: {e}")))?;
+                    (at, from) = (at + size, from + count);
+                }
+                out
+            }
             Op::Map(f) => {
                 let dtype = self.srcs[0].1.ggml_dtype;
                 let mut out = Vec::with_capacity(sources[0].len() / width * 4);
@@ -1435,9 +1681,15 @@ impl DenseCheckpoint {
             let (listing, data_start) = read_header(&mmap, path)?;
             mapped.push((Arc::new(mmap), listing, data_start));
         }
-        let items = listing_of(&mapped);
+        let (items, bnb) = with_bnb(listing_of(&mapped), cfg, |l| {
+            let (mmap, _, data_start) = &mapped[l.part];
+            let len = l.shape.iter().product::<usize>() * stored_width(&l.dtype)?;
+            let at = (data_start + l.start) as usize;
+            mmap.get(at..at + len)
+        })?;
         let layout = layout_of(cfg)?;
-        let translation = translate_under(&items, layout, layers.unwrap_or(layout.layers), cfg)?;
+        let layers = layers.unwrap_or(layout.layers);
+        let translation = translate_under(&items, layout, layers, cfg, bnb)?;
         let mut parts = Vec::new();
         let mut union: HashMap<String, TensorInfo> = HashMap::new();
         for (index, (mmap, _, data_start)) in mapped.into_iter().enumerate() {
