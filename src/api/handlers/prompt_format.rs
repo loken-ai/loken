@@ -181,6 +181,41 @@ pub(crate) fn template_has_thinking(template: &str) -> bool {
         || template.contains("reasoning_content")
 }
 
+/// The reasoning effort levels a request can name, lowest first.
+pub(crate) const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// The effort level `tmpl` is handed for a request that names `level`.
+///
+/// A template accepts a level when it renders a 1-message conversation with it.
+/// An accepted `level` is kept.
+/// A rejected one becomes the nearest accepted level above it, else the nearest below it.
+/// `level` is kept when the template accepts no level: the probe then fails for another reason.
+///
+/// `None` when `level` is not in [`EFFORT_LEVELS`] or the template never reads
+/// `reasoning_effort`.
+pub(crate) fn template_effort(tmpl: &str, level: &str) -> Option<&'static str> {
+    let at = EFFORT_LEVELS.iter().position(|l| *l == level)?;
+    if !tmpl.contains("{%") || !tmpl.contains("reasoning_effort") {
+        return None;
+    }
+    let probe = [Message::new(
+        "user".to_string(),
+        "Message of the probe.".to_string(),
+    )];
+    let accepts = |level: &str| {
+        let mut variables = serde_json::Map::new();
+        variables.insert("reasoning_effort".to_string(), serde_json::json!(level));
+        render_jinja(tmpl, &probe, true, None, false, &variables).is_ok()
+    };
+    if accepts(EFFORT_LEVELS[at]) {
+        return Some(EFFORT_LEVELS[at]);
+    }
+    let above = EFFORT_LEVELS[at + 1..].iter().copied();
+    let below = EFFORT_LEVELS[..at].iter().rev().copied();
+    let nearest = above.chain(below).find(|l| accepts(l));
+    Some(nearest.unwrap_or(EFFORT_LEVELS[at]))
+}
+
 /// Renders the Go template of an Ollama modelfile for one exchange: the `.System`,
 /// `.Prompt` and `.Response` fields, `if`/`else`/`end` on them, and the `-` trims.
 /// `None` for any other construct - `range`, `with`, `.Messages`, functions - which a
@@ -544,6 +579,32 @@ pub(crate) fn assistant_turn_close(tmpl: &str) -> Option<String> {
         .unwrap_or_else(|unrendered| unrendered.partial);
     let (_, after) = rendered.rsplit_once(REPLY)?;
     Some(after.to_string())
+}
+
+/// The text a Jinja template writes between the reasoning of an assistant turn and its answer,
+/// when that text closes a `<think>` block.
+///
+/// It is read from the template's own render of a turn that carries both.
+/// `None` when the template is not Jinja, does not render the reasoning, or writes no
+/// `</think>` between the 2.
+pub(crate) fn reasoning_close(tmpl: &str) -> Option<String> {
+    const THOUGHT: &str = "Reasoning of the probe.";
+    const REPLY: &str = "Reply of the probe.";
+    if !tmpl.contains("{%") {
+        return None;
+    }
+    let mut reply = Message::new("assistant".to_string(), REPLY.to_string());
+    reply.reasoning_content = Some(THOUGHT.to_string());
+    let messages = [
+        Message::new("user".to_string(), "Question of the probe.".to_string()),
+        reply,
+    ];
+    let variables = serde_json::Map::new();
+    let rendered = render_jinja(tmpl, &messages, false, None, false, &variables).ok()?;
+    let (_, after) = rendered.rsplit_once(THOUGHT)?;
+    let (between, _) = after.split_once(REPLY)?;
+    let (_, close) = crate::api::thinking::REASONING_BLOCKS[0];
+    between.contains(close).then(|| between.to_string())
 }
 
 /// A render that failed.
@@ -2222,6 +2283,50 @@ mod go_template_tests {
             p.ends_with("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"),
             "{p}"
         );
+    }
+
+    /// The levels a template accepts are read by rendering it.
+    /// A rejected level becomes the nearest accepted level above it, else below it.
+    #[test]
+    fn the_effort_level_is_one_the_template_accepts() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/qwen4exp");
+        let strict = std::fs::read_to_string(dir.join("qwen4-chat-template.jinja")).unwrap();
+        let effort = |level| template_effort(&strict, level);
+        assert_eq!(effort("low"), Some("low"));
+        assert_eq!(effort("medium"), Some("high"));
+        assert_eq!(effort("high"), Some("high"));
+        assert_eq!(effort("xhigh"), Some("xhigh"));
+        assert_eq!(effort("max"), Some("xhigh"));
+        assert_eq!(effort("enabled"), None);
+        let older = std::fs::read_to_string(dir.join("chat_template.jinja")).unwrap();
+        assert_eq!(template_effort(&older, "medium"), Some("medium"));
+        assert_eq!(template_effort(&older, "max"), Some("xhigh"));
+        assert_eq!(template_effort(CHATML_THINKING, "medium"), None);
+    }
+
+    /// A ChatML template with a thinking slot and no effort variable.
+    const CHATML_THINKING: &str = "{%- for m in messages %}<|im_start|>{{ m.role }}\n\
+                                   {{ m.content }}<|im_end|>\n{%- endfor %}\
+                                   {%- if enable_thinking is defined %}{%- endif %}";
+
+    /// The constructs of the Qwen4 template that order tool results render in the template
+    /// engine as in the reference renderer: a list joined to `[none]`, a sort on an attribute
+    /// and the pairs of a mapping.
+    #[test]
+    fn the_tool_result_ordering_constructs_render() {
+        let template = "{%- for m in messages + [none] %}{{ 'end' if m is none else m.role }},\
+                        {%- endfor %}\
+                        {%- for p in [{'position': 2, 'v': 'b'}, {'position': 0, 'v': 'a'}] \
+                        | sort(attribute='position') %}{{ p.v }}{%- endfor %},\
+                        {%- for k, v in {'x': 1, 'y': 2} | items %}{{ k }}={{ v }};{%- endfor %}";
+        let msgs = [crate::api::types::Message::new(
+            "user".to_string(),
+            "hi".to_string(),
+        )];
+        let out = render_jinja(template, &msgs, false, None, false, &serde_json::Map::new())
+            .map_err(|e| e.warning)
+            .unwrap();
+        assert_eq!(out, "user,end,ab,x=1;y=2;");
     }
 
     #[test]

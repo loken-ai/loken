@@ -388,39 +388,43 @@ fn a_tool_call_cut_at_the_token_limit_is_not_a_call() {
 /// variable wins over it.
 #[test]
 fn a_template_reads_the_reasoning_effort_a_request_names() {
-    let spec_of = |body: serde_json::Value| {
-        let req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
-        chat_prompt_spec(&req).template.variables.get("reasoning_effort").cloned()
-    };
-    let base = |extra: serde_json::Value| {
-        let mut body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
-        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        body
-    };
-    assert_eq!(spec_of(base(serde_json::json!({"reasoning_effort": "LOW"}))), Some(serde_json::json!("low")));
-    assert_eq!(spec_of(base(serde_json::json!({"reasoning_effort": "high"}))), Some(serde_json::json!("high")));
-    assert_eq!(spec_of(base(serde_json::json!({"reasoning_effort": "minimal"}))), None);
-    assert_eq!(spec_of(base(serde_json::json!({}))), None);
-    assert_eq!(
-        spec_of(base(serde_json::json!({
-            "reasoning_effort": "low",
-            "chat_template_kwargs": {"reasoning_effort": "medium"}
-        }))),
-        Some(serde_json::json!("medium"))
-    );
-
     let template = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/vectors/qwen4exp/chat_template.jinja"
     ));
-    let req: ChatCompletionRequest = serde_json::from_value(base(serde_json::json!({"reasoning_effort": "low"}))).unwrap();
-    let spec = chat_prompt_spec(&req);
-    let prompt = crate::api::handlers::prompt_format::format_chat_prompt_with_tools_opts(
-        spec.messages,
-        Some(template),
-        &[],
-        false,
-        &spec.template,
+    let prompt_of = |extra: serde_json::Value| {
+        let mut body =
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        crate::api::handlers::chat_prompt::build_prompt(
+            &chat_prompt_spec(&req),
+            Some(template),
+            "",
+            false,
+            None,
+        )
+        .prompt
+    };
+    let low = prompt_of(serde_json::json!({"reasoning_effort": "LOW"}));
+    assert!(low.contains("Reasoning effort is set to low."), "{low}");
+    let high = prompt_of(serde_json::json!({"reasoning_effort": "high"}));
+    assert!(high.contains("Reasoning effort is set to xhigh."), "{high}");
+    let unset = prompt_of(serde_json::json!({}));
+    assert!(
+        unset.contains("Reasoning effort is set to xhigh."),
+        "{unset}"
     );
-    assert!(prompt.contains("Reasoning effort is set to low."), "{prompt}");
+    let minimal = prompt_of(serde_json::json!({"reasoning_effort": "minimal"}));
+    assert!(!minimal.contains("Reasoning effort"), "{minimal}");
+    let named = prompt_of(serde_json::json!({
+        "reasoning_effort": "low",
+        "chat_template_kwargs": {"reasoning_effort": "xhigh"}
+    }));
+    assert!(
+        named.contains("Reasoning effort is set to xhigh."),
+        "{named}"
+    );
 }

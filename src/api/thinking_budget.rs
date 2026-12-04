@@ -38,7 +38,6 @@ impl Family {
         }
     }
 
-    /// What ends a reasoning that was cut: its closing tag and what opens the answer.
     /// Bytes of the longest closing tag: no tag takes more tokens.
     fn longest_closing() -> usize {
         [Family::Think, Family::Harmony, Family::Gemma]
@@ -48,6 +47,8 @@ impl Family {
             .unwrap_or(0)
     }
 
+    /// What ends a reasoning that was cut: its closing tag and what opens the answer.
+    /// A `<think>` block takes this form when its template does not say.
     fn closing(self) -> &'static str {
         match self {
             Family::Think => "\n</think>\n\n",
@@ -81,12 +82,31 @@ fn ends_inside(text: &str, opened_by_prompt: bool) -> bool {
 }
 
 /// What the reasoning may spend, and how the block is told to end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Budget {
     /// Tokens the reasoning may take, one per chunk of the stream.
     pub tokens: usize,
     /// The prompt already opened the reasoning block, so the stream starts inside it.
     pub opened_by_prompt: bool,
+    /// What ends a `<think>` block for the answer to follow, as the chat template writes it.
+    /// `None` takes the form of the `<think>` family.
+    pub think_closing: Option<String>,
+}
+
+impl Budget {
+    /// What ends the cut reasoning of `text`.
+    fn closing(&self, text: &str) -> String {
+        match (Family::of(text), &self.think_closing) {
+            (Family::Think, Some(close)) => close.clone(),
+            (family, _) => family.closing().to_string(),
+        }
+    }
+
+    /// Bytes of the longest closing this budget can write.
+    fn longest_closing(&self) -> usize {
+        let think = self.think_closing.as_ref().map_or(0, String::len);
+        Family::longest_closing().max(think)
+    }
 }
 
 /// What a generation continues from: the reasoning it has written so far and the closing tag.
@@ -140,7 +160,7 @@ where
         // and the channel is read to its end, which comes when the generation has finished.
         rx.close();
         while rx.recv().await.is_some() {}
-        let close = Family::of(&text).closing().to_string();
+        let close = budget.closing(&text);
         if tx.send(Ok(close.clone())).await.is_err() {
             return;
         }
@@ -185,7 +205,7 @@ where
         String::new(),
         GenerationParams {
             max_tokens: Some(first_cap),
-            request_max_tokens: Some(cap.map(|c| c.saturating_add(Family::longest_closing()))),
+            request_max_tokens: Some(cap.map(|c| c.saturating_add(budget.longest_closing()))),
             ..params.clone()
         },
     )
@@ -196,7 +216,7 @@ where
     }
     let reasoning = ends_inside(&first.text, budget.opened_by_prompt);
     let joined = if reasoning {
-        format!("{}{}", first.text, Family::of(&first.text).closing())
+        format!("{}{}", first.text, budget.closing(&first.text))
     } else {
         first.text.clone()
     };
@@ -249,6 +269,7 @@ mod tests {
         let budget = Budget {
             tokens: 3,
             opened_by_prompt: true,
+            think_closing: None,
         };
         let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
         let kept = seen.clone();
@@ -268,6 +289,7 @@ mod tests {
         let budget = Budget {
             tokens: 3,
             opened_by_prompt: true,
+            think_closing: None,
         };
         let out = limit(first, budget, |_| async {
             Err("not restarted".to_string())
@@ -281,6 +303,7 @@ mod tests {
         let budget = Budget {
             tokens: 2,
             opened_by_prompt: false,
+            think_closing: None,
         };
         let out = limit(first, budget, |_| async {
             Err("not restarted".to_string())
@@ -294,6 +317,7 @@ mod tests {
         let budget = Budget {
             tokens: 3,
             opened_by_prompt: false,
+            think_closing: None,
         };
         let out = limit(first, budget, |c| async move {
             assert!(c.suffix.starts_with("<think>xy"));
@@ -308,6 +332,7 @@ mod tests {
         let budget = Budget {
             tokens: 2,
             opened_by_prompt: true,
+            think_closing: None,
         };
         let mut out = limit(first, budget, |_| async { Err("no room".to_string()) });
         let mut items = Vec::new();
@@ -361,6 +386,7 @@ mod tests {
         let budget = Budget {
             tokens: 4,
             opened_by_prompt: true,
+            think_closing: None,
         };
         let params = GenerationParams {
             max_tokens: Some(20),
@@ -393,6 +419,7 @@ mod tests {
         let budget = Budget {
             tokens: 4,
             opened_by_prompt: true,
+            think_closing: None,
         };
         let params = GenerationParams {
             max_tokens: Some(20),
@@ -409,6 +436,7 @@ mod tests {
         let budget = Budget {
             tokens: 4,
             opened_by_prompt: true,
+            think_closing: None,
         };
         let out = generate(budget, GenerationParams::default(), run)
             .await
@@ -423,6 +451,7 @@ mod tests {
         let budget = Budget {
             tokens: 10,
             opened_by_prompt: true,
+            think_closing: None,
         };
         let params = GenerationParams {
             max_tokens: Some(3),
@@ -442,6 +471,7 @@ mod tests {
         let budget = Budget {
             tokens: 3,
             opened_by_prompt: false,
+            think_closing: None,
         };
         let out = limit(first, budget, |_| async { Ok(stream_of(&["done"])) });
         assert_eq!(
@@ -456,6 +486,7 @@ mod tests {
         let budget = Budget {
             tokens: 3,
             opened_by_prompt: false,
+            think_closing: None,
         };
         let out = limit(first, budget, |_| async { Ok(stream_of(&["done"])) });
         assert_eq!(all(out).await, "<|channel>thought\nab<channel|>done");

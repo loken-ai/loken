@@ -145,6 +145,9 @@ mod loading_tests;
 #[cfg(test)]
 mod loader_expert_copies_tests;
 pub mod mamba3;
+pub mod merged;
+#[cfg(test)]
+mod merged_tests;
 #[cfg(test)]
 pub(crate) mod mimi_class_tests;
 pub mod mixer;
@@ -165,6 +168,8 @@ mod opencl_layers;
 mod opencl_parity;
 mod packed_rows;
 pub mod qsa;
+#[cfg(test)]
+mod qwen4_real_tests;
 mod reclaim;
 pub mod routing_calibration;
 mod segment;

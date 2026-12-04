@@ -170,6 +170,7 @@ pub(crate) async fn anthropic_messages_at(
         grammar,
         thinking_opened,
         stable_prefix,
+        reasoning_close,
     } = state
         .prepare_prompt(
             &model_name,
@@ -228,6 +229,7 @@ pub(crate) async fn anthropic_messages_at(
                     crate::api::thinking_budget::Budget {
                         tokens,
                         opened_by_prompt: thinking_opened,
+                        think_closing: reasoning_close.clone(),
                     },
                     params,
                     |suffix, params| {
@@ -373,6 +375,7 @@ pub(crate) async fn anthropic_messages_at(
                             crate::api::thinking_budget::Budget {
                                 tokens,
                                 opened_by_prompt: thinking_opened,
+                                think_closing: reasoning_close.clone(),
                             },
                             {
                                 let (engine, prompt, params) =

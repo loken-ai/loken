@@ -48,7 +48,14 @@ impl ModelDims {
     pub(crate) fn read(content: &gguf_file::Content, arch: &str) -> Self {
         let num_layers = get_gguf_u32(content, &format!("{arch}.num_layers"))
             .or_else(|| get_gguf_u32(content, &format!("{arch}.num_hidden_layers")))
-            .or_else(|| get_gguf_u32(content, &format!("{arch}.block_count")))
+            // The draft blocks `block_count` also counts are not layers of the model.
+            .or_else(|| {
+                get_gguf_u32(content, &format!("{arch}.block_count")).map(|n| {
+                    let drafts =
+                        crate::inference::generic_transformer::draft_block_count(content, arch);
+                    n.saturating_sub(drafts as u32)
+                })
+            })
             .or_else(|| get_gguf_u32(content, "model.num_layers"))
             .or_else(|| get_gguf_u32(content, "model.num_hidden_layers"))
             .or_else(|| get_gguf_u32(content, "num_layers"))
@@ -1503,6 +1510,55 @@ fn advise_pages_by_placement(
         dropped as f64 / 1e9,
         kept as f64 / 1e9
     );
+}
+
+#[cfg(test)]
+mod model_dims_tests {
+    use super::*;
+    use gguf_file::{Content, Value, VersionedMagic};
+
+    /// A header of `blocks` stored blocks, `drafts` of them declared draft blocks.
+    /// `apart` names the prefix the draft blocks are stored under, the blocks when `None`.
+    fn header(blocks: u32, drafts: Option<u32>, apart: Option<&str>) -> Content {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert("general.architecture".to_string(), Value::String("toy".into()));
+        metadata.insert("toy.block_count".to_string(), Value::U32(blocks));
+        metadata.insert("toy.embedding_length".to_string(), Value::U32(64));
+        metadata.insert("toy.attention.head_count".to_string(), Value::U32(4));
+        let mut tensor_infos = std::collections::HashMap::new();
+        if let Some(n) = drafts {
+            metadata.insert("toy.nextn_predict_layers".to_string(), Value::U32(n));
+            for draft in 0..n {
+                let name = match apart {
+                    Some(prefix) => format!("{prefix}.{draft}.eh_proj.weight"),
+                    None => format!("blk.{}.nextn.eh_proj.weight", blocks - n + draft),
+                };
+                let info = gguf_file::TensorInfo {
+                    ggml_dtype: crate::tensor::quantized::GgmlDType::F32,
+                    shape: vec![64usize, 128].into(),
+                    offset: 0,
+                };
+                tensor_infos.insert(name, info);
+            }
+        }
+        Content {
+            magic: VersionedMagic::GgufV3,
+            metadata,
+            tensor_infos,
+            tensor_data_offset: 0,
+            mmap_owner: None,
+        }
+    }
+
+    /// The placement prices the layers the model runs, not the draft blocks stored after them.
+    #[test]
+    fn the_layers_priced_leave_out_the_draft_blocks() {
+        let layers = |h: Content| ModelDims::read(&h, "toy").num_layers;
+        assert_eq!(layers(header(41, Some(1), None)), 40);
+        assert_eq!(layers(header(41, None, None)), 41);
+        // Draft blocks stored under their own prefix are not among the blocks.
+        assert_eq!(layers(header(40, Some(3), Some("mtp"))), 40);
+    }
 }
 
 #[cfg(test)]

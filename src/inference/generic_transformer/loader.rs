@@ -4612,6 +4612,8 @@ impl GenericHeteroTransformer {
         // One file: a part of a set is refused rather than built from the blocks this file
         // happens to carry. A set is read as one model through `from_split_gguf`.
         super::config::refuse_a_split_part(&content)?;
+        let mut content = content;
+        super::merged::list_merged_matrices(&mut content)?;
         let source = TensorSource::one(&content, mmap_bytes);
         Self::from_gguf_source(
             &content,
@@ -5300,11 +5302,15 @@ impl GenericHeteroTransformer {
         // A draft head the model ships beside its layers stands as one more layer after the last,
         // on the device the output head runs on. The loops below build it like any other; it is
         // set apart once built.
+        //
+        // A next-token block stored in the file is read as a head of 1 stream.
+        // A model with a wide residual leaves it unread.
         let draft_kind = (plan.holds_head()
             && (content.tensor_infos.contains_key("mtp.fc_embedding.weight")
-                || content
-                    .tensor_infos
-                    .contains_key(&format!("blk.{n_layers}.nextn.eh_proj.weight"))))
+                || (config.hyper.is_none()
+                    && content
+                        .tensor_infos
+                        .contains_key(&format!("blk.{n_layers}.nextn.eh_proj.weight")))))
         .then(|| layer_devices.last().map(|&(_, kind)| kind))
         .flatten();
         let mut layer_devices = layer_devices;

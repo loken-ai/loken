@@ -100,7 +100,12 @@ impl ModelInfo {
                 .filter(|v| *v > 0)
                 .ok_or_else(|| anyhow!("{model_id}: the header has no {arch}.{name}"))
         };
-        let num_layers = u32::try_from(key("block_count")?)?;
+        // The draft blocks `block_count` also counts are not layers of the model.
+        let drafts = crate::inference::generic_transformer::draft_block_count(content, arch);
+        let num_layers = u32::try_from(key("block_count")?.saturating_sub(drafts as u64))?;
+        if num_layers == 0 {
+            return Err(anyhow!("{model_id}: the header has no layer before its draft blocks"));
+        }
         let hidden_size = usize::try_from(key("embedding_length")?)?;
         let num_heads = usize::try_from(key("attention.head_count")?)?;
 
@@ -1115,6 +1120,28 @@ mod tests {
         );
         let info = ModelInfo::from_gguf("m", &content).unwrap();
         assert_eq!(info.memory_per_layer, 16 * MIB);
+    }
+
+    /// The draft blocks `block_count` also counts are not layers a node is given.
+    #[test]
+    fn the_draft_blocks_are_not_scheduled_as_layers() {
+        use crate::tensor::quantized::gguf_file::{TensorInfo, Value};
+        use crate::tensor::quantized::GgmlDType;
+        let mut content = synthetic_model(5, 8 * MIB, 64, 4);
+        content
+            .metadata
+            .insert("arch.nextn_predict_layers".to_string(), Value::U32(1));
+        content.tensor_infos.insert(
+            "blk.4.nextn.eh_proj.weight".to_string(),
+            TensorInfo {
+                ggml_dtype: GgmlDType::F16,
+                shape: vec![(16 * MIB / 2) as usize].into(),
+                offset: 0,
+            },
+        );
+        let info = ModelInfo::from_gguf("m", &content).unwrap();
+        assert_eq!(info.num_layers, 4);
+        assert_eq!(info.memory_per_layer, 8 * MIB, "the draft block weighs no layer");
     }
 
     #[test]

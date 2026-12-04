@@ -312,7 +312,11 @@ impl WideSparseMeta {
                 .map(|i| i.shape.dims().to_vec())
         };
 
-        let n_layers = req_u(&["block_count"])?;
+        // The layers that predict further tokens, stored among the blocks or under their own prefix.
+        let n_extra_layers = opt_u(&["nextn_predict_layers"], 0);
+        // `block_count` also counts those stored among the blocks.
+        let n_layers =
+            req_u(&["block_count"])?.saturating_sub(super::config::draft_block_count(src, &arch));
         let d_model = req_u(&["embedding_length"])?;
         let heads = req_u(&["attention.head_count"])?;
         let head_dim = req_u(&["attention.key_length"])?;
@@ -398,7 +402,7 @@ impl WideSparseMeta {
 
         let meta = Self {
             n_layers,
-            n_extra_layers: opt_u(&["nextn_predict_layers"], 0),
+            n_extra_layers,
             d_model,
             vocab,
             rms_eps: opt_f(&["attention.layer_norm_rms_epsilon"], 1e-5) as f64,

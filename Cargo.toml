@@ -152,7 +152,9 @@ naga = { version = "30", optional = true, features = ["wgsl-in", "spv-out"] }
 # adjacent_loop_items: chat templates decide where a run of tool messages ends by
 # comparing loop.previtem and loop.nextitem. Without it those are undefined and the
 # render fails on the turn that carries a tool result, which is every agent turn.
-minijinja = { version = "2.23.0", default-features = false, features = ["builtins", "macros", "serde", "adjacent_loop_items"] }
+# preserve_order: a mapping keeps the order of its keys, so a tool schema and the arguments of a
+# call render in the order the request gives them.
+minijinja = { version = "2.23.0", default-features = false, features = ["builtins", "macros", "serde", "adjacent_loop_items", "preserve_order"] }
 
 # macOS Metal enumeration (already transitive, needs explicit for gui code)
 [target.'cfg(target_os = "macos")'.dependencies]

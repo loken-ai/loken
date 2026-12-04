@@ -731,19 +731,21 @@ pub(crate) fn open(model_file: &std::path::Path, file_len: u64) -> AnyResult<Ope
             if draft_head.is_some() {
                 let head = s.parts().len() - 1;
                 let arch = get_gguf_string(&content, "general.architecture").unwrap_or_default();
-                let listing =
-                    get_gguf_u32(&content, &format!("{arch}.block_count")).and_then(|n| {
-                        crate::inference::load::mtp_head::checkpoint_listing(
-                            &s.parts()[head].content,
-                            n as usize,
-                            get_gguf_u32(&content, &format!("{arch}.attention.indexer.key_length"))?
-                                as usize,
-                        )
-                    });
+                let layers =
+                    crate::inference::generic_transformer::model_layer_count(&content, &arch);
+                let listing = layers.and_then(|n| {
+                    crate::inference::load::mtp_head::checkpoint_listing(
+                        &s.parts()[head].content,
+                        n,
+                        get_gguf_u32(&content, &format!("{arch}.attention.indexer.key_length"))?
+                            as usize,
+                    )
+                });
                 if let Some(listing) = listing {
                     s.relist(head, &listing)?;
                 }
             }
+            crate::inference::generic_transformer::merged::list_merged_matrices_of_set(&mut s)?;
             Ok(s)
         }) {
             Ok(s) => Some(s),
@@ -754,9 +756,14 @@ pub(crate) fn open(model_file: &std::path::Path, file_len: u64) -> AnyResult<Ope
         },
         _ => None,
     };
+    // A matrix stored merged is listed as its 2 parts, read in place.
     let content = match &split {
         Some(s) => s.merged_content(),
-        None => content,
+        None => {
+            let mut content = content;
+            crate::inference::generic_transformer::merged::list_merged_matrices(&mut content)?;
+            content
+        }
     };
     // What the cards will hold: the shards of an AWQ checkpoint, the parts of a set, the
     // file otherwise.

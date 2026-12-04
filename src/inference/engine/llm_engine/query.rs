@@ -565,6 +565,7 @@ fn layer_distribution(s: &LoadedModelState) -> (usize, Vec<crate::api::LayerDist
 }
 
 /// The bytes of each layer `blk.i` of a file, its tensors summed.
+/// The draft blocks stored after the layers are left out.
 fn block_bytes(content: &crate::tensor::quantized::gguf_file::Content) -> Vec<u64> {
     let mut layer_bytes = Vec::new();
     for (name, info) in &content.tensor_infos {
@@ -579,6 +580,14 @@ fn block_bytes(content: &crate::tensor::quantized::gguf_file::Content) -> Vec<u6
             layer_bytes.resize(idx + 1, 0);
         }
         layer_bytes[idx] += info.size_in_bytes() as u64;
+    }
+    let layers = content
+        .metadata
+        .get("general.architecture")
+        .and_then(|a| a.to_string().ok())
+        .and_then(|a| crate::inference::generic_transformer::model_layer_count(content, a));
+    if let Some(n) = layers {
+        layer_bytes.truncate(n);
     }
     layer_bytes
 }

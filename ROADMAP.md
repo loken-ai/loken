@@ -84,7 +84,7 @@ Major, by state then by priority:
 | More weight formats | Models | GPTQ, AWQ and BitsAndBytes checkpoints load and answer as the reference implementation does. | Done |
 | Mistral 4 Large | Models | The published Mistral 4 Large checkpoint loads and answers as the reference implementation does. | Partial |
 | The OVHaiLLM models | Models | Every model OVHaiLLM publishes loads from its published checkpoint and answers as its reference implementation does: the Olala hybrid of Mamba-3 and attention layers with its experts, Dragon, the finance models in F32 and FP8, the GPT-NeoX translators, and the classifier through the classification route. | Partial |
-| Qwen4 | Models | Qwen4-35B-A3B loads from its GGUF and its checkpoint through the generic route and answers as its reference implementation does: the Gated DeltaNet and sparse attention layers with their indexer, the hyper-connections, the n-gram table read from the host, the experts, the MTP head and the images. | Planned |
+| Qwen4 | Models | Qwen4-35B-A3B loads from its GGUF and its checkpoint through the generic route and answers as its reference implementation does: the Gated DeltaNet and sparse attention layers with their indexer, the hyper-connections, the n-gram table read from the host, the experts, the MTP head and the images. | Partial |
 
 Smaller, by state then by priority:
 

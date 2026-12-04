@@ -75,7 +75,7 @@ pub fn layer_mixer_kind(content: &gguf_file::Content, il: usize) -> MixerKind {
         MixerKind::ShortConv
     } else if has("ssm_in.weight") {
         MixerKind::Ssm
-    } else if has("ssm_beta.weight") || has("ssm_ba.weight") {
+    } else if has("ssm_beta.weight") || has("ssm_ba.weight") || has("ssm_beta_alpha.weight") {
         MixerKind::DeltaNet
     } else if has("attn_q.weight") || has("attn_qkv.weight") {
         MixerKind::Attention

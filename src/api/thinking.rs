@@ -513,4 +513,46 @@ mod tests {
             "{segs:?}"
         );
     }
+
+    /// A template can write the block with no separator: `<think>`, the reasoning, `</think>`
+    /// and the answer.
+    /// The generation prompt then ends on a bare `<think>`, or on an empty block when
+    /// reasoning is off.
+    #[test]
+    fn a_compact_block_splits_at_its_tags() {
+        assert!(prompt_opens_thinking("<|im_start|>assistant\n<think>"));
+        assert!(!prompt_opens_thinking(
+            "<|im_start|>assistant\n<think></think>"
+        ));
+        assert_eq!(
+            split_thinking_opened(false, "<think>a</think>b"),
+            (Some("a".to_string()), "b".to_string())
+        );
+        let text = "I'm\nthinking</think>Hello, world!\nWhat's up?";
+        let want = (
+            Some("I'm\nthinking".to_string()),
+            "Hello, world!\nWhat's up?".to_string(),
+        );
+        assert_eq!(split_thinking_opened(true, text), want);
+        // Streamed 3 bytes at a time, the close tag cut across chunks.
+        let mut s = ThinkSplit::opened(true);
+        let mut segs = Vec::new();
+        for chunk in text.as_bytes().chunks(3) {
+            segs.extend(s.push(std::str::from_utf8(chunk).unwrap()));
+        }
+        segs.extend(s.finish());
+        let mut thinking = String::new();
+        let mut content = String::new();
+        for seg in segs {
+            match seg {
+                Segment::Thinking(t) => thinking.push_str(&t),
+                Segment::Content(c) => content.push_str(&c),
+            }
+        }
+        assert_eq!((Some(thinking), content), want);
+        assert_eq!(
+            split_thinking_opened(false, "Hello, world!"),
+            (None, "Hello, world!".to_string())
+        );
+    }
 }

@@ -360,6 +360,7 @@ pub(crate) async fn ollama_chat(
         grammar,
         thinking_opened,
         stable_prefix,
+        reasoning_close: _,
     } = state
         .prepare_prompt(
             &model_name,

@@ -163,7 +163,7 @@ impl GenericLayerFlags {
                 .get(&format!("{arch}.{k}"))
                 .and_then(|v| v.to_u32().ok())
         };
-        let n_layer = meta_u32("block_count").unwrap_or(0) as usize;
+        let n_layer = model_layer_count(content, arch).unwrap_or(0);
         // The attention variant is read on the first block that attends: a hybrid's block 0
         // may run a recurrent mixer.
         let attn = super::mixer::attention_probe_layer(content, n_layer);
@@ -267,10 +267,8 @@ pub(super) fn attn_output_name(content: &gguf_file::Content) -> &'static str {
         .metadata
         .get("general.architecture")
         .and_then(|a| a.to_string().ok())
-        .and_then(|a| meta_u32(content, a, "block_count"))
-        .map_or(0, |n| {
-            super::mixer::attention_probe_layer(content, n as usize)
-        });
+        .and_then(|a| model_layer_count(content, a))
+        .map_or(0, |n| super::mixer::attention_probe_layer(content, n));
     if content
         .tensor_infos
         .contains_key(&format!("blk.{il}.attn_output.weight"))
@@ -524,6 +522,42 @@ pub(super) fn meta_u32(ct: &gguf_file::Content, arch: &str, key: &str) -> Option
         .and_then(|v| v.to_u32().ok())
 }
 
+/// Draft blocks a file stores among its `blk.` blocks, after the model's layers.
+/// `block_count` counts them.
+/// They are the last `nextn_predict_layers` blocks of `block_count` that hold `nextn.` tensors.
+/// A file that stores its draft blocks under a prefix of their own has none among its blocks.
+pub fn draft_block_count(
+    ct: &impl crate::tensor::quantized::gguf_source::GgufMeta,
+    arch: &str,
+) -> usize {
+    let md = ct.metadata();
+    let key = |k: &str| {
+        md.get(&format!("{arch}.{k}"))
+            .or_else(|| md.get(k))
+            .and_then(|v| v.to_u32().ok())
+            .unwrap_or(0) as usize
+    };
+    let blocks = key("block_count");
+    let declared = key("nextn_predict_layers");
+    if declared == 0 {
+        return 0;
+    }
+    let names = ct.tensor_names();
+    (blocks.saturating_sub(declared)..blocks)
+        .filter(|il| {
+            let prefix = format!("blk.{il}.nextn.");
+            names.iter().any(|n| n.starts_with(&prefix))
+        })
+        .count()
+}
+
+/// Layers the model runs: `block_count` less the draft blocks stored after them.
+/// `None` when the file has no `block_count`.
+pub fn model_layer_count(ct: &gguf_file::Content, arch: &str) -> Option<usize> {
+    let blocks = meta_u32(ct, arch, "block_count")? as usize;
+    Some(blocks.saturating_sub(draft_block_count(ct, arch)))
+}
+
 /// The factor of a linear rope scaling, `None` when the layers rotate unscaled.
 ///
 /// - A file whose scaling type is `linear`, or that gives a factor and no type, scales by its
@@ -567,7 +601,7 @@ pub fn host_only_reason(content: &gguf_file::Content, arch: &str) -> Option<&'st
     if meta_f32(content, arch, "attention.max_alibi_bias").is_some_and(|b| b > 0.0) {
         return Some("its attention adds an ALiBi position bias, which only the host applies");
     }
-    let blocks = meta_u32(content, arch, "block_count").unwrap_or(0) as usize;
+    let blocks = model_layer_count(content, arch).unwrap_or(0);
     (0..blocks)
         .any(|il| super::mixer::layer_mixer_kind(content, il).host_only())
         .then_some("a block's token mixer has no card form, and its state stays on the host")
@@ -652,7 +686,8 @@ impl GenericTransformerConfig {
         let n_kv_head = meta_u32(content, arch, "attention.head_count_kv")
             .map(|v| v as usize)
             .unwrap_or(n_head);
-        let n_layers = get_u32("block_count")?;
+        // The draft blocks a file stores after the layers are not layers of the model.
+        let n_layers = get_u32("block_count")?.saturating_sub(draft_block_count(content, arch));
 
         // head_dim: try explicit key first (Gemma3/Mistral3), else compute
         let head_dim = meta_u32(content, arch, "attention.key_length")
@@ -1402,6 +1437,95 @@ mod arch_facts_tests {
             (ssm.group_count, ssm.time_step_rank, ssm.state_size),
             (2, 4, 8)
         );
+    }
+
+    /// A small dense model of 3 stored blocks.
+    /// With `drafts`, the file declares that many of them draft blocks, and the last block
+    /// carries a next-token head.
+    fn with_draft_blocks(drafts: Option<u32>) -> Content {
+        let (hidden, heads, hd, ffn) = (16usize, 2usize, 8usize, 32usize);
+        let mut meta = vec![
+            ("attention.head_count", Value::U32(heads as u32)),
+            ("attention.head_count_kv", Value::U32(heads as u32)),
+            ("attention.key_length", Value::U32(hd as u32)),
+            ("embedding_length", Value::U32(hidden as u32)),
+            ("feed_forward_length", Value::U32(ffn as u32)),
+            ("block_count", Value::U32(3)),
+        ];
+        meta.extend(drafts.map(|n| ("nextn_predict_layers", Value::U32(n))));
+        let mut tensors: Vec<(String, Vec<usize>)> = vec![
+            ("token_embd.weight".into(), vec![100, hidden]),
+            ("output_norm.weight".into(), vec![hidden]),
+            ("output.weight".into(), vec![100, hidden]),
+        ];
+        for il in 0..3 {
+            tensors.extend([
+                (format!("blk.{il}.attn_norm.weight"), vec![hidden]),
+                (format!("blk.{il}.attn_q.weight"), vec![heads * hd, hidden]),
+                (format!("blk.{il}.attn_k.weight"), vec![heads * hd, hidden]),
+                (format!("blk.{il}.attn_v.weight"), vec![heads * hd, hidden]),
+                (format!("blk.{il}.attn_output.weight"), vec![hidden, heads * hd]),
+                (format!("blk.{il}.ffn_norm.weight"), vec![hidden]),
+                (format!("blk.{il}.ffn_gate.weight"), vec![ffn, hidden]),
+                (format!("blk.{il}.ffn_up.weight"), vec![ffn, hidden]),
+                (format!("blk.{il}.ffn_down.weight"), vec![hidden, ffn]),
+            ]);
+        }
+        if drafts.is_some() {
+            tensors.extend([
+                ("blk.2.nextn.eh_proj.weight".into(), vec![hidden, 2 * hidden]),
+                ("blk.2.nextn.enorm.weight".into(), vec![hidden]),
+                ("blk.2.nextn.hnorm.weight".into(), vec![hidden]),
+                ("blk.2.nextn.shared_head_norm.weight".into(), vec![hidden]),
+            ]);
+        }
+        let tensors: Vec<(&str, Vec<usize>)> = tensors
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.clone()))
+            .collect();
+        synth_content("llama", &meta, &tensors)
+    }
+
+    /// `block_count` counts the draft blocks `nextn_predict_layers` declares.
+    /// The model runs the blocks before them, and its draft block is the one after its last layer.
+    #[test]
+    fn a_draft_block_counted_in_block_count_is_not_a_layer() {
+        let content = with_draft_blocks(Some(1));
+        let cfg = GenericTransformerConfig::from_gguf(&content, "llama").unwrap();
+        assert_eq!(cfg.n_layers, 2, "the draft block is not a layer");
+        assert_eq!(model_layer_count(&content, "llama"), Some(2));
+        assert_eq!(draft_block_count(&content, "llama"), 1);
+        assert!(
+            content
+                .tensor_infos
+                .contains_key(&format!("blk.{}.nextn.eh_proj.weight", cfg.n_layers)),
+            "the draft block is found after the last layer"
+        );
+        assert!(host_only_reason(&content, "llama").is_none());
+
+        let plain = with_draft_blocks(None);
+        let cfg = GenericTransformerConfig::from_gguf(&plain, "llama").unwrap();
+        assert_eq!(cfg.n_layers, 3, "a file without the key runs every block");
+        assert_eq!(model_layer_count(&plain, "llama"), Some(3));
+        assert_eq!(draft_block_count(&plain, "llama"), 0);
+    }
+
+    /// A file that declares draft blocks and stores them under a prefix of their own counts
+    /// only its layers in `block_count`: the model runs every block.
+    #[test]
+    fn draft_blocks_stored_apart_leave_every_block_a_layer() {
+        let mut content = with_draft_blocks(None);
+        content
+            .metadata
+            .insert("llama.nextn_predict_layers".into(), Value::U32(1));
+        let template = content.tensor_infos["blk.2.attn_norm.weight"].clone();
+        content
+            .tensor_infos
+            .insert("mtp.0.enorm.weight".into(), template);
+        let cfg = GenericTransformerConfig::from_gguf(&content, "llama").unwrap();
+        assert_eq!(cfg.n_layers, 3, "a block of the file is not a draft block");
+        assert_eq!(model_layer_count(&content, "llama"), Some(3));
+        assert_eq!(draft_block_count(&content, "llama"), 0);
     }
 
     /// A part of a split set carries only its own blocks, and a single-file route reads one

@@ -448,6 +448,8 @@ pub fn build_tokenizer_from_gguf(content: &gguf_file::Content) -> AnyResult<Toke
         | "solar-open" => (BpePreFamily::Qwen2, false, false),
         // LLAMA_VOCAB_PRE_TYPE_QWEN35 (adds \p{M} to letter/symbol classes)
         "qwen35" => (BpePreFamily::Qwen35, false, false),
+        // The QWEN35 split, and a word the vocabulary holds whole is 1 token
+        "qwen4" => (BpePreFamily::Qwen35, true, false),
         // LLAMA_VOCAB_PRE_TYPE_TEKKEN (Mistral tekken: case-split letter runs,
         // no contraction group, `/` folded into the punctuation run)
         "tekken" => (BpePreFamily::Tekken, true, true),
@@ -558,7 +560,10 @@ pub fn build_tokenizer_from_gguf(content: &gguf_file::Content) -> AnyResult<Toke
                 }
                 BpePreFamily::Qwen35 => {
                     tokenizer.with_pre_tokenizer(Some(split_pipeline(QWEN35_RE)?));
-                    debug!("🔡 Configured QWEN35 pre-tokenizer (pre='{pre_id}')");
+                    debug!(
+                        "🔡 Configured QWEN35 pre-tokenizer (pre='{pre_id}', \
+                         ignore_merges={ignore_merges})"
+                    );
                 }
                 BpePreFamily::Tekken => {
                     tokenizer.with_pre_tokenizer(Some(split_pipeline(TEKKEN_RE)?));
@@ -805,9 +810,10 @@ mod tokenizer_tests {
     /// A byte-level vocabulary of architecture `arch` naming the pre-tokenizer `pre`: a few
     /// letters, the period, the newline and the period followed by 2 newlines, no merges
     /// beyond the 2 newlines.
+    /// It also holds the word `ab`, which no merge builds.
     fn byte_level(arch: &str, pre: &str) -> Tokenizer {
         use gguf_file::Value;
-        let pieces = ["a", "b", ".", "Ċ", "ĊĊ", ".ĊĊ"];
+        let pieces = ["a", "b", ".", "Ċ", "ĊĊ", ".ĊĊ", "ab"];
         let mut metadata = std::collections::HashMap::new();
         let mut put = |k: &str, v: Value| metadata.insert(k.to_string(), v);
         put("general.architecture", Value::String(arch.into()));
@@ -897,6 +903,80 @@ mod tokenizer_tests {
                 1046
             ]
         );
+    }
+
+    /// Under `qwen4` a word the vocabulary holds whole is 1 token, even with no merge that
+    /// builds it.
+    /// Under `qwen35` the same word is built by merges alone.
+    #[test]
+    fn the_qwen4_split_takes_a_whole_word_from_the_vocabulary() {
+        assert_eq!(pieces(&byte_level("qwen4exp", "qwen4"), "ab"), vec!["ab"]);
+        assert_eq!(
+            pieces(&byte_level("qwen4exp", "qwen35"), "ab"),
+            vec!["a", "b"]
+        );
+    }
+
+    /// The `qwen4` vocabulary of the test vector gives the ids the reference tokenizer gives.
+    ///
+    /// The vector holds the tokens and merges of the Qwen4-35B-A3B GGUF that its texts reach,
+    /// at their ids and in their merge order.
+    /// Every other id is an unused slot.
+    /// The last text holds words that only the whole-word lookup gives as 1 token.
+    #[test]
+    fn a_qwen4_vocabulary_gives_the_reference_ids() {
+        use gguf_file::Value;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/vectors/qwen4exp/qwen4-tokenizer.json");
+        let vector: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let size = vector["vocab_size"].as_u64().unwrap() as usize;
+        let mut tokens: Vec<Value> = (0..size)
+            .map(|i| Value::String(format!("[PAD{i}]")))
+            .collect();
+        let mut types = vec![Value::I32(5); size];
+        for t in vector["tokens"].as_array().unwrap() {
+            let id = t[0].as_u64().unwrap() as usize;
+            tokens[id] = Value::String(t[1].as_str().unwrap().to_string());
+            types[id] = Value::I32(t[2].as_i64().unwrap() as i32);
+        }
+        let merges = vector["merges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| Value::String(m.as_str().unwrap().to_string()))
+            .collect();
+        let mut metadata = std::collections::HashMap::new();
+        let mut put = |k: &str, v: Value| metadata.insert(k.to_string(), v);
+        put("general.architecture", Value::String("qwen4exp".into()));
+        put("tokenizer.ggml.model", Value::String("gpt2".into()));
+        put("tokenizer.ggml.pre", Value::String("qwen4".into()));
+        put("tokenizer.ggml.add_bos_token", Value::Bool(false));
+        put("tokenizer.ggml.tokens", Value::Array(tokens));
+        put("tokenizer.ggml.token_type", Value::Array(types));
+        put("tokenizer.ggml.merges", Value::Array(merges));
+        let content = gguf_file::Content {
+            magic: gguf_file::VersionedMagic::GgufV3,
+            metadata,
+            tensor_infos: std::collections::HashMap::new(),
+            tensor_data_offset: 0,
+            mmap_owner: None,
+        };
+        let t = build_tokenizer_from_gguf(&content).unwrap();
+        let texts = vector["texts"].as_array().unwrap();
+        let ids = vector["ids"].as_array().unwrap();
+        assert_eq!(texts.len(), ids.len());
+        for (text, want) in texts.iter().zip(ids) {
+            let text = text.as_str().unwrap();
+            let want: Vec<u32> = want
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let got = t.encode(text, true).unwrap().get_ids().to_vec();
+            assert_eq!(got, want, "text {text:?}");
+        }
     }
 
     /// The joyai-llm splits compile in the regex engine the tokenizer uses and segment as the

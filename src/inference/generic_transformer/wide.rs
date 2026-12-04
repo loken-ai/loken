@@ -241,6 +241,8 @@ impl GenericTransformerLayer {
             let add = staged("ngram", &dev, settle, || ple.forward(&r, emb, index_pos))?;
             super::hetero::note_sublayer_if_non_finite("n-gram features", &add);
             r = (r + add)?;
+            #[cfg(test)]
+            super::trace_stage("ngram", &r);
         }
         #[cfg(feature = "gpu")]
         if dev.is_cuda()
@@ -257,8 +259,12 @@ impl GenericTransformerLayer {
             Ok((mixed.to_dtype(sublayer_dtype(&mixed))?, inj))
         })?;
         super::hetero::note_sublayer_if_non_finite("mix before the token mixer", &mixed);
+        #[cfg(test)]
+        super::trace_stage("mix_token", &mixed);
         let out = self.token_mixer(&mixed, mask, index_pos, &dev)?;
         super::hetero::note_sublayer_if_non_finite("token mixer", &out);
+        #[cfg(test)]
+        super::trace_stage("token mixer", &out);
         let inj = inj.expect("the token mixer's mixer writes back");
         r = staged("combine", &dev, settle, || combine(&r, &out, &inj))?;
         if self.kv_only {
@@ -270,8 +276,12 @@ impl GenericTransformerLayer {
             Ok((mixed.to_dtype(sublayer_dtype(&mixed))?, inj))
         })?;
         super::hetero::note_sublayer_if_non_finite("mix before the feed-forward", &mixed);
+        #[cfg(test)]
+        super::trace_stage("mix_ffn", &mixed);
         let out = self.feed_forward(&mixed, &dev)?;
         super::hetero::note_sublayer_if_non_finite("feed-forward", &out);
+        #[cfg(test)]
+        super::trace_stage("experts", &out);
         staged("combine", &dev, settle, || {
             combine(
                 &r,

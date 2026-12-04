@@ -125,6 +125,75 @@ pub struct Relisted {
     pub held: Option<super::GgmlDType>,
 }
 
+/// A stored matrix listed as consecutive row ranges: each `(name, rows)` of `parts`, in storage
+/// order, takes the next `rows` rows of the matrix `source` stored at `info`.
+/// The bytes stay where they are: each part's offset moves by the rows before it.
+/// The rows of the parts must sum to the stored rows, and a row must hold whole blocks.
+pub fn row_parts(
+    source: &str,
+    info: &TensorInfo,
+    parts: &[(String, usize)],
+) -> Result<Vec<(String, TensorInfo)>> {
+    let dims = info.shape.dims();
+    let dtype = info.ggml_dtype;
+    let listed: usize = parts.iter().map(|(_, rows)| rows).sum();
+    let &[stored, cols] = dims else {
+        return Err(Error::msg(format!(
+            "{source} is {dims:?}: only a matrix is listed by rows"
+        )));
+    };
+    if listed != stored || !cols.is_multiple_of(dtype.block_size()) {
+        return Err(Error::msg(format!(
+            "{source} has {stored} rows of {cols} values, its parts take {listed}: {}",
+            parts
+                .iter()
+                .map(|(name, rows)| format!("{name} {rows}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let row_bytes = (cols / dtype.block_size() * dtype.type_size()) as u64;
+    let mut first = 0;
+    Ok(parts
+        .iter()
+        .map(|(name, rows)| {
+            let part = TensorInfo {
+                ggml_dtype: dtype,
+                shape: vec![*rows, cols].into(),
+                offset: info.offset + first as u64 * row_bytes,
+            };
+            first += rows;
+            (name.clone(), part)
+        })
+        .collect())
+}
+
+/// Each stored matrix `source` of `content` listed as its row parts, in place of its own name.
+/// See [`row_parts`]. A part named like a tensor `content` already lists is refused.
+pub fn list_row_parts(
+    content: &mut Content,
+    merged: &[(String, Vec<(String, usize)>)],
+) -> Result<()> {
+    for (source, parts) in merged {
+        let info = content
+            .tensor_infos
+            .get(source)
+            .ok_or_else(|| Error::msg(format!("no tensor {source} to list by rows")))?;
+        let listed = row_parts(source, info, parts)?;
+        if let Some((name, _)) = listed
+            .iter()
+            .find(|(name, _)| content.tensor_infos.contains_key(name))
+        {
+            return Err(Error::msg(format!(
+                "{source} and {name} are both stored: a block carries one form"
+            )));
+        }
+        content.tensor_infos.remove(source);
+        content.tensor_infos.extend(listed);
+    }
+    Ok(())
+}
+
 /// `<stem>-NNNNN-of-MMMMM.gguf` taken apart: the stem, this part's number, the count, the digit
 /// width. `None` for a name that is not a split part.
 fn split_name(path: &Path) -> Option<(String, usize, usize, usize)> {
@@ -360,6 +429,28 @@ impl SplitGguf {
             }
         }
         self.parts[part].content.tensor_infos = infos;
+        Ok(())
+    }
+
+    /// Each stored matrix of `merged` listed as its row parts, in the part that carries it.
+    /// See [`list_row_parts`].
+    pub fn list_row_parts(&mut self, merged: &[(String, Vec<(String, usize)>)]) -> Result<()> {
+        for entry in merged {
+            let (source, parts) = entry;
+            let part = *self
+                .owner
+                .get(source)
+                .ok_or_else(|| Error::msg(format!("no tensor {source} to list by rows")))?;
+            if let Some((name, _)) = parts.iter().find(|(name, _)| self.owner.contains_key(name)) {
+                return Err(Error::msg(format!(
+                    "{source} and {name} are both stored: a block carries one form"
+                )));
+            }
+            list_row_parts(&mut self.parts[part].content, std::slice::from_ref(entry))?;
+            self.owner.remove(source);
+            self.owner
+                .extend(parts.iter().map(|(name, _)| (name.clone(), part)));
+        }
         Ok(())
     }
 

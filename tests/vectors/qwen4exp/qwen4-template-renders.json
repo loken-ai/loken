@@ -1,0 +1,223 @@
+{
+ "source": "Qwen4-35B-A3B chat template rendered by transformers",
+ "accepted_efforts": [
+  "low",
+  "high",
+  "xhigh"
+ ],
+ "cases": [
+  {
+   "name": "default",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hey there!"
+    }
+   ],
+   "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHey there!<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "effort_low",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hey there!"
+    }
+   ],
+   "reasoning_effort": "low",
+   "expected": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nHey there!<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "effort_medium",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hey there!"
+    }
+   ],
+   "reasoning_effort": "medium",
+   "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHey there!<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "effort_high",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hey there!"
+    }
+   ],
+   "reasoning_effort": "high",
+   "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHey there!<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "effort_xhigh",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hey there!"
+    }
+   ],
+   "reasoning_effort": "xhigh",
+   "expected": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nHey there!<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "effort_max",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hey there!"
+    }
+   ],
+   "reasoning_effort": "max",
+   "expected": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nHey there!<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "thinking_off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hey there!"
+    }
+   ],
+   "reasoning_effort": "none",
+   "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHey there!<|im_end|>\n<|im_start|>assistant\n<think></think>"
+  },
+  {
+   "name": "tool_call_turn",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "special_function",
+      "description": "I'm special",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "arg1": {
+         "type": "integer",
+         "description": "The arg."
+        }
+       },
+       "required": [
+        "arg1"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "Call it."
+    },
+    {
+     "role": "assistant",
+     "content": "Let me check.",
+     "reasoning_content": "I'm\nthinking",
+     "tool_calls": [
+      {
+       "id": "call_0",
+       "type": "function",
+       "function": {
+        "name": "special_function",
+        "arguments": "{\"arg1\": 1}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_0",
+     "content": "1"
+    }
+   ],
+   "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"special_function\", \"description\": \"I'm special\", \"parameters\": {\"type\": \"object\", \"properties\": {\"arg1\": {\"type\": \"integer\", \"description\": \"The arg.\"}}, \"required\": [\"arg1\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nCall it.<|im_end|>\n<|im_start|>assistant\n<think>I'm\nthinking</think>Let me check.<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n1\n<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "reordered_tool_results",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "special_function",
+      "description": "I'm special",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "arg1": {
+         "type": "integer",
+         "description": "The arg."
+        }
+       },
+       "required": [
+        "arg1"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Call it twice."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "special_function",
+        "arguments": "{\"arg1\": 1}"
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "special_function",
+        "arguments": "{\"arg1\": 2}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "two"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "one"
+    }
+   ],
+   "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"special_function\", \"description\": \"I'm special\", \"parameters\": {\"type\": \"object\", \"properties\": {\"arg1\": {\"type\": \"integer\", \"description\": \"The arg.\"}}, \"required\": [\"arg1\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nCall it twice.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=special_function>\n<parameter=arg1>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\none\n<|im_end|>\n<|im_start|>tool\ntwo\n<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "compact_history",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "b",
+     "reasoning_content": "a"
+    },
+    {
+     "role": "user",
+     "content": "Again"
+    }
+   ],
+   "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>a</think>b<|im_end|>\n<|im_start|>user\nAgain<|im_end|>\n<|im_start|>assistant\n<think>"
+  }
+ ]
+}

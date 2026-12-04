@@ -15,8 +15,8 @@ pub(crate) struct PromptSpec<'a> {
     pub tools: Option<&'a Vec<Tool>>,
     /// The raw `tool_choice`, OpenAI or Anthropic shape.
     pub tool_choice: Option<&'a serde_json::Value>,
-    /// `disabled`, `enabled` or an effort level (`low`, `medium`, `high`); `None` leaves
-    /// the template's own behaviour.
+    /// `disabled`, `enabled` or a level of `EFFORT_LEVELS`; `None` leaves the template's own
+    /// behaviour.
     pub thinking: Option<&'a str>,
     /// The grammar the caller's structured-output field asks for. It takes precedence
     /// over the call object a required tool call would impose.
@@ -275,6 +275,9 @@ pub(crate) struct PreparedPrompt {
     pub thinking_opened: bool,
     /// Bytes of `prompt` the next turn of the conversation renders the same.
     pub stable_prefix: Option<usize>,
+    /// What the template writes between a turn's reasoning and its answer, `</think>`
+    /// included. `None` when the template does not say.
+    pub reasoning_close: Option<String>,
 }
 
 /// The token a Qwen3-VL prompt carries where the vision encoder's output is spliced; the
@@ -282,16 +285,16 @@ pub(crate) struct PreparedPrompt {
 pub(crate) const QWEN35_IMAGE_SENTINEL: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 /// `thinking` from OpenAI's `reasoning_effort`: `none` and `minimal` switch thinking
-/// off, the levels pass through, anything else leaves it on.
+/// off, the levels of `EFFORT_LEVELS` pass through, anything else leaves it on.
 pub(crate) fn thinking_from_effort(effort: Option<&str>) -> Option<&'static str> {
     let effort = effort?.to_ascii_lowercase();
-    Some(match effort.as_str() {
-        "none" | "minimal" => "disabled",
-        "low" => "low",
-        "medium" => "medium",
-        "high" => "high",
-        _ => "enabled",
-    })
+    if effort == "none" || effort == "minimal" {
+        return Some("disabled");
+    }
+    let level = super::prompt_format::EFFORT_LEVELS
+        .into_iter()
+        .find(|l| *l == effort);
+    Some(level.unwrap_or("enabled"))
 }
 
 /// `thinking` from the template variables a request hands the template: `enable_thinking`
@@ -517,6 +520,19 @@ pub(crate) fn build_prompt(
         spec.thinking
     };
     let thinking_off = thinking == Some("disabled");
+    // A template that reads `reasoning_effort` is handed the level the request names, or the
+    // nearest level the template accepts.
+    // A level the request hands the template itself stays.
+    let mut options = spec.template.clone();
+    if let Some(level) = thinking
+        .zip(template)
+        .and_then(|(level, t)| super::prompt_format::template_effort(t, level))
+    {
+        options
+            .variables
+            .entry("reasoning_effort")
+            .or_insert_with(|| serde_json::json!(level));
+    }
     let render = |messages: &[Message]| -> String {
         let mut prompt = match spec.tools.filter(|_| tools_active) {
             Some(tools) if template_takes_tools(template) => format_chat_prompt_with_tools_opts(
@@ -524,7 +540,7 @@ pub(crate) fn build_prompt(
                 template,
                 tools,
                 thinking_off,
-                &spec.template,
+                &options,
             ),
             Some(tools) if template_is_harmony(template) => format_harmony(messages, Some(tools)),
             Some(tools) if template_is_mistral_tools(template) => {
@@ -538,12 +554,12 @@ pub(crate) fn build_prompt(
                     tools,
                     directive.as_deref(),
                 );
-                format_chat_prompt_opts(&flat, template, thinking_off, &spec.template)
+                format_chat_prompt_opts(&flat, template, thinking_off, &options)
             }
-            None => format_chat_prompt_opts(messages, template, thinking_off, &spec.template),
+            None => format_chat_prompt_opts(messages, template, thinking_off, &options),
         };
         apply_thinking_preference(&mut prompt, thinking, template);
-        if spec.template.continue_final_message {
+        if options.continue_final_message {
             prompt = continued(prompt, messages);
         }
         prompt
@@ -577,6 +593,7 @@ pub(crate) fn build_prompt(
         grammar: spec.output_grammar.clone().or(forced).or(lazy),
         thinking_opened,
         stable_prefix,
+        reasoning_close: template.and_then(super::prompt_format::reasoning_close),
     }
 }
 
@@ -596,6 +613,7 @@ pub(crate) fn text_to_text_prompt(messages: &[Message]) -> PreparedPrompt {
         grammar: None,
         thinking_opened: false,
         stable_prefix: None,
+        reasoning_close: None,
     }
 }
 
@@ -1058,8 +1076,88 @@ mod tests {
     fn effort_maps_to_a_thinking_preference() {
         assert_eq!(thinking_from_effort(Some("minimal")), Some("disabled"));
         assert_eq!(thinking_from_effort(Some("HIGH")), Some("high"));
+        assert_eq!(thinking_from_effort(Some("xhigh")), Some("xhigh"));
+        assert_eq!(thinking_from_effort(Some("max")), Some("max"));
         assert_eq!(thinking_from_effort(Some("other")), Some("enabled"));
         assert_eq!(thinking_from_effort(None), None);
+    }
+
+    /// A reasoning cut by its budget is closed the way the template closes the reasoning of a
+    /// turn.
+    /// The Qwen4-35B-A3B template writes a bare `</think>` before the answer.
+    /// The older template of the same architecture writes `\n</think>\n\n`.
+    /// A template that renders no reasoning says nothing.
+    #[tokio::test]
+    async fn a_cut_reasoning_is_closed_as_the_template_closes_it() {
+        use crate::api::thinking_budget::{limit, Budget};
+        use tokio::sync::mpsc::channel;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/qwen4exp");
+        let msgs = [user("hi", None)];
+        for (file, closing) in [
+            ("qwen4-chat-template.jinja", "</think>"),
+            ("chat_template.jinja", "\n</think>\n\n"),
+        ] {
+            let template = std::fs::read_to_string(dir.join(file)).unwrap();
+            let p = build_prompt(&spec(&msgs, None, None), Some(&template), "", false, None);
+            assert!(p.thinking_opened, "{file}");
+            assert_eq!(p.reasoning_close.as_deref(), Some(closing), "{file}");
+            let (tx, rx) = channel(8);
+            for chunk in ["a", "b", "c", "d"] {
+                tx.try_send(Ok(chunk.to_string())).unwrap();
+            }
+            drop(tx);
+            let budget = Budget {
+                tokens: 2,
+                opened_by_prompt: p.thinking_opened,
+                think_closing: p.reasoning_close.clone(),
+            };
+            let mut out = limit(rx, budget, move |c| async move {
+                let (tx, rx) = channel(1);
+                tx.try_send(Ok(format!("<{}>", c.suffix))).unwrap();
+                Ok(rx)
+            });
+            let mut text = String::new();
+            while let Some(item) = out.recv().await {
+                text.push_str(&item.unwrap());
+            }
+            assert_eq!(text, format!("ab{closing}<ab{closing}>"), "{file}");
+        }
+        let p = build_prompt(&spec(&msgs, None, None), Some(CHATML), "", false, None);
+        assert_eq!(p.reasoning_close, None);
+    }
+
+    /// The Qwen4-35B-A3B template renders each request of the test vector as the reference
+    /// renderer does.
+    ///
+    /// The cases cover the default effort, each level a request can name, thinking off, a turn
+    /// with a tool call and tool results given out of order.
+    /// A level the template rejects is rendered as the nearest accepted level above it.
+    #[test]
+    fn the_qwen4_template_renders_as_the_reference_does() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/qwen4exp");
+        let template = std::fs::read_to_string(dir.join("qwen4-chat-template.jinja")).unwrap();
+        let vector: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("qwen4-template-renders.json")).unwrap(),
+        )
+        .unwrap();
+        let cases = vector["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let messages: Vec<Message> = serde_json::from_value(case["messages"].clone()).unwrap();
+            let tools: Option<Vec<Tool>> = case
+                .get("tools")
+                .map(|t| serde_json::from_value(t.clone()).unwrap());
+            let mut s = spec(&messages, tools.as_ref(), None);
+            s.thinking = thinking_from_effort(case["reasoning_effort"].as_str());
+            let p = build_prompt(&s, Some(&template), "", false, None);
+            assert_eq!(p.prompt, case["expected"].as_str().unwrap(), "case {name}");
+            assert_eq!(
+                p.thinking_opened,
+                p.prompt.ends_with("<think>"),
+                "case {name}"
+            );
+        }
     }
 
     /// A repository that keeps each quantisation in a folder of its own is prompted with the
