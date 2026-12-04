@@ -69,7 +69,7 @@ Peers send no key, so a node with `require_auth` on refuses their polls.
 
 | Route | Request | Answer |
 |---|---|---|
-| `GET /api/cluster/state` | none | What this node publishes: `node_id`, `models` resident, `serves` (what it could load), `load`, `busy`, `lanes`, `devices`, `cards` (bytes each card admits whole), measured rates, `prefix_blocks`, the cost of a layer per model, the bytes its cards carry per model, and the round trips it timed to its peers. |
+| `GET /api/cluster/state` | none | What this node publishes: `node_id`, `models` resident, `serves` (what it could load), `load`, `busy`, `lanes`, `devices`, `cards` (bytes each card admits whole), measured rates, `prefix_blocks`, the cost of a layer per model, the bytes its cards carry per model, the round trips it timed to its peers, and the tokens of the sequence its resident cache holds per model. |
 | `GET /api/cluster/peers` | none | `clustered` and `peers`. Each peer has `node_id`, `endpoint`, `alive`, `phi`, `rtt_ms`, `is_self` and `state`. |
 | `POST /api/cluster/prefix` | `model`, `prompt` | `cached_tokens`: how many tokens of the prompt this node holds in its prefix cache. A model that is not resident answers 0. |
 | `POST /api/cluster/measure` | `model` | `card_ms`, `host_ms`, `card_bytes`: what a layer of the model costs on this node. A head that plans the cut of a dense model asks it of a peer that has no cost for the model yet. |
@@ -125,6 +125,11 @@ flowchart TD
 4. A node that has no measured rate for the model, and can serve it, serves it first, `no local price for this model yet`.
 5. Every candidate gets a predicted completion time, round trip included.
    The inputs are the rates the node measured for that model, its load and lanes, the prefix tokens it reports on `/api/cluster/prefix`, and the cost of loading the model when it is not resident.
+   The deciding node answers for itself as its peers do.
+   A node's resident cache holds the sequence of one conversation.
+   A request that shares fewer tokens with that sequence writes over the rest of its rows.
+   The estimate adds the time that node takes to read those rows again, at its prefill rate.
+   A node that does not answer on `/api/cluster/prefix` before the deadline is charged nothing for it.
 6. The lowest estimate wins.
    A peer that failed a hand-over is out for 10 gossip intervals.
 7. The best peer must beat the local estimate by `min_speedup`, unless this node cannot serve the model at all.

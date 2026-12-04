@@ -1411,6 +1411,28 @@ impl APIServer {
         engine.holds_a_conversation().await
     }
 
+    /// Per model loaded, the tokens of the sequence its resident cache holds.
+    /// A model whose resident cache holds no sequence is left out.
+    pub(crate) async fn resident_tokens_by_model(
+        &self,
+    ) -> std::collections::HashMap<String, u32> {
+        let engines: Vec<(String, Arc<LlmEngine>)> = self
+            .engines
+            .read()
+            .await
+            .iter()
+            .map(|e| (e.model_id.clone(), e.engine.clone()))
+            .collect();
+        let mut out = std::collections::HashMap::new();
+        for (model, engine) in engines {
+            let held = engine.resident_tokens().await;
+            if held > 0 {
+                out.insert(model, u32::try_from(held).unwrap_or(u32::MAX));
+            }
+        }
+        out
+    }
+
     pub(crate) async fn get_engine(&self, model_id: &str) -> Result<Arc<LlmEngine>, ApiError> {
         // Check if engine already loaded (by original ID)
         {

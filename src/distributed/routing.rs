@@ -52,7 +52,7 @@ pub struct NodeEstimate {
     pub prefix_hits: usize,
     /// True when the node must load the model before it can start.
     pub needs_load: bool,
-    /// The four milliseconds that add up to `completion_ms`, and the published state they came
+    /// The five milliseconds that add up to `completion_ms`, and the published state they came
     /// from. A ratio between two nodes is unreadable without them: one term can swamp the
     /// others and the total says only that it did.
     pub terms: EstimateTerms,
@@ -65,6 +65,10 @@ pub struct EstimateTerms {
     pub decode_ms: f64,
     pub load_ms: f64,
     pub rtt_ms: f64,
+    /// The read again that this request causes to the conversation whose rows it writes over.
+    pub displaced_ms: f64,
+    /// Tokens of that conversation's sequence this request writes over.
+    pub displaced_tokens: u32,
     /// Which of the three queue models priced it.
     pub model: QueueModel,
     pub busy: u32,
@@ -100,12 +104,15 @@ impl std::fmt::Display for EstimateTerms {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} prefill={:.0}ms decode={:.0}ms load={:.0}ms rtt={:.0}ms              busy={} lanes={} agg={:.0} pf={:.0} dec={:.0}",
+            "{} prefill={:.0}ms decode={:.0}ms load={:.0}ms rtt={:.0}ms displaced={:.0}ms ({} tokens) \
+             busy={} lanes={} agg={:.0} pf={:.0} dec={:.0}",
             self.model,
             self.prefill_ms,
             self.decode_ms,
             self.load_ms,
             self.rtt_ms,
+            self.displaced_ms,
+            self.displaced_tokens,
             self.busy,
             self.lanes,
             self.agg_tok_per_s,
@@ -164,17 +171,34 @@ pub fn can_serve(state: &NodeState, model: &str) -> bool {
 /// Queueing is modelled as the simplest thing that is true: a node reporting load `l` gives a
 /// new request roughly `1 - l` of itself. It is coarse, and it is measured rather than guessed,
 /// which is what matters - the alternative is a rule that cannot see a saturated node at all.
+///
+/// `cached_tokens` is the node's answer to how much of the prompt it holds.
+/// `None` means the node did not answer.
 pub fn estimate(
     node: &NodeId,
     state: &NodeState,
     rates: NodeRates,
     req: &RequestShape,
     rtt_ms: f64,
-    cached_tokens: u32,
+    cached_tokens: Option<u32>,
 ) -> NodeEstimate {
     // What the node says it already holds, never more than the prompt itself: a peer that
     // over-reports would win every request and then prefill from scratch anyway.
-    let hits = cached_tokens.min(req.prompt_tokens) as usize;
+    let hits = cached_tokens.unwrap_or(0).min(req.prompt_tokens) as usize;
+    // The node's resident cache holds one sequence of this model, a conversation's.
+    // This request keeps the rows it shares with that sequence and writes over the rest.
+    // That conversation's next turn reads the rows written over again, at this node's rate.
+    //
+    // A node that did not answer is charged nothing: the prompt may be that conversation's.
+    let displaced_tokens = cached_tokens.map_or(0, |held| {
+        state
+            .resident_tokens_by_model
+            .get(&req.model)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(held)
+    });
+    let displaced_ms = f64::from(displaced_tokens) / rates.prefill_tok_per_s * 1000.0;
     let to_prefill = f64::from(req.prompt_tokens) - hits as f64;
 
     // Service time for THIS request at the node's measured per-request rates.
@@ -218,7 +242,7 @@ pub fn estimate(
 
     NodeEstimate {
         node: node.clone(),
-        completion_ms: prefill_ms + decode_ms + load_ms + rtt_ms,
+        completion_ms: prefill_ms + decode_ms + load_ms + rtt_ms + displaced_ms,
         prefix_hits: hits,
         needs_load,
         terms: EstimateTerms {
@@ -226,6 +250,8 @@ pub fn estimate(
             decode_ms,
             load_ms,
             rtt_ms,
+            displaced_ms,
+            displaced_tokens,
             model,
             busy: state.busy,
             lanes: state.lanes,
@@ -251,6 +277,7 @@ pub fn choose(
     // What each node answered when asked how much of this prompt it already holds. A node
     // absent from the map answered nothing and is priced as holding none of it - the safe
     // direction: it may be pleasantly surprised, never disappointed.
+    // It is priced as writing over no conversation either.
     cached: &HashMap<NodeId, u32>,
     // Peers serving a penalty for a failed hand-over. Not a ranking input: a node that fails
     // quickly scores WELL, so the only honest treatment is to leave it out of the comparison.
@@ -297,7 +324,7 @@ pub fn choose(
         } else {
             rtt_ms.get(&node).copied().unwrap_or(1.0)
         };
-        let hits = cached.get(&node).copied().unwrap_or(0);
+        let hits = cached.get(&node).copied();
         let in_flight_to = sent_since_report.get(&node).copied().unwrap_or(0);
         let e = if in_flight_to > 0 {
             let mut charged = state.clone();
@@ -927,5 +954,105 @@ mod tests {
             "over a long generation the load pays for itself"
         );
         assert!(got.needs_load);
+    }
+
+    /// A node whose resident cache holds a sequence of `tokens` tokens.
+    fn holding(tokens: u32) -> NodeState {
+        let mut state = node(&["qwen3:8b"], 0.0, &[]);
+        state.resident_tokens_by_model = HashMap::from([("qwen3:8b".to_string(), tokens)]);
+        state
+    }
+
+    /// A request of conversation `y` goes to the node whose resident cache it does not write
+    /// over.
+    /// The next turn of conversation `x`, which node `a` holds, stays on `a`.
+    #[test]
+    fn a_conversation_is_not_sent_where_it_writes_over_another() {
+        let (x_held, system) = (60_000, 2_000);
+        let m = members(&[("a", holding(x_held)), ("b", node(&["qwen3:8b"], 0.0, &[]))]);
+        let rates = HashMap::from([("a".to_string(), fast()), ("b".to_string(), fast())]);
+        let rtt = HashMap::from([("b".to_string(), 1.0)]);
+        let pick = |prompt: u32, held: &HashMap<NodeId, u32>| {
+            choose(
+                &"a".to_string(),
+                &m,
+                0,
+                &rates,
+                &rtt,
+                &req(prompt),
+                held,
+                &no_bar(),
+                &none_sent(),
+            )
+            .unwrap()
+        };
+        let y = pick(30_000, &cached(&[("a", system), ("b", 0)]));
+        assert_eq!(y.node, "b", "conversation y wrote over x on a");
+        let x = pick(x_held + 1_000, &cached(&[("a", x_held), ("b", 0)]));
+        assert_eq!(x.node, "a", "conversation x left the node holding it");
+        assert_eq!(x.terms.displaced_tokens, 0);
+    }
+
+    /// With 2 conversations live, one on each node, each next turn stays on its own node.
+    #[test]
+    fn two_live_conversations_each_stay_on_their_own_node() {
+        let (x_held, y_held, system) = (60_000, 30_000, 2_000);
+        let m = members(&[("a", holding(x_held)), ("b", holding(y_held))]);
+        let rates = HashMap::from([("a".to_string(), fast()), ("b".to_string(), fast())]);
+        let rtt = HashMap::from([("b".to_string(), 1.0)]);
+        let pick = |prompt: u32, held: &HashMap<NodeId, u32>| {
+            choose(
+                &"a".to_string(),
+                &m,
+                0,
+                &rates,
+                &rtt,
+                &req(prompt),
+                held,
+                &no_bar(),
+                &none_sent(),
+            )
+            .unwrap()
+            .node
+        };
+        let x_turn = cached(&[("a", x_held), ("b", system)]);
+        assert_eq!(pick(x_held + 1_000, &x_turn), "a");
+        let y_turn = cached(&[("a", system), ("b", y_held)]);
+        assert_eq!(pick(y_held + 1_000, &y_turn), "b");
+    }
+
+    /// The only node able to serve the model takes a request, whatever it writes over.
+    #[test]
+    fn the_only_node_able_to_serve_takes_the_request_that_writes_over() {
+        let mut elsewhere = node(&[], 0.0, &[]);
+        elsewhere.serves = Some(vec!["other:1b".to_string()]);
+        let m = members(&[("a", holding(60_000)), ("b", elsewhere)]);
+        let rates = HashMap::from([("a".to_string(), fast()), ("b".to_string(), fast())]);
+        let got = choose(
+            &"a".to_string(),
+            &m,
+            0,
+            &rates,
+            &HashMap::from([("b".to_string(), 1.0)]),
+            &req(30_000),
+            &cached(&[("a", 2_000)]),
+            &no_bar(),
+            &none_sent(),
+        )
+        .unwrap();
+        assert_eq!(got.node, "a");
+        assert_eq!(got.terms.displaced_tokens, 58_000);
+    }
+
+    /// A node that did not answer is charged nothing for the sequence it holds: the prompt may
+    /// be that sequence's next turn.
+    #[test]
+    fn a_node_that_did_not_answer_writes_over_nothing() {
+        let state = holding(60_000);
+        let got = estimate(&"a".to_string(), &state, fast(), &req(30_000), 0.0, None);
+        assert_eq!(got.terms.displaced_tokens, 0);
+        let got = estimate(&"a".to_string(), &state, fast(), &req(30_000), 0.0, Some(0));
+        assert_eq!(got.terms.displaced_tokens, 60_000);
+        assert!((got.terms.displaced_ms - 30_000.0).abs() < 1e-6);
     }
 }

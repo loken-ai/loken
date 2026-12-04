@@ -64,6 +64,10 @@ pub struct NodeState {
     /// The round trips this node timed to the peers it gossips with, milliseconds: the links a
     /// chain of three nodes or more is priced on, since the head times only its own.
     pub peer_rtt_ms: HashMap<NodeId, f64>,
+    /// Per model it holds: the tokens of the sequence its resident cache holds.
+    /// A request that shares fewer tokens with that sequence writes over the rest of its rows.
+    /// Absent for a model whose resident cache holds no sequence.
+    pub resident_tokens_by_model: HashMap<String, u32>,
 }
 
 impl NodeState {
@@ -399,6 +403,7 @@ mod tests {
             cards: vec![16 << 30],
             card_bytes_by_model: HashMap::from([("gemma4:12b".to_string(), 9 << 30)]),
             peer_rtt_ms: HashMap::from([("c".to_string(), 0.8)]),
+            resident_tokens_by_model: HashMap::from([("gemma4:12b".to_string(), 75194)]),
         };
         m.observe(&"a".to_string(), 0, state.clone());
         assert_eq!(m.state_of(&"a".to_string()), Some(&state));

@@ -857,7 +857,20 @@ pub(crate) async fn route_to_holder(
     cluster.publish_local(state.local_node_state().await);
     // Only the node owning a model can tokenise for it and look in its own cache, so the
     // question travels; a peer that does not answer is priced as holding none of the prompt.
-    let cached = cluster.ask_peers_what_they_hold(model, prompt, now).await;
+    let mut cached = cluster.ask_peers_what_they_hold(model, prompt, now).await;
+    // This node answers for itself under the same deadline as its peers.
+    // A model not resident here gives no answer.
+    let own = tokio::time::timeout(
+        crate::distributed::cluster::PREFIX_ASK_DEADLINE,
+        state.cached_prompt_tokens(model, prompt),
+    )
+    .await;
+    if let Ok(Some(held)) = own {
+        cached.insert(
+            cluster.config.node_id.clone(),
+            u32::try_from(held).unwrap_or(u32::MAX),
+        );
+    }
     let decision = cluster.decide(&shape, now, already_forwarded, &cached);
     let crate::distributed::cluster::Decision::Forward { peer, url, reason } = decision else {
         // Nowhere to send it, and it said it yields. A model holds one key-value cache, so
@@ -1625,6 +1638,7 @@ impl APIServer {
                 .as_ref()
                 .map(|c| c.measured_rtts())
                 .unwrap_or_default(),
+            resident_tokens_by_model: self.resident_tokens_by_model().await,
             prefill_tok_per_s: rates.prefill_tok_per_s,
             decode_tok_per_s: rates.decode_tok_per_s,
             model_load_s: rates.model_load_s,

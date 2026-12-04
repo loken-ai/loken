@@ -634,7 +634,7 @@ impl Cluster {
             local_rates,
             req,
             0.0,
-            cached.get(&self.config.node_id).copied().unwrap_or(0),
+            cached.get(&self.config.node_id).copied(),
         );
         tracing::debug!(
             "cluster: best={} {:.0}ms vs here {:.0}ms | here {} | best {}",
@@ -714,6 +714,10 @@ impl Cluster {
         }
     }
 }
+
+/// How long a node waits for a node's answer to how much of a prompt it holds.
+/// A node that has not answered by then is priced as not having answered.
+pub const PREFIX_ASK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Header marking a request that has already been handed over once - the loop guard.
 pub const FORWARDED_HEADER: &str = "x-loken-forwarded";
@@ -1297,6 +1301,71 @@ mod tests {
         }
     }
 
+    /// This node, whose resident cache holds `x_held` tokens of conversation `x`, beside a free
+    /// peer `b`.
+    /// `b` serves the model when `b_serves` is set, and another model otherwise.
+    fn holding_x_beside(b_serves: bool, x_held: u32) -> Arc<Cluster> {
+        let c = Cluster::new(cfg(&["http://b:11435"]));
+        c.publish_local(NodeState {
+            resident_tokens_by_model: HashMap::from([("qwen3:8b".to_string(), x_held)]),
+            ..free()
+        });
+        let b = match b_serves {
+            true => free(),
+            false => NodeState {
+                serves: Some(vec!["other:1b".into()]),
+                ..Default::default()
+            },
+        };
+        c.observe_peer(
+            &"b".into(),
+            "http://b:11435",
+            0,
+            b,
+            quick(),
+            HashMap::new(),
+            HashMap::new(),
+            1.0,
+        );
+        c.rates.lock().unwrap().insert("self".into(), quick());
+        c
+    }
+
+    /// A request of conversation `y` goes to the peer: served here, it writes over the rows of
+    /// conversation `x`.
+    /// The next turn of `x` stays here.
+    /// With no peer able to serve the model, `y` is served here.
+    #[test]
+    fn a_conversation_goes_where_it_writes_over_no_other() {
+        let (x_held, system) = (60_000, 2_000);
+        let y = RequestShape {
+            prompt_tokens: 30_000,
+            ..shape()
+        };
+        let x = RequestShape {
+            prompt_tokens: x_held + 1_000,
+            ..shape()
+        };
+        let answered = |here: u32, b: u32| {
+            HashMap::from([("self".to_string(), here), ("b".to_string(), b)])
+        };
+        let c = holding_x_beside(true, x_held);
+        match c.decide(&y, 0, false, &answered(system, 0)) {
+            Decision::Forward { peer, .. } => assert_eq!(peer, "b"),
+            d => panic!("conversation y wrote over x here: {d:?}"),
+        }
+        let c = holding_x_beside(true, x_held);
+        assert!(matches!(
+            c.decide(&x, 0, false, &answered(x_held, 0)),
+            Decision::Local { .. }
+        ));
+        let c = holding_x_beside(false, x_held);
+        assert!(matches!(
+            c.decide(&y, 0, false, &answered(system, 0)),
+            Decision::Local { .. }
+        ));
+    }
+
     /// A peer that stops gossiping leaves the table, and the request comes home rather than
     /// waiting for a node that will not answer.
     #[test]
@@ -1387,7 +1456,7 @@ impl Cluster {
                 let r = super::cluster_auth::send(
                     client
                         .post(format!("{}/api/cluster/prefix", url.trim_end_matches('/')))
-                        .timeout(std::time::Duration::from_millis(250))
+                        .timeout(PREFIX_ASK_DEADLINE)
                         .json(&serde_json::json!({ "model": model, "prompt": prompt })),
                 )
                 .await

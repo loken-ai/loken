@@ -979,6 +979,17 @@ impl LlmEngine {
             .is_some_and(|s| !s.tokens.is_empty())
     }
 
+    /// Tokens of the sequence the resident key-value cache holds, 0 when it holds none.
+    /// A request that shares fewer tokens with it writes over the rest of its rows.
+    pub async fn resident_tokens(&self) -> usize {
+        self.sessions
+            .lock()
+            .await
+            .get(GLOBAL_PROMPT_CACHE_KEY)
+            .filter(|s| !s.tokens.is_empty())
+            .map_or(0, |s| s.kv_len)
+    }
+
     pub async fn get_last_error(&self) -> Option<String> {
         let err = self.last_error.lock().await;
         err.clone()
