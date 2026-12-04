@@ -130,7 +130,7 @@ fn converted_against_checkpoint(dir: &str) -> f32 {
     let folder = checkpoint(dir);
     let src = DenseSource::open(&folder).unwrap();
     assert!(src.reorders_rotary_rows(), "{dir}: the rows are reordered");
-    let p = plan(&src, WIDE, "toy").unwrap();
+    let p = plan(&src, WIDE, "toy", &HashMap::new()).unwrap();
     assert!(p.tensors.iter().all(|(e, _)| e.dtype == GgmlDType::F32));
     let out = folder.join("toy.gguf");
     convert(

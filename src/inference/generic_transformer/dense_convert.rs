@@ -11,17 +11,25 @@
 //!
 //! Routed expert stacks take the expert formats.
 //! Every other large matrix takes the always-read format, any other tensor F32.
+//!
+//! A calibration record fits the matrices whose format takes an importance to what they saw.
+//! A routed expert stack is then quantised expert by expert with the records of its layer.
+//! A matrix whose input the record holds is quantised with that record.
 
 use super::dense::DenseCheckpoint;
+use super::dense_calibrate::{expert_stack, layer_tensor, projection_record, SITES};
+use super::wide_sparse_convert::stack_records;
 use crate::inference::load::awq_loader as awql;
 use crate::inference::load::block_scaled_convert::{
     bytes_per, written_format, ConvertPlan, ConvertSource, Formats, Produce,
 };
+use crate::inference::load::calibrated::{guided, Records};
 use crate::tensor::gguf_write::PlannedEntry;
 use crate::tensor::quantized::gguf_file::Value;
 use crate::tensor::quantized::GgmlDType;
 use crate::tensor::{Error, Result};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// The tensors whose rows are rotated head by head, by the tail of their name.
 const ROTATED: [&str; 6] = [
@@ -37,6 +45,13 @@ const ROTATED: [&str; 6] = [
 const ROTATED_AMONG_OTHERS: [&str; 3] =
     ["attn_qkv.weight", "attn_q_b.weight", "attn_kv_a_mqa.weight"];
 
+/// The routed expert stacks a source holds decoded at once, for their experts to be read one at
+/// a time: a gate and an up stack quantised side by side.
+const HELD_STACKS: usize = 2;
+
+/// A stack of routed experts decoded to F32: its dimensions and its values.
+type Stack = Arc<(Vec<usize>, Vec<f32>)>;
+
 /// A checkpoint the generic route reads, as the tensors of a GGUF file.
 pub struct DenseSource {
     ck: DenseCheckpoint,
@@ -44,6 +59,19 @@ pub struct DenseSource {
     /// Per row of a rotated head, the stored row it holds.
     /// Empty when the file keeps the stored order.
     head_rows: Vec<usize>,
+    /// The expert stacks last read by expert, at most [`HELD_STACKS`], by name.
+    held: Mutex<Vec<(String, Stack)>>,
+}
+
+/// The name a source reads expert `expert` of the stack `stack` by.
+pub fn expert_slice(stack: &str, expert: usize) -> String {
+    format!("{stack}[{expert}]")
+}
+
+/// The stack and the expert an [`expert_slice`] name reads.
+fn slice_of(name: &str) -> Option<(&str, usize)> {
+    let (stack, expert) = name.strip_suffix(']')?.rsplit_once('[')?;
+    Some((stack, expert.parse().ok()?))
 }
 
 /// The rows of a head of `head_dim` rows whose first `n_rot` rows rotate, in the order of the
@@ -160,6 +188,7 @@ impl DenseSource {
             ck,
             dir: dir.to_path_buf(),
             head_rows,
+            held: Mutex::default(),
         })
     }
 
@@ -167,10 +196,48 @@ impl DenseSource {
     pub fn reorders_rotary_rows(&self) -> bool {
         !self.head_rows.is_empty()
     }
+
+    /// The checkpoint, as the generic loader reads it.
+    pub(super) fn checkpoint(&self) -> &DenseCheckpoint {
+        &self.ck
+    }
+
+    /// The stack `name` decoded, read once while it stays among the [`HELD_STACKS`] last read.
+    fn stack(&self, name: &str) -> Result<Stack> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, s)) = held.iter().find(|(n, _)| n == name) {
+            return Ok(s.clone());
+        }
+        // The oldest stack goes before the next is decoded.
+        if held.len() >= HELD_STACKS {
+            held.remove(0);
+        }
+        // MEMORY: bounded by `HELD_STACKS` expert stacks of 1 layer.
+        let (dims, values) = self
+            .ck
+            .values_of(name)?
+            .ok_or_else(|| Error::msg(format!("the checkpoint holds no {name}")))?;
+        let stack: Stack = Arc::new((dims, values));
+        held.push((name.to_string(), stack.clone()));
+        Ok(stack)
+    }
 }
 
 impl ConvertSource for DenseSource {
     fn values(&self, name: &str) -> Result<Vec<f32>> {
+        if let Some((stack, expert)) = slice_of(name) {
+            let held = self.stack(stack)?;
+            let (dims, values) = (&held.0, &held.1);
+            let [n, rows, cols] = dims[..] else {
+                return Err(Error::msg(format!("{stack}: a stack of dims {dims:?}")));
+            };
+            if expert >= n {
+                return Err(Error::msg(format!("{stack}: no expert {expert} of {n}")));
+            }
+            let one = rows * cols;
+            // MEMORY: bounded by 1 expert's matrix.
+            return Ok(values[expert * one..(expert + 1) * one].to_vec());
+        }
         let (dims, values) = self
             .ck
             .values_of(name)?
@@ -217,11 +284,68 @@ fn file_order(name: &str) -> (usize, String) {
     (layer.map_or(0, |l| l + 1), name.to_string())
 }
 
+/// Where the bytes of the tensor `name` of `dims` in `dtype` come from when `records` hold the
+/// calibration of its input, `None` when it is encoded as stored.
+///
+/// A format that takes no importance ignores the calibration.
+/// A routed expert stack is quantised expert by expert with the records of its layer.
+/// A matrix of [`SITES`] is quantised with the record of its input.
+fn calibrated(
+    name: &str,
+    dims: &[usize],
+    dtype: GgmlDType,
+    records: &Records,
+) -> Result<Option<Produce>> {
+    if records.is_empty() || !guided(dtype) {
+        return Ok(None);
+    }
+    let Some((layer, tensor)) = layer_tensor(name) else {
+        return Ok(None);
+    };
+    let (record, produce) = match (expert_stack(tensor), dims) {
+        (Some(down), &[n, _, _]) => {
+            let stack = stack_records(layer, n, down);
+            let shared = stack.shared.clone();
+            let stored = (0..n).map(|e| expert_slice(name, e)).collect();
+            (
+                shared,
+                Produce::Experts {
+                    stored,
+                    records: stack,
+                },
+            )
+        }
+        (None, &[_, _]) if SITES.contains(&tensor) => {
+            let record = projection_record(layer, tensor);
+            let stored = name.to_string();
+            (record.clone(), Produce::Calibrated { stored, record })
+        }
+        _ => return Ok(None),
+    };
+    let Some((importance, _, _)) = records.get(&record) else {
+        return Ok(None);
+    };
+    let cols = dims[dims.len() - 1];
+    if importance.len() != cols {
+        return Err(Error::msg(format!(
+            "{name}: the calibration record {record} holds {} columns, the matrix {cols}",
+            importance.len()
+        )));
+    }
+    Ok(Some(produce))
+}
+
 /// The plan of the file of `src`, under the model name `model_name`, in `formats`.
 ///
 /// The keys are the header the loader reads the checkpoint with, the checkpoint's chat template
 /// when it declares one, and the model's name.
-pub fn plan(src: &DenseSource, formats: Formats, model_name: &str) -> Result<ConvertPlan> {
+/// `records` hold the calibration the matrices are fitted to, empty for none.
+pub fn plan(
+    src: &DenseSource,
+    formats: Formats,
+    model_name: &str,
+    records: &Records,
+) -> Result<ConvertPlan> {
     let mut names: Vec<&String> = src.ck.content.tensor_infos.keys().collect();
     names.sort_by_cached_key(|n| file_order(n));
     let mut tensors = Vec::with_capacity(names.len());
@@ -229,6 +353,8 @@ pub fn plan(src: &DenseSource, formats: Formats, model_name: &str) -> Result<Con
         let dims = src.ck.content.tensor_infos[name].shape.dims().to_vec();
         let dtype = format_of(name, &dims, formats)?;
         let elems: usize = dims.iter().product();
+        let produce = calibrated(name, &dims, dtype, records)?
+            .unwrap_or_else(|| Produce::Dense(name.clone()));
         tensors.push((
             PlannedEntry {
                 name: name.clone(),
@@ -236,7 +362,7 @@ pub fn plan(src: &DenseSource, formats: Formats, model_name: &str) -> Result<Con
                 dtype,
                 byte_len: bytes_per(dtype, elems),
             },
-            Produce::Dense(name.clone()),
+            produce,
         ));
     }
     let mut metadata: Vec<(String, Value)> = src

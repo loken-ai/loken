@@ -47,25 +47,37 @@ pub fn excerpts(texts: &[Vec<u32>], length: usize, budget: usize) -> Vec<Vec<u32
     out
 }
 
+/// Rows a sample keeps at least for each routed choice of a token: the floor the correction
+/// needs.
+const ROWS_PER_CHOICE: usize = 64;
+
 /// The most rows a record keeps, `asked` when given.
 ///
-/// A run over `tokens` tokens keeps every row while all of them fit in half the memory
-/// available now.
-/// Per token and layer it sees the block's input once, and each chosen expert's input and down
-/// input.
-/// A longer run keeps a sample sized so the whole record fits, never below the floor the
-/// correction needs.
+/// Per token and layer the run sees the block's input once, and each chosen expert's input and
+/// down input.
+/// The rows are sized by [`rows_within`].
 pub fn rows_to_keep(
     meta: &WideSparseMeta,
     inter: usize,
     tokens: usize,
     asked: Option<usize>,
 ) -> usize {
+    let used = meta.mixture.used;
+    let per_token = meta.n_layers * (meta.d_model + used * (meta.d_model + inter));
+    rows_within(per_token, used, tokens, asked)
+}
+
+/// The most rows a record keeps, `asked` when given, for a run over `tokens` tokens that records
+/// `per_token` values a token and routes each token to `choices` experts.
+///
+/// The run keeps every row while all of them fit in half the memory available now.
+/// A longer run keeps a sample sized so the whole record fits.
+/// The sample keeps at least [`ROWS_PER_CHOICE`] rows for each routed choice, 1 choice when the
+/// model routes none.
+pub fn rows_within(per_token: usize, choices: usize, tokens: usize, asked: Option<usize>) -> usize {
     if let Some(rows) = asked {
         return rows;
     }
-    let used = meta.mixture.used;
-    let per_token = meta.n_layers * (meta.d_model + used * (meta.d_model + inter));
     let bytes_all = tokens
         .saturating_mul(per_token)
         .saturating_mul(std::mem::size_of::<f32>());
@@ -76,7 +88,7 @@ pub fn rows_to_keep(
     if bytes_all <= budget {
         return usize::MAX;
     }
-    (tokens * budget / bytes_all.max(1)).max(used * 64)
+    (tokens * budget / bytes_all.max(1)).max(choices.max(1) * ROWS_PER_CHOICE)
 }
 
 /// The record of `model` over `prompts`, at most `rows_kept` rows per record.
@@ -137,6 +149,43 @@ pub struct Request<'a> {
     pub rows: Option<usize>,
 }
 
+impl Request<'_> {
+    /// The excerpts of the texts, tokenized by the `tokenizer.json` of the checkpoint in `dir`.
+    ///
+    /// Refused when no text holds an excerpt.
+    pub fn excerpts_of(&self, dir: &Path) -> Result<Vec<Vec<u32>>> {
+        let tokenizer_path = dir.join("tokenizer.json");
+        let tok = tokenizers::Tokenizer::from_file(&tokenizer_path)
+            .map_err(|e| Error::msg(format!("{}: {e}", tokenizer_path.display())))?;
+        let streams = self
+            .texts
+            .iter()
+            .map(|t| {
+                tok.encode(t.as_str(), false)
+                    .map(|ids| ids.get_ids().to_vec())
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::msg(e.to_string()))?;
+        let chosen = excerpts(&streams, self.excerpt, self.tokens);
+        if chosen.is_empty() {
+            return Err(Error::msg(format!(
+                "calibrate: no text holds an excerpt of {} tokens",
+                self.excerpt
+            )));
+        }
+        Ok(chosen)
+    }
+
+    /// What a record of `chosen` excerpts says it was calibrated on.
+    pub fn note(&self, chosen: usize) -> String {
+        format!(
+            "{chosen} excerpts of {} tokens from {} texts",
+            self.excerpt,
+            self.texts.len()
+        )
+    }
+}
+
 /// Writes at `out` the calibration record of the checkpoint in `dir` over the excerpts `request`
 /// asks for.
 ///
@@ -155,25 +204,7 @@ pub fn calibrate_checkpoint(
 ) -> Result<()> {
     let ckpt = BlockScaledCheckpoint::open(dir)?;
     let meta = checkpoint_config(&ckpt, dir)?;
-    let tokenizer_path = dir.join("tokenizer.json");
-    let tok = tokenizers::Tokenizer::from_file(&tokenizer_path)
-        .map_err(|e| Error::msg(format!("{}: {e}", tokenizer_path.display())))?;
-    let streams = request
-        .texts
-        .iter()
-        .map(|t| {
-            tok.encode(t.as_str(), false)
-                .map(|ids| ids.get_ids().to_vec())
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| Error::msg(e.to_string()))?;
-    let chosen = excerpts(&streams, request.excerpt, request.tokens);
-    if chosen.is_empty() {
-        return Err(Error::msg(format!(
-            "calibrate: no text holds an excerpt of {} tokens",
-            request.excerpt
-        )));
-    }
+    let chosen = request.excerpts_of(dir)?;
     let inter = ckpt
         .stored_shape("layers.0.ffn.experts.0.w2.weight")
         .map(|s| s[1])
@@ -184,11 +215,5 @@ pub fn calibrate_checkpoint(
     let mut model = load(&ckpt, &meta, longest)?;
     let record = record(&mut model, &chosen, rows, progress)?;
     drop(model);
-    let note = format!(
-        "{} excerpts of {} tokens from {} texts",
-        chosen.len(),
-        request.excerpt,
-        request.texts.len()
-    );
-    record.write(out, &note)
+    record.write(out, &request.note(chosen.len()))
 }

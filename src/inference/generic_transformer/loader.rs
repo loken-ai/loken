@@ -2962,6 +2962,7 @@ fn build_generic_layer(
                 })
             }),
             down_exps_f32: des_f32,
+            watch: Default::default(),
         })
     } else {
         None

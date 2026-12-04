@@ -118,7 +118,7 @@ enum Commands {
     /// Show what is currently loaded in memory
     Ps,
 
-    /// Have the daemon record what a checkpoint's experts see over some texts, for `convert`
+    /// Have the daemon record what a checkpoint's projections see over some texts, for `convert`
     Calibrate {
         /// The released checkpoint, by its Hugging Face id
         model: String,
@@ -144,7 +144,7 @@ enum Commands {
         /// The released checkpoint, by its Hugging Face id
         model: String,
         /// The calibration record, by the name `calibrate` gave it; a block-scaled checkpoint
-        /// needs one, any other checkpoint is converted without one
+        /// needs one, any other checkpoint takes one when given
         #[arg(short, long)]
         calibration: Option<String>,
         /// Complete this existing conversion, name:tag, instead of converting again: carry its
@@ -154,12 +154,12 @@ enum Commands {
         /// The model to create, name:tag
         #[arg(short, long)]
         name: String,
-        /// Format of the routed experts' gate and up projections; without a calibration, the
-        /// always-read format by default
+        /// Format of the routed experts' gate and up projections; for a checkpoint that is not
+        /// block-scaled, the always-read format by default
         #[arg(long)]
         gate_up: Option<String>,
-        /// Format of the routed experts' down projection; without a calibration, the
-        /// always-read format by default
+        /// Format of the routed experts' down projection; for a checkpoint that is not
+        /// block-scaled, the always-read format by default
         #[arg(long)]
         down: Option<String>,
         /// Format of every large weight a token always reads: attention, shared expert,

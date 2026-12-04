@@ -4,6 +4,7 @@
 //! A source gives a planned tensor's values by the name the plan names it by.
 //! A dense tensor is decoded to F32 and encoded in its planned format on the host.
 //! A stack of routed experts is quantised expert by expert with the calibration records it names.
+//! A calibrated matrix is quantised with the record it names.
 //! A table is decoded and encoded a run of rows at a time.
 //!
 //! The file is streamed through `GgufStreamWriter`.
@@ -136,6 +137,9 @@ pub struct StackRecords {
 pub enum Produce {
     /// A stored tensor, decoded and encoded in the planned format.
     Dense(String),
+    /// A stored matrix quantised with the calibration record `record`, encoded as `Dense` when
+    /// the calibration holds no such record.
+    Calibrated { stored: String, record: String },
     /// The element-wise product of 2 stored tensors of 1 shape, encoded in the planned format.
     Product(String, String),
     /// A stack of routed experts, 1 stored matrix per expert, quantised with `records`.
@@ -365,6 +369,33 @@ pub fn convert(
                 let bytes = time(Stage::HostEncode, || {
                     from_float_bytes_parallel(entry.dtype, &values)
                 })?;
+                time(Stage::Write, || writer.append(&bytes))?;
+            }
+            Produce::Calibrated { stored, record } => {
+                let values = time(Stage::Dequant, || src.values(stored))?;
+                let bytes = match (records.get(record), &entry.dims[..]) {
+                    (Some(r), &[rows, cols]) => time(Stage::HostEncode, || {
+                        quantize_projection_on(
+                            entry.dtype,
+                            &values,
+                            (rows, cols),
+                            Some(r),
+                            true,
+                            recipe,
+                            None,
+                            None,
+                        )
+                    })?,
+                    (Some(_), dims) => {
+                        return Err(Error::msg(format!(
+                            "{}: a calibrated matrix of dims {dims:?}",
+                            entry.name
+                        )))
+                    }
+                    (None, _) => time(Stage::HostEncode, || {
+                        from_float_bytes_parallel(entry.dtype, &values)
+                    })?,
+                };
                 time(Stage::Write, || writer.append(&bytes))?;
             }
             Produce::Product(a, b) => {

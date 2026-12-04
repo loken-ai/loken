@@ -48,6 +48,27 @@ pub fn down_pooled(layer: usize) -> String {
     format!("blk.{layer}.ffn_down_exps")
 }
 
+/// The records the `experts` routed experts of layer `layer` are quantised with: those of the down
+/// projections when `down` is set, those of the gate and up projections otherwise.
+///
+/// Down sees its own rows, or the layer's pooled importance without rows.
+/// Gate and up see their own rows, or the rows of the whole block's input.
+pub fn stack_records(layer: usize, experts: usize, down: bool) -> StackRecords {
+    if down {
+        StackRecords {
+            own: (0..experts).map(|e| down_seen(layer, e)).collect(),
+            shared: down_pooled(layer),
+            shared_rows: false,
+        }
+    } else {
+        StackRecords {
+            own: (0..experts).map(|e| gate_up_seen(layer, e)).collect(),
+            shared: moe_input(layer),
+            shared_rows: true,
+        }
+    }
+}
+
 /// The model name the file of the checkpoint whose hub id is `checkpoint` carries: the id's last
 /// segment.
 pub fn model_name(checkpoint: &str) -> &str {
@@ -312,21 +333,7 @@ pub fn plan(
             } else {
                 formats.gate_up
             };
-            // Down sees its own rows, or the layer's pooled importance without rows.
-            // Gate and up see their own rows, or the rows of the whole block's input.
-            let records = if w == "w2" {
-                StackRecords {
-                    own: (0..n).map(|e| down_seen(layer, e)).collect(),
-                    shared: down_pooled(layer),
-                    shared_rows: false,
-                }
-            } else {
-                StackRecords {
-                    own: (0..n).map(|e| gate_up_seen(layer, e)).collect(),
-                    shared: moe_input(layer),
-                    shared_rows: true,
-                }
-            };
+            let records = stack_records(layer, n, w == "w2");
             tensors.push((
                 PlannedEntry {
                     name: format!("blk.{layer}.{stack}.weight"),

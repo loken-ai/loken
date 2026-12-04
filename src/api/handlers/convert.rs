@@ -11,15 +11,16 @@
 //! as a model in the store, servable at once.
 //!
 //! A block-scaled checkpoint is converted with a calibration record, in llama.cpp's layout.
-//! Any other checkpoint the generic route reads is converted without one, in the generic loader's
-//! names and keys.
+//! Any other checkpoint the generic route reads is converted in the generic loader's names and
+//! keys, with a calibration record when the request names one.
 
 use super::*;
 use crate::inference::engine::llm_engine as engine;
 use crate::inference::generic_transformer::wide_sparse_complete::{self as complete, Layout};
 use crate::inference::generic_transformer::wide_sparse_config::WideSparseMeta;
 use crate::inference::generic_transformer::{
-    dense_convert, wide_sparse_calibrate, wide_sparse_convert, BlockScaledCheckpoint,
+    dense_calibrate, dense_convert, wide_sparse_calibrate, wide_sparse_convert,
+    BlockScaledCheckpoint,
 };
 use crate::inference::load::block_scaled_convert::{self, Formats};
 use crate::inference::load::calibrated::{Recipe, Records};
@@ -52,7 +53,7 @@ pub(crate) struct ConvertRequest {
     pub model: String,
     /// The record `/api/calibrate` wrote, by name.
     /// A block-scaled checkpoint needs one, except to complete a file.
-    /// Any other checkpoint is converted without one.
+    /// Any other checkpoint takes one when it is named.
     #[serde(default)]
     pub calibration: Option<String>,
     /// An existing conversion, `name:tag`, to complete instead of converting again: its tensors
@@ -100,16 +101,29 @@ fn block_scaled(dir: &std::path::Path) -> bool {
     dir.join("inference").join("config.json").is_file()
 }
 
-/// The released block-scaled checkpoint `model` names, which a calibration reads.
-async fn checkpoint(state: &APIServer, model: &str) -> Result<PathBuf, ApiError> {
-    let dir = checkpoint_dir(state, model).await?;
-    if !block_scaled(&dir) {
-        return Err(ApiError::Validation(format!(
-            "{model}: calibrate reads a block-scaled checkpoint, which carries \
-             inference/config.json, and this is not one"
-        )));
+/// Refuses `dir`, the checkpoint `model` names, unless it is block-scaled or a dense checkpoint
+/// the generic route serves.
+fn readable(model: &str, dir: &std::path::Path) -> Result<(), ApiError> {
+    let path = dir.to_string_lossy().to_string();
+    if block_scaled(dir)
+        || crate::inference::load::awq_loader::find_dense_model_dir(&path).is_some()
+    {
+        return Ok(());
     }
-    Ok(dir)
+    Err(ApiError::Validation(format!(
+        "{model}: a block-scaled checkpoint or a dense checkpoint the generic route serves is \
+         read, and this is neither"
+    )))
+}
+
+/// The file of the calibration record `name`, refused when the store holds none.
+fn calibration_file(state: &APIServer, name: &str) -> Result<PathBuf, ApiError> {
+    validate_model_id(name)?;
+    let record = calibrations_dir(state).join(format!("{}.gguf", name.replace([':', '/'], "_")));
+    if !record.is_file() {
+        return Err(ApiError::NotFound(format!("no calibration '{name}'")));
+    }
+    Ok(record)
 }
 
 /// The format `name` names, `default` when it names none.
@@ -193,7 +207,8 @@ pub(crate) async fn calibrate_model(
     State(state): State<APIServer>,
     Json(request): Json<CalibrateRequest>,
 ) -> Result<Response, ApiError> {
-    let dir = checkpoint(&state, &request.model).await?;
+    let dir = checkpoint_dir(&state, &request.model).await?;
+    readable(&request.model, &dir)?;
     validate_model_id(&request.name)?;
     if request.texts.iter().all(|t| t.trim().is_empty()) {
         return Err(ApiError::Validation(
@@ -212,6 +227,14 @@ pub(crate) async fn calibrate_model(
             tokens: request.tokens.unwrap_or(2200),
             rows: request.rows,
         };
+        let layers = |done: usize, total: usize| progress(done, total, "calibrating layers");
+        if !block_scaled(&dir) {
+            dense_calibrate::calibrate_checkpoint(&dir, &asked, &out, &|done, total| {
+                progress(done, total, "calibrating excerpts")
+            })
+            .map_err(|e| e.to_string())?;
+            return Ok("success".to_string());
+        }
         // The model is placed by the plan and the ladder, as the engine places it to serve.
         let place = |ckpt: &BlockScaledCheckpoint, meta: &WideSparseMeta, context: usize| {
             let bytes = engine::checkpoint_bytes(&ckpt.dir)
@@ -226,10 +249,8 @@ pub(crate) async fn calibrate_model(
             )
             .map_err(|e| crate::tensor::Error::msg(e.to_string()))
         };
-        wide_sparse_calibrate::calibrate_checkpoint(&dir, &asked, &out, place, &|done, total| {
-            progress(done, total, "calibrating layers")
-        })
-        .map_err(|e| e.to_string())?;
+        wide_sparse_calibrate::calibrate_checkpoint(&dir, &asked, &out, place, &layers)
+            .map_err(|e| e.to_string())?;
         Ok("success".to_string())
     }))
 }
@@ -336,14 +357,7 @@ pub(crate) async fn convert_model(
     let calibration = request.calibration.clone().ok_or_else(|| {
         ApiError::Validation("convert: a calibration record is needed to convert".into())
     })?;
-    validate_model_id(&calibration)?;
-    let record =
-        calibrations_dir(&state).join(format!("{}.gguf", calibration.replace([':', '/'], "_")));
-    if !record.is_file() {
-        return Err(ApiError::NotFound(format!(
-            "no calibration '{calibration}'"
-        )));
-    }
+    let record = calibration_file(&state, &calibration)?;
     let defaults = Formats::default();
     let formats = Formats {
         gate_up: format_or(request.gate_up.as_deref(), defaults.gate_up)?,
@@ -459,16 +473,15 @@ pub(crate) async fn convert_model(
 /// Convert the checkpoint in `dir`, which the generic route reads, into `request.name`.
 ///
 /// The file holds the tensors and keys the generic loader reads the checkpoint with.
-/// No calibration applies: an expert format not asked takes the always-read format.
+/// An expert format not asked takes the always-read format.
+/// The calibration record the request names fits the formats that take an importance.
 fn convert_dense(
     state: APIServer,
     request: ConvertRequest,
     dir: PathBuf,
 ) -> Result<Response, ApiError> {
     let model = &request.model;
-    let refused = if request.calibration.is_some() {
-        Some("a calibration record")
-    } else if request.complete.is_some() {
+    let refused = if request.complete.is_some() {
         Some("completing a conversion")
     } else if request.layers.is_some() {
         Some("a partial file")
@@ -480,13 +493,11 @@ fn convert_dense(
             "{model}: {what} applies to a block-scaled checkpoint, and this is not one"
         )));
     }
-    let path = dir.to_string_lossy().to_string();
-    if crate::inference::load::awq_loader::find_dense_model_dir(&path).is_none() {
-        return Err(ApiError::Validation(format!(
-            "{model}: convert reads a block-scaled checkpoint or a dense checkpoint the generic \
-             route serves, and this is neither"
-        )));
-    }
+    readable(model, &dir)?;
+    let record = match request.calibration.as_deref() {
+        Some(name) => Some(calibration_file(&state, name)?),
+        None => None,
+    };
     let always_read = format_or(
         request.always_read.as_deref(),
         Formats::default().always_read,
@@ -510,16 +521,21 @@ fn convert_dense(
     Ok(detached(request.stream, first, move |progress| {
         let run = || -> std::result::Result<(), String> {
             let src = dense_convert::DenseSource::open(&dir).map_err(|e| e.to_string())?;
+            let records = match record.as_deref() {
+                Some(path) => calibration::read(path).map_err(|e| e.to_string())?,
+                None => Records::new(),
+            };
             let plan = dense_convert::plan(
                 &src,
                 formats,
                 wide_sparse_convert::model_name(&checkpoint_id),
+                &records,
             )
             .map_err(|e| e.to_string())?;
             let digest = block_scaled_convert::convert(
                 &src,
                 &plan,
-                &Records::new(),
+                &records,
                 recipe,
                 &work,
                 0,

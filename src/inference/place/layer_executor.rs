@@ -312,6 +312,13 @@ fn status_bytes(status: &str, key: &str) -> Option<u64> {
 /// What a component may take on the host right now without pushing the machine into
 /// swap: the available RAM less the safety headroom. Every CPU fallback is admitted
 /// against this, the same figure the hetero planner budgets its CPU segment with.
+/// The plan of a model of `layers` layers and `bytes` bytes run on the host alone.
+///
+/// No device is offered, so every layer goes to the host and no weight is expanded.
+pub fn host_only_plan(layers: usize, bytes: u64) -> HeteroPlan {
+    HeteroPlan::calculate(layers, bytes, &[], &[], 1.0)
+}
+
 pub fn host_spill_budget_bytes() -> u64 {
     available_host_ram_bytes().saturating_sub(host_ram_safety_headroom_bytes())
 }

@@ -457,6 +457,26 @@ pub struct QMatMul {
     /// The adapters the running request selected, fused into one `([1, in, R], [1, R, out])`
     /// pair. `None` runs the request on the weight and the attached adapters alone.
     selected: Option<(Tensor, Tensor)>,
+    /// Told the input of every forward, `None` in service.
+    watch: InputWatch,
+}
+
+/// What a watched projection tells its watcher at each forward: its input rows, row-major, and
+/// their width.
+pub type InputObserver = dyn Fn(&[f32], usize) + Send + Sync;
+
+/// The watcher of a projection's input.
+#[derive(Clone, Default)]
+struct InputWatch(Option<std::sync::Arc<InputObserver>>);
+
+impl std::fmt::Debug for InputWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "watched"
+        } else {
+            "unwatched"
+        })
+    }
 }
 
 impl QMatMul {
@@ -485,7 +505,7 @@ impl QMatMul {
     /// launch reads in place of the projection.
     pub fn dense(&self) -> Option<&Tensor> {
         match &self.inner {
-            QMatMulKind::Gguf(inner) if !self.adapted() => inner.dense(),
+            QMatMulKind::Gguf(inner) if !self.runs_forward() => inner.dense(),
             _ => None,
         }
     }
@@ -493,7 +513,7 @@ impl QMatMul {
     /// The BF16 weight a card holds, when it carries no adapter.
     pub fn bf16(&self) -> Option<&Tensor> {
         match &self.inner {
-            QMatMulKind::Gguf(inner) if !self.adapted() => inner.bf16(),
+            QMatMulKind::Gguf(inner) if !self.runs_forward() => inner.bf16(),
             _ => None,
         }
     }
@@ -505,6 +525,7 @@ impl QMatMul {
             lora: Vec::new(),
             lora_fused: None,
             selected: None,
+            watch: InputWatch::default(),
         })
     }
 
@@ -515,6 +536,7 @@ impl QMatMul {
             lora: Vec::new(),
             lora_fused: None,
             selected: None,
+            watch: InputWatch::default(),
         }
     }
 
@@ -533,6 +555,7 @@ impl QMatMul {
             lora: Vec::new(),
             lora_fused: None,
             selected: None,
+            watch: InputWatch::default(),
         })
     }
 
@@ -633,6 +656,7 @@ impl QMatMul {
             lora: Vec::new(),
             lora_fused: None,
             selected: None,
+            watch: InputWatch::default(),
         }
     }
 
@@ -643,7 +667,7 @@ impl QMatMul {
         // An attached adapter is not part of the quantised weight, so this path cannot
         // produce it. Declining sends the caller to `forward`, which applies it; running
         // here would return the base weight's answer and call it the adapted one.
-        if self.adapted() {
+        if self.runs_forward() {
             return Ok(false);
         }
         match &self.inner {
@@ -655,7 +679,7 @@ impl QMatMul {
     /// [`Self::forward_slice_cpu`] over several rows at once, each row bit-identical to a
     /// one-row call. `Ok(false)` where the one-row call declines.
     pub fn forward_rows_cpu(&self, x: &[f32], out: &mut [f32]) -> Result<bool> {
-        if self.adapted() {
+        if self.runs_forward() {
             return Ok(false);
         }
         match &self.inner {
@@ -677,7 +701,7 @@ impl QMatMul {
     ) -> Result<bool> {
         let mut inners = Vec::with_capacity(mats.len());
         for m in mats {
-            if m.adapted() {
+            if m.runs_forward() {
                 return Ok(false);
             }
             match &m.inner {
@@ -693,7 +717,7 @@ impl QMatMul {
     pub fn cpu_raw(&self) -> Option<(crate::tensor::quantized::GgmlDType, usize, usize, &[u8])> {
         // Same reason as the slice path: a caller reading the raw weight would compute
         // without the adapter and never know it was there.
-        if self.adapted() {
+        if self.runs_forward() {
             return None;
         }
         match &self.inner {
@@ -717,6 +741,16 @@ impl QMatMul {
     /// paths - a CPU k-quant one and more than one CUDA kernel - and adding the delta at each
     /// is how a family silently ends up without its adapter.
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        if let Some(observe) = self.watch.0.as_ref() {
+            let width = xs.dims().last().copied().unwrap_or(0);
+            // MEMORY: bounded by the rows of 1 forward through 1 projection.
+            let rows = xs
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            observe(&rows, width);
+        }
         let mut out = self.forward_base(xs)?;
         for pair in [&self.lora_fused, &self.selected].into_iter().flatten() {
             out = Self::add_low_rank(xs, out, pair)?;
@@ -777,6 +811,21 @@ impl QMatMul {
     /// running request selected.
     pub fn adapted(&self) -> bool {
         self.lora_fused.is_some() || self.selected.is_some()
+    }
+
+    /// Sets the watcher of this projection's input, `None` removes it.
+    ///
+    /// A watched projection runs every product through [`Self::forward`].
+    pub fn watch(&mut self, observer: Option<std::sync::Arc<InputObserver>>) {
+        self.watch = InputWatch(observer);
+    }
+
+    /// Whether every product goes through [`Self::forward`]: an adapter adds a term there, or a
+    /// watcher reads the input there.
+    ///
+    /// A fast path that computes with the weight in place of `forward` declines then.
+    fn runs_forward(&self) -> bool {
+        self.adapted() || self.watch.0.is_some()
     }
 
     /// The fused pair of the attached adapters, `([1, in, R], [1, R, out])` with the strengths
@@ -898,8 +947,8 @@ impl QMatMul {
             || !fused_formats.contains(&uq.dtype())
             || !x.device().is_cuda()
             || x.dims().last().is_none_or(|&k| x.elem_count() != k)
-            || gate.adapted()
-            || up.adapted()
+            || gate.runs_forward()
+            || up.runs_forward()
         {
             declined(format!(
                 "gate {:?} up {:?} x {:?} {:?} on {:?}, adapters {} and {}",
@@ -960,7 +1009,7 @@ impl QMatMul {
     /// `None` sends the caller to `forward`, which adds the adapters.
     /// A weight with output scales is `None` too: `forward` applies them.
     pub fn bare_qtensor(&self) -> Option<&std::sync::Arc<crate::tensor::quantized::QTensor>> {
-        if self.adapted() {
+        if self.runs_forward() {
             return None;
         }
         self.qtensor().filter(|q| q.out_scale().is_none())

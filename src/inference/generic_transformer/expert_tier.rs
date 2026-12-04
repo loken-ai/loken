@@ -5260,6 +5260,7 @@ mod tests {
             tier: None,
             block_scaled: None,
             down_exps_f32: None,
+            watch: Default::default(),
         }
     }
 

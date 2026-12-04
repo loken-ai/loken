@@ -179,10 +179,30 @@ The generic loader builds the same model from the file as from the checkpoint.
 | Other large matrices | `--always-read` |
 | Other tensors | F32 |
 
-No calibration applies, and the file holds every layer.
+The file holds every layer.
 A checkpoint is refused when a GGUF file cannot describe its model.
 That is a class without an output head, a token table or a final norm, or a class that runs the error-function GELU.
 A block-scaled checkpoint, which carries `inference/config.json`, is converted as the next section says.
+
+`loken calibrate` records what the large projections of a checkpoint converted this way see over the given texts.
+The model runs on the host, its layers placed by the hetero plan.
+
+| Record | Rows it keeps |
+|---|---|
+| `blk.N.attn_q` | The input of the attention's query, key and value projections |
+| `blk.N.attn_output` | The input of the attention's output projection |
+| `blk.N.ffn_up` | The input of the feed-forward's gate and up projections |
+| `blk.N.ffn_down` | The input of the feed-forward's down projection |
+| `blk.N.ffn_inp` | The input of the routed experts |
+| `blk.N.ffn_gate_up_exps.E` | The rows routed to expert E |
+| `blk.N.ffn_down_exps.E` | The rows expert E hands its down projection, times their route weight |
+| `blk.N.ffn_down_exps` | The importance of every down projection of the layer, without rows |
+
+The rows a record keeps fit in half the host memory available once the model is loaded, unless `--rows` sets them.
+`loken convert --calibration <name>` fits each format that takes an importance to the record.
+A routed expert is quantised with its own rows, or with those of its layer when it saw too few.
+A matrix whose input the record holds is quantised with that record.
+A format that takes no importance writes the same bytes with the record as without.
 
 ### Convert DeepSeek V4.1
 

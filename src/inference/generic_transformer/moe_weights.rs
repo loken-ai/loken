@@ -1148,6 +1148,10 @@ pub struct MoeWeights {
     /// not read.
     pub block_scaled: Option<std::sync::Arc<super::block_scaled_experts::BlockScaledExperts>>,
     pub down_exps_f32: Option<std::sync::Arc<Tensor>>,
+    /// Told what the host expert loop reads, `None` in service.
+    ///
+    /// A watched layer runs its routed experts on the host.
+    pub watch: super::wide_sparse_layer::ExpertWatch,
 }
 
 impl MoeWeights {
@@ -1603,6 +1607,13 @@ impl MoeWeights {
                 || num_tokens != 1)
         {
             crate::tensor::bail!("MoeWeights: this layer cannot fold a residual into its fold");
+        }
+        // A watched layer is told what the host expert loop reads, so its experts run there.
+        if self.watch.get().is_some() && (self.block_scaled.is_some() || self.up_relu2 || !on_cpu) {
+            crate::tensor::bail!(
+                "MoeWeights: a watched layer runs its routed experts on the host, and this one \
+                 runs them elsewhere"
+            );
         }
         // The shared expert's projections, when a recorded decode queued them ahead of the wait.
         let expert_rows = if let Some(experts) = self.block_scaled.as_ref() {
@@ -2353,6 +2364,9 @@ impl MoeWeights {
                     (None, Some(limit)) => routing.host_gate_up_swiglu_limited(xs, g, u, limit)?,
                     (None, None) => routing.host_gate_up_silu(xs, g, u)?,
                 };
+                if let Some(watch) = self.watch.get() {
+                    tell_sorted(&*watch, xs, &routing, &h, topk_weights)?;
+                }
                 return routing.host_down_reduce(
                     &h,
                     &self.down_exps,
@@ -2367,6 +2381,10 @@ impl MoeWeights {
         let topk_ids_v: Vec<u32> = topk_ids.flatten_all()?.to_vec1()?;
         let topk_w_v: Vec<f32> = topk_weights.flatten_all()?.to_vec1()?;
         let xs_v: Vec<f32> = xs.flatten_all()?.to_vec1()?;
+        let watch = self.watch.get();
+        if let Some(watch) = watch.as_ref() {
+            watch(None, &xs_v, &[]);
+        }
 
         // Group tokens by expert.
         let k = self.n_experts_used;
@@ -2392,6 +2410,8 @@ impl MoeWeights {
                 let s = tok * hidden_dim;
                 x_sub.extend_from_slice(&xs_v[s..s + hidden_dim]);
             }
+            // MEMORY: bounded by the rows routed to 1 expert in 1 forward.
+            let seen = watch.as_ref().map(|_| x_sub.clone());
             let x_t = Tensor::from_vec(x_sub, (m, hidden_dim), &xs.device())?;
             // gate||up @ x.T : weight shape is [n_experts, 2*ffn, hidden].
             // We want x @ W^T, so narrow to expert e then matmul.
@@ -2407,6 +2427,16 @@ impl MoeWeights {
             } else {
                 (up * gate.gelu()?)?
             }; // [m, ffn]
+            if let (Some(watch), Some(seen)) = (watch.as_ref(), seen.as_ref()) {
+                // MEMORY: bounded by the rows routed to 1 expert in 1 forward.
+                let taken: Vec<f32> = inner.flatten_all()?.to_vec1()?;
+                let weighted: Vec<f32> = taken
+                    .chunks(n)
+                    .zip(bucket)
+                    .flat_map(|(row, &(_, w))| row.iter().map(move |v| v * w))
+                    .collect();
+                watch(Some(e), seen, &weighted);
+            }
             let y = inner.matmul(&w_dn.transpose(0, 1)?)?; // [m, hidden]
             // MEMORY: bounded by the rows routed to 1 expert.
             let y_v: Vec<f32> = y.flatten_all()?.to_vec1()?;
@@ -2420,6 +2450,51 @@ impl MoeWeights {
         }
         Tensor::from_vec(out, (num_tokens, hidden_dim), &xs.device())
     }
+}
+
+/// Tells `watch` what the host expert loop read, as [`super::wide_sparse_layer::ExpertObserver`]
+/// says.
+///
+/// `xs` holds the rows the loop took.
+/// `h` holds a row per routed pair, in the order `routing` sorts the pairs.
+/// `weights` holds the route weight of each pair.
+fn tell_sorted(
+    watch: &super::wide_sparse_layer::ExpertObserver,
+    xs: &Tensor,
+    routing: &ExpertRouting,
+    h: &Tensor,
+    weights: &Tensor,
+) -> Result<()> {
+    use crate::tensor::DType::{F32, U32};
+    let width = xs.dim(1)?;
+    // MEMORY: bounded by the rows of 1 forward through 1 layer's experts.
+    let x: Vec<f32> = xs.to_dtype(F32)?.flatten_all()?.to_vec1()?;
+    // MEMORY: bounded by the routed pairs of 1 forward.
+    let experts: Vec<u32> = routing.experts.to_dtype(U32)?.flatten_all()?.to_vec1()?;
+    // MEMORY: bounded by the routed pairs of 1 forward.
+    let slots: Vec<u32> = routing.slots.to_dtype(U32)?.flatten_all()?.to_vec1()?;
+    // MEMORY: bounded by the routed pairs of 1 forward.
+    let w: Vec<f32> = weights.to_dtype(F32)?.flatten_all()?.to_vec1()?;
+    // MEMORY: bounded by the routed pairs of 1 forward through 1 layer's experts.
+    let down: Vec<f32> = h.to_dtype(F32)?.flatten_all()?.to_vec1()?;
+    let inner = down.len() / experts.len().max(1);
+    watch(None, &x, &[]);
+    let mut start = 0;
+    while start < experts.len() {
+        let e = experts[start];
+        let end = start + experts[start..].iter().take_while(|&&id| id == e).count();
+        let mut rows = Vec::with_capacity((end - start) * width);
+        let mut taken = Vec::with_capacity((end - start) * inner);
+        for s in start..end {
+            let pair = slots[s] as usize;
+            let t = pair / routing.topk;
+            rows.extend_from_slice(&x[t * width..(t + 1) * width]);
+            taken.extend(down[s * inner..(s + 1) * inner].iter().map(|v| v * w[pair]));
+        }
+        watch(Some(e as usize), &rows, &taken);
+        start = end;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2529,6 +2604,7 @@ mod clamped_swiglu_tests {
                 shared_expert: None,
                 gate_up_exps_f32: cache.then(|| dense(&gate_up)),
                 down_exps_f32: cache.then(|| dense(&down)),
+                watch: Default::default(),
                 tier: None,
                 block_scaled: None,
                 routed_down: None,
@@ -2604,6 +2680,7 @@ mod clamped_swiglu_tests {
                 shared_expert: None,
                 gate_up_exps_f32: None,
                 down_exps_f32: None,
+                watch: Default::default(),
                 tier: None,
                 block_scaled: None,
                 routed_down: None,
@@ -2728,6 +2805,7 @@ mod clamped_swiglu_tests {
                 tier: None,
                 block_scaled: None,
                 down_exps_f32: None,
+                watch: Default::default(),
                 routed_down: None,
                 routed_up: None,
             };
@@ -2880,6 +2958,7 @@ mod clamped_swiglu_tests {
             tier: None,
             block_scaled: None,
             down_exps_f32: None,
+            watch: Default::default(),
             routed_down: None,
             routed_up: None,
         };
@@ -2994,6 +3073,7 @@ mod clamped_swiglu_tests {
             tier: None,
             block_scaled: None,
             down_exps_f32: None,
+            watch: Default::default(),
             routed_down: None,
             routed_up: None,
         };
@@ -3118,6 +3198,7 @@ mod clamped_swiglu_tests {
             tier: None,
             block_scaled: None,
             down_exps_f32: None,
+            watch: Default::default(),
             routed_down: None,
             routed_up: None,
         };
@@ -3314,6 +3395,7 @@ mod clamped_swiglu_tests {
             tier: None,
             block_scaled: Some(set.clone()),
             down_exps_f32: None,
+            watch: Default::default(),
             routed_down: None,
             routed_up: None,
         };
@@ -3464,6 +3546,7 @@ mod clamped_swiglu_tests {
             shared_expert: None,
             gate_up_exps_f32: Some(Arc::new(t3(&gu, (experts, 2 * ffn, expert_dim)))),
             down_exps_f32: Some(Arc::new(t3(&dw, (experts, expert_dim, ffn)))),
+            watch: Default::default(),
             tier: None,
             block_scaled: None,
             routed_down: Some(

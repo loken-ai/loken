@@ -62,6 +62,9 @@ mod config;
 #[cfg(test)]
 mod conversion_tests;
 mod dense;
+pub mod dense_calibrate;
+#[cfg(test)]
+mod dense_calibrate_tests;
 pub mod dense_convert;
 #[cfg(test)]
 mod dense_convert_tests;
