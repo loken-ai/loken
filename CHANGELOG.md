@@ -67,6 +67,8 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 ### Fixed
 
 - Pull: download each file once, over resumable ranges checked by their sha256.
+- Speculation: draft the same copies for a streamed answer as for a whole one.
+- Speculation: write the same text with drafts as without on OpenCL and Vulkan layers.
 - API: keep the space where a continued assistant message meets its continuation.
 - Cluster: send a conversation to the node that keeps its state, even while it serves.
 - Cluster: send a conversation to a node where it writes over no other one's cache.

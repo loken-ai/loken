@@ -398,7 +398,14 @@ impl LlmEngine {
         let lead = tokens.len() - prior.as_ref().map_or(0, Vec::len);
         let answer_context =
             crate::inference::serve::suffix_index::context_of(&tokens[..lead]).to_vec();
-        let suffix_index = self.suffix_index.clone();
+        // The copies the serial path drafts with, to estimate what it would draft of this answer.
+        let copies = crate::inference::serve::suffix_index::CopyDrafts::new(
+            &self.suffix_index,
+            self.draft_length
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .min_odds(),
+        );
         let cache_tokens = server.cache_tokens();
         // A resumed answer reported its prompt on the serial path.
         let watch = probe.clone().filter(|_| prior.is_none());
@@ -527,7 +534,7 @@ impl LlmEngine {
             if let Some(p) = probe.as_deref() {
                 p.note_end(end);
             }
-            crate::inference::serve::suffix_index::remember(&suffix_index, &answer_context, &gen);
+            let mark = copies.remember(&answer_context, &gen);
             let done = std::time::Instant::now();
             // The last request of a burst decoded alone once the others ended: the worker's
             // rate alone.
@@ -544,7 +551,12 @@ impl LlmEngine {
                             tokens: tail,
                             rate,
                             drafted: 0.0,
-                            lookup: super::batching::lookup_share(&prompt_tokens, &gen),
+                            lookup: super::batching::lookup_share(
+                                &copies,
+                                mark,
+                                &prompt_tokens,
+                                &gen,
+                            ),
                             prompt_tokens: 0,
                             prompt_rate: None,
                         });
@@ -573,7 +585,12 @@ impl LlmEngine {
                         tokens: gen.len(),
                         rate,
                         drafted: 0.0,
-                        lookup: super::batching::lookup_share(&prompt_tokens, &gen),
+                        lookup: super::batching::lookup_share(
+                            &copies,
+                            mark,
+                            &prompt_tokens,
+                            &gen,
+                        ),
                         prompt_tokens: prompt_read,
                         prompt_rate: super::batching::LoneDecode::prompt_rate(
                             prompt_read,
@@ -1745,16 +1762,10 @@ impl LlmEngine {
             // -- PLD (Prompt-Lookup Decoding) ---------------------------
             let pld_enabled = pld_capable && !rope_behind_cache;
             // The buffer holds the prompt and the whole reply: a copy is found anywhere in them.
-            let mut pld_cache =
-                crate::inference::serve::prompt_lookup::NgramDraftCache::new_cascade(
-                    crate::inference::serve::prompt_lookup::MIN_NGRAM,
-                    crate::inference::serve::prompt_lookup::MAX_NGRAM,
-                    crate::inference::engine::decode_step::DRAFT_MAX,
-                    prompt_tokens.len() + max_tokens,
-                );
+            let mut pld_cache = super::decode::request_lookup(prompt_tokens.len(), max_tokens);
+            // The first token goes in with the stream's first step, as every later one does.
             if pld_enabled {
                 pld_cache.push_many(&prompt_tokens);
-                pld_cache.push(next_token);
             }
             // Spec-decode: lazily load the drafter (block_on via the captured
             // runtime Handle - this is a raw thread) + prefill it with the prompt so its
@@ -2823,9 +2834,6 @@ impl LlmEngine {
                                 let cycle_secs = cycle_start.elapsed().as_secs_f64();
                                 let costed_round =
                                     !spec_on && !head_on && !native_round && !window_recorded;
-                                if pld_enabled {
-                                    pld_cache.push_many(&draft[..accepted_drafts]);
-                                }
                                 if draft_copied {
                                     copy_windows += 1;
                                     copy_drafted += k as u64;
@@ -3180,13 +3188,12 @@ impl LlmEngine {
                 .unwrap_or_else(|e| e.into_inner()) = pld_cost.clone();
             // The answer drafts for the requests of this model that repeat it.
             // A decode the batch worker took over is kept there, whole.
-            if pld_enabled && handed_over.is_none() {
-                crate::inference::serve::suffix_index::remember(
-                    &spec_engine.suffix_index,
-                    &prompt_tokens,
-                    &generated_token_ids,
-                );
-            }
+            // The estimate of what the serial path drafts leaves this answer out.
+            let mark = if pld_enabled && handed_over.is_none() {
+                copies.remember(&prompt_tokens, &generated_token_ids)
+            } else {
+                copies.mark()
+            };
             let cache_at_end = model_state
                 .blocking_lock()
                 .as_ref()
@@ -3375,6 +3382,8 @@ impl LlmEngine {
                             rate,
                             drafted: accepted as f64 / token_count as f64,
                             lookup: super::batching::lookup_share(
+                                &copies,
+                                mark,
                                 &prompt_tokens,
                                 &generated_token_ids,
                             ),

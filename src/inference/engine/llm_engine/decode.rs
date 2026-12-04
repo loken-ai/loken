@@ -548,6 +548,23 @@ impl VerifyGraphs {
     }
 }
 
+/// The lookup buffer of a request of `prompt` tokens that writes up to `answer` tokens.
+///
+/// It holds the whole prompt and the whole answer: a copy is found anywhere in them.
+/// The serial paths and the estimate of what they draft build it alike.
+pub(super) fn request_lookup(
+    prompt: usize,
+    answer: usize,
+) -> crate::inference::serve::prompt_lookup::NgramDraftCache {
+    // MEMORY: bounded by the request's tokens, 4 bytes each.
+    crate::inference::serve::prompt_lookup::NgramDraftCache::new_cascade(
+        crate::inference::serve::prompt_lookup::MIN_NGRAM,
+        crate::inference::serve::prompt_lookup::MAX_NGRAM,
+        crate::inference::engine::decode_step::DRAFT_MAX,
+        prompt + answer,
+    )
+}
+
 /// The copy a lookup offers for a window: a match of the longest n-gram the cache keeps
 /// copies as far as it reaches, one n-gram shorter copies two tokens, a shorter one none.
 /// The copy comes from the request's own tokens or from the model's earlier answers.

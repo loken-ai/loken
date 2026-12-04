@@ -805,7 +805,6 @@ impl LlmEngine {
             // Enabled only when the model is GenericHetero + CUDA and the
             // model's forward supports multi-token inputs. Not supported for
             // Mistral3/Moondream variants yet.
-            use crate::inference::serve::prompt_lookup::NgramDraftCache;
             // PLD is enabled for any model variant that supports both
             // forward_all (multi-position logits) and trim_kv. Currently
             // GenericHetero (qwen3, deepcoder, deepseek-r1, etc.) and
@@ -814,21 +813,8 @@ impl LlmEngine {
             // engine-level `device` to CPU but route most layers to GPU
             // internally; speculative decoding still pays off there.
             let pld_capable = state.model.capabilities().pld;
-            // Cascading n-gram lookup: try 4-gram first (precise matches
-            // for code-style repetition), fall back to 3-gram and 2-gram
-            // for shorter patterns. Drafts up to 5 tokens per match.
-            // tested max_draft=7. gemma4:latest short
-            // +54.5 % (vs +44 % baseline, +10 pp), but medium -9.4 % and
-            // long +0.3 % (-15 pp from +15.0 %). Other models also drift.
-            // max_draft=5 is the best perimeter-wide setting.
-            // max_ngram=5 tested, net-neutral (gemma4 medium
-            // drift -1 pp, short/long within noise). Reverted to 4.
-            let mut pld_cache = NgramDraftCache::new_cascade(
-                crate::inference::serve::prompt_lookup::MIN_NGRAM,
-                crate::inference::serve::prompt_lookup::MAX_NGRAM,
-                /* max_draft */ 5,
-                /* buf       */ 4096,
-            );
+            // The buffer holds the prompt and the whole reply, as the streamed path's does.
+            let mut pld_cache = super::decode::request_lookup(prompt_tokens.len(), max_tokens);
             if pld_capable {
                 // Seed with the prompt. The initial `next_token` (from
                 // prefill sampling) is NOT pushed here - the outer loop
@@ -2057,7 +2043,14 @@ impl LlmEngine {
                     } else {
                         Vec::new()
                     };
-                    if !draft.is_empty() && generated.len() + 1 + draft.len() <= max_tokens {
+                    // A drafter's single token is worth a verify; an n-gram match of one is not.
+                    // The streamed path verifies the same drafts.
+                    let worth_verifying = if spec_on || head_on || native_round {
+                        !draft.is_empty()
+                    } else {
+                        draft.len() >= 2
+                    };
+                    if worth_verifying && generated.len() + 1 + draft.len() <= max_tokens {
                         let k = draft.len();
                         pld_stats_drafted += k as u64;
 

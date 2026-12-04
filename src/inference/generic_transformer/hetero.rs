@@ -3435,10 +3435,15 @@ impl GenericHeteroTransformer {
     pub fn kv_len(&self) -> Option<usize> {
         // A recurrent layer keeps no cache: the first attending layer holds the length.
         // A windowed cache that slid holds fewer rows than its position: the position counts.
-        let l = self
+        let (i, l) = self
             .layers
             .iter()
-            .find(|l| matches!(l.mixer, super::mixer::Mixer::Attention))?;
+            .enumerate()
+            .find(|(_, l)| matches!(l.mixer, super::mixer::Mixer::Attention))?;
+        // A Vulkan or OpenCL stack keeps the layer's cache on its device and counts no length.
+        if self.vulkan.device_of(i).is_some() || self.opencl.device_of(i).is_some() {
+            return None;
+        }
         let mut n = l.kv_cache.position();
         if let Some(c) = l.context.as_ref() {
             n = n.max(c.len());
@@ -5393,12 +5398,14 @@ impl GenericHeteroTransformer {
 
     /// Whether a draft verify run eagerly gives each row the bits of its decode step. A wide
     /// layer on a card reads eager rows as a prompt's, through other kernels than the step's.
+    /// An OpenCL stack runs a verify's rows through other kernels than its steps'.
     pub fn eager_verify_exact(&self) -> bool {
-        !self
-            .layers
-            .iter()
-            .zip(&self.layer_devs)
-            .any(|(l, d)| l.is_wide() && matches!(d, LayerDevice::Cuda(_)))
+        self.opencl.is_empty()
+            && !self
+                .layers
+                .iter()
+                .zip(&self.layer_devs)
+                .any(|(l, d)| l.is_wide() && matches!(d, LayerDevice::Cuda(_)))
     }
 
     /// Set of CUDA device ordinals that ACTUALLY have layers placed on

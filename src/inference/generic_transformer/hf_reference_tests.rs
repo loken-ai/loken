@@ -882,23 +882,43 @@ fn a_gemma4_verify_gives_its_decode_steps_on_a_card() {
     gemma4_verify_gives_its_decode_steps(&[(0usize, card)].into_iter().collect());
 }
 
-/// Each row of a verify of every width on `cards` against the decode step it stands for, and
-/// the steps after a cut verify against the steps of a run that never verified.
+/// [`verify_gives_its_decode_steps`] for the gemma4 checkpoint on `cards`, whose layers read the
+/// caches of other layers.
 fn gemma4_verify_gives_its_decode_steps(cards: &HashMap<usize, Device>) {
+    let shared = load_files_on("gemma4", COMPOSITE, cards).config.shared_kv_layers;
+    assert!(shared > 0, "gemma4: no shared layer");
+    let (prompt, _) = prompt_and_next(&reference_of("gemma4"));
+    verify_gives_its_decode_steps("gemma4", &prompt, cards);
+}
+
+/// On the host, a verify of the llama checkpoint gives each row the logits of the decode step
+/// it stands for, bit for bit, whatever its width.
+/// A cut after a verify decodes on as the steps do.
+#[test]
+fn a_llama_verify_gives_its_decode_steps_on_the_host() {
+    let (prompt, _) = prompt_and_next(&reference_of("llama"));
+    verify_gives_its_decode_steps("llama", &prompt, &HashMap::new());
+}
+
+/// [`a_llama_verify_gives_its_decode_steps_on_the_host`] after a prompt of 80 tokens: the rows
+/// attend a cache longer than the reference prompt.
+#[test]
+fn a_llama_verify_far_into_its_cache_gives_its_decode_steps() {
+    let prompt: Vec<u32> = (0..80u32).map(|i| 3 + (i * 7) % 120).collect();
+    verify_gives_its_decode_steps("llama", &prompt, &HashMap::new());
+}
+
+/// Each row of a verify of every width of checkpoint `name` after `prompt` on `cards` against
+/// the decode step it stands for, and the steps after a cut verify against the steps of a run
+/// that never verified.
+fn verify_gives_its_decode_steps(name: &str, prompt: &[u32], cards: &HashMap<usize, Device>) {
     use crate::inference::engine::decode_step::VERIFY_ROWS;
-    let name = "gemma4";
-    let reference = reference_of(name);
-    let (prompt, _) = prompt_and_next(&reference);
     let next: Vec<u32> = (0..VERIFY_ROWS as u32)
         .map(|i| (i * 37 + 5) % 128)
         .collect();
     let ids = |t: &[u32]| Tensor::from_vec(t.to_vec(), (1usize, t.len()), &Device::Cpu).unwrap();
     let mut stepped = load_files_on(name, COMPOSITE, cards);
-    assert!(
-        stepped.config.shared_kv_layers > 0,
-        "{name}: no shared layer"
-    );
-    stepped.forward(&ids(&prompt), 0).unwrap();
+    stepped.forward(&ids(prompt), 0).unwrap();
     let want: Vec<Vec<f32>> = next
         .iter()
         .enumerate()
@@ -909,7 +929,7 @@ fn gemma4_verify_gives_its_decode_steps(cards: &HashMap<usize, Device>) {
         .collect();
     drop(stepped);
     let mut verified = load_files_on(name, COMPOSITE, cards);
-    verified.forward(&ids(&prompt), 0).unwrap();
+    verified.forward(&ids(prompt), 0).unwrap();
     for width in 2..=VERIFY_ROWS {
         let got = logit_rows(
             &verified

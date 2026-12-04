@@ -41,8 +41,8 @@ pub struct LoneDecode {
     pub rate: f64,
     /// Share of the generated tokens that drafts gave, kept by the verify.
     pub drafted: f64,
-    /// Share of the generated tokens that a prompt lookup over the prompt and the answer
-    /// would have drafted right.
+    /// Share of the generated tokens that the serial path's copies would have drafted right.
+    /// The copies come from the prompt, the answer and the model's earlier answers.
     pub lookup: f64,
     /// Prompt tokens the request had to read when it arrived: the prompt less what the cache
     /// held before any hand-over.
@@ -281,26 +281,29 @@ impl Batching {
     }
 }
 
-/// Share of `generated` that a prompt lookup over `prompt` and the tokens before would have
-/// drafted right, cycle by cycle as the serial decode verifies them.
-pub fn lookup_share(prompt: &[u32], generated: &[u32]) -> f64 {
-    use crate::inference::serve::prompt_lookup::NgramDraftCache;
+/// Share of `generated` that the copies of the serial decode would have drafted right, cycle
+/// by cycle as the serial decode verifies them.
+///
+/// The copies come from `prompt`, the tokens before, and the answers `copies` stored before
+/// `mark`.
+/// An answer stored at or past `mark` drafts nothing here: the answer measured is one of them.
+pub fn lookup_share(
+    copies: &crate::inference::serve::suffix_index::CopyDrafts,
+    mark: u64,
+    prompt: &[u32],
+    generated: &[u32],
+) -> f64 {
     if generated.is_empty() {
         return 0.0;
     }
-    let mut cache = NgramDraftCache::new_cascade(
-        2,
-        4,
-        crate::inference::engine::decode_step::DRAFT_MAX,
-        prompt.len() + generated.len(),
-    );
+    let mut cache = super::decode::request_lookup(prompt.len(), generated.len());
     cache.push_many(prompt);
     let (mut at, mut kept) = (0usize, 0usize);
     while at < generated.len() {
         // The token a plain step samples.
         cache.push(generated[at]);
         at += 1;
-        let draft = cache.lookup();
+        let draft = copies.draft_before(&cache, mark);
         let right = draft
             .iter()
             .zip(&generated[at..])
@@ -922,14 +925,46 @@ mod tests {
         }
     }
 
+    /// Copies with an empty index and the odds of a policy that has measured nothing.
+    fn no_answers() -> crate::inference::serve::suffix_index::CopyDrafts {
+        crate::inference::serve::suffix_index::CopyDrafts::new(&Default::default(), 0.5)
+    }
+
     #[test]
     fn a_repeated_span_is_drafted_and_a_plain_answer_is_not() {
+        let copies = no_answers();
         let prompt: Vec<u32> = (10..60).collect();
         let copied: Vec<u32> = (10..60).collect();
-        assert!(lookup_share(&prompt, &copied) > 0.8);
+        assert!(lookup_share(&copies, copies.mark(), &prompt, &copied) > 0.8);
         let plain: Vec<u32> = (100..150).collect();
-        assert_eq!(lookup_share(&prompt, &plain), 0.0);
-        assert_eq!(lookup_share(&prompt, &[]), 0.0);
+        assert_eq!(lookup_share(&copies, copies.mark(), &prompt, &plain), 0.0);
+        assert_eq!(lookup_share(&copies, copies.mark(), &prompt, &[]), 0.0);
+    }
+
+    /// An earlier answer the serial path drafts from counts in the share.
+    /// The answer stored at the mark, the one measured, does not.
+    #[test]
+    fn the_share_counts_the_earlier_answers_before_the_mark() {
+        let index = crate::inference::serve::suffix_index::SharedSuffixIndex::default();
+        let copies = crate::inference::serve::suffix_index::CopyDrafts::new(&index, 0.5);
+        let prompt: Vec<u32> = (10..60).collect();
+        let answer: Vec<u32> = (100..164).collect();
+        let before = copies.mark();
+        assert_eq!(lookup_share(&copies, before, &prompt, &answer), 0.0);
+
+        index
+            .write()
+            .unwrap()
+            .insert(&prompt, &answer, u64::MAX / 2);
+        assert_eq!(
+            lookup_share(&copies, before, &prompt, &answer),
+            0.0,
+            "the answer stored at the mark drafts nothing"
+        );
+        let repeated = lookup_share(&copies, copies.mark(), &prompt, &answer);
+        assert!(repeated > 0.8, "the earlier answer drafts {repeated}");
+        let other: Vec<u32> = (200..264).collect();
+        assert_eq!(lookup_share(&copies, copies.mark(), &prompt, &other), 0.0);
     }
 
     /// A request shows on the cards of its engine and on no other card, and its start stays
