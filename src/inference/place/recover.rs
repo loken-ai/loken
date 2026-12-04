@@ -433,6 +433,47 @@ where
 pub async fn retry_on_oom_after<T, A, AF, O, R, E, EF, P, PF>(
     owner: &str,
     what: &str,
+    message: String,
+    attempt: A,
+    oom: O,
+    release: R,
+    evict_idle: E,
+    replan: P,
+) -> T
+where
+    A: FnMut() -> AF,
+    AF: std::future::Future<Output = T>,
+    O: Fn(&T) -> Option<String>,
+    R: Fn(),
+    E: FnMut() -> EF,
+    EF: std::future::Future<Output = u64>,
+    P: FnMut(u64, String) -> PF,
+    PF: std::future::Future<Output = Option<T>>,
+{
+    walk_after(
+        super::reclaim::give_back_all,
+        super::vram_manager::take_oom_card,
+        owner,
+        what,
+        message,
+        attempt,
+        oom,
+        release,
+        evict_idle,
+        replan,
+    )
+    .await
+}
+
+/// The walk of [`retry_on_oom_after`], with `give_back` asking the other holders for what
+/// they keep: true when anything was given back.
+/// `take_oom_card` takes the card that ran out of memory since it was last read.
+#[allow(clippy::too_many_arguments)]
+async fn walk_after<T, G, C, A, AF, O, R, E, EF, P, PF>(
+    give_back: G,
+    take_oom_card: C,
+    owner: &str,
+    what: &str,
     mut message: String,
     mut attempt: A,
     oom: O,
@@ -441,6 +482,8 @@ pub async fn retry_on_oom_after<T, A, AF, O, R, E, EF, P, PF>(
     mut replan: P,
 ) -> T
 where
+    G: Fn(&str) -> bool,
+    C: Fn() -> Option<usize>,
     A: FnMut() -> AF,
     AF: std::future::Future<Output = T>,
     O: Fn(&T) -> Option<String>,
@@ -464,7 +507,7 @@ where
         };
     }
     // What other models keep for their later requests goes before any of them is unloaded.
-    if super::reclaim::give_back_all(owner) {
+    if give_back(owner) {
         release();
         message = {
             let outcome = attempt().await;
@@ -492,7 +535,7 @@ where
     // A request raises one card once.
     // A request that runs out again after that placement walks the rungs that move it further
     // off every card, each offering the cards less than the one before.
-    if let Some(card) = super::vram_manager::take_oom_card() {
+    if let Some(card) = take_oom_card() {
         // The card's free bytes are read with the pools handed back.
         release();
         if pressure.raise_card(what, card, &message) {
@@ -515,7 +558,7 @@ where
                 }
             };
             // The rungs that follow raise every card: the note of the card that ran out is spent.
-            super::vram_manager::take_oom_card();
+            take_oom_card();
         }
     }
     while let Some(level) = pressure.raise(what, &message) {
@@ -654,19 +697,43 @@ mod tests {
         run_with("out of memory", outcomes, idle, replans_ok)
     }
 
+    /// Re-plans that run while a walk raises the pressure to the host from any first notch.
+    /// A pressure of `u64::BITS` rungs keeps back all a card can hold.
+    const EVERY_RUNG: u64 = u64::BITS as u64;
+
+    /// A pressure owner that no other walk of the process uses.
+    fn walk_owner() -> String {
+        static WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("recover-walk-{n}")
+    }
+
     /// [`run`] with every out-of-memory attempt failing with `message`.
     fn run_with(message: &str, outcomes: &[bool], idle: u64, replans_ok: u64) -> (usize, u64, u64) {
         let attempts = Cell::new(0usize);
         let evictions = Cell::new(0u64);
         let replans = Cell::new(0u64);
-        let ended = futures::executor::block_on(retry_on_oom(
+        let attempt = || {
+            let n = attempts.get();
+            attempts.set(n + 1);
+            std::future::ready((n, outcomes.get(n).copied().unwrap_or(true)))
+        };
+        let oom = |&(_, is_oom): &(usize, bool)| is_oom.then(|| message.to_string());
+        let first = futures::executor::block_on(attempt());
+        let Some(first_message) = oom(&first) else {
+            return (first.0, 0, 0);
+        };
+        // No holder gives anything back: the cards of the machine are not read.
+        // No card ran out: the card noted by another test of the process is left to it.
+        // The walk raises the pressure of an owner of its own: no other walk moves its rungs.
+        let ended = futures::executor::block_on(walk_after(
+            |_| false,
+            || None,
+            &walk_owner(),
             "t",
-            || {
-                let n = attempts.get();
-                attempts.set(n + 1);
-                std::future::ready((n, outcomes.get(n).copied().unwrap_or(true)))
-            },
-            |&(_, is_oom)| is_oom.then(|| message.to_string()),
+            first_message,
+            attempt,
+            oom,
             || {},
             || {
                 let n = evictions.get();
@@ -699,7 +766,7 @@ mod tests {
 
     #[test]
     fn the_replan_walks_every_rung_and_stops_at_the_host() {
-        let (ended, evictions, replans) = run(&[], 0, 9);
+        let (ended, evictions, replans) = run(&[], 0, EVERY_RUNG);
         assert_eq!(evictions, 1);
         assert!(replans >= 1);
         assert_eq!(ended, 1 + replans as usize);
@@ -881,7 +948,7 @@ mod tests {
         let marked = short_error();
         assert_eq!(run_with(&marked, &[true, false], 3, 9), (1, 1, 0));
         assert_eq!(run_with(&marked, &[true, false], 0, 9), (1, 1, 1));
-        let (ended, evictions, replans) = run_with(&marked, &[], 0, 9);
+        let (ended, evictions, replans) = run_with(&marked, &[], 0, EVERY_RUNG);
         assert_eq!(evictions, 1);
         assert!(replans >= 1);
         assert_eq!(ended, replans as usize);
