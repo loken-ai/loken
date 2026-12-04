@@ -1574,6 +1574,247 @@ fn an_awq_layer_on_a_card_takes_the_configured_cache_format() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// How a GPTQ test checkpoint packs its projections.
+#[derive(Clone, Copy)]
+struct GptqCase {
+    bits: usize,
+    /// Inputs per group; `None` is one group.
+    group: Option<usize>,
+    /// The inputs are grouped out of order.
+    act_order: bool,
+    /// The checkpoint stores `g_idx`; an act order needs it.
+    g_idx: bool,
+}
+
+/// A GPTQ checkpoint of `case` in `dir`, and its twin in `twin`: the same model with each
+/// projection stored F32 as the reference's dequantised weights.
+/// Norms, the table and the head are the same floats in both.
+fn write_gptq(dir: &std::path::Path, twin: &std::path::Path, case: GptqCase) {
+    use crate::inference::load::gptq::testing::pack_projection;
+    let ck = Checkpoint::plain("LlamaForCausalLM");
+    let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let (mut packed, mut floats): (Vec<Stored>, Vec<Stored>) = (Vec::new(), Vec::new());
+    for (i, (name, dims)) in ck.tensors().into_iter().enumerate() {
+        let stem = match name.strip_suffix(".weight") {
+            Some(stem) if stem.ends_with("_proj") => stem.to_string(),
+            _ => {
+                let vals = stored(false, &values(&name, &dims, i as u64 + 1));
+                packed.push((name.clone(), "F32", dims.clone(), vals.clone()));
+                floats.push((name, "F32", dims, vals));
+                continue;
+            }
+        };
+        let (n, k) = (dims[0], dims[1]);
+        let mut state = 0x9e37_79b9u32 ^ (i as u32 + 1).wrapping_mul(0x85eb_ca6b);
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let top = 1u32 << case.bits;
+        let groups = case.group.map_or(1, |g| k.div_ceil(g));
+        let mut order: Vec<usize> = (0..k).collect();
+        if case.act_order {
+            for j in (1..k).rev() {
+                order.swap(j, next() as usize % (j + 1));
+            }
+        }
+        let group_of: Vec<usize> = (0..k)
+            .map(|j| case.group.map_or(0, |g| order[j] / g))
+            .collect();
+        let q: Vec<Vec<u32>> = (0..k)
+            .map(|_| (0..n).map(|_| next() % top).collect())
+            .collect();
+        // Zeros near the middle of the codes, stored one less as the first format does.
+        let z: Vec<Vec<u32>> = (0..groups)
+            .map(|_| (0..n).map(|_| top / 2 - 2 + next() % 3).collect())
+            .collect();
+        // Weights of the size the float tensors take: 1.5 over the root of the fan-in.
+        let unit = 1.5 / (k as f32).sqrt() / (top / 2) as f32;
+        let s: Vec<half::f16> = (0..groups * n)
+            .map(|_| half::f16::from_f32(unit * (0.5 + (next() % 512) as f32 / 1024.0)))
+            .collect();
+        let (qweight, qzeros) = pack_projection(&q, &z, case.bits);
+        packed.push((
+            format!("{stem}.qweight"),
+            "I32",
+            vec![k * case.bits / 32, n],
+            words(&qweight),
+        ));
+        packed.push((
+            format!("{stem}.qzeros"),
+            "I32",
+            vec![groups, n * case.bits / 32],
+            words(&qzeros),
+        ));
+        packed.push((
+            format!("{stem}.scales"),
+            "F16",
+            vec![groups, n],
+            s.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ));
+        if case.g_idx {
+            let g_idx: Vec<u32> = group_of.iter().map(|g| *g as u32).collect();
+            packed.push((format!("{stem}.g_idx"), "I32", vec![k], words(&g_idx)));
+        }
+        let reference: Vec<f32> = (0..n)
+            .flat_map(|o| {
+                let (q, z, s, group_of) = (&q, &z, &s, &group_of);
+                (0..k).map(move |j| {
+                    let g = group_of[j];
+                    let diff = q[j][o] as i32 - (z[g][o] as i32 + 1);
+                    half::f16::from_f32(s[g * n + o].to_f32() * diff as f32).to_f32()
+                })
+            })
+            .collect();
+        floats.push((
+            format!("{stem}.weight"),
+            "F32",
+            dims,
+            stored(false, &reference),
+        ));
+    }
+    write_stored(&dir.join("model.safetensors"), &packed);
+    write_stored(&twin.join("model.safetensors"), &floats);
+    let config = ck.config_json();
+    let group = case.group.map_or(-1, |g| g as i64);
+    let quantised = format!(
+        r#"{}, "quantization_config": {{"quant_method": "gptq", "bits": {}, "group_size": {group},
+            "desc_act": {}, "sym": false}}}}"#,
+        config.trim_end().trim_end_matches('}'),
+        case.bits,
+        case.act_order
+    );
+    std::fs::write(dir.join("config.json"), quantised).unwrap();
+    std::fs::write(twin.join("config.json"), config).unwrap();
+    for d in [dir, twin] {
+        std::fs::write(d.join("tokenizer.json"), "{}").unwrap();
+    }
+}
+
+/// A GPTQ checkpoint of `case` resolves as a checkpoint the dense layouts read, holds each
+/// projection as the reference's dequantised weights, and gives the logits its float twin gives.
+fn gptq_matches_its_twin(tag: &str, case: GptqCase) {
+    use crate::inference::load::awq_loader as awql;
+    let (dir, twin) = (scratch(tag), scratch(&format!("{tag}_twin")));
+    write_gptq(&dir, &twin, case);
+    let path = dir.to_string_lossy().to_string();
+    let twin_path = twin.to_string_lossy().to_string();
+    let found = awql::find_dense_model_dir(&path);
+    let checked = (|| -> crate::tensor::Result<()> {
+        // The projection as the loader reads it, against the twin's floats.
+        let cfg =
+            awql::parse_config_json(&path).map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
+        let header = awql::synth_gguf_content(&cfg, awql::AwqTensorPresence::default());
+        let (_, shards) =
+            awql::checkpoint_shards(&dir).map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
+        let ck = DenseCheckpoint::open(&header, &shards, &cfg)?;
+        let st = unsafe {
+            crate::tensor::safetensors::MmapedSafetensors::new(twin.join("model.safetensors"))
+        }?;
+        let held = if case.bits <= 4 && !case.act_order {
+            GgmlDType::Q5_0
+        } else {
+            GgmlDType::F16
+        };
+        for (loader, stored) in [
+            (
+                "blk.0.attn_q.weight",
+                "model.layers.0.self_attn.q_proj.weight",
+            ),
+            (
+                "blk.1.ffn_down.weight",
+                "model.layers.1.mlp.down_proj.weight",
+            ),
+        ] {
+            let (dtype, dims, bytes) = ck.assemble(loader)?.expect("an assembled projection");
+            assert_eq!(dtype, held, "{tag}: {loader} is held in {dtype:?}");
+            let mut got = vec![0f32; dims.iter().product()];
+            crate::tensor::quant_cpu::to_float_bytes(dtype, &bytes, &mut got)
+                .map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
+            let want = st
+                .load(stored, &Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(got.len(), want.len(), "{tag}: {loader}");
+            for (j, (g, w)) in got.iter().zip(&want).enumerate() {
+                // Half a unit in the last place of the F16 reference.
+                let bound = w.abs() * 2f32.powi(-11);
+                assert!(
+                    (g - w).abs() <= bound,
+                    "{tag}: {loader} value {j}: {g} against {w}"
+                );
+            }
+        }
+        Ok(())
+    })();
+    let built: Vec<_> = [&path, &twin_path]
+        .into_iter()
+        .map(|p| {
+            let (_, shards) = awql::checkpoint_shards(std::path::Path::new(p)).unwrap();
+            GenericWeights::Awq {
+                dir: p.as_str(),
+                shards: &shards,
+            }
+            .build(
+                &HashMap::new(),
+                &host_plan(2),
+                crate::inference::engine::llm_engine::KvQuant::Off,
+                None,
+                false,
+                false,
+            )
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&twin);
+    assert_eq!(found.as_deref(), Some(path.as_str()), "{tag}: resolves");
+    checked.unwrap_or_else(|e| panic!("{tag}: {e}"));
+    let logits: Vec<Vec<f32>> = built
+        .into_iter()
+        .map(|b| {
+            let mut model = b.unwrap_or_else(|e| panic!("{tag}: load failed: {e}"));
+            assert_runs(tag, &mut model, VOCAB)
+        })
+        .collect();
+    let scale = logits[1].iter().map(|v| v.abs()).fold(0f32, f32::max);
+    let worst = logits[0]
+        .iter()
+        .zip(&logits[1])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    // The host multiplies a block format by an activation quantised to 8 bits, and F32 by F32.
+    assert!(
+        worst <= GPTQ_LOGIT_TOLERANCE * scale,
+        "{tag}: logits differ by {worst} of {scale}"
+    );
+}
+
+/// The share of the logits' range a GPTQ model may differ from its float twin by.
+const GPTQ_LOGIT_TOLERANCE: f32 = 2e-2;
+
+macro_rules! gptq_loads {
+    ($($test:ident: $case:expr;)*) => {
+        $(
+            #[test]
+            fn $test() {
+                gptq_matches_its_twin(stringify!($test), $case);
+            }
+        )*
+    };
+}
+
+gptq_loads! {
+    gptq_4bit_groups_of_32_load_as_their_reference: GptqCase { bits: 4, group: Some(32), act_order: false, g_idx: false };
+    gptq_4bit_act_order_loads_as_its_reference: GptqCase { bits: 4, group: Some(32), act_order: true, g_idx: true };
+    gptq_4bit_one_group_loads_as_its_reference: GptqCase { bits: 4, group: None, act_order: false, g_idx: true };
+    gptq_8bit_groups_of_32_load_as_their_reference: GptqCase { bits: 8, group: Some(32), act_order: false, g_idx: true };
+    gptq_8bit_act_order_loads_as_its_reference: GptqCase { bits: 8, group: Some(32), act_order: true, g_idx: true };
+    gptq_8bit_one_group_loads_as_its_reference: GptqCase { bits: 8, group: None, act_order: false, g_idx: false };
+    gptq_3bit_groups_of_32_load_as_their_reference: GptqCase { bits: 3, group: Some(32), act_order: false, g_idx: false };
+}
+
 // ---------------------------------------------------------------------------------------------
 // The checkpoints publishers ship. Each test writes the weights of an architecture's recipe in
 // the publisher's tensor names and layout, loads the directory as the server does, and compares

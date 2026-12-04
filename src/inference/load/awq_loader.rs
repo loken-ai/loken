@@ -54,8 +54,9 @@ pub struct AwqConfigJson {
 }
 
 /// Whether a `quantization_config` sends the checkpoint down the quantised route: any but one
-/// whose method stores its tensors as MXFP4 blocks and scales, or as fp8 values with a scale per
-/// square tile, which the dense layouts read.
+/// whose method the dense layouts read.
+/// The dense layouts read MXFP4 blocks and scales, fp8 values with a scale per square tile, and
+/// GPTQ codes with their zeros and scales.
 pub fn quantized_route(qc: Option<&serde_json::Value>) -> bool {
     qc.is_some_and(|q| {
         let method = q.get("quant_method").and_then(|m| m.as_str());
@@ -63,11 +64,17 @@ pub fn quantized_route(qc: Option<&serde_json::Value>) -> bool {
             .get("weight_block_size")
             .and_then(|b| b.as_array())
             .is_some_and(|b| b.len() == 2 && b[0] == b[1] && b[0].as_u64().is_some_and(|n| n > 0));
-        let dense_reads =
-            |m: &str| m.eq_ignore_ascii_case("mxfp4") || (m.eq_ignore_ascii_case("fp8") && tiles);
+        let dense_reads = |m: &str| {
+            m.eq_ignore_ascii_case("mxfp4")
+                || m.eq_ignore_ascii_case("gptq")
+                || (m.eq_ignore_ascii_case("fp8") && tiles)
+        };
         !method.is_some_and(dense_reads)
     })
 }
+
+/// The file a GPTQ release keeps its packing in when its configuration states none.
+pub const GPTQ_PACKING_FILE: &str = "quantize_config.json";
 
 /// Map an HF `architectures[0]` to the engine's GGUF arch tag.
 pub fn map_hf_arch(hf: &str) -> Result<&'static str> {
@@ -100,6 +107,19 @@ pub fn parse_config_json(dir: &str) -> Result<AwqConfigJson> {
         .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok());
     if let (Some(params), Some(root)) = (params, v.as_object_mut()) {
         root.entry("params").or_insert(params);
+    }
+    // A GPTQ release may keep its packing in a file of its own beside a configuration that has
+    // none: it is read as the configuration's `quantization_config`.
+    if lookup(&v, &["quantization_config"]).is_none() {
+        let packing = std::fs::read_to_string(format!("{dir}/{GPTQ_PACKING_FILE}"))
+            .ok()
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok());
+        if let (Some(mut packing), Some(root)) = (packing, v.as_object_mut()) {
+            if let Some(fields) = packing.as_object_mut() {
+                fields.entry("quant_method").or_insert("gptq".into());
+            }
+            root.insert("quantization_config".into(), packing);
+        }
     }
     let hf_arch = v
         .get("architectures")
@@ -763,6 +783,30 @@ mod layout_tests {
         assert!(!message.contains("lacks: params.json"), "{message}");
     }
 
+    /// A GPTQ release whose packing sits in a file of its own reads it as its
+    /// `quantization_config`, and stays off the quantised route.
+    #[test]
+    fn a_gptq_packing_file_is_the_quantization_config() {
+        let text = r#"{"architectures": ["LlamaForCausalLM"], "hidden_size": 8,
+            "num_hidden_layers": 2, "num_attention_heads": 2}"#;
+        let packing = r#"{"bits": 4, "group_size": 32, "desc_act": true}"#;
+        let files = [
+            ("config.json", text),
+            (GPTQ_PACKING_FILE, packing),
+            ("model.safetensors", ""),
+        ];
+        let dir = directory("gptq-packing-file", &files);
+        let path = dir.to_str().unwrap();
+        let cfg = parse_config_json(path).unwrap();
+        let found = find_dense_model_dir(path);
+        let _ = std::fs::remove_dir_all(&dir);
+        let qc = lookup(&cfg.root, &["quantization_config"]).unwrap();
+        assert_eq!(qc["quant_method"], "gptq");
+        assert_eq!(qc["group_size"], 32);
+        assert!(!cfg.quantized);
+        assert_eq!(found.as_deref(), Some(path));
+    }
+
     /// Methods whose tensors the dense layouts read stay off the quantised route.
     #[test]
     fn fp8_tiles_and_mxfp4_are_read_by_the_dense_layouts() {
@@ -775,6 +819,7 @@ mod layout_tests {
             r#"{"quant_method": "fp8", "weight_block_size": [128, 128]}"#
         ));
         assert!(!route(r#"{"quant_method": "mxfp4"}"#));
+        assert!(!route(r#"{"quant_method": "gptq", "bits": 4}"#));
         assert!(route(r#"{"quant_method": "fp8"}"#));
         assert!(route(
             r#"{"quant_method": "fp8", "weight_block_size": [128, 64]}"#

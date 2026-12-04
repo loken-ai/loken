@@ -9,6 +9,7 @@ The loader decides from tensors and metadata:
 - `general.architecture` selects a row of `src/inference/model_facts.rs`.
 - A checkpoint's `architectures[0]` selects a GGUF tag through the class table in `src/inference/load/hf_config.rs`.
   AWQ checkpoints are read by `src/inference/load/awq_loader.rs`.
+  GPTQ projections are unpacked by `src/inference/load/gptq.rs` for the dense layouts.
 - A GGUF file whose residual mixes through Sinkhorn projections loads as a wide-residual model, before any row is read.
   `WideSparseMeta::claims` in `src/inference/generic_transformer/wide_sparse_config.rs` decides from the stream mix tensors and the `hyper_connection` keys.
   A checkpoint directory of the same family is claimed by `WideSparseMeta::claims_checkpoint` and read by the block-scaled reader.
@@ -141,6 +142,10 @@ The loader reads:
 - Dense safetensors in the framework's layout: F32, F16, BF16, MXFP4 blocks for the experts of `gptoss`, and fp8 with a scale per square tile.
 - A block-scaled checkpoint directory of DeepSeek V4.1: fp8 matrices with tile scales, fp4 routed experts with row scales, bf16 and f32 tensors, read in place by `src/tensor/blockscaled/`.
 - AWQ safetensors.
+- GPTQ safetensors of 2, 3, 4 or 8-bit codes, with or without `g_idx`, read by the dense layouts.
+  A projection of 4-bit codes or fewer in runs of whole groups is held in Q5_0 blocks, which hold its values exactly.
+  Any other projection is held in the width of its scales.
+  The `gptq_*_load_as_their_reference` tests load a `llama` checkpoint of each packing beside its dequantised twin.
 - The vendor's native layout (`params.json` and `consolidated*.safetensors`), dense or with routed experts.
 
 ### IQ1, ternary and NVFP4 weights
@@ -290,9 +295,10 @@ The loader does not read these, as from a GGUF file:
 The reference vectors hold none of these.
 
 The loader does not map the 2 input norms of the grouped `falcon` decoder, so it refuses such a checkpoint for a missing tensor.  
-It reads 3 kinds of quantised checkpoint:
+It reads 4 kinds of quantised checkpoint:
 
 - AWQ, for the classes of the llama, mistral and qwen families that the class table marks.
+- GPTQ, for every class the dense layouts read, from `quantization_config` or `quantize_config.json`.
 - MXFP4 blocks and their scales.
 - fp8 weights with a scale per square tile of `quantization_config.weight_block_size`.
 

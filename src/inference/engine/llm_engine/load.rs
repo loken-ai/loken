@@ -211,10 +211,12 @@ impl GenericWeights<'_> {
                 // The dense reader counts the norms and the like; the packed projections of a
                 // quantised block (weights, zero points, scales) are stored under their own
                 // names and are most of what the block holds.
+                // A checkpoint the dense layouts read has its packed projections counted by
+                // the dense reader, in the format they are held in.
                 let packed: u64 = st
                     .byte_sizes()
                     .into_iter()
-                    .filter(|(name, _)| packed_projection_in_block(name))
+                    .filter(|(name, _)| cfg.quantized && packed_projection_in_block(name))
                     .map(|(_, bytes)| bytes as u64)
                     .sum();
                 Some((block_bytes + packed, head_bytes))

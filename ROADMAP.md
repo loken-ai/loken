@@ -88,7 +88,7 @@ Major, by state then by priority:
 | Routing across loken nodes | Cluster | One model name sends each request to the loken node that serves it best by load, speed and energy, to the node that already holds its conversation's KV, and to another node when one fails. | Planned |
 | A cluster across networks | Cluster | Machines on different networks, even behind NAT, form one cluster over an encrypted link. | Planned |
 | Tensor parallelism across machines | Cluster | A layer split across the cards of several machines runs faster than the layer cut alone. | Planned |
-| More weight formats | Models | GPTQ, AWQ and BitsAndBytes checkpoints load and answer as the reference implementation does. | Planned |
+| More weight formats | Models | GPTQ, AWQ and BitsAndBytes checkpoints load and answer as the reference implementation does. | Partial |
 | Mistral 4 Large | Models | The published Mistral 4 Large checkpoint loads and answers as the reference implementation does. | Partial |
 | The OVHaiLLM models | Models | Every model OVHaiLLM publishes loads from its published checkpoint and answers as its reference implementation does: the Olala hybrid of Mamba-3 and attention layers with its experts, Dragon, the finance models in F32 and FP8, the GPT-NeoX translators, and the classifier through the classification route. | Planned |
 | OpenCL faster than the CPU for every model | Performance | qwen3 0.6b reads a long prompt through OpenCL on an Intel GPU faster than on its CPU, as llama3.2 1b does, and a whole Z-Image picture renders there faster than on its CPU. | Planned |

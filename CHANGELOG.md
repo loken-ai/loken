@@ -35,6 +35,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Cluster: run several sequences through a pipeline, each with its own KV.
 - Cluster: cut every model whose layers run on the host or through CUDA, ROCm, Vulkan or OpenCL.
 - Cluster: sign announcements, peer calls and wire links with a shared secret.
+- Models: serve GPTQ checkpoints of 2, 3, 4 and 8 bits, act order included.
 
 ### Changed
 

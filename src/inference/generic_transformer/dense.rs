@@ -16,6 +16,7 @@
 
 use super::dense_layouts::{layout, Layout, Rule};
 use crate::inference::load::awq_loader::{frequency_factors, AwqConfigJson};
+use crate::inference::load::gptq::{GptqPacking, StoredGptq, WORD_BITS};
 use crate::inference::load::hf_config::{hf_class, lookup_b, lookup_u, LayoutKind};
 use crate::tensor::quantized::gguf_file::{Content, TensorInfo, Value, VersionedMagic};
 use crate::tensor::quantized::GgmlDType;
@@ -69,6 +70,17 @@ enum Op {
         rows: usize,
         cols: usize,
         block: usize,
+    },
+    /// Each run of sources is one GPTQ projection of `n` outputs over `k` inputs: its packed
+    /// codes, its packed zeros, its scales in `scales` and, when `g_idx`, the group of each
+    /// input.
+    /// The projections are written one after another as rows of the assembly's type.
+    Gptq {
+        packing: GptqPacking,
+        k: usize,
+        n: usize,
+        scales: GgmlDType,
+        g_idx: bool,
     },
 }
 
@@ -230,6 +242,8 @@ struct Shapes {
     grouped_qkv: bool,
     /// Side of the square tiles the checkpoint's fp8 weights are scaled in.
     fp8_block: Option<usize>,
+    /// How the checkpoint packs its GPTQ projections.
+    gptq: Option<GptqPacking>,
 }
 
 impl Shapes {
@@ -260,6 +274,74 @@ impl Shapes {
             grouped_qkv: lookup_b(r, &["new_decoder_architecture"]) == Some(true)
                 || lookup_b(r, &["multi_query"]) == Some(false),
             fp8_block: fp8_block_of(r),
+            gptq: None,
+        }
+    }
+}
+
+/// The type a GPTQ projection's listing carries: its stored tensors are named beside it.
+const GPTQ_LISTING: &str = "GPTQ";
+
+/// How a GPTQ `quantization_config` packs the checkpoint's projections.
+/// `None` for a configuration of another method.
+fn gptq_of(root: &serde_json::Value) -> Result<Option<GptqPacking>> {
+    let Some(qc) = crate::inference::load::hf_config::lookup(root, &["quantization_config"]) else {
+        return Ok(None);
+    };
+    GptqPacking::of(qc).transpose().map_err(Error)
+}
+
+/// Bytes of one value of a stored type, `None` for a type no GPTQ tensor takes.
+fn stored_width(dtype: &str) -> Option<usize> {
+    match dtype {
+        "I32" | "U32" | "F32" => Some(4),
+        "F16" | "BF16" => Some(2),
+        _ => None,
+    }
+}
+
+/// `items` with a listing `<stem>.weight` of `[n, k]` for each GPTQ projection `<stem>.qweight`.
+/// The layout's rules then name the projection as they name a float one.
+fn with_gptq(items: &[Listed], packing: &GptqPacking) -> Result<Vec<Listed>> {
+    let mut out = items.to_vec();
+    for l in items {
+        let Some(stem) = l.name.strip_suffix(".qweight") else {
+            continue;
+        };
+        let [rows, n] = l.shape[..] else {
+            return Err(Error(format!("{}: GPTQ codes are a matrix", l.name)));
+        };
+        if !(rows * WORD_BITS).is_multiple_of(packing.bits) {
+            return Err(Error(format!(
+                "{}: {rows} rows of words do not hold whole {}-bit codes",
+                l.name, packing.bits
+            )));
+        }
+        out.push(Listed {
+            name: format!("{stem}.weight"),
+            part: l.part,
+            dtype: GPTQ_LISTING.to_string(),
+            shape: vec![n, rows * WORD_BITS / packing.bits],
+            start: l.start,
+        });
+    }
+    Ok(out)
+}
+
+/// The stored tensors of one GPTQ projection and how they are read.
+struct GptqParts {
+    srcs: Vec<(usize, TensorInfo)>,
+    op: Op,
+    held: GgmlDType,
+}
+
+impl GptqParts {
+    /// The width of the scales and whether the groups are stored: what the experts of one
+    /// stack share.
+    fn read(&self) -> Option<(GgmlDType, bool)> {
+        match self.op {
+            Op::Gptq { scales, g_idx, .. } => Some((scales, g_idx)),
+            _ => None,
         }
     }
 }
@@ -431,6 +513,113 @@ impl Translation {
         Ok(())
     }
 
+    /// The stored tensors of the GPTQ projection listed as `l`, checked against its shape.
+    fn gptq_parts(
+        l: &Listed,
+        by_name: &HashMap<&str, &Listed>,
+        shapes: &Shapes,
+    ) -> Result<GptqParts> {
+        let packing = shapes.gptq.ok_or_else(|| {
+            Error(format!(
+                "{}: GPTQ codes without a GPTQ configuration",
+                l.name
+            ))
+        })?;
+        let stem = l.name.strip_suffix(".weight").unwrap_or(&l.name);
+        let [n, k] = l.shape[..] else {
+            return Err(Error(format!("{}: a GPTQ projection is a matrix", l.name)));
+        };
+        let (bits, groups) = (packing.bits, packing.groups(k));
+        if !(n * bits).is_multiple_of(WORD_BITS) {
+            return Err(Error(format!(
+                "{stem}: {n} outputs do not pack whole words of {bits}-bit zeros"
+            )));
+        }
+        let tensor = |leaf: &str, want: &[usize]| -> Result<Option<(usize, TensorInfo, String)>> {
+            let name = format!("{stem}.{leaf}");
+            let Some(t) = by_name.get(name.as_str()) else {
+                return Ok(None);
+            };
+            let width = stored_width(&t.dtype).ok_or_else(|| {
+                Error(format!("{name} is {}, which GPTQ does not store", t.dtype))
+            })?;
+            if t.shape != want {
+                return Err(Error(format!(
+                    "{name}: stored {:?}, {want:?} wanted for {n} outputs over {k} inputs",
+                    t.shape
+                )));
+            }
+            let info = TensorInfo {
+                ggml_dtype: GgmlDType::I8,
+                shape: Shape::from(vec![want.iter().product::<usize>() * width]),
+                offset: t.start,
+            };
+            Ok(Some((t.part, info, t.dtype.clone())))
+        };
+        let needed = |leaf: &str, want: &[usize]| {
+            tensor(leaf, want)?.ok_or_else(|| Error(format!("{stem} has no {leaf}")))
+        };
+        let qweight = needed("qweight", &[k * bits / WORD_BITS, n])?;
+        let qzeros = needed("qzeros", &[groups, n * bits / WORD_BITS])?;
+        let scales = needed("scales", &[groups, n])?;
+        let g_idx = tensor("g_idx", &[k])?;
+        let scales_format = match scales.2.as_str() {
+            "F16" => GgmlDType::F16,
+            "BF16" => GgmlDType::BF16,
+            "F32" => GgmlDType::F32,
+            other => return Err(Error(format!("{stem}.scales is {other}"))),
+        };
+        let op = Op::Gptq {
+            packing,
+            k,
+            n,
+            scales: scales_format,
+            g_idx: g_idx.is_some(),
+        };
+        let srcs = [Some(qweight), Some(qzeros), Some(scales), g_idx]
+            .into_iter()
+            .flatten()
+            .map(|(part, info, _)| (part, info))
+            .collect();
+        Ok(GptqParts {
+            srcs,
+            op,
+            held: packing.held_format(k, scales_format),
+        })
+    }
+
+    /// A GPTQ projection read whole: unpacked into the format its packing holds it in.
+    fn apply_gptq(
+        &mut self,
+        rule: Rule,
+        l: &Listed,
+        by_name: &HashMap<&str, &Listed>,
+        shapes: &Shapes,
+        name: &dyn Fn(&str) -> String,
+    ) -> Result<()> {
+        let t = match rule {
+            Rule::Same(t) => t,
+            Rule::Qkv(t) if !shapes.grouped_qkv => t,
+            other => {
+                return Err(Error(format!(
+                    "{} is GPTQ, which is read whole and cannot be read by {other:?}",
+                    l.name
+                )))
+            }
+        };
+        let parts = Self::gptq_parts(l, by_name, shapes)?;
+        self.put_assembly(
+            name(t),
+            Assembly {
+                dtype: parts.held,
+                dims: l.shape.clone(),
+                srcs: parts.srcs,
+                op: parts.op,
+            },
+        );
+        Ok(())
+    }
+
     /// `rule` applied to the stored tensor `l`, its results named `name(tail)`.
     fn apply(
         &mut self,
@@ -442,6 +631,9 @@ impl Translation {
     ) -> Result<()> {
         if l.dtype == "F8_E4M3" {
             return self.apply_fp8(rule, l, by_name, shapes, name);
+        }
+        if l.dtype == GPTQ_LISTING {
+            return self.apply_gptq(rule, l, by_name, shapes, name);
         }
         let dims = &l.shape;
         let cols = if dims.len() >= 2 {
@@ -701,8 +893,17 @@ fn translate_under(
     layers: &str,
     cfg: &AwqConfigJson,
 ) -> Result<Translation> {
+    let mut shapes = Shapes::of(cfg);
+    shapes.gptq = gptq_of(&cfg.root)?;
+    let gptq_items;
+    let items = match &shapes.gptq {
+        Some(packing) => {
+            gptq_items = with_gptq(items, packing)?;
+            &gptq_items[..]
+        }
+        None => items,
+    };
     let by_name: HashMap<&str, &Listed> = items.iter().map(|l| (l.name.as_str(), l)).collect();
-    let shapes = Shapes::of(cfg);
     // The model's prefix is where its embedding table is, or where its blocks are when it has
     // no table.
     let table = match layout.embed.is_empty() {
@@ -787,6 +988,31 @@ fn translate_under(
             return Err(Error(format!("{name}: experts are not numbered from 0")));
         }
         let first = experts.values().next().expect("a stack has an expert");
+        if first.dtype == GPTQ_LISTING {
+            // Each expert is unpacked in turn into one stack of the held format.
+            let head = Translation::gptq_parts(first, &by_name, &shapes)?;
+            let mut srcs = Vec::new();
+            for l in experts.values() {
+                let parts = Translation::gptq_parts(l, &by_name, &shapes)?;
+                if l.shape != first.shape || parts.held != head.held || parts.read() != head.read()
+                {
+                    return Err(Error(format!("{name}: experts differ in shape or type")));
+                }
+                srcs.extend(parts.srcs);
+            }
+            let mut dims = vec![count];
+            dims.extend(first.shape.iter());
+            out.put_assembly(
+                name,
+                Assembly {
+                    dtype: head.held,
+                    dims,
+                    srcs,
+                    op: head.op,
+                },
+            );
+            continue;
+        }
         if first.dtype == "F8_E4M3" {
             // The experts stay fp8 in the mapping: each is read in place, never widened.
             let mut pairs = Vec::new();
@@ -883,6 +1109,8 @@ pub fn text_bytes_under(
             let elems: usize = shape.iter().product::<usize>().max(1);
             let dtype = match sizes.get(*n)? / elems {
                 4 => "F32",
+                // The scales of a GPTQ projection are F16, which decides the format it is held in.
+                2 if n.ends_with(".scales") => "F16",
                 2 => "BF16",
                 1 if fp8_scale_names(n).iter().any(|s| sizes.contains_key(s)) => "F8_E4M3",
                 _ => "U8",
@@ -1045,6 +1273,36 @@ impl Assembly {
                         pair[0], &scales, *rows, *cols, *block,
                     );
                     out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+                }
+                out
+            }
+            Op::Gptq {
+                packing,
+                k,
+                n,
+                scales,
+                g_idx,
+            } => {
+                let per = 3 + usize::from(*g_idx);
+                let matrix = n * (k / self.dtype.block_size() * self.dtype.type_size());
+                // MEMORY: bounded by 1 weight of 1 layer: one projection, or the stack of one
+                // layer's experts.
+                let mut out = vec![0u8; sources.len() / per * matrix];
+                for (src, dst) in sources.chunks_exact(per).zip(out.chunks_exact_mut(matrix)) {
+                    let stored = StoredGptq {
+                        qweight: src[0],
+                        qzeros: src[1],
+                        scales: src[2],
+                        scales_format: *scales,
+                        g_idx: g_idx.then(|| src[3]),
+                        k: *k,
+                        n: *n,
+                    };
+                    // CONVERSION: the packed codes are held in a format the host and card
+                    // kernels read.
+                    stored
+                        .write_rows(packing, self.dtype, dst)
+                        .map_err(|e| Error(format!("a GPTQ projection: {e}")))?;
                 }
                 out
             }
