@@ -394,6 +394,11 @@ impl LlmEngine {
             Some(r) => (Some(r.prior), Some(r.serial), Vec::new()),
             None => (None, None, tokens.clone()),
         };
+        // The answer is kept for the model's later requests after the last tokens of its prompt.
+        let lead = tokens.len() - prior.as_ref().map_or(0, Vec::len);
+        let answer_context =
+            crate::inference::serve::suffix_index::context_of(&tokens[..lead]).to_vec();
+        let suffix_index = self.suffix_index.clone();
         let cache_tokens = server.cache_tokens();
         // A resumed answer reported its prompt on the serial path.
         let watch = probe.clone().filter(|_| prior.is_none());
@@ -522,6 +527,7 @@ impl LlmEngine {
             if let Some(p) = probe.as_deref() {
                 p.note_end(end);
             }
+            crate::inference::serve::suffix_index::remember(&suffix_index, &answer_context, &gen);
             let done = std::time::Instant::now();
             // The last request of a burst decoded alone once the others ended: the worker's
             // rate alone.
@@ -1741,8 +1747,8 @@ impl LlmEngine {
             // The buffer holds the prompt and the whole reply: a copy is found anywhere in them.
             let mut pld_cache =
                 crate::inference::serve::prompt_lookup::NgramDraftCache::new_cascade(
-                    2,
-                    4,
+                    crate::inference::serve::prompt_lookup::MIN_NGRAM,
+                    crate::inference::serve::prompt_lookup::MAX_NGRAM,
                     crate::inference::engine::decode_step::DRAFT_MAX,
                     prompt_tokens.len() + max_tokens,
                 );
@@ -1812,6 +1818,15 @@ impl LlmEngine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .carried();
+            // A lookup drafts from the request's own tokens and from the model's earlier answers.
+            let copies = crate::inference::serve::suffix_index::CopyDrafts::new(
+                &spec_engine.suffix_index,
+                spec_engine
+                    .draft_length
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .min_odds(),
+            );
 
             // Prepare stop sequence suffix buffer (eliminates O(N) decode per token)
             let mut stop_tracker = StopTracker::new(&params.stop_sequences);
@@ -1979,7 +1994,7 @@ impl LlmEngine {
                 // pushed to recent_tokens; pld_cache needs its own push).
                 if pld_enabled {
                     pld_cache.push(next_token);
-                    pld_cost.plain_token(next_token, || pld_cache.lookup());
+                    pld_cost.plain_token(next_token, || copies.draft(&pld_cache));
                 }
 
                 if token_count >= max_tokens {
@@ -2311,7 +2326,7 @@ impl LlmEngine {
                         && copies_pay
                         && pld_cooldown == 0
                         && pld_cost.worth_trying()
-                        && !super::decode::copy_draft(&pld_cache).is_empty();
+                        && !super::decode::copy_draft(&copies, &pld_cache).is_empty();
                     #[cfg(feature = "gpu")]
                     let (step_recorded, graph_disabled) =
                         (step_graph.graph.is_some(), step_graph.disabled);
@@ -2560,7 +2575,7 @@ impl LlmEngine {
                     // A copy of a span already seen drafts before the head: it reaches
                     // farther and is right more often; the head drafts when there is none.
                     let copied: Vec<u32> = if head_on && pld_active && copies_pay {
-                        let mut c = super::decode::copy_draft(&pld_cache);
+                        let mut c = super::decode::copy_draft(&copies, &pld_cache);
                         c.truncate(window_cap);
                         c
                     } else {
@@ -2598,10 +2613,10 @@ impl LlmEngine {
                         if native_round || !pld_active {
                             d
                         } else {
-                            pld_cache.lookup()
+                            copies.draft(&pld_cache)
                         }
                     } else if pld_active {
-                        pld_cache.lookup()
+                        copies.draft(&pld_cache)
                     } else {
                         Vec::new()
                     };
@@ -3163,6 +3178,15 @@ impl LlmEngine {
                 .pld_cost
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = pld_cost.clone();
+            // The answer drafts for the requests of this model that repeat it.
+            // A decode the batch worker took over is kept there, whole.
+            if pld_enabled && handed_over.is_none() {
+                crate::inference::serve::suffix_index::remember(
+                    &spec_engine.suffix_index,
+                    &prompt_tokens,
+                    &generated_token_ids,
+                );
+            }
             let cache_at_end = model_state
                 .blocking_lock()
                 .as_ref()

@@ -18,6 +18,11 @@
 
 use std::collections::VecDeque;
 
+/// The shortest n-gram the serving paths match.
+pub const MIN_NGRAM: usize = 2;
+/// The longest n-gram the serving paths match.
+pub const MAX_NGRAM: usize = 4;
+
 /// Rolling buffer of recent tokens with n-gram lookup.
 #[derive(Debug)]
 pub struct NgramDraftCache {
@@ -101,6 +106,15 @@ impl NgramDraftCache {
 
     /// The draft and the length of the n-gram it continues, `0` when there is none.
     pub fn lookup_matched(&self) -> (Vec<u32>, usize) {
+        self.lookup_extended(self.max_ngram)
+    }
+
+    /// The draft of [`Self::lookup_matched`] and how many tokens before it match the buffer's
+    /// last tokens, counted up to `depth`; `0` when there is no draft.
+    ///
+    /// The cascade picks the occurrence.
+    /// The count goes on past the n-gram while the tokens before both agree.
+    pub fn lookup_extended(&self, depth: usize) -> (Vec<u32>, usize) {
         let len = self.tokens.len();
         if len < self.min_ngram + 1 {
             return (Vec::new(), 0);
@@ -115,36 +129,44 @@ impl NgramDraftCache {
         };
 
         for n in (self.min_ngram..=self.max_ngram).rev() {
-            if let Some(draft) = Self::lookup_at_n(tokens, n, self.max_draft) {
-                return (draft, n);
+            if let Some(start) = Self::find_at_n(tokens, n) {
+                let draft_start = start + n;
+                // Clip against the buffer end AND the start of the trailing
+                // n-gram (which is the query itself, not a continuation).
+                let draft_end = (draft_start + self.max_draft).min(len - n);
+                if draft_end <= draft_start {
+                    return (Vec::new(), n);
+                }
+                let mut matched = n;
+                while matched < depth
+                    && start + n > matched
+                    && tokens[start + n - matched - 1] == tokens[len - matched - 1]
+                {
+                    matched += 1;
+                }
+                return (tokens[draft_start..draft_end].to_vec(), matched);
             }
         }
         (Vec::new(), 0)
     }
 
-    /// Single-n lookup over a contiguous slice. Returns `Some(draft)` on a
-    /// match (possibly empty draft if there's no room), `None` if no
-    /// occurrence of the trailing n-gram exists earlier in the buffer.
-    fn lookup_at_n(tokens: &[u32], n: usize, max_draft: usize) -> Option<Vec<u32>> {
+    /// Where the latest earlier occurrence of the trailing n-gram starts, `None` when the
+    /// buffer holds none.
+    fn find_at_n(tokens: &[u32], n: usize) -> Option<usize> {
         let len = tokens.len();
         if len < n + 1 {
             return None;
         }
         let query = &tokens[len - n..];
-        let max_start = len - n - 1;
-        for start in (0..=max_start).rev() {
-            if tokens[start..start + n] == *query {
-                let draft_start = start + n;
-                // Clip against the buffer end AND the start of the trailing
-                // n-gram (which is the query itself, not a continuation).
-                let draft_end = (draft_start + max_draft).min(len - n);
-                if draft_end <= draft_start {
-                    return Some(Vec::new());
-                }
-                return Some(tokens[draft_start..draft_end].to_vec());
-            }
-        }
-        None
+        (0..len - n)
+            .rev()
+            .find(|&start| tokens[start..start + n] == *query)
+    }
+
+    /// The last `n` tokens of the buffer, fewer when it holds fewer.
+    pub fn tail(&self, n: usize) -> Vec<u32> {
+        let skip = self.tokens.len().saturating_sub(n);
+        self.tokens.iter().skip(skip).copied().collect()
     }
 
     /// Current buffer length.
@@ -155,6 +177,16 @@ impl NgramDraftCache {
     /// The longest n-gram a lookup matches.
     pub fn max_ngram(&self) -> usize {
         self.max_ngram
+    }
+
+    /// The shortest n-gram a lookup matches.
+    pub fn min_ngram(&self) -> usize {
+        self.min_ngram
+    }
+
+    /// The longest draft a lookup returns.
+    pub fn max_draft(&self) -> usize {
+        self.max_draft
     }
 
     /// Whether the buffer has enough content for any lookup to succeed.
@@ -219,6 +251,23 @@ mod tests {
         assert_eq!(c.len(), 4);
         // Buffer now contains [3, 4, 5, 6]. Query [6] has no match.
         assert!(c.lookup().is_empty());
+    }
+
+    /// The match of the longest n-gram is counted on while the tokens before it agree, up to
+    /// the depth asked for.
+    #[test]
+    fn a_match_is_counted_past_its_ngram() {
+        let mut c = NgramDraftCache::new_cascade(2, 4, 3, 64);
+        c.push_many(&[5, 6, 7, 8, 9, 1, 2, 0, 0, 6, 7, 8, 9]);
+        assert_eq!(c.lookup_matched(), (vec![1, 2, 0], 4));
+        assert_eq!(c.lookup_extended(8), (vec![1, 2, 0], 4));
+        let mut c = NgramDraftCache::new_cascade(2, 4, 3, 64);
+        c.push_many(&[5, 6, 7, 8, 9, 1, 2, 3, 0, 5, 6, 7, 8, 9]);
+        assert_eq!(c.lookup_extended(8), (vec![1, 2, 3], 5));
+        assert_eq!(c.lookup_extended(4).1, 4);
+        assert_eq!(c.lookup_matched().1, 4);
+        assert_eq!(c.tail(3), vec![7, 8, 9]);
+        assert_eq!(c.tail(100).len(), c.len());
     }
 
     #[test]

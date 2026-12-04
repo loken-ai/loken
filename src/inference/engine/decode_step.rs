@@ -373,6 +373,9 @@ const DRAFT_RETRY_MAX: u32 = 1536;
 /// The odds a drafted token must have while the policy has not measured what a row costs.
 const DRAFT_EVEN_ODDS: f32 = 0.5;
 
+/// The lowest odds a drafted token is ever asked to have.
+pub(crate) const ODDS_FLOOR: f64 = 0.1;
+
 /// The odds the model's own head has to give a guess for it to join a window: a draft runs as
 /// far as the window carries and ends at the first guess below them.
 pub(crate) const HEAD_MIN_ODDS: f32 = DRAFT_EVEN_ODDS;
@@ -521,7 +524,7 @@ impl DraftLength {
     pub(crate) fn min_odds(&self) -> f32 {
         match (self.cycle[0], self.cycle[1]) {
             (Some((_, plain)), Some((_, two))) if plain > 0.0 && two > plain => {
-                ((two - plain) / plain).clamp(0.1, 0.9) as f32
+                ((two - plain) / plain).clamp(ODDS_FLOOR, 0.9) as f32
             }
             _ => DRAFT_EVEN_ODDS,
         }

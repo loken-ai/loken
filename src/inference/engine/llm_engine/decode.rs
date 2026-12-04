@@ -550,10 +550,12 @@ impl VerifyGraphs {
 
 /// The copy a lookup offers for a window: a match of the longest n-gram the cache keeps
 /// copies as far as it reaches, one n-gram shorter copies two tokens, a shorter one none.
+/// The copy comes from the request's own tokens or from the model's earlier answers.
 pub(super) fn copy_draft(
+    copies: &crate::inference::serve::suffix_index::CopyDrafts,
     cache: &crate::inference::serve::prompt_lookup::NgramDraftCache,
 ) -> Vec<u32> {
-    let (mut draft, matched) = cache.lookup_matched();
+    let (mut draft, matched) = copies.propose(cache);
     let reach = match matched {
         0 => 0,
         n if n >= cache.max_ngram() => draft.len(),

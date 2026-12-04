@@ -30,6 +30,7 @@ impl LlmEngine {
             drafter_choice: self.drafter_choice.clone(),
             draft_length: self.draft_length.clone(),
             pld_cost: self.pld_cost.clone(),
+            suffix_index: self.suffix_index.clone(),
             load_report: self.load_report.clone(),
             kept_memory: self.kept_memory.clone(),
             planned_kv: self.planned_kv.clone(),

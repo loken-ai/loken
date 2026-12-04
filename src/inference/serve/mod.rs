@@ -17,3 +17,4 @@ pub mod prompt_lookup;
 pub mod scheduler;
 pub mod spec_kv_cache;
 pub mod speculative_config;
+pub mod suffix_index;

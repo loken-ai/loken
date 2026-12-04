@@ -270,6 +270,8 @@ pub struct LlmEngine {
     draft_length: Arc<std::sync::Mutex<crate::inference::engine::decode_step::DraftLength>>,
     /// What the prompt-lookup verifies of earlier requests cost against plain steps.
     pld_cost: Arc<std::sync::Mutex<crate::inference::engine::decode_step::PldCost>>,
+    /// The answers this model wrote, which draft the requests that repeat them.
+    suffix_index: crate::inference::serve::suffix_index::SharedSuffixIndex,
     /// Where a load reports what it has read, when the caller wants to see it.
     load_report: Arc<std::sync::Mutex<Option<crate::inference::serve::progress::SharedProgressFn>>>,
     /// The loaded model as `place::reclaim` lists it, while it is loaded.
@@ -311,6 +313,7 @@ impl InferenceEngine for LlmEngine {
             prefill_row_bytes: Arc::default(),
             draft_length: Arc::default(),
             pld_cost: Arc::default(),
+            suffix_index: crate::inference::serve::suffix_index::shared(),
             pace: Default::default(),
             held_view: Arc::default(),
         }
@@ -376,6 +379,7 @@ impl LlmEngine {
             prefill_row_bytes: Arc::default(),
             draft_length: Arc::default(),
             pld_cost: Arc::default(),
+            suffix_index: crate::inference::serve::suffix_index::shared(),
             pace: Default::default(),
             held_view: Arc::default(),
         }
@@ -1971,6 +1975,8 @@ mod rerun_tests;
 mod sampling_tests;
 #[cfg(test)]
 mod shared_kv_pipeline_tests;
+#[cfg(test)]
+mod suffix_draft_tests;
 #[cfg(test)]
 mod vision_count_tests;
 #[cfg(all(test, feature = "vulkan"))]

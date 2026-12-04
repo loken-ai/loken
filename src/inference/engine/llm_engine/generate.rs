@@ -23,6 +23,11 @@ impl LlmEngine {
             crate::inference::place::vram_manager::residency_changed();
         }
         *self.listing.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        // The answers of the model draft for no other.
+        self.suffix_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.dual_encoder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -819,8 +824,8 @@ impl LlmEngine {
             // max_ngram=5 tested, net-neutral (gemma4 medium
             // drift -1 pp, short/long within noise). Reverted to 4.
             let mut pld_cache = NgramDraftCache::new_cascade(
-                /* min_ngram */ 2,
-                /* max_ngram */ 4,
+                crate::inference::serve::prompt_lookup::MIN_NGRAM,
+                crate::inference::serve::prompt_lookup::MAX_NGRAM,
                 /* max_draft */ 5,
                 /* buf       */ 4096,
             );
@@ -873,6 +878,11 @@ impl LlmEngine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .carried();
+            // A lookup drafts from the request's own tokens and from the model's earlier answers.
+            let copies = crate::inference::serve::suffix_index::CopyDrafts::new(
+                &spec_engine.suffix_index,
+                spec_engine.draft_length.lock().unwrap_or_else(|e| e.into_inner()).min_odds(),
+            );
 
             // Stop sequence suffix buffer: only decode last few tokens instead of all (O(1) vs O(n))
             let mut stop_tracker = StopTracker::new(&params.stop_sequences);
@@ -1025,7 +1035,7 @@ impl LlmEngine {
                 recent_tokens.push(next_token);
                 if pld_enabled {
                     pld_cache.push(next_token);
-                    pld_cost.plain_token(next_token, || pld_cache.lookup());
+                    pld_cost.plain_token(next_token, || copies.draft(&pld_cache));
                 }
                 // diag: fingerprint state at the start of the first
                 // decode iteration. If next_token + pos are identical across
@@ -1240,7 +1250,7 @@ impl LlmEngine {
                     }
                     let verify_step = spec_on
                         || !head_draft.is_empty()
-                        || (pld_enabled && pld_cooldown == 0 && pld_cache.lookup().len() >= 2);
+                        || (pld_enabled && pld_cooldown == 0 && copies.draft(&pld_cache).len() >= 2);
                     let graph_enabled = graph_auto_on_cached && kv_safe_cached && !verify_step;
                     // Option-E split path (commit 787986a): F-dtype-only
                     // models route through prepare_all_kv (uncaptured) +
@@ -2041,9 +2051,9 @@ impl LlmEngine {
                         draft_secs = cycle_start.elapsed().as_secs_f64();
                         native_round = !d.is_empty();
                         // A step the head has no guess for may still match the prompt.
-                        if native_round || !pld_active { d } else { pld_cache.lookup() }
+                        if native_round || !pld_active { d } else { copies.draft(&pld_cache) }
                     } else if pld_active {
-                        pld_cache.lookup()
+                        copies.draft(&pld_cache)
                     } else {
                         Vec::new()
                     };
@@ -2349,6 +2359,14 @@ impl LlmEngine {
                 .pld_cost
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = pld_cost.clone();
+            // The answer drafts for the requests of this model that repeat it.
+            if pld_enabled {
+                crate::inference::serve::suffix_index::remember(
+                    &spec_engine.suffix_index,
+                    &prompt_tokens,
+                    &generated,
+                );
+            }
             // Prompt-lookup speculative decoding stats.
             if pld_stats_drafted > 0 {
                 let accept_rate = pld_stats_accepted as f64 / pld_stats_drafted as f64;
