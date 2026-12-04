@@ -333,16 +333,27 @@ fn the_olala_mixers_read_their_projections_as_stored() {
             };
             let (mut held, held_bytes) = build(&stored);
             let (mut wide, _) = build(&decoded);
-            assert_eq!(held_bytes, stored_bytes(&stored), "{name} {dtype:?}: held as stored");
+            assert_eq!(
+                held_bytes,
+                stored_bytes(&stored),
+                "{name} {dtype:?}: held as stored"
+            );
             let tokens = input(case).dims()[1];
-            let x = Tensor::from_vec(seeded(tokens * width, 7, 1.0), (1, tokens, width), &Device::Cpu)
-                .unwrap();
+            let x = Tensor::from_vec(
+                seeded(tokens * width, 7, 1.0),
+                (1, tokens, width),
+                &Device::Cpu,
+            )
+            .unwrap();
             let got = values(&held.forward(&x, 0).unwrap());
             let want = values(&wide.forward(&x, 0).unwrap());
             let largest = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             let w = worst(&got, &want) / largest;
             eprintln!("{name} {dtype:?}: worst relative difference {w}");
-            assert!(w < row_rounding(dtype), "{name} {dtype:?}: {w} off the decoded values");
+            assert!(
+                w < row_rounding(dtype),
+                "{name} {dtype:?}: {w} off the decoded values"
+            );
         }
     }
 }

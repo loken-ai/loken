@@ -36,11 +36,11 @@ use crate::inference::model::pocket_tts::{
     MimiEncoder, PocketTts,
 };
 use crate::inference::model::qwen3_tts::decoder::CodecDecoder;
-use crate::inference::model::styletts2::{StyleTts2, Voices as StyleVoices};
 use crate::inference::model::qwen3_tts::{
     Blocks as Qwen3Blocks, ClonePrompt, Overrides as Qwen3Overrides, Qwen3Tts,
     Request as Qwen3Request,
 };
+use crate::inference::model::styletts2::{StyleTts2, Voices as StyleVoices};
 use crate::inference::token::sentencepiece::SentencePiece;
 use std::sync::Arc;
 use tokenizers::Tokenizer;
@@ -275,7 +275,9 @@ fn style_speak(
     let front = styletts2::front(&language).map_err(|e| anyhow!("{e}"))?;
     let segments = styletts2::phonemes_of(&front, prepared.pieces()).map_err(|e| anyhow!("{e}"))?;
     if segments.is_empty() {
-        return Err(anyhow!("style-vector speech: the text holds nothing to say"));
+        return Err(anyhow!(
+            "style-vector speech: the text holds nothing to say"
+        ));
     }
     let budget = inner.model.phoneme_budget();
     let mut draws = styletts2::generator::Draws::new(params.seed);
@@ -679,10 +681,12 @@ impl TtsEngine {
                         out.send(pcm)
                             .map_err(|_| anyhow!("tts: the listener is gone"))
                     }),
-                    Backend::StyleVocoderTts(inner) => style_speak(inner, &prepared, &params, |pcm| {
-                        out.send(pcm)
-                            .map_err(|_| anyhow!("tts: the listener is gone"))
-                    }),
+                    Backend::StyleVocoderTts(inner) => {
+                        style_speak(inner, &prepared, &params, |pcm| {
+                            out.send(pcm)
+                                .map_err(|_| anyhow!("tts: the listener is gone"))
+                        })
+                    }
                     _ => {
                         let r = synthesize_blocking(s, &prepared, &params)?;
                         out.send(r.pcm)

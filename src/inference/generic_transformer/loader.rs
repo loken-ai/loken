@@ -282,9 +282,21 @@ const DIFF_ATTENTION_TENSORS: [(&str, &str, Held); 12] = [
     ("attn_wa_v.weight", "mixer.W_A_v.weight", Held::AsStored),
     ("attn_wb_k.weight", "mixer.W_B_k.weight", Held::AsStored),
     ("attn_wb_v.weight", "mixer.W_B_v.weight", Held::AsStored),
-    ("attn_lambda.weight", "mixer.lambda_proj.weight", Held::AsStored),
-    ("attn_shift_k.weight", "mixer.shift_proj_k.weight", Held::AsStored),
-    ("attn_shift_v.weight", "mixer.shift_proj_v.weight", Held::AsStored),
+    (
+        "attn_lambda.weight",
+        "mixer.lambda_proj.weight",
+        Held::AsStored,
+    ),
+    (
+        "attn_shift_k.weight",
+        "mixer.shift_proj_k.weight",
+        Held::AsStored,
+    ),
+    (
+        "attn_shift_v.weight",
+        "mixer.shift_proj_v.weight",
+        Held::AsStored,
+    ),
     ("attn_q_norm.weight", "mixer.q_norm.norm.weight", Held::F32),
     ("attn_k_norm.weight", "mixer.k_norm.norm.weight", Held::F32),
     ("attn_softmax_scaler", "mixer.softmax_scaler", Held::F32),
@@ -447,7 +459,10 @@ fn diff_attention_settings(
     content: &gguf_file::Content,
     config: &GenericTransformerConfig,
     prefix: &str,
-) -> Result<(super::diff_tpa::DiffTpaSettings, super::diff_tpa::GateSettings)> {
+) -> Result<(
+    super::diff_tpa::DiffTpaSettings,
+    super::diff_tpa::GateSettings,
+)> {
     let arch = config.arch.as_str();
     let facts = crate::inference::model_facts::facts_or_default(arch);
     // The noise heads are the key and value heads: 1 per group of signal heads.
@@ -3117,9 +3132,12 @@ fn build_generic_layer(
             } else {
                 // MEMORY: budget `host_spill_budget_bytes`: no cache when the room is short.
                 // CONVERSION: a card layer's host prefill reads its experts dense; no host blocks exist to slice.
-                let g = gus.as_ref().unwrap()
+                let g = gus
+                    .as_ref()
+                    .unwrap()
                     .dequantize(&Device::Cpu)?
                     .to_dtype(crate::tensor::DType::BF16)?;
+                // MEMORY: budget `host_spill_budget_bytes`: no cache when the room is short.
                 // CONVERSION: a card layer's host prefill reads its experts dense; no host blocks exist to slice.
                 let d = des
                     .dequantize(&Device::Cpu)?
@@ -3471,12 +3489,9 @@ fn build_generic_layer(
             };
             let kv_b = match kv_b {
                 RawKvB::Joined(kv_b) => floats(kv_b)?,
-                RawKvB::Split { k_b, v_b } => super::mla::joined_kv_b(
-                    &floats(k_b)?,
-                    &floats(v_b)?,
-                    &meta,
-                    config.n_head,
-                )?,
+                RawKvB::Split { k_b, v_b } => {
+                    super::mla::joined_kv_b(&floats(k_b)?, &floats(v_b)?, &meta, config.n_head)?
+                }
             };
             let mla = super::mla::Mla::new(
                 meta,
@@ -8281,19 +8296,19 @@ mod card_format_tests {
         let t = Tensor::from_vec(v, (experts, rows, cols), &Device::Cpu).unwrap();
         let stack = QTensor::quantize(&t, GgmlDType::Q4K).unwrap();
         let factors: Vec<f32> = (0..experts * rows).map(|i| 0.5 + i as f32 / 8.0).collect();
-        let scale = crate::tensor::quantized::OutScale::new(factors, &[experts, rows, cols])
-            .unwrap();
+        let scale =
+            crate::tensor::quantized::OutScale::new(factors, &[experts, rows, cols]).unwrap();
         let scaled = QTensor::quantize(&t, GgmlDType::Q4K)
             .unwrap()
             .with_out_scale(Some(scale.clone()))
             .unwrap();
-        let whole = QTensor::quantize(&scaled.dequantize(&Device::Cpu).unwrap(), GgmlDType::Q8_0)
-            .unwrap();
+        let whole =
+            QTensor::quantize(&scaled.dequantize(&Device::Cpu).unwrap(), GgmlDType::Q8_0).unwrap();
         let by_rows = rebuilt_by_rows(&stack, Some(&scale), GgmlDType::Q8_0).unwrap();
         assert_eq!(by_rows.dims, vec![experts, rows, cols]);
         assert_eq!(by_rows.data(), &whole.data().unwrap()[..]);
-        let unscaled = QTensor::quantize(&stack.dequantize(&Device::Cpu).unwrap(), GgmlDType::F32)
-            .unwrap();
+        let unscaled =
+            QTensor::quantize(&stack.dequantize(&Device::Cpu).unwrap(), GgmlDType::F32).unwrap();
         let wide = rebuilt_by_rows(&stack, None, GgmlDType::F32).unwrap();
         assert_eq!(wide.data(), &unscaled.data().unwrap()[..]);
     }

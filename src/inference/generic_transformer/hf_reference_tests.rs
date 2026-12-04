@@ -885,7 +885,9 @@ fn a_gemma4_verify_gives_its_decode_steps_on_a_card() {
 /// [`verify_gives_its_decode_steps`] for the gemma4 checkpoint on `cards`, whose layers read the
 /// caches of other layers.
 fn gemma4_verify_gives_its_decode_steps(cards: &HashMap<usize, Device>) {
-    let shared = load_files_on("gemma4", COMPOSITE, cards).config.shared_kv_layers;
+    let shared = load_files_on("gemma4", COMPOSITE, cards)
+        .config
+        .shared_kv_layers;
     assert!(shared > 0, "gemma4: no shared layer");
     let (prompt, _) = prompt_and_next(&reference_of("gemma4"));
     verify_gives_its_decode_steps("gemma4", &prompt, cards);

@@ -6,10 +6,7 @@
 
 use crate::inference::engine::model_backend::{GenericBackend, ModelBackend};
 use crate::inference::engine::pipeline_head::PipelineHeadBackend;
-use crate::inference::generic_transformer::{
-    GenericHeteroTransformer,
-    vulkan_layers::kinds_tests,
-};
+use crate::inference::generic_transformer::{vulkan_layers::kinds_tests, GenericHeteroTransformer};
 use crate::inference::kernel::vulkan;
 use crate::inference::place::layer_executor::{DeviceKind, HeteroPlan, HeteroSegment};
 use crate::tensor::{Device, Tensor};
@@ -66,21 +63,11 @@ fn share_of(
     };
     let g = crate::tensor::quantized::gguf_file::open_mapped(path).unwrap();
     let bytes = g.mmap.clone();
-    GenericHeteroTransformer::from_gguf(
-        g.content,
-        &bytes[..],
-        &HashMap::new(),
-        &plan,
-    )
-    .unwrap()
+    GenericHeteroTransformer::from_gguf(g.content, &bytes[..], &HashMap::new(), &plan).unwrap()
 }
 
 /// The whole model at `path` placed on a Vulkan device.
-fn whole_of(
-    path: &std::path::Path,
-    layers: usize,
-    device: usize,
-) -> GenericHeteroTransformer {
+fn whole_of(path: &std::path::Path, layers: usize, device: usize) -> GenericHeteroTransformer {
     share_of(path, 0, layers, layers, device)
 }
 
@@ -104,7 +91,10 @@ fn serve(tail: GenericHeteroTransformer) -> (std::net::SocketAddr, std::thread::
 /// The worst error of `got` against `want`, as a share of the largest logit of `want`.
 fn worst(got: &[f32], want: &[f32]) -> f32 {
     let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
-    let err = got.iter().zip(want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
+    let err = got
+        .iter()
+        .zip(want)
+        .fold(0f32, |a, (g, w)| a.max((g - w).abs()));
     err / scale.max(f32::MIN_POSITIVE)
 }
 
@@ -126,15 +116,14 @@ fn a_vulkan_head_and_tail_give_the_logits_of_the_whole_model() {
         let mut whole = GenericBackend(whole_of(&path, LAYERS, d.index));
         for cut in 1..LAYERS {
             let (addr, server) = serve(share_of(&path, cut, LAYERS, LAYERS, d.index));
-            let mut head =
-                match PipelineHeadBackend::connect(
-                    share_of(&path, 0, cut, LAYERS, d.index),
-                    addr,
-                    cut,
-                ) {
-                    Ok(head) => head,
-                    Err((_, e)) => panic!("{e}"),
-                };
+            let mut head = match PipelineHeadBackend::connect(
+                share_of(&path, 0, cut, LAYERS, d.index),
+                addr,
+                cut,
+            ) {
+                Ok(head) => head,
+                Err((_, e)) => panic!("{e}"),
+            };
             let label = format!("vulkan {} cut at {cut}", d.name);
             let mut step = |name: &str, f: &dyn Fn(&mut dyn ModelBackend) -> Tensor| {
                 let want = flat(&f(&mut whole));

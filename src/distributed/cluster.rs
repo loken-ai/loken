@@ -1128,21 +1128,36 @@ mod tests {
     #[test]
     fn a_busy_node_sends_a_request_to_a_peer_never_measured_on_the_model() {
         let c = busy_here_beside(2, false);
-        assert!(to_unmeasured(&c.decide(&shape(), 0, false, &nothing_cached())));
+        assert!(to_unmeasured(&c.decide(
+            &shape(),
+            0,
+            false,
+            &nothing_cached()
+        )));
     }
 
     /// A free lane here keeps the request off that route.
     #[test]
     fn a_node_with_a_free_lane_does_not_send_to_an_unmeasured_peer() {
         let c = busy_here_beside(1, false);
-        assert!(!to_unmeasured(&c.decide(&shape(), 0, false, &nothing_cached())));
+        assert!(!to_unmeasured(&c.decide(
+            &shape(),
+            0,
+            false,
+            &nothing_cached()
+        )));
     }
 
     /// A peer measured on the model is priced by its measures, not sent the request blind.
     #[test]
     fn a_busy_node_does_not_send_blind_to_a_measured_peer() {
         let c = busy_here_beside(2, true);
-        assert!(!to_unmeasured(&c.decide(&shape(), 0, false, &nothing_cached())));
+        assert!(!to_unmeasured(&c.decide(
+            &shape(),
+            0,
+            false,
+            &nothing_cached()
+        )));
     }
 
     /// With nowhere to send it, work that yields is still work: it runs here.

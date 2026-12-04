@@ -6,10 +6,7 @@
 
 use crate::inference::engine::model_backend::{GenericBackend, ModelBackend};
 use crate::inference::engine::pipeline_head::PipelineHeadBackend;
-use crate::inference::generic_transformer::{
-    GenericHeteroTransformer,
-    tiny_model,
-};
+use crate::inference::generic_transformer::{tiny_model, GenericHeteroTransformer};
 use crate::inference::kernel::opencl;
 use crate::inference::place::layer_executor::{DeviceKind, HeteroPlan, HeteroSegment};
 use crate::tensor::{Device, Tensor};
@@ -56,7 +53,10 @@ fn flat(t: &Tensor) -> Vec<f32> {
 /// The worst error of `got` against `want`, as a share of the largest logit of `want`.
 fn worst(got: &[f32], want: &[f32]) -> f32 {
     let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
-    let err = got.iter().zip(want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
+    let err = got
+        .iter()
+        .zip(want)
+        .fold(0f32, |a, (g, w)| a.max((g - w).abs()));
     err / scale.max(f32::MIN_POSITIVE)
 }
 
@@ -66,10 +66,14 @@ fn devices() -> Vec<(usize, String)> {
     opencl::layer_devices()
         .into_iter()
         .enumerate()
-        .map(|(i, id)| (
-            i,
-            opencl3::device::Device::new(id).name().unwrap_or_else(|_| "unknown".to_string()),
-        ))
+        .map(|(i, id)| {
+            (
+                i,
+                opencl3::device::Device::new(id)
+                    .name()
+                    .unwrap_or_else(|_| "unknown".to_string()),
+            )
+        })
         .collect()
 }
 
@@ -107,7 +111,11 @@ fn whole_of(path: &std::path::Path, layers: usize, device: usize) -> GenericHete
 ///
 /// Returns its address and the thread that ends when the head hangs up.
 fn serve(tail: GenericHeteroTransformer) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
-    assert_eq!(tail.segment_unsupported_reason(), None, "the share the tail loads can be cut");
+    assert_eq!(
+        tail.segment_unsupported_reason(),
+        None,
+        "the share the tail loads can be cut"
+    );
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -132,15 +140,14 @@ fn an_opencl_head_and_tail_give_the_logits_of_the_whole_model() {
         let mut whole = GenericBackend(whole_of(&path, LAYERS, device));
         for cut in 1..LAYERS {
             let (addr, server) = serve(share_of(&path, cut, LAYERS, LAYERS, device));
-            let mut head =
-                match PipelineHeadBackend::connect(
-                    share_of(&path, 0, cut, LAYERS, device),
-                    addr,
-                    cut,
-                ) {
-                    Ok(head) => head,
-                    Err((_, e)) => panic!("{e}"),
-                };
+            let mut head = match PipelineHeadBackend::connect(
+                share_of(&path, 0, cut, LAYERS, device),
+                addr,
+                cut,
+            ) {
+                Ok(head) => head,
+                Err((_, e)) => panic!("{e}"),
+            };
             let label = format!("opencl {} cut at {cut}", name);
             let mut step = |name: &str, f: &dyn Fn(&mut dyn ModelBackend) -> Tensor| {
                 let want = flat(&f(&mut whole));
@@ -151,7 +158,9 @@ fn an_opencl_head_and_tail_give_the_logits_of_the_whole_model() {
             };
             step("prompt", &|m| m.forward(&ids(&prompt()), 0).unwrap());
             for (tok, at) in decodes() {
-                step(&format!("decode at {at}"), &|m| m.forward(&ids(&[tok]), at).unwrap());
+                step(&format!("decode at {at}"), &|m| {
+                    m.forward(&ids(&[tok]), at).unwrap()
+                });
             }
             assert!(head.unusable().is_none(), "{label}");
             drop(head);

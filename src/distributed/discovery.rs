@@ -145,7 +145,11 @@ impl PeerBook {
     /// Take in a node that asked to be reached at `endpoint`.
     /// Returns true when this is news.
     pub fn adopt(&mut self, node_id: &str, endpoint: &str) -> bool {
-        if self.peers.get(node_id).is_some_and(|known| known == endpoint) {
+        if self
+            .peers
+            .get(node_id)
+            .is_some_and(|known| known == endpoint)
+        {
             return false;
         }
         self.peers.insert(node_id.to_string(), endpoint.to_string());

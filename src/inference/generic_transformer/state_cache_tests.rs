@@ -1119,13 +1119,21 @@ fn restored_wide_state_continues(ordinal: Option<usize>) {
         .state_cache()
         .unwrap()
         .restore(&mut restored, &second);
-    assert_eq!(covered, first.len(), "the longest stored state this prompt extends");
+    assert_eq!(
+        covered,
+        first.len(),
+        "the longest stored state this prompt extends"
+    );
     let (logits_r, _) = prefill(&mut restored, &second, covered);
 
     let mut twin = super::wide_tests::toy_on(ordinal);
     let _ = prefill(&mut twin, &first, 0);
     let (logits_t, _) = prefill(&mut twin, &second, first.len());
-    assert_eq!(bits(&logits_r), bits(&logits_t), "logits after the remainder");
+    assert_eq!(
+        bits(&logits_r),
+        bits(&logits_t),
+        "logits after the remainder"
+    );
     assert_eq!(
         decode(&mut restored, &logits_r, second.len(), 6),
         decode(&mut twin, &logits_t, second.len(), 6),

@@ -390,12 +390,20 @@ impl Point {
                     .map_or(0, |(a, b, c, _)| ((a.len() + b.len() + c.len()) * 4) as u64)
                 + d.carried.as_ref().map_or(0, Tens::host_bytes)
         });
-        let extras: u64 = self.extras.iter().map(|ex| ex.as_ref().map_or(0, |e| {
-            e.index
-                .as_ref()
-                .map_or(0, |(a, b, c, _)| ((a.len() + b.len() + c.len()) * 4) as u64)
-                + e.ple.as_ref().map_or(0, |(conv, prev, _)| conv.as_ref().map_or(0, Tens::host_bytes) + (prev.len() * 4) as u64)
-        })).sum();
+        let extras: u64 = self
+            .extras
+            .iter()
+            .map(|ex| {
+                ex.as_ref().map_or(0, |e| {
+                    e.index
+                        .as_ref()
+                        .map_or(0, |(a, b, c, _)| ((a.len() + b.len() + c.len()) * 4) as u64)
+                        + e.ple.as_ref().map_or(0, |(conv, prev, _)| {
+                            conv.as_ref().map_or(0, Tens::host_bytes) + (prev.len() * 4) as u64
+                        })
+                })
+            })
+            .sum();
         layers + draft + extras
     }
 }
@@ -1169,7 +1177,12 @@ fn decode_manifest(bytes: &[u8], identity: &[u8; 32], layout: &Layout) -> AnyRes
         _ => Some(read_draft(&mut r)?),
     };
     r.done()?;
-    Ok(Point { pos, layers, extras, draft })
+    Ok(Point {
+        pos,
+        layers,
+        extras,
+        draft,
+    })
 }
 
 /// A block of `rows`, 1 pair per layer with rows in the blocks, in layer order.
@@ -1581,28 +1594,31 @@ impl GenericHeteroTransformer {
         if self.output_hyper.is_none() {
             return Ok(Vec::new());
         }
-        self.layers.iter().map(|l| -> Result<Option<WideExtras>> {
-            let index = match l.sparse.as_ref() {
-                None => None,
-                Some(sp) => {
-                    let c = sp.snapshot_cache()?;
-                    let (raw, pooled, lanes, tokens) = c.parts();
-                    Some((raw.to_vec(), pooled.to_vec(), lanes.to_vec(), tokens))
-                }
-            };
-            let ple = match l.ngram.as_ref() {
-                None => None,
-                Some(p) => {
-                    let s = p.snapshot()?;
-                    let (conv, prev, seen) = s.parts();
-                    Some((conv.as_ref().map(Tens::of).transpose()?, prev, seen))
-                }
-            };
-            Ok(match (index.is_some(), ple.is_some()) {
-                (false, false) => None,
-                _ => Some(WideExtras { index, ple }),
+        self.layers
+            .iter()
+            .map(|l| -> Result<Option<WideExtras>> {
+                let index = match l.sparse.as_ref() {
+                    None => None,
+                    Some(sp) => {
+                        let c = sp.snapshot_cache()?;
+                        let (raw, pooled, lanes, tokens) = c.parts();
+                        Some((raw.to_vec(), pooled.to_vec(), lanes.to_vec(), tokens))
+                    }
+                };
+                let ple = match l.ngram.as_ref() {
+                    None => None,
+                    Some(p) => {
+                        let s = p.snapshot()?;
+                        let (conv, prev, seen) = s.parts();
+                        Some((conv.as_ref().map(Tens::of).transpose()?, prev, seen))
+                    }
+                };
+                Ok(match (index.is_some(), ple.is_some()) {
+                    (false, false) => None,
+                    _ => Some(WideExtras { index, ple }),
+                })
             })
-        }).collect()
+            .collect()
     }
 
     /// The host bytes the indexer caches of [`Self::capture_extras`] take, read from their
@@ -1892,7 +1908,11 @@ impl GenericHeteroTransformer {
             if let (Some(p), Some((conv, prev, seen))) = (l.ngram.as_mut(), ple) {
                 let device = l.cos.device();
                 let conv = conv.as_ref().map(|t| t.tensor(&device)).transpose()?;
-                p.restore(&super::ngram::PleState::from_parts(conv, prev.clone(), *seen))?;
+                p.restore(&super::ngram::PleState::from_parts(
+                    conv,
+                    prev.clone(),
+                    *seen,
+                ))?;
             }
         }
         Ok(())

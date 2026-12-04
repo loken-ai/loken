@@ -1189,7 +1189,7 @@ impl PocketTts {
             let x0 = Tensor::from_vec_f32(noise, (1, self.latent))?.to_device(&self.device)?;
             let v = self.flow.velocity(&c, 0.0, 1.0, &x0)?;
             let latent = x0.add(&v)?; // normalized latent [1,latent]
-            // MEMORY: bounded by 1 frame: `latent` values.
+                                      // MEMORY: bounded by 1 frame: `latent` values.
             latents.push(latent.reshape((self.latent,))?.to_vec1_f32()?);
             if let Some(es) = eos_step {
                 if step >= es + frames_after_eos {

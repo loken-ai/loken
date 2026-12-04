@@ -614,6 +614,9 @@ mod last_row_tests {
         let values: Vec<f32> = (0..seq * vocab).map(|i| i as f32 * 0.25 - 3.0).collect();
         let logits = Tensor::from_vec_f32(values.clone(), (1, seq, vocab)).unwrap();
         let whole = logits.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        assert_eq!(last_row_on_host(&logits).unwrap(), whole[(seq - 1) * vocab..]);
+        assert_eq!(
+            last_row_on_host(&logits).unwrap(),
+            whole[(seq - 1) * vocab..]
+        );
     }
 }

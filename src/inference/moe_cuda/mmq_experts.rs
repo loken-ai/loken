@@ -28,7 +28,11 @@ fn scratch<T: crate::tensor::gpu_runtime::driver::DeviceRepr>(
     use crate::tensor::gpu_runtime::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY;
     let bytes = (n * std::mem::size_of::<T>()) as u64;
     // PLACEMENT-EXEMPT: a transient sized against the card's free memory; nothing is placed.
-    let free = dev.native().context().mem_get_info().map_or(u64::MAX, |(f, _)| f as u64);
+    let free = dev
+        .native()
+        .context()
+        .mem_get_info()
+        .map_or(u64::MAX, |(f, _)| f as u64);
     if bytes > free {
         crate::tensor::cuda::reclaim_pool(dev.native());
     }

@@ -775,7 +775,8 @@ fn a_layer_report_stops_an_abandoned_prompt_mid_forward() {
         panic!("the abandoned prompt ends with its cancellation");
     };
     assert!(
-        e.to_string().contains(crate::request_metrics::PREFILL_CANCELLED),
+        e.to_string()
+            .contains(crate::request_metrics::PREFILL_CANCELLED),
         "{e}"
     );
 }

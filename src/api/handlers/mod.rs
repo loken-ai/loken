@@ -85,11 +85,11 @@ mod separate;
 mod system;
 
 pub(crate) use anthropic_api::*;
-pub(crate) use sampling::MAX_COMPLETION_TOKENS;
 #[cfg(feature = "audio")]
 pub(crate) use audio::*;
 #[cfg(feature = "image")]
 pub(crate) use media::*;
+pub(crate) use sampling::MAX_COMPLETION_TOKENS;
 // Re-exported at crate-visibility above; these also need to reach the render CLI, which
 // classifies, resolves and LOADS a checkpoint exactly as the handlers do rather than
 // keeping a dispatch of its own.
@@ -2803,9 +2803,7 @@ impl APIServer {
             info!(
                 "cluster auto-tune {model_id}: {:.2} ms per token over {:?} against {:.2} ms from \
                  here; not splitting",
-                elsewhere.total_ms,
-                elsewhere.segments,
-                plan.total_ms
+                elsewhere.total_ms, elsewhere.segments, plan.total_ms
             );
             return Ok(engine);
         }
@@ -3003,7 +3001,9 @@ impl APIServer {
     fn hub_gguf(&self, model_id: &str, config: &InferenceConfig) -> Option<PathBuf> {
         use crate::inference::engine::llm_engine::discover;
         let mut roots = discover::hub_roots_of(config.models_dir.as_deref());
-        roots.push(discover::hub_root(PathBuf::from(&self.huggingface_models_dir)));
+        roots.push(discover::hub_root(PathBuf::from(
+            &self.huggingface_models_dir,
+        )));
         roots.dedup();
         discover::resolve_hub_gguf(model_id, &roots)
     }

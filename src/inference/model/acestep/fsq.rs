@@ -425,13 +425,13 @@ impl TokEncoder {
             let tok_in = Tensor::from_vec_f32(grp.to_vec(), (p, 64))?.to_device(dev)?;
             let projected = self.proj.forward(&tok_in)?; // [5,2048]
             let embedded = self.embed.forward(&projected)?; // [5,2048]
-            // MEMORY: bounded by 1 code: 1 class row and its `P` patch rows.
+                                                            // MEMORY: bounded by 1 code: 1 class row and its `P` patch rows.
             let hid = Tensor::cat(&[&cls, &embedded], 0)?; // [6,2048]
             let hid = self.stack.run(&hid, s)?;
             let normed = hid.rms_norm(&self.norm, self.stack.rms_eps())?;
             let cls_out = normed.narrow(0, 0, 1)?; // [1,2048] CLS
             let fsq_vals = self.fsq_in.forward(&cls_out)?; // [1,6]
-            // MEMORY: bounded by 1 code: its 6 scalar values.
+                                                           // MEMORY: bounded by 1 code: its 6 scalar values.
             let fv = fsq_vals.flatten_all()?.to_vec1_f32()?;
             raw.copy_from_slice(&fv[..6]);
             codes.push(fsq_encode_index(&raw));

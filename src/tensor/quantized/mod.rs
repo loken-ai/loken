@@ -106,13 +106,13 @@ pub use kernel_matmul::QKernelMatMul;
 #[cfg(feature = "gpu")]
 pub use kernel_matmul::QuantizedActivation;
 pub use matmul::{half_head, set_half_rows, QMatMul};
-pub use out_scale::OutScale;
 #[cfg(feature = "gpu")]
 pub use mmq::release_mmq_workspaces;
 #[cfg(feature = "gpu")]
 pub use mmq::release_mmq_workspaces_of;
 #[cfg(feature = "gpu")]
 pub(crate) use mmq::{mmq_moe_launcher, mmq_moe_qk, mmq_moe_quantize_launcher, mmq_moe_supports};
+pub use out_scale::OutScale;
 pub use qtensor::QTensor;
 pub use storage::{QStorage, QStorageWithHost};
 pub use varbuilder::QVarBuilder;

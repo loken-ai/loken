@@ -585,12 +585,7 @@ impl LlmEngine {
                         tokens: gen.len(),
                         rate,
                         drafted: 0.0,
-                        lookup: super::batching::lookup_share(
-                            &copies,
-                            mark,
-                            &prompt_tokens,
-                            &gen,
-                        ),
+                        lookup: super::batching::lookup_share(&copies, mark, &prompt_tokens, &gen),
                         prompt_tokens: prompt_read,
                         prompt_rate: super::batching::LoneDecode::prompt_rate(
                             prompt_read,

@@ -338,7 +338,9 @@ impl PipelineHeadBackend {
         };
         let took = started.elapsed();
         match ple {
-            Some(rest) => self.link.post_ple_boundary(&hidden, rest, index_pos, all_rows),
+            Some(rest) => self
+                .link
+                .post_ple_boundary(&hidden, rest, index_pos, all_rows),
             None => self.link.post_boundary(&hidden, index_pos, all_rows, took),
         }
     }
@@ -695,7 +697,11 @@ fn decide(fidelity: Fidelity, noise: f64, lossy: &[Form], measured: &[Divergence
         fidelity.name()
     );
     // MEMORY: bounded by the forms of a boundary.
-    let mut kept: Vec<Form> = allowed.iter().copied().filter(|f| !f.lossy(exact)).collect();
+    let mut kept: Vec<Form> = allowed
+        .iter()
+        .copied()
+        .filter(|f| !f.lossy(exact))
+        .collect();
     for (form, d) in lossy.iter().zip(measured) {
         let fits = budget.is_some_and(|b| d.fits(b));
         tracing::info!(
@@ -733,9 +739,10 @@ impl Shape {
     /// The tokens of each forward of a text of `n` tokens, in order.
     fn forwards(self, n: usize) -> Vec<usize> {
         match self {
-            Shape::Prefill => {
-                chunk_sizes(n, crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS)
-            }
+            Shape::Prefill => chunk_sizes(
+                n,
+                crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS,
+            ),
             Shape::Decode => {
                 let verify = crate::inference::engine::decode_step::VERIFY_ROWS;
                 // MEMORY: bounded by the forwards of the calibration text.
@@ -790,14 +797,12 @@ fn cut_rows(
     let mut rows = Vec::with_capacity(ids.len());
     // MEMORY: bounded by `window` forwards.
     let mut posted = std::collections::VecDeque::with_capacity(window);
-    let read = |link: &mut SegmentLink,
-                n: usize,
-                rows: &mut Vec<Vec<f32>>|
-     -> crate::tensor::Result<()> {
-        let logits = link.receive_logits()?.ready()?;
-        rows.extend(calibration::host_rows(&logits, n)?);
-        Ok(())
-    };
+    let read =
+        |link: &mut SegmentLink, n: usize, rows: &mut Vec<Vec<f32>>| -> crate::tensor::Result<()> {
+            let logits = link.receive_logits()?.ready()?;
+            rows.extend(calibration::host_rows(&logits, n)?);
+            Ok(())
+        };
     let mut at = 0;
     for (k, n) in shape.forwards(ids.len()).into_iter().enumerate() {
         if posted.len() >= window {
@@ -1051,7 +1056,10 @@ impl PipelineHeadBackend {
             off += n;
         }
         let logits = self.link.receive_logits()?.ready()?;
-        Ok((logits, crate::inference::generic_transformer::mrope_next(&pos)))
+        Ok((
+            logits,
+            crate::inference::generic_transformer::mrope_next(&pos),
+        ))
     }
 }
 
@@ -1866,7 +1874,11 @@ mod tests {
     fn a_lossy_form_crosses_only_within_the_harness_budget() {
         let path = tiny_model::write("calibrate-forms", LAYERS);
         let (mut head, threads) = chain(&path, unpaced(), unpaced());
-        let speed = head.link.measure(1 << 12).unwrap().expect("every segment narrows");
+        let speed = head
+            .link
+            .measure(1 << 12)
+            .unwrap()
+            .expect("every segment narrows");
         let (fast, balanced) = (Fidelity::Fast, Fidelity::Balanced);
         calibrated(&mut head, speed, fast, Some(0.0), "budget measure");
         let measured = kept_forms("budget measure").unwrap().measured;
@@ -1880,11 +1892,29 @@ mod tests {
         let forms = calibrated(&mut head, speed, fast, Some(held(int8)), "budget fast held");
         assert!(forms.contains(&Form::Int8), "{forms:?}");
         let short = half.kl / 2.0;
-        let forms = calibrated(&mut head, speed, balanced, Some(short), "budget balanced short");
+        let forms = calibrated(
+            &mut head,
+            speed,
+            balanced,
+            Some(short),
+            "budget balanced short",
+        );
         assert_eq!(forms, [Form::AsComputed]);
-        let forms = calibrated(&mut head, speed, balanced, Some(held(half)), "budget balanced");
+        let forms = calibrated(
+            &mut head,
+            speed,
+            balanced,
+            Some(held(half)),
+            "budget balanced",
+        );
         assert_eq!(forms, [Form::AsComputed, Form::Half]);
-        let forms = calibrated(&mut head, speed, Fidelity::Reference, None, "budget reference");
+        let forms = calibrated(
+            &mut head,
+            speed,
+            Fidelity::Reference,
+            None,
+            "budget reference",
+        );
         assert_eq!(forms, [Form::AsComputed, Form::Half]);
         // Every node's cache is empty: the prompt reads as on the whole model.
         assert_eq!(head.kv_len(), Some(0));
@@ -1914,7 +1944,11 @@ mod tests {
         let kept = kept_forms(key).unwrap();
         let level = crate::inference::engine::llm_engine::QualityLevel::Fast;
         let budget = calibration::budget_for(level, Some(kept.noise)).unwrap();
-        let (_, int8) = kept.measured.iter().find(|(f, _)| *f == Form::Int8).unwrap();
+        let (_, int8) = kept
+            .measured
+            .iter()
+            .find(|(f, _)| *f == Form::Int8)
+            .unwrap();
         assert!(int8.kl > budget, "noise {}, 8 bits {int8:?}", kept.noise);
         assert!(!kept.forms.contains(&Form::Int8), "{:?}", kept.forms);
         let (forms, _) = head.link.narrowed_forms().unwrap();

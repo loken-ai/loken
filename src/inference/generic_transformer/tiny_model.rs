@@ -337,12 +337,10 @@ pub(crate) const PLE_DIM: usize = 4;
 
 /// The header keys that make a tiny model carry per-layer inputs, beside those of [`metadata`].
 fn ple_keys() -> Vec<(String, Value)> {
-    [
-        (
-            "llama.embedding_length_per_layer_input".into(),
-            Value::U32(PLE_DIM as u32),
-        ),
-    ]
+    [(
+        "llama.embedding_length_per_layer_input".into(),
+        Value::U32(PLE_DIM as u32),
+    )]
     .to_vec()
 }
 
@@ -369,9 +367,7 @@ pub(crate) fn ple_entries(layers: usize) -> Vec<GgufEntry> {
         name,
         dims: vec![width],
         dtype: GgmlDType::F32,
-        data: (0..width)
-            .flat_map(|_| 1.0f32.to_le_bytes())
-            .collect(),
+        data: (0..width).flat_map(|_| 1.0f32.to_le_bytes()).collect(),
     };
     let wide = layers * PLE_DIM;
     let globals = [
@@ -401,8 +397,7 @@ pub(crate) fn write_ple(tag: &str, layers: usize) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("m.gguf");
-    let keys: Vec<(String, Value)> =
-        metadata(layers).into_iter().chain(ple_keys()).collect();
+    let keys: Vec<(String, Value)> = metadata(layers).into_iter().chain(ple_keys()).collect();
     write_gguf_with_metadata(&path, &keys, &ple_entries(layers)).unwrap();
     path
 }

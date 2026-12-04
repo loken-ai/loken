@@ -622,8 +622,7 @@ impl SparseAttention {
         let Some(card) = self.card.as_ref() else {
             return Ok(None);
         };
-        let ahead =
-            card.tokens > self.cache.len() && !card.tokens.is_multiple_of(self.meta.block);
+        let ahead = card.tokens > self.cache.len() && !card.tokens.is_multiple_of(self.meta.block);
         let tail = match ahead {
             true => Some(card.tail.force_contiguous()?),
             false => None,

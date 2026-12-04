@@ -51,7 +51,10 @@ fn merged_toy() -> (Vec<(String, Value)>, Vec<GgufEntry>) {
     let layers = content.metadata["qwen4exp.block_count"].to_u32().unwrap();
     for il in 0..layers {
         for (merged, [a, b]) in MERGES {
-            let (a, b) = (format!("blk.{il}.{a}.weight"), format!("blk.{il}.{b}.weight"));
+            let (a, b) = (
+                format!("blk.{il}.{a}.weight"),
+                format!("blk.{il}.{b}.weight"),
+            );
             let (Some(ia), Some(ib)) = (content.tensor_infos.get(&a), content.tensor_infos.get(&b))
             else {
                 continue;
@@ -160,8 +163,12 @@ fn a_file_with_merged_matrices_gives_the_logits_of_the_separate_form() {
     let (_, header) = mapped(&path);
     for (merged, _) in MERGES {
         assert!(
-            header.tensor_infos.contains_key(&format!("blk.0.{merged}.weight"))
-                || header.tensor_infos.contains_key(&format!("blk.3.{merged}.weight")),
+            header
+                .tensor_infos
+                .contains_key(&format!("blk.0.{merged}.weight"))
+                || header
+                    .tensor_infos
+                    .contains_key(&format!("blk.3.{merged}.weight")),
             "the file stores {merged}"
         );
     }
@@ -200,7 +207,9 @@ fn a_set_with_merged_matrices_gives_the_logits_of_the_separate_form() {
     merged::list_merged_matrices_of_set(&mut set).unwrap();
     let header = set.merged_content();
     assert!(header.tensor_infos.contains_key("blk.0.attn_qkv.weight"));
-    assert!(!header.tensor_infos.contains_key("blk.0.attn_qkv_gate.weight"));
+    assert!(!header
+        .tensor_infos
+        .contains_key("blk.0.attn_qkv_gate.weight"));
     let layers = toy_layers(&header);
     let mut model = GenericHeteroTransformer::from_split_gguf(
         &set,
@@ -251,7 +260,9 @@ fn a_merged_matrix_whose_rows_disagree_with_the_metadata_is_refused() {
         &listed.tensor_infos["blk.0.attn_gate.weight"],
     );
     assert_eq!(gate.offset, qkv.offset + qkv.size_in_bytes() as u64);
-    assert!(!listed.tensor_infos.contains_key("blk.0.attn_qkv_gate.weight"));
+    assert!(!listed
+        .tensor_infos
+        .contains_key("blk.0.attn_qkv_gate.weight"));
     assert_eq!(
         mixer::layer_mixer_kind(&listed, 0),
         mixer::MixerKind::DeltaNet
@@ -259,22 +270,30 @@ fn a_merged_matrix_whose_rows_disagree_with_the_metadata_is_refused() {
 
     // A value head more than the file holds gives rows the matrix does not have.
     let (_, mut wrong) = mapped(&path);
-    let heads = wrong.metadata["qwen4exp.ssm.time_step_rank"].to_u32().unwrap();
+    let heads = wrong.metadata["qwen4exp.ssm.time_step_rank"]
+        .to_u32()
+        .unwrap();
     wrong.metadata.insert(
         "qwen4exp.ssm.time_step_rank".to_string(),
         Value::U32(heads + 1),
     );
-    let e = merged::list_merged_matrices(&mut wrong).unwrap_err().to_string();
+    let e = merged::list_merged_matrices(&mut wrong)
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("ssm_beta_alpha"), "{e}");
 
     // A rank the file does not have is refused the same way.
     let (_, mut wrong) = mapped(&path);
-    let rank = wrong.metadata["qwen4exp.hyper_connection.low_rank"].to_u32().unwrap();
+    let rank = wrong.metadata["qwen4exp.hyper_connection.low_rank"]
+        .to_u32()
+        .unwrap();
     wrong.metadata.insert(
         "qwen4exp.hyper_connection.low_rank".to_string(),
         Value::U32(rank - 1),
     );
-    let e = merged::list_merged_matrices(&mut wrong).unwrap_err().to_string();
+    let e = merged::list_merged_matrices(&mut wrong)
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("down_inject"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -295,7 +314,9 @@ fn a_block_with_both_forms_is_refused() {
     });
     write_gguf_with_metadata(&path, &metadata, &entries).unwrap();
     let (_, mut header) = mapped(&path);
-    let e = merged::list_merged_matrices(&mut header).unwrap_err().to_string();
+    let e = merged::list_merged_matrices(&mut header)
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("both stored"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }

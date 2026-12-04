@@ -130,9 +130,7 @@ impl Sleepers {
             return None;
         }
         let mut image = SleepImage::capture(files).ok()?;
-        image.taken = self
-            .next
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        image.taken = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let held = (image.bytes(), image.pinned());
         self.images().insert(id.to_string(), image);
         Some(held)
@@ -242,7 +240,10 @@ mod tests {
     /// The oldest image gives way first, and only as many as the need asks.
     #[test]
     fn the_oldest_image_gives_way_first() {
-        assert_eq!(give_way_order(&incident(), 1), vec!["coder-26gb".to_string()]);
+        assert_eq!(
+            give_way_order(&incident(), 1),
+            vec!["coder-26gb".to_string()]
+        );
         assert_eq!(
             give_way_order(&incident(), 26_000 * MB),
             vec!["coder-26gb".to_string()]
@@ -266,7 +267,9 @@ mod tests {
         std::fs::write(&new, vec![2u8; 30_000]).unwrap();
         let sleepers = Sleepers::default();
         sleepers.sleep("old", &[old]).expect("small files fit");
-        sleepers.sleep("new", std::slice::from_ref(&new)).expect("small files fit");
+        sleepers
+            .sleep("new", std::slice::from_ref(&new))
+            .expect("small files fit");
         assert_eq!(sleepers.held(), 70_000);
         assert_eq!(sleepers.give_way(1), 40_000);
         assert!(!sleepers.sleeping("old"));

@@ -517,9 +517,8 @@ mod repeat_kv_tests {
     #[test]
     fn a_rotation_reads_only_the_table_rows_of_its_positions() {
         let (h, s, d, table) = (2usize, 3usize, 8usize, 11usize);
-        let fill = |n: usize, k: f32| -> Vec<f32> {
-            (0..n).map(|i| (i as f32 * k).sin()).collect()
-        };
+        let fill =
+            |n: usize, k: f32| -> Vec<f32> { (0..n).map(|i| (i as f32 * k).sin()).collect() };
         let x = Tensor::from_vec(fill(h * s * d, 0.3), (1, h, s, d), &Device::Cpu).unwrap();
         let table_of = |k: f32| {
             Tensor::from_vec(fill(table * d / 2, k), (table, d / 2), &Device::Cpu).unwrap()

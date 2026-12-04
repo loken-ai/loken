@@ -529,7 +529,10 @@ struct PassMeasures {
 ///
 /// A model placed again is built anew: it finds what its passes before measured here.
 static PASS_MEASURES: std::sync::Mutex<
-    Vec<(crate::inference::engine::model_backend::LayerRow, PassMeasures)>,
+    Vec<(
+        crate::inference::engine::model_backend::LayerRow,
+        PassMeasures,
+    )>,
 > = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn as_held(bytes: u64, held: u64, estimate: u64) -> u64 {
@@ -1403,8 +1406,8 @@ impl GenericHeteroTransformer {
     /// feed-forward beside it, as a pass holds them, and the blocks the pool keeps beside them.
     fn layer_major_chunk_bytes(&self, chunk: usize, upto: usize) -> u64 {
         #[cfg(feature = "gpu")]
-        let waiting = (self.ffn_group_rows(chunk, upto) as u64)
-            .saturating_mul(self.ffn_input_row_bytes());
+        let waiting =
+            (self.ffn_group_rows(chunk, upto) as u64).saturating_mul(self.ffn_input_row_bytes());
         #[cfg(not(feature = "gpu"))]
         let waiting = 0;
         self.as_held(self.layer_major_work(chunk, upto).saturating_add(waiting))
@@ -2255,9 +2258,7 @@ impl GenericHeteroTransformer {
         let (_, n_kv, head_dim) = self.kv_layout();
         let read_back = match self.reads_history_whole() {
             false => 0,
-            true => {
-                (2 * upto * n_kv * head_dim * crate::tensor::DType::F16.size_in_bytes()) as u64
-            }
+            true => (2 * upto * n_kv * head_dim * crate::tensor::DType::F16.size_in_bytes()) as u64,
         };
         let measured = self
             .prefill_fit
@@ -4435,7 +4436,8 @@ impl GenericHeteroTransformer {
                         let mut own = Vec::new();
                         let mut rest = Vec::new();
                         for (i, t) in per_layer.into_iter().enumerate() {
-                            match i >= self.first_layer && i < self.first_layer + self.layers.len() {
+                            match i >= self.first_layer && i < self.first_layer + self.layers.len()
+                            {
                                 true => own.push(t),
                                 false => rest.push(t),
                             }

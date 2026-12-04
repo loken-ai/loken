@@ -1,8 +1,8 @@
 //! The cuBLAS workspace of a card changes while other threads multiply on the card.
 
-use super::{CudaDevice, matmul_f32};
-use std::sync::Arc;
+use super::{matmul_f32, CudaDevice};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Tells the multiplying threads to stop when dropped, a panic included.
 struct Stop(Arc<AtomicBool>);

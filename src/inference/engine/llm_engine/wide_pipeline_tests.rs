@@ -188,7 +188,10 @@ async fn a_wide_pipeline_through_the_engine_gives_the_text_of_one_node() {
             // The tail ends when the head the engine holds hangs up.
             let (addr, _server) = serve(share_of(file(layout), cut, n, n));
             let (engine, prompt) = engine_of(generic_of(file(layout))).await;
-            engine.connect_pipeline_tail(addr, cut, "wide").await.unwrap();
+            engine
+                .connect_pipeline_tail(addr, cut, "wide")
+                .await
+                .unwrap();
             for round in 0..2 {
                 let got = run(&engine, &prompt, NEW).await;
                 assert_eq!(

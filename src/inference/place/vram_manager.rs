@@ -1021,28 +1021,34 @@ fn host_caches() -> &'static Mutex<HashMap<&'static str, HostCache>> {
 /// Register (or refresh) a host cache. `hook` drops the cache and returns the bytes it actually
 /// freed (0 when empty or currently in use - use try_lock inside). Idempotent.
 pub fn register_host_cache(name: &'static str, est_bytes: u64, hook: HostCacheHook) {
-    host_caches().lock().unwrap_or_else(|e| e.into_inner()).insert(
-        name,
-        HostCache {
-            hook,
-            est_bytes,
-            first: false,
-        },
-    );
+    host_caches()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            name,
+            HostCache {
+                hook,
+                est_bytes,
+                first: false,
+            },
+        );
 }
 
 /// Register (or refresh) a host cache that gives way before every other one, to any consumer:
 /// what it holds serves no live work.
 /// `hook` is called as for [`register_host_cache`].
 pub fn register_first_host_cache(name: &'static str, hook: HostCacheHook) {
-    host_caches().lock().unwrap_or_else(|e| e.into_inner()).insert(
-        name,
-        HostCache {
-            hook,
-            est_bytes: 0,
-            first: true,
-        },
-    );
+    host_caches()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            name,
+            HostCache {
+                hook,
+                est_bytes: 0,
+                first: true,
+            },
+        );
 }
 
 /// Free registered host caches, those that give way first before the others, then the biggest

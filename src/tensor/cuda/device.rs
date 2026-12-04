@@ -1104,7 +1104,9 @@ impl CudaDevice {
         let mut ptr: sys::CUdeviceptr = 0;
         let mut reserved: u64 = 0;
         unsafe {
-            if sys::cuMemAllocFromPoolAsync(&mut ptr, 1, pool, stream) == sys::CUresult::CUDA_SUCCESS {
+            if sys::cuMemAllocFromPoolAsync(&mut ptr, 1, pool, stream)
+                == sys::CUresult::CUDA_SUCCESS
+            {
                 let _ = sys::cuMemPoolGetAttribute(
                     pool,
                     sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
@@ -1767,7 +1769,9 @@ mod tests {
         let Ok(dev) = CudaDevice::new(0) else {
             return;
         };
-        let unit = dev.fresh_pool_chunk_bytes().expect("the card's pool answers");
+        let unit = dev
+            .fresh_pool_chunk_bytes()
+            .expect("the card's pool answers");
         assert!(unit > 1, "a pool reserves more than the byte it hands out");
     }
 

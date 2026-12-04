@@ -535,17 +535,10 @@ pub fn plan_dense_by_time(
         return None;
     }
     let total = layer_bytes.len();
-    plan_by_segment_cost(
-        total,
-        nodes,
-        costs,
-        first,
-        &is_clean,
-        &|node, k, i| {
-            let head = if i == total { head_bytes } else { 0 };
-            dense_ms(node, &layer_bytes[k..i], head)
-        },
-    )
+    plan_by_segment_cost(total, nodes, costs, first, &is_clean, &|node, k, i| {
+        let head = if i == total { head_bytes } else { 0 };
+        dense_ms(node, &layer_bytes[k..i], head)
+    })
 }
 
 /// The cheapest arrangement of `l` layers on `nodes`, each used node taking a run priced by
@@ -1213,7 +1206,9 @@ mod dense_tests {
         let layers = vec![GB; 31];
         let nodes = [node("a", 16, 1.0, 0.0), node("b", 16, 1.0, 0.0)];
         // Together the cards hold 32 layers, and 31 with a 2 GB head do not fit.
-        assert!(plan_dense_by_time(&layers, 2 * GB, &nodes, Some(0), &link(0.3), |_| true).is_none());
+        assert!(
+            plan_dense_by_time(&layers, 2 * GB, &nodes, Some(0), &link(0.3), |_| true).is_none()
+        );
         assert!(plan_dense_by_time(&layers, GB, &nodes, Some(0), &link(0.3), |_| true).is_some());
     }
 

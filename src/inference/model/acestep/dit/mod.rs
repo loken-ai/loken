@@ -1005,7 +1005,7 @@ impl DitModel {
         // placement for.
         let proj: Vec<f32> = w2d.matmul_t(&nout)?.flatten_all()?.to_vec1_f32()?; // [oc.P, S] flat[j.S+s]
         let (mut vel, t_out) = unpatchify(&proj, oc, s, p); // [oc.T]
-        // MEMORY: bounded by 1 weight: the output bias.
+                                                            // MEMORY: bounded by 1 weight: the output bias.
         let b = self
             .proj_out
             .b

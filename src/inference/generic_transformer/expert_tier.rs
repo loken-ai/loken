@@ -1227,7 +1227,9 @@ impl super::GenericHeteroTransformer {
             .as_held(
                 crate::inference::engine::model_backend::chunk_bytes(&shape, rows, history)
                     .saturating_add(span)
-                    .saturating_add(crate::inference::place::runtime_demand::CUBLAS_WORKSPACE_BYTES),
+                    .saturating_add(
+                        crate::inference::place::runtime_demand::CUBLAS_WORKSPACE_BYTES,
+                    ),
             )
             .saturating_add(self.pool_slack());
         let smallest_chunk = crate::inference::engine::model_backend::chunk_bytes(
@@ -7845,7 +7847,12 @@ mod tests {
         // Another user of the card from the return to the decode's end leaves the decode
         // unmeasured: such a window is tried again.
         // The return starts 1 peak measure of its own.
-        let traffic = || (requests_on(Some(ordinal)), crate::tensor::cuda::pool_marks());
+        let traffic = || {
+            (
+                requests_on(Some(ordinal)),
+                crate::tensor::cuda::pool_marks(),
+            )
+        };
         let mut measured = false;
         for _ in 0..20 {
             let request = ActiveRequest::enter_on(&active, vec![ordinal]);
@@ -7853,13 +7860,19 @@ mod tests {
             let before = traffic();
             model.return_expert_cache().unwrap();
             tiers.iter().for_each(|t| t.settle());
-            assert!(tiers.iter().any(|t| t.has_extra()), "no extra slot came back");
+            assert!(
+                tiers.iter().any(|t| t.has_extra()),
+                "no extra slot came back"
+            );
             assert!(step(&mut model), "a step on the estimate copied no state");
             tiers[0].routed.fetch_add(1, Ordering::Relaxed);
             model.note_decode_end();
             let after = traffic();
             let alone = after.0 == before.0 && after.0 .1 <= 1 && after.1 == before.1 + 1;
-            assert!(model.step_states.is_none(), "the copies outlived the decode");
+            assert!(
+                model.step_states.is_none(),
+                "the copies outlived the decode"
+            );
             drop(request);
             // The next request is admitted and reads its prompt.
             let _next = ActiveRequest::enter_on(&active, vec![ordinal]);
@@ -7884,8 +7897,14 @@ mod tests {
                 .is_some(),
             "the decode was not measured"
         );
-        assert!(!model.slots_on_planned_need(), "the reserve stands on the estimate");
-        assert!(!step(&mut model), "a step copied the states after the measure");
+        assert!(
+            !model.slots_on_planned_need(),
+            "the reserve stands on the estimate"
+        );
+        assert!(
+            !step(&mut model),
+            "a step copied the states after the measure"
+        );
     }
 
     /// The rows of a draft verify as the kernels of the recorded decode, the host answering
@@ -9010,7 +9029,9 @@ mod tests {
             assert_eq!(missing, experts - 6 - if lent { 0 } else { 8 });
             let width = if narrower { missing - 3 } else { missing };
             stager.drop_full();
-            stager.ensure_full_for(tier.room_stacks_bytes(width)).unwrap();
+            stager
+                .ensure_full_for(tier.room_stacks_bytes(width))
+                .unwrap();
             poison_rooms(&stager);
             let narrow = stager.full_bytes_held();
             for n in [700usize, 1520] {
@@ -9024,9 +9045,16 @@ mod tests {
                 );
             }
             if narrower {
-                assert!(stager.full_bytes_held() > narrow, "{holding:?}: the room did not grow");
+                assert!(
+                    stager.full_bytes_held() > narrow,
+                    "{holding:?}: the room did not grow"
+                );
             } else {
-                assert_eq!(stager.full_bytes_held(), narrow, "{holding:?}: the room grew");
+                assert_eq!(
+                    stager.full_bytes_held(),
+                    narrow,
+                    "{holding:?}: the room grew"
+                );
             }
         }
     }
@@ -9827,9 +9855,7 @@ mod fold_round_tests {
         // The pairs each round computes, every pair in 1 round.
         let rounds: [&[u32]; 3] = [&[0, 4], &[1, 2, 5], &[3]];
         let computed = |r: usize| {
-            let v: Vec<f32> = (0..pairs * hidden)
-                .map(|i| (r * 1000 + i) as f32)
-                .collect();
+            let v: Vec<f32> = (0..pairs * hidden).map(|i| (r * 1000 + i) as f32).collect();
             Tensor::from_vec(v, (pairs, hidden), &Device::Cpu).unwrap()
         };
         let all: Vec<Tensor> = (0..rounds.len()).map(computed).collect();

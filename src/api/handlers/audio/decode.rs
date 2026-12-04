@@ -2460,7 +2460,10 @@ pub(super) fn style_voice_of(
     let names = styletts2::voice_names(&s.path);
     let asked = s.voice.as_deref().or(voice);
     let voice = styletts2::resolve_voice(&names, asked, DEFAULT_STYLE_VOICE)?;
-    let language = match language.map(str::trim).filter(|l| !l.is_empty() && *l != "auto") {
+    let language = match language
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "auto")
+    {
         Some(l) => l.to_string(),
         None => styletts2::voice_language(&voice)
             .map(str::to_string)

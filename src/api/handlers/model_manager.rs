@@ -1171,7 +1171,11 @@ impl APIServer {
     /// One wait runs per model at a time.
     /// The wait ends with the model's unload.
     pub(crate) async fn replace_when_idle(&self) {
-        let waits: Vec<(String, Vec<Arc<LlmEngine>>, Arc<std::sync::atomic::AtomicBool>)> = {
+        let waits: Vec<(
+            String,
+            Vec<Arc<LlmEngine>>,
+            Arc<std::sync::atomic::AtomicBool>,
+        )> = {
             let engines = self.engines.read().await;
             replace_after_requests(&engines)
                 .into_iter()
@@ -1967,10 +1971,12 @@ impl APIServer {
             };
             let resident = {
                 let engines = self.engines.read().await;
-                engines
-                    .iter()
-                    .find(|e| e.model_id == victim)
-                    .map(|e| (idle_figures(e, self.default_keep_alive), held_by(&e.copies())))
+                engines.iter().find(|e| e.model_id == victim).map(|e| {
+                    (
+                        idle_figures(e, self.default_keep_alive),
+                        held_by(&e.copies()),
+                    )
+                })
             };
             tried.insert(victim.clone());
             let Some((figures, given_back)) = resident else {
@@ -3280,9 +3286,15 @@ mod tests {
         let beside = vec![("replace-left".to_string(), false)];
         // The model it was placed around has left: the list holds the model alone.
         let engines = vec![entry("replace-host", host.clone(), beside.clone())];
-        assert!(replace_after_requests(&engines).is_empty(), "idle: priced at once");
+        assert!(
+            replace_after_requests(&engines).is_empty(),
+            "idle: priced at once"
+        );
         let running = engines[0].engine.admit_request().await;
-        assert_eq!(replace_after_requests(&engines), vec!["replace-host".to_string()]);
+        assert_eq!(
+            replace_after_requests(&engines),
+            vec!["replace-host".to_string()]
+        );
         // Priced against the models now beside it, it waits for nothing.
         *engines[0].priced.lock().unwrap() = Some(Vec::new());
         assert!(replace_after_requests(&engines).is_empty());
@@ -3316,7 +3328,10 @@ mod tests {
         let left = figures.keep_a.unwrap();
         assert!((37.0..=38.0).contains(&left), "{left}");
         let forever = LoadedModelEntry::new("idle-forever".to_string(), e.engine.clone(), Some(-1));
-        assert_eq!(forever.keep_left_secs(DEFAULT_KEEP_ALIVE_MINUTES), f64::INFINITY);
+        assert_eq!(
+            forever.keep_left_secs(DEFAULT_KEEP_ALIVE_MINUTES),
+            f64::INFINITY
+        );
     }
 
     /// A GGUF of a hub repository is sized by its file, so a load short of room makes room for

@@ -136,7 +136,7 @@ impl KyutaiConditioner {
         let total = MAX_SPEAKERS * tv;
         // Build [total, voice_dim]: rows 0..tv = voice transposed, rest zero.
         let vt = voice.transpose(0, 1)?.contiguous()?; // [tv, voice_dim]
-        // MEMORY: bounded by 1 voice: `tv` rows of `voice_dim`.
+                                                       // MEMORY: bounded by 1 voice: `tv` rows of `voice_dim`.
         let vt_host = vt.flatten_all()?.to_vec1_f32()?;
         let mut mat = vec![0f32; total * voice_dim];
         mat[..tv * voice_dim].copy_from_slice(&vt_host);

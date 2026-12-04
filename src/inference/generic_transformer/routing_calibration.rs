@@ -868,10 +868,17 @@ mod tests {
         for vocab in [TOP / 2 + 1, TOP, 2 * TOP] {
             let ids: Vec<u32> = (0..8u32).map(|i| i * 3 % vocab as u32).collect();
             let rows: Vec<Vec<f32>> = (0..ids.len())
-                .map(|r| (0..vocab).map(|v| ((r * 7 + v * 5) % 13) as f32 * 0.3).collect())
+                .map(|r| {
+                    (0..vocab)
+                        .map(|v| ((r * 7 + v * 5) % 13) as f32 * 0.3)
+                        .collect()
+                })
                 .collect();
             let exact = reference(&rows, &ids).unwrap();
-            let kl = against(&rows, &ids, &exact).unwrap().kl().unwrap_or(f64::NAN);
+            let kl = against(&rows, &ids, &exact)
+                .unwrap()
+                .kl()
+                .unwrap_or(f64::NAN);
             assert!(kl <= f64::from(f32::EPSILON), "vocabulary {vocab}: {kl}");
         }
     }
@@ -893,7 +900,11 @@ mod tests {
         let before: Vec<u32> = ids.iter().rev().copied().collect();
         prefill_run(&mut model, &before).unwrap();
         let got = noise(&mut model, &ids, &mut prefill_run, &mut decode_run).unwrap();
-        assert_eq!(got.to_bits(), want.to_bits(), "noise {got}, of fresh models {want}");
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "noise {got}, of fresh models {want}"
+        );
         tiny_model::remove(&path);
     }
 

@@ -382,7 +382,11 @@ fn bnb_matches_its_twin(tag: &str, case: BnbCase, level: Fidelity) {
             ),
         ] {
             let (dtype, dims, bytes) = ck.assemble(loader)?.expect("an assembled projection");
-            assert_eq!(dtype, case.held(level), "{tag}: {loader} is held in {dtype:?}");
+            assert_eq!(
+                dtype,
+                case.held(level),
+                "{tag}: {loader} is held in {dtype:?}"
+            );
             let mut got = vec![0f32; dims.iter().product()];
             crate::tensor::quant_cpu::to_float_bytes(dtype, &bytes, &mut got)
                 .map_err(|e| crate::tensor::Error::msg(e.to_string()))?;

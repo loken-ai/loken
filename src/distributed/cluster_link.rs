@@ -499,11 +499,7 @@ fn tunnels() -> &'static Mutex<HashMap<String, (u64, Sender)>> {
 
 /// Whether a node holds a tunnel to this process for the endpoint `url`.
 pub fn has_tunnel(url: &str) -> bool {
-    authority_of(url).is_ok_and(|a| {
-        lock(tunnels())
-            .get(&a)
-            .is_some_and(|(_, s)| !s.is_closed())
-    })
+    authority_of(url).is_ok_and(|a| lock(tunnels()).get(&a).is_some_and(|(_, s)| !s.is_closed()))
 }
 
 /// A connection ready for a request to `authority`: the tunnel of that node, a pooled
@@ -578,7 +574,10 @@ fn into_response(
         body,
         sleep: deadline.map(|d| Box::pin(tokio::time::sleep_until(d))),
     };
-    reqwest::Response::from(hyper::Response::from_parts(parts, reqwest::Body::wrap(body)))
+    reqwest::Response::from(hyper::Response::from_parts(
+        parts,
+        reqwest::Body::wrap(body),
+    ))
 }
 
 /// The request `request` as the link carries it.
@@ -590,12 +589,13 @@ fn http2(request: reqwest::Request) -> io::Result<hyper::Request<reqwest::Body>>
 
 /// Send `request` to its peer over a link under the key of `auth`.
 /// The timeout of the request bounds the answer and its body.
-pub async fn execute(auth: &ClusterAuth, request: reqwest::Request) -> io::Result<reqwest::Response> {
+pub async fn execute(
+    auth: &ClusterAuth,
+    request: reqwest::Request,
+) -> io::Result<reqwest::Response> {
     let key = *auth.link_key();
     let window = auth.window();
-    let deadline = request
-        .timeout()
-        .map(|t| tokio::time::Instant::now() + *t);
+    let deadline = request.timeout().map(|t| tokio::time::Instant::now() + *t);
     let authority = authority(request.url())?;
     let http = http2(request)?;
     runtime()
@@ -1011,7 +1011,10 @@ mod tests {
         let wrong = cluster_auth::send_with(post(), Some(&auth("t")))
             .await
             .unwrap_err();
-        assert!(wrong.to_string().contains("another cluster secret"), "{wrong}");
+        assert!(
+            wrong.to_string().contains("another cluster secret"),
+            "{wrong}"
+        );
 
         let own = client
             .post(format!("{url}/api/generate"))
@@ -1019,7 +1022,11 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(own.status(), reqwest::StatusCode::OK, "a client's own call stays open");
+        assert_eq!(
+            own.status(),
+            reqwest::StatusCode::OK,
+            "a client's own call stays open"
+        );
     }
 
     /// A node without the encrypted link answers in clear, and the call says so.
@@ -1073,8 +1080,13 @@ mod tests {
             stream.read_exact(&mut got)
         });
         let mut tcp = TcpStream::connect(addr).unwrap();
-        let mut transport = open(&mut tcp, Purpose::Wire, auth("s").link_key(), Duration::ZERO)
-            .unwrap();
+        let mut transport = open(
+            &mut tcp,
+            Purpose::Wire,
+            auth("s").link_key(),
+            Duration::ZERO,
+        )
+        .unwrap();
         let mut frame = Vec::new();
         transport.send.seal_frame(b"ok!!", &mut frame).unwrap();
         frame[3] ^= 1;
@@ -1102,7 +1114,10 @@ mod tests {
         let _ = old.read_to_end(&mut answer);
         let wrong = connect_wire_with(addr, Some(&auth("t"))).err().unwrap();
         assert_eq!(wrong.kind(), io::ErrorKind::PermissionDenied);
-        assert!(wrong.to_string().contains("another cluster secret"), "{wrong}");
+        assert!(
+            wrong.to_string().contains("another cluster secret"),
+            "{wrong}"
+        );
         let mut right = connect_wire_with(addr, Some(&auth("s"))).unwrap();
         right.write_all(b"ok!!").unwrap();
         right.flush().unwrap();
@@ -1130,9 +1145,10 @@ mod tests {
         );
         let peer = reachable.clone();
         let endpoint = hidden.clone();
-        let tunnel = tokio::spawn(async move {
-            hold_tunnel(&auth("s"), &peer, "b", &endpoint, behind).await
-        });
+        let tunnel =
+            tokio::spawn(
+                async move { hold_tunnel(&auth("s"), &peer, "b", &endpoint, behind).await },
+            );
         let started = std::time::Instant::now();
         while !has_tunnel(&hidden) {
             assert!(started.elapsed() < Duration::from_secs(5), "no tunnel");

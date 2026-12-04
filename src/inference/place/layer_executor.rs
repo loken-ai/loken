@@ -143,7 +143,10 @@ fn v1_memory_path(proc_cgroup: &str) -> Option<&str> {
     proc_cgroup.lines().find_map(|l| {
         let mut fields = l.splitn(3, ':');
         let (_, controllers, path) = (fields.next()?, fields.next()?, fields.next()?);
-        controllers.split(',').any(|c| c == "memory").then_some(path)
+        controllers
+            .split(',')
+            .any(|c| c == "memory")
+            .then_some(path)
     })
 }
 

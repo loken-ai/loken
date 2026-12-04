@@ -65,14 +65,23 @@ pub(crate) fn published_format(name: &str) -> GgmlDType {
         .map_or(name, |(_, stem)| stem);
     match stem {
         "ffn_down_exps.weight" => GgmlDType::Q6K,
-        "attn_output.weight" | "ffn_down_shexp.weight" | "ffn_latent_up.weight" => {
-            GgmlDType::BF16
-        }
-        "ssm_in.weight" | "ssm_in_dyn.weight" | "attn_q.weight" | "attn_gate.weight"
-        | "attn_lambda.weight" | "attn_shift_k.weight" | "attn_shift_v.weight"
-        | "attn_wa_k.weight" | "attn_wa_v.weight" | "attn_wb_k.weight" | "attn_wb_v.weight"
-        | "ffn_latent_down.weight" | "ffn_up_exps.weight" | "ffn_up_shexp.weight"
-        | "output.weight" | "token_embd.weight" => GgmlDType::Q8_0,
+        "attn_output.weight" | "ffn_down_shexp.weight" | "ffn_latent_up.weight" => GgmlDType::BF16,
+        "ssm_in.weight"
+        | "ssm_in_dyn.weight"
+        | "attn_q.weight"
+        | "attn_gate.weight"
+        | "attn_lambda.weight"
+        | "attn_shift_k.weight"
+        | "attn_shift_v.weight"
+        | "attn_wa_k.weight"
+        | "attn_wa_v.weight"
+        | "attn_wb_k.weight"
+        | "attn_wb_v.weight"
+        | "ffn_latent_down.weight"
+        | "ffn_up_exps.weight"
+        | "ffn_up_shexp.weight"
+        | "output.weight"
+        | "token_embd.weight" => GgmlDType::Q8_0,
         _ => GgmlDType::F32,
     }
 }
@@ -80,7 +89,9 @@ pub(crate) fn published_format(name: &str) -> GgmlDType {
 /// Every projection of the blocks' mixers and dense feed-forwards in BF16, every other tensor
 /// in F32.
 fn projections_bf16(name: &str) -> GgmlDType {
-    let stem = name.strip_prefix("blk.").and_then(|rest| rest.split_once('.'));
+    let stem = name
+        .strip_prefix("blk.")
+        .and_then(|rest| rest.split_once('.'));
     match (published_format(name), stem) {
         (GgmlDType::F32, _) => GgmlDType::F32,
         (_, Some((_, s))) if !s.contains("_exps") => GgmlDType::BF16,
@@ -91,7 +102,9 @@ fn projections_bf16(name: &str) -> GgmlDType {
 /// The published formats, with the vectors of the mixers in BF16: the mixers hold F32 copies
 /// of them.
 pub(crate) fn narrow_mixer_vectors(name: &str) -> GgmlDType {
-    let stem = name.strip_prefix("blk.").and_then(|rest| rest.split_once('.'));
+    let stem = name
+        .strip_prefix("blk.")
+        .and_then(|rest| rest.split_once('.'));
     match (published_format(name), stem) {
         (GgmlDType::F32, Some((_, s))) if s.starts_with("ssm_") || s.starts_with("attn_") => {
             GgmlDType::BF16
@@ -301,7 +314,11 @@ fn an_olala_gguf_with_bf16_tables_and_stacks_gives_the_reference_logits() {
     let v = vector();
     let path = write_as("bf16-tables", narrow_tensors_bf16);
     let gguf_file::MappedGguf { content, .. } = gguf_file::open_mapped(&path).unwrap();
-    for name in ["token_embd.weight", "output.weight", "blk.0.ffn_down_exps.weight"] {
+    for name in [
+        "token_embd.weight",
+        "output.weight",
+        "blk.0.ffn_down_exps.weight",
+    ] {
         assert_eq!(
             content.tensor_infos[name].ggml_dtype,
             GgmlDType::BF16,
@@ -322,7 +339,10 @@ fn an_olala_gguf_with_bf16_tables_and_stacks_gives_the_reference_logits() {
         let largest = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         let w = worst(&got, &want) / largest;
         eprintln!("bf16 tables and stacks, position {at}: worst relative difference {w}");
-        assert!(w < ROUNDING_STEPS * step, "position {at}: {w} off the reference");
+        assert!(
+            w < ROUNDING_STEPS * step,
+            "position {at}: {w} off the reference"
+        );
     }
 }
 
@@ -374,14 +394,24 @@ fn an_olala_prompt_read_in_chunks_keeps_its_attention_buffers_within_the_window(
     drop(model);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
     for (at, e) in errors {
-        assert!(e < TOLERANCE, "position {at}: worst difference {e} from the reference");
+        assert!(
+            e < TOLERANCE,
+            "position {at}: worst difference {e} from the reference"
+        );
     }
     let kv_heads = s.heads - s.signal_heads;
     let row = kv_heads * s.head_dim;
     let held = window + QUERY_TILE;
     assert!(taken.scores > 0, "the attention ran on this thread");
-    assert!(taken.cache <= 2 * held * row, "cache of {} floats", taken.cache);
-    assert!(taken.cache < 2 * ids.len() * row, "the cache stops short of the prompt");
+    assert!(
+        taken.cache <= 2 * held * row,
+        "cache of {} floats",
+        taken.cache
+    );
+    assert!(
+        taken.cache < 2 * ids.len() * row,
+        "the cache stops short of the prompt"
+    );
     assert!(
         taken.scores <= s.heads / kv_heads * QUERY_TILE * held,
         "scores of {} floats",
@@ -421,7 +451,9 @@ fn the_olala_host_mixers_hold_what_the_header_counts() {
     logits(&mut model, &ids[..last], 0);
     logits(&mut model, &ids[last..], last);
     // 1 row of keys and values of every key head, in F32.
-    let kv_row = (2 * header("attention.head_count_kv") * header("attention.key_length")
+    let kv_row = (2
+        * header("attention.head_count_kv")
+        * header("attention.key_length")
         * std::mem::size_of::<f32>()) as u64;
     // The work of 1 chunk the placement counts is the largest the loaded attentions count.
     let work = model
@@ -443,7 +475,11 @@ fn the_olala_host_mixers_hold_what_the_header_counts() {
         match &layer.mixer {
             super::mixer::Mixer::Mamba3(m) => {
                 assert_eq!(m.weight_bytes(), weights, "layer {il}: weights");
-                assert_eq!(m.state_bytes(), layer.mixer.state_host_bytes(), "layer {il}");
+                assert_eq!(
+                    m.state_bytes(),
+                    layer.mixer.state_host_bytes(),
+                    "layer {il}"
+                );
             }
             super::mixer::Mixer::DiffAttention(m) => {
                 assert_eq!(m.weight_bytes(), weights, "layer {il}: weights");
@@ -481,7 +517,13 @@ fn olala_decoded_steps_give_the_longer_prompt_logits() {
     drop((model, whole));
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
     for (step, e) in errors.iter().enumerate() {
-        assert!(*e < TOLERANCE, "step {step}: worst difference {e} from the reference");
+        assert!(
+            *e < TOLERANCE,
+            "step {step}: worst difference {e} from the reference"
+        );
     }
-    assert!(w < STEP_TOLERANCE, "the last step is {w} off the whole prompt");
+    assert!(
+        w < STEP_TOLERANCE,
+        "the last step is {w} off the whole prompt"
+    );
 }

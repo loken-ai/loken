@@ -104,7 +104,9 @@ impl ModelInfo {
         let drafts = crate::inference::generic_transformer::draft_block_count(content, arch);
         let num_layers = u32::try_from(key("block_count")?.saturating_sub(drafts as u64))?;
         if num_layers == 0 {
-            return Err(anyhow!("{model_id}: the header has no layer before its draft blocks"));
+            return Err(anyhow!(
+                "{model_id}: the header has no layer before its draft blocks"
+            ));
         }
         let hidden_size = usize::try_from(key("embedding_length")?)?;
         let num_heads = usize::try_from(key("attention.head_count")?)?;
@@ -1141,7 +1143,11 @@ mod tests {
         );
         let info = ModelInfo::from_gguf("m", &content).unwrap();
         assert_eq!(info.num_layers, 4);
-        assert_eq!(info.memory_per_layer, 8 * MIB, "the draft block weighs no layer");
+        assert_eq!(
+            info.memory_per_layer,
+            8 * MIB,
+            "the draft block weighs no layer"
+        );
     }
 
     #[test]

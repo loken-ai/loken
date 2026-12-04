@@ -432,7 +432,7 @@ pub fn fused_lfm2_shortconv(
     let cx = bcx.narrow(D::Minus1, d_model, d_model)?; // C  [b,d]
     let xx = bcx.narrow(D::Minus1, 2 * d_model, d_model)?; // x  [b,d]
     let bx_x = (&bx * &xx)?.reshape((b, d_model, 1))?; // B.x  [b,d,1]
-    // MEMORY: bounded by the convolution's state: `l_cache` columns a channel of each row.
+                                                       // MEMORY: bounded by the convolution's state: `l_cache` columns a channel of each row.
     let window = Tensor::cat(&[&state_in.to_dtype(bx_x.dtype())?, &bx_x], 2)?; // [b,d,l_cache]
     let w = conv_w
         .reshape((1, d_model, l_cache))?

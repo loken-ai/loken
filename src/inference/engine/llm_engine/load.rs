@@ -2366,7 +2366,9 @@ mod tower_tests {
         let ids = |t: u32| Tensor::from_vec(vec![t], (1usize, 1usize), &Device::Cpu).unwrap();
         for cut in 1..LAYERS {
             let mut whole = with_tower(tiny_model::load(&path, LAYERS));
-            let (want, next) = whole.forward_qwen35_vision(&prompt, items, &Device::Cpu).unwrap();
+            let (want, next) = whole
+                .forward_qwen35_vision(&prompt, items, &Device::Cpu)
+                .unwrap();
             let tail = tiny_share(&path, cut, LAYERS, LAYERS);
             assert_eq!(tail.segment_unsupported_reason(), None, "cut at {cut}");
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -2383,8 +2385,13 @@ mod tower_tests {
                 Ok(head) => head,
                 Err((_, e)) => panic!("{e}"),
             };
-            assert!(head.is_qwen35_vision(), "cut at {cut}: the head reads images");
-            let (got, at) = head.forward_qwen35_vision(&prompt, items, &Device::Cpu).unwrap();
+            assert!(
+                head.is_qwen35_vision(),
+                "cut at {cut}: the head reads images"
+            );
+            let (got, at) = head
+                .forward_qwen35_vision(&prompt, items, &Device::Cpu)
+                .unwrap();
             assert_eq!(at, next, "cut at {cut}: the next position");
             assert_eq!(bits(&got), bits(&want), "cut at {cut}: the spliced prompt");
             for (k, token) in [3u32, 7, 4].into_iter().enumerate() {

@@ -971,7 +971,9 @@ impl CompressedBand {
             ),
             false => None,
         };
-        let mut kept_mask = band.candidate_source.then(|| Vec::with_capacity(seq * gtot));
+        let mut kept_mask = band
+            .candidate_source
+            .then(|| Vec::with_capacity(seq * gtot));
         let topk = itopk.min(gtot);
         let mut out = vec![-1i32; seq * itopk];
         let mut top_ns = 0u64;

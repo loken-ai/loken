@@ -88,10 +88,18 @@ fn a_ple_share_loads_with_per_layer_inputs_and_can_be_cut() {
         }
     }
     let whole = tiny_model::load(&path, LAYERS);
-    assert!(whole.segment_ple_dim() > 0, "the PLE model loads with per-layer inputs");
-    assert_eq!(whole.segment_unsupported_reason(), None, "a PLE model can be cut");
-    let (boundary, ple) =
-        share_of(&path, 0, 1, LAYERS).segment_head_forward(&ids(&[1, 4, 2]), 0).unwrap();
+    assert!(
+        whole.segment_ple_dim() > 0,
+        "the PLE model loads with per-layer inputs"
+    );
+    assert_eq!(
+        whole.segment_unsupported_reason(),
+        None,
+        "a PLE model can be cut"
+    );
+    let (boundary, ple) = share_of(&path, 0, 1, LAYERS)
+        .segment_head_forward(&ids(&[1, 4, 2]), 0)
+        .unwrap();
     assert_eq!(
         boundary.dims().to_vec(),
         vec![1, 3, whole.stream_width()],

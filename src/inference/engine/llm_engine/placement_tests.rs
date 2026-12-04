@@ -635,9 +635,19 @@ fn a_plan_of_host_mixers_holds_their_states_and_windows_on_the_host() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
     assert_eq!(runs(&preview), vec![("CPU".to_string(), 0, 0, layers)]);
     let host = &preview.devices[0];
-    assert!(preview.context_length > window + 1, "the context passes the window");
+    assert!(
+        preview.context_length > window + 1,
+        "the context passes the window"
+    );
     let held = counted.at(preview.context_length);
-    assert_eq!(held, counted.at(window + 1), "each attention's cache stops at its window");
-    assert!(held > counted.at(window), "the row read through a step is counted");
+    assert_eq!(
+        held,
+        counted.at(window + 1),
+        "each attention's cache stops at its window"
+    );
+    assert!(
+        held > counted.at(window),
+        "the row read through a step is counted"
+    );
     assert_eq!(host.kv_bytes, held.div_ceil(layers as u64) * layers as u64);
 }

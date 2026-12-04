@@ -7,9 +7,9 @@
 #[cfg(all(test, feature = "image"))]
 mod architecture_invariants;
 pub mod audio_demand;
+pub mod chunk_rate;
 #[cfg(all(test, feature = "image"))]
 mod conversion_invariants;
-pub mod chunk_rate;
 pub mod decode_time;
 pub mod device_probe;
 pub mod dry_plan;

@@ -2023,9 +2023,9 @@ pub(crate) use loading::{per_card_reserve, Warmup};
 // The pool must be sized from `main`, before anything can build rayon's global one.
 pub use loading::configure_thread_pool;
 mod boundary_steps;
+mod lazy_grammar;
 mod query;
 mod routing_steps;
-mod lazy_grammar;
 pub(crate) use lazy_grammar::LazyToolSpec;
 mod sequential;
 mod step_graph;

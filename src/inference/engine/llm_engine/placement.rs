@@ -1134,11 +1134,9 @@ pub(crate) fn plan(
     // copies of the vectors the file stores narrower.
     // Each block of the share carries an equal part of them in its cache.
     let (share_from, share_to) = layer_share.unwrap_or((0, num_layers));
-    let host_mixers = crate::inference::generic_transformer::HostMixerBytes::read(
-        content,
-        share_from..share_to,
-    )
-    .map_err(|e| anyhow!("{arch}: the host mixers: {e}"))?;
+    let host_mixers =
+        crate::inference::generic_transformer::HostMixerBytes::read(content, share_from..share_to)
+            .map_err(|e| anyhow!("{arch}: the host mixers: {e}"))?;
     let share_layers = share_to.saturating_sub(share_from).max(1) as u64;
     let kv_bytes_at = |ctx: u64| -> u64 {
         if let Some(meta) = &wide_meta {

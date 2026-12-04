@@ -289,7 +289,9 @@ pub fn istft_polar(magnitude: &[f32], phase: &[f32], n_fft: usize, hop: usize) -
 /// `cos(2 pi j / n)` and `sin(2 pi j / n)` for `j` in `0..n`, in F64.
 fn dft_basis(n: usize) -> (Vec<f64>, Vec<f64>) {
     let step = 2.0 * std::f64::consts::PI / n as f64;
-    (0..n).map(|j| ((j as f64 * step).cos(), (j as f64 * step).sin())).unzip()
+    (0..n)
+        .map(|j| ((j as f64 * step).cos(), (j as f64 * step).sin()))
+        .unzip()
 }
 
 #[cfg(test)]

@@ -2345,7 +2345,10 @@ fn steps_cut_back_to_their_checkpoint_run_again_to_the_same_bits(ordinal: Option
     let bytes = vectors();
     let v = SafeTensors::deserialize(&bytes).unwrap();
     let tokens = ids(&v, "b.ids");
-    let block = toy().layers.iter().find_map(|l| l.sparse.as_ref().map(|s| s.meta.block));
+    let block = toy()
+        .layers
+        .iter()
+        .find_map(|l| l.sparse.as_ref().map(|s| s.meta.block));
     let block = block.expect("the toy has an indexed layer");
     // Every start within a block, each run crossing into the next block.
     let span = block + 2;
@@ -3007,5 +3010,8 @@ fn a_shorter_conversation_read_over_a_kept_one_leaves_it_no_row_of_its_own() {
         at = end;
     }
     let worst = max_diff(&warm, &out);
-    assert!(worst < 1e-3, "the next turn's logits differ from a cold read by {worst}");
+    assert!(
+        worst < 1e-3,
+        "the next turn's logits differ from a cold read by {worst}"
+    );
 }

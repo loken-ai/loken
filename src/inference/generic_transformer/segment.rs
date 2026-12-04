@@ -82,13 +82,10 @@ impl GenericHeteroTransformer {
                 continue;
             }
             // The donor is the nearest earlier non-shared layer with the same head_dim.
-            let donor_local = (0..i)
-                .rev()
-                .find(|&j| {
-                    let whole = self.first_layer + j;
-                    whole < first_shared
-                        && self.layers[j].head_dim == layer.head_dim
-                });
+            let donor_local = (0..i).rev().find(|&j| {
+                let whole = self.first_layer + j;
+                whole < first_shared && self.layers[j].head_dim == layer.head_dim
+            });
             match donor_local {
                 Some(j) if self.first_layer + j >= at => {}
                 _ => return false,
@@ -145,8 +142,7 @@ impl GenericHeteroTransformer {
         &mut self,
         ids: &Tensor,
         index_pos: usize,
-    ) -> Result<(Tensor, Option<Vec<Tensor>>)>
-    {
+    ) -> Result<(Tensor, Option<Vec<Tensor>>)> {
         let (_, seq_len) = ids.dims2()?;
         let (hidden, ple) = self.embed_stage(ids, index_pos)?;
         let (own, rest) = match ple {
@@ -172,8 +168,7 @@ impl GenericHeteroTransformer {
         &mut self,
         ids: &Tensor,
         index_pos: usize,
-    ) -> Result<(Tensor, Option<Vec<Tensor>>)>
-    {
+    ) -> Result<(Tensor, Option<Vec<Tensor>>)> {
         // A verify over a recurrent head records its layers' states before the rows, so a cut
         // back over the rows rejected restores them, as the whole model's verify does.
         let rows = ids.dim(1)?;

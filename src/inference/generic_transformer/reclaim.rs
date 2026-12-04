@@ -472,7 +472,10 @@ impl GenericHeteroTransformer {
                     LayerDevice::Cuda(card) => self.pool_unit(card),
                     LayerDevice::Cpu => 0,
                 };
-                (held, peak + layer.kv_cache.growth_rounding(total, exact, unit))
+                (
+                    held,
+                    peak + layer.kv_cache.growth_rounding(total, exact, unit),
+                )
             }
             false => (0, 0),
         };
@@ -763,9 +766,10 @@ impl GenericHeteroTransformer {
                     Err(e) => tracing::debug!("a quantised cache kept its buffers: {e}"),
                 }
             }
-            let made = layer
-                .kv_cache
-                .shrink_bytes(cap, keep, units.get(&card).copied().unwrap_or(0));
+            let made =
+                layer
+                    .kv_cache
+                    .shrink_bytes(cap, keep, units.get(&card).copied().unwrap_or(0));
             if made > 0 && made > card_room(card) {
                 tracing::debug!("a history cache on card {card} kept its buffers: no room beside");
                 continue;

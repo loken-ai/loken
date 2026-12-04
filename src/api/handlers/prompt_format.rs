@@ -1700,7 +1700,10 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(out, "user:Q|assistant:[plan one]A1|assistant:[plan two]A2|assistant:A3|");
+        assert_eq!(
+            out,
+            "user:Q|assistant:[plan one]A1|assistant:[plan two]A2|assistant:A3|"
+        );
     }
 
     #[test]

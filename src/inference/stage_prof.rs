@@ -159,7 +159,8 @@ mod tests {
     /// half.
     fn choose(in1: &Tensor, ids: &Tensor, out1: &Tensor) {
         let rows = in1.index_select(ids, 0).unwrap();
-        out1.slice_set(&rows.affine(1.0, -0.5).unwrap(), 0, 0).unwrap();
+        out1.slice_set(&rows.affine(1.0, -0.5).unwrap(), 0, 0)
+            .unwrap();
     }
 
     /// Records `f` on `dev` with its stage marks.
@@ -222,7 +223,10 @@ mod tests {
 
         let (graph0, marks0) = record(&first, || scale(&x0, &out0));
         let (graph1, marks1) = record(&second, || choose(&in1, &ids, &out1));
-        assert!(!marks0.is_empty() && !marks1.is_empty(), "each graph holds its marks");
+        assert!(
+            !marks0.is_empty() && !marks1.is_empty(),
+            "each graph holds its marks"
+        );
         for graph in [&graph0, &graph1] {
             graph.upload().unwrap();
         }
@@ -237,7 +241,11 @@ mod tests {
         hop();
         graph1.launch().unwrap();
         card1.synchronize().unwrap();
-        assert_eq!(out1.to_vec2::<f32>().unwrap(), eager, "the replay matches the eager step");
+        assert_eq!(
+            out1.to_vec2::<f32>().unwrap(),
+            eager,
+            "the replay matches the eager step"
+        );
         for mark in marks0.iter().chain(&marks1) {
             let ms = mark.start.elapsed_ms(&mark.end).unwrap();
             assert!(ms.is_finite() && ms >= 0.0, "{}: {ms} ms", mark.name);

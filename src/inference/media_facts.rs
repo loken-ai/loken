@@ -425,7 +425,9 @@ fn from_config(config: &serde_json::Value) -> Option<MediaFacts> {
     }
     // A style-vector speech model: its inverse-STFT generator and its phoneme encoder.
     if crate::inference::model::styletts2::declares(config) {
-        return Some(MediaFacts::of(MediaKind::Speech(SpeechModel::StyleVocoderTts)));
+        return Some(MediaFacts::of(MediaKind::Speech(
+            SpeechModel::StyleVocoderTts,
+        )));
     }
     // A Piper voice: the phoneme table its ONNX graph is driven by.
     if config.get("phoneme_id_map").is_some() && config.get("espeak").is_some() {

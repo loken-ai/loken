@@ -1521,7 +1521,10 @@ mod model_dims_tests {
     /// `apart` names the prefix the draft blocks are stored under, the blocks when `None`.
     fn header(blocks: u32, drafts: Option<u32>, apart: Option<&str>) -> Content {
         let mut metadata = std::collections::HashMap::new();
-        metadata.insert("general.architecture".to_string(), Value::String("toy".into()));
+        metadata.insert(
+            "general.architecture".to_string(),
+            Value::String("toy".into()),
+        );
         metadata.insert("toy.block_count".to_string(), Value::U32(blocks));
         metadata.insert("toy.embedding_length".to_string(), Value::U32(64));
         metadata.insert("toy.attention.head_count".to_string(), Value::U32(4));

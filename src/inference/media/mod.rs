@@ -6,9 +6,9 @@ pub mod audio_io;
 #[cfg(feature = "image")]
 pub mod gif;
 pub mod image_processor;
-pub mod phonemize;
 #[cfg(feature = "midi")]
 pub mod midi;
+pub mod phonemize;
 pub mod precision;
 pub mod speech_text;
 pub mod video_io;

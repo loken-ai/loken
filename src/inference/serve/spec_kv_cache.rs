@@ -48,7 +48,12 @@ impl SpecKvSnapshot {
     /// A snapshot holding already-built device tensors `[1, n_kv, len, head_dim]`, as a
     /// quantised cache hands back when dequantised.
     pub fn from_kv_tensors(k: Tensor, v: Tensor, len: usize) -> Self {
-        Self { k, v, len, rows_for: None }
+        Self {
+            k,
+            v,
+            len,
+            rows_for: None,
+        }
     }
 
     /// Tokens `[from, to)` as host f32 rows, token-major `[n, n_kv, head_dim]`, K then V.
@@ -457,7 +462,12 @@ impl SpecKvCache {
         let dim = self.dim;
         let k = k.narrow(dim, 0, len)?.contiguous()?.affine(1.0, 0.0)?;
         let v = v.narrow(dim, 0, len)?.contiguous()?.affine(1.0, 0.0)?;
-        Ok(Some(SpecKvSnapshot { k, v, len, rows_for: None }))
+        Ok(Some(SpecKvSnapshot {
+            k,
+            v,
+            len,
+            rows_for: None,
+        }))
     }
 
     /// Device bytes `snapshot` would copy: K and V for the positions held.
@@ -503,7 +513,9 @@ impl SpecKvCache {
             let tile = |t: &Tensor| -> Result<Tensor> {
                 // Rows sit where the cache keeps them: seq is axis 2 head-major, 1 flat.
                 let dim = if t.dims().len() == 4 { 2 } else { 1 };
-                t.narrow(dim, r.start, r.len())?.contiguous()?.to_device(&dev)
+                t.narrow(dim, r.start, r.len())?
+                    .contiguous()?
+                    .to_device(&dev)
             };
             Ok((tile(&snap.k)?, tile(&snap.v)?))
         };
@@ -1134,8 +1146,16 @@ mod tests {
         assert_eq!(c.growth_rounding(13, true, 100), 2 * 84);
         // 4 -> 8 -> 16, the last step from 8: 16 rows (512 B) each.
         assert_eq!(c.growth_rounding(13, false, 100), 2 * 88);
-        assert_eq!(c.growth_rounding(13, false, 32), 0, "whole units add nothing");
-        assert_eq!(c.growth_rounding(4, false, 100), 0, "a cache that holds them grows no more");
+        assert_eq!(
+            c.growth_rounding(13, false, 32),
+            0,
+            "whole units add nothing"
+        );
+        assert_eq!(
+            c.growth_rounding(4, false, 100),
+            0,
+            "a cache that holds them grows no more"
+        );
     }
 
     /// A shrink counts the buffers it makes beside the old ones, in the pool's units.
@@ -1150,8 +1170,16 @@ mod tests {
         // zeros (160 B).
         assert_eq!(c.shrink_bytes(8, 0, 0), 256 + 256 + 96 + 160);
         assert_eq!(c.shrink_bytes(8, 0, 100), 300 + 300 + 100 + 200);
-        assert_eq!(c.shrink_bytes(16, 0, 0), 0, "a cache at the size asked keeps its buffers");
-        assert_eq!(c.shrink_bytes(3, 0, 0), 0, "a cache keeping the size asked keeps its buffers");
+        assert_eq!(
+            c.shrink_bytes(16, 0, 0),
+            0,
+            "a cache at the size asked keeps its buffers"
+        );
+        assert_eq!(
+            c.shrink_bytes(3, 0, 0),
+            0,
+            "a cache keeping the size asked keeps its buffers"
+        );
     }
 
     /// A restore writes the snapshot's rows and reads back as the cache that was saved.
@@ -1207,12 +1235,16 @@ mod tests {
     fn a_snapshot_from_host_rows_restores_as_one_from_the_device() {
         let dev = Device::Cpu;
         let (n, n_kv, hd) = (5, 2, 4);
-        let (k, v) = (token_major_rows(n, n_kv, hd, 0.0), token_major_rows(n, n_kv, hd, 1000.0));
+        let (k, v) = (
+            token_major_rows(n, n_kv, hd, 0.0),
+            token_major_rows(n, n_kv, hd, 1000.0),
+        );
         let like = Tensor::zeros_on(&[1, n_kv, 1, hd], DType::F32, &dev).unwrap();
         let host = SpecKvSnapshot::from_host_rows(&like, &k, &v, n, n_kv, hd).unwrap();
         // The same rows built on the device, as a live cache's snapshot holds them.
         let on_device = |rows: &[f32]| -> Tensor {
-            Tensor::from_slice(rows, (1, n, n_kv, hd), &dev).unwrap()
+            Tensor::from_slice(rows, (1, n, n_kv, hd), &dev)
+                .unwrap()
                 .permute((0, 2, 1, 3))
                 .unwrap()
                 .contiguous()
@@ -1230,8 +1262,16 @@ mod tests {
         let want: Vec<f32> = (0..n)
             .flat_map(|t| [(t * 100) as f32, (1000 + t * 100) as f32])
             .collect();
-        assert_eq!(kv_rows(&hk, &hv, n), want, "host rows: the cache holds them");
-        assert_eq!(kv_rows(&bk, &bv, n), want, "device rows: the same cache content");
+        assert_eq!(
+            kv_rows(&hk, &hv, n),
+            want,
+            "host rows: the cache holds them"
+        );
+        assert_eq!(
+            kv_rows(&bk, &bv, n),
+            want,
+            "device rows: the same cache content"
+        );
     }
 
     /// A restore by tiles of 1, 2 or the whole length writes the same rows into the cache.
@@ -1239,7 +1279,10 @@ mod tests {
     fn a_restore_by_tiles_of_1_2_or_the_whole_length_holds_the_same_rows() {
         let dev = Device::Cpu;
         let (n, n_kv, hd) = (6, 2, 4);
-        let (k, v) = (token_major_rows(n, n_kv, hd, 0.0), token_major_rows(n, n_kv, hd, 1000.0));
+        let (k, v) = (
+            token_major_rows(n, n_kv, hd, 0.0),
+            token_major_rows(n, n_kv, hd, 1000.0),
+        );
         let like = Tensor::zeros_on(&[1, n_kv, 1, hd], DType::F32, &dev).unwrap();
         let snap = SpecKvSnapshot::from_host_rows(&like, &k, &v, n, n_kv, hd).unwrap();
         let (sk, sv) = snap.kv();
@@ -1264,7 +1307,11 @@ mod tests {
             let want: Vec<f32> = (0..n)
                 .flat_map(|t| [(t * 100) as f32, (1000 + t * 100) as f32])
                 .collect();
-            assert_eq!(kv_rows(&ck, &cv, n), want, "{tile} rows a tile: the same content");
+            assert_eq!(
+                kv_rows(&ck, &cv, n),
+                want,
+                "{tile} rows a tile: the same content"
+            );
         }
     }
 

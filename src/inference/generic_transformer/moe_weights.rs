@@ -2441,7 +2441,7 @@ impl MoeWeights {
                 watch(Some(e), seen, &weighted);
             }
             let y = inner.matmul(&w_dn.transpose(0, 1)?)?; // [m, hidden]
-            // MEMORY: bounded by the rows routed to 1 expert.
+                                                           // MEMORY: bounded by the rows routed to 1 expert.
             let y_v: Vec<f32> = y.flatten_all()?.to_vec1()?;
             for (i, &(tok, w)) in bucket.iter().enumerate() {
                 let src = i * hidden_dim;
@@ -3523,13 +3523,15 @@ mod clamped_swiglu_tests {
             swiglu_limit: None,
             gate_up_exps: Some(Arc::new(
                 QTensor::quantize_onto(
-                    &t3(&gu, (experts, 2 * ffn, expert_dim)), GgmlDType::F32, &dev
-                ).unwrap(),
+                    &t3(&gu, (experts, 2 * ffn, expert_dim)),
+                    GgmlDType::F32,
+                    &dev,
+                )
+                .unwrap(),
             )),
             down_exps: Arc::new(
-                QTensor::quantize_onto(
-                    &t3(&dw, (experts, expert_dim, ffn)), GgmlDType::F32, &dev
-                ).unwrap(),
+                QTensor::quantize_onto(&t3(&dw, (experts, expert_dim, ffn)), GgmlDType::F32, &dev)
+                    .unwrap(),
             ),
             gate_exps_sep: None,
             up_exps_sep: None,
@@ -3554,17 +3556,17 @@ mod clamped_swiglu_tests {
             block_scaled: None,
             routed_down: Some(
                 super::super::projection::QMatMul::from_qtensor(
-                    QTensor::quantize_onto(
-                        &t(&down_w, (expert_dim, hidden)), GgmlDType::F32, &dev
-                    ).unwrap(),
-                ).unwrap(),
+                    QTensor::quantize_onto(&t(&down_w, (expert_dim, hidden)), GgmlDType::F32, &dev)
+                        .unwrap(),
+                )
+                .unwrap(),
             ),
             routed_up: Some(
                 super::super::projection::QMatMul::from_qtensor(
-                    QTensor::quantize_onto(
-                        &t(&up_w, (hidden, expert_dim)), GgmlDType::F32, &dev
-                    ).unwrap(),
-                ).unwrap(),
+                    QTensor::quantize_onto(&t(&up_w, (hidden, expert_dim)), GgmlDType::F32, &dev)
+                        .unwrap(),
+                )
+                .unwrap(),
             ),
         };
         let xs = values(tokens * hidden, 66, 1.0);
@@ -3577,13 +3579,11 @@ mod clamped_swiglu_tests {
             .to_vec1::<f32>()
             .unwrap();
         // The same computation written out: router on 16, experts on 8, sum widened to 16.
-        let gelu = |x: f32|
+        let gelu = |x: f32| {
             0.5 * x
-            * (
-                1.0
-                + ((2.0f32 / std::f32::consts::PI).sqrt()
-                    * (x + 0.044715 * x * x * x)).tanh()
-            );
+                * (1.0
+                    + ((2.0f32 / std::f32::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh())
+        };
         let mut want = vec![0f32; tokens * hidden];
         for tok in 0..tokens {
             let x = &xs[tok * hidden..(tok + 1) * hidden];
@@ -3607,7 +3607,11 @@ mod clamped_swiglu_tests {
                 let g = matvec(&gu[gate_off..gate_off + ffn * expert_dim], &narrowed, ffn);
                 let u = matvec(&gu[up_off..up_off + ffn * expert_dim], &narrowed, ffn);
                 let h: Vec<f32> = (0..ffn).map(|i| gelu(g[i]) * u[i]).collect();
-                let d = matvec(&dw[e * expert_dim * ffn..(e + 1) * expert_dim * ffn], &h, expert_dim);
+                let d = matvec(
+                    &dw[e * expert_dim * ffn..(e + 1) * expert_dim * ffn],
+                    &h,
+                    expert_dim,
+                );
                 for c in 0..expert_dim {
                     sum8[c] += w * d[c];
                 }

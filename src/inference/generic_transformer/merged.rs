@@ -51,7 +51,11 @@ fn part_rows(content: &Content, arch: &str, stem: &str, rows: Rows) -> Result<[u
     let need = |key: &str| {
         meta_u32(content, arch, key)
             .map(|v| v as usize)
-            .ok_or_else(|| Error::msg(format!("{stem} is stored merged and {arch}.{key} is missing")))
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "{stem} is stored merged and {arch}.{key} is missing"
+                ))
+            })
     };
     Ok(match rows {
         Rows::GateAndWrites => [

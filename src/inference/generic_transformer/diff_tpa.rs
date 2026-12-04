@@ -125,9 +125,8 @@ fn round_to(t: &Tensor, dtype: DType) -> Result<Tensor> {
 impl Projection {
     /// The projection `name` of the layer, with its branch when `name.cosnet_branch.*` is held.
     pub(crate) fn load(get: &impl Fn(&str) -> Option<Weight>, name: &str) -> Result<Self> {
-        let need = |key: &str| {
-            get(key).ok_or_else(|| Error(format!("diff_tpa: missing tensor {key}")))
-        };
+        let need =
+            |key: &str| get(key).ok_or_else(|| Error(format!("diff_tpa: missing tensor {key}")));
         let weight = need(&format!("{name}.weight"))?;
         let rows = weight.shape().dims()[0];
         let mut bytes = stored_bytes(&weight);
@@ -250,7 +249,10 @@ impl DiffKv {
         tile: usize,
     ) -> u64 {
         let tile = tile.min(rows).max(1);
-        let (hd, row) = (settings.head_dim, settings.noise_heads() * settings.head_dim);
+        let (hd, row) = (
+            settings.head_dim,
+            settings.noise_heads() * settings.head_dim,
+        );
         let held = settings.window.map_or(tokens, |w| tokens.min(w + tile));
         let counted = settings.window.map_or(tokens, |w| tokens.min(w + 1));
         let beyond = 2 * held.saturating_sub(counted) * row;
@@ -390,11 +392,18 @@ impl DiffTpa {
 
     /// The bytes the layer's weights hold on the host.
     fn weight_bytes(&self) -> u64 {
-        let projections = [&self.q, &self.a_k, &self.a_v, &self.b_k, &self.b_v, &self.lambda]
-            .into_iter()
-            .chain(self.shift.iter().flat_map(|(k, v)| [k, v]))
-            .map(Projection::bytes)
-            .sum::<u64>();
+        let projections = [
+            &self.q,
+            &self.a_k,
+            &self.a_v,
+            &self.b_k,
+            &self.b_v,
+            &self.lambda,
+        ]
+        .into_iter()
+        .chain(self.shift.iter().flat_map(|(k, v)| [k, v]))
+        .map(Projection::bytes)
+        .sum::<u64>();
         let vectors = self
             .qk_norm
             .iter()
@@ -512,7 +521,9 @@ impl DiffTpa {
         let (tokens, rows) = (q.dims()[0], cache.keys.len() / (kv_heads * hd));
         let group = heads / kv_heads;
         let dev = q.device();
-        let q = round_to(q, ATTENTION_DTYPE)?.transpose(0, 1)?.contiguous()?;
+        let q = round_to(q, ATTENTION_DTYPE)?
+            .transpose(0, 1)?
+            .contiguous()?;
         let scale = if s.completed_p {
             1.0 / s.head_dim as f32
         } else {
@@ -524,7 +535,9 @@ impl DiffTpa {
         // MEMORY: bounded by the key heads: 1 tensor handle each.
         let mut outs = Vec::with_capacity(kv_heads);
         for g in 0..kv_heads {
-            let qg = q.narrow(0, g * group, group)?.reshape((group * tokens, hd))?;
+            let qg = q
+                .narrow(0, g * group, group)?
+                .reshape((group * tokens, hd))?;
             let (kt, vg) = cache.head(g, kv_heads, hd, &dev)?;
             // Each step replaces the scores it reads: at most SCORE_BUFFERS are live.
             // MEMORY: bounded by 1 group of heads, 1 tile of queries and the rows the cache holds.
@@ -541,7 +554,9 @@ impl DiffTpa {
                 scores = scores.tanh()?;
                 scores = (scores * cap as f64)?;
             }
-            scores = scores.reshape((group, tokens, rows))?.broadcast_add(&mask)?;
+            scores = scores
+                .reshape((group, tokens, rows))?
+                .broadcast_add(&mask)?;
             scores = scores.softmax_last_dim()?.reshape((group * tokens, rows))?;
             outs.push(scores.matmul(&vg)?.reshape((group, tokens, hd))?);
         }
@@ -632,7 +647,12 @@ fn token_shift(
 /// The cosine and sine of positions `start..start + tokens` and each pair, `[tokens, 1, hd / 2]`,
 /// rounded to the reference's rotary dtype.
 /// The pairs a partial rotary leaves have cosine 1 and sine 0.
-fn rotary_tables(rotary: Rotary, start: usize, tokens: usize, hd: usize) -> Result<(Tensor, Tensor)> {
+fn rotary_tables(
+    rotary: Rotary,
+    start: usize,
+    tokens: usize,
+    hd: usize,
+) -> Result<(Tensor, Tensor)> {
     let half = hd / 2;
     let (theta, turned) = match rotary {
         Rotary::Full { theta } => (theta, half),
@@ -654,7 +674,10 @@ fn rotary_tables(rotary: Rotary, start: usize, tokens: usize, hd: usize) -> Resu
         }
     }
     let table = |v: Vec<f32>| -> Result<Tensor> {
-        round_to(&Tensor::from_vec(v, (tokens, 1, half), &Device::Cpu)?, ROTARY_DTYPE)
+        round_to(
+            &Tensor::from_vec(v, (tokens, 1, half), &Device::Cpu)?,
+            ROTARY_DTYPE,
+        )
     };
     Ok((table(cos)?, table(sin)?))
 }
@@ -839,7 +862,9 @@ impl DiffAttention {
     pub fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
         let (b, seq, hidden) = x.dims3()?;
         if b != 1 {
-            return Err(Error::msg("the differential attention keeps one sequence's cache"));
+            return Err(Error::msg(
+                "the differential attention keeps one sequence's cache",
+            ));
         }
         if index_pos == 0 && self.state.is_some() {
             self.state = None;
@@ -877,7 +902,11 @@ fn exclude_own_value(out: &Tensor, v: &Tensor, group: usize) -> Result<Tensor> {
     let ids = Tensor::from_vec(ids, (kv_heads * group,), &v.device())?;
     let v = v.index_select(&ids, 1)?;
     let len = v.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?;
-    let len = len.maximum(&Tensor::full(EXCLUSIVE_NORM_FLOOR, len.dims(), &len.device())?)?;
+    let len = len.maximum(&Tensor::full(
+        EXCLUSIVE_NORM_FLOOR,
+        len.dims(),
+        &len.device(),
+    )?)?;
     let dir = round_to(&v.broadcast_div(&len)?, ATTENTION_DTYPE)?;
     let along = round_to(&(out * &dir)?, ATTENTION_DTYPE)?.sum_keepdim(D::Minus1)?;
     let along = round_to(&along, ATTENTION_DTYPE)?;
@@ -902,11 +931,19 @@ mod tests {
     }
 
     fn floats(v: &Value) -> Vec<f32> {
-        v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect()
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap() as f32)
+            .collect()
     }
 
     fn dims(v: &Value) -> Vec<usize> {
-        v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect()
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as usize)
+            .collect()
     }
 
     /// The settings the reference's config sets from the recorded keys, with its defaults.
@@ -946,21 +983,26 @@ mod tests {
         let weights = case["weights"].as_object().unwrap();
         let get = |key: &str| {
             weights.get(key).map(|w| {
-                let t = Tensor::from_vec(floats(&w["data"]), dims(&w["shape"]), &Device::Cpu)
-                    .unwrap();
+                let t =
+                    Tensor::from_vec(floats(&w["data"]), dims(&w["shape"]), &Device::Cpu).unwrap();
                 std::sync::Arc::new(QTensor::quantize(&t, GgmlDType::F32).unwrap())
             })
         };
         let s = settings(&case["settings"]);
         let input = floats(&case["input"]);
         let hidden = case["settings"]["hidden_size"].as_u64().unwrap() as usize;
-        let x = Tensor::from_vec(input.clone(), (input.len() / hidden, hidden), &Device::Cpu).unwrap();
+        let x =
+            Tensor::from_vec(input.clone(), (input.len() / hidden, hidden), &Device::Cpu).unwrap();
         let attn = DiffTpa::load(s, get).unwrap();
         let out = attn.forward(&x).unwrap();
         assert_eq!(out.dims(), dims(&case["output"]["shape"]).as_slice());
         let got = out.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         let want = floats(&case["output"]["data"]);
-        let worst = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0.0f32, f32::max);
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(g, w)| (g - w).abs())
+            .fold(0.0f32, f32::max);
         assert!(worst < 1e-4, "{name}: worst difference {worst}");
     }
 

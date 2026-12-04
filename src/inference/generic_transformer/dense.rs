@@ -424,8 +424,7 @@ fn with_bnb<'a>(
             let [n, k] = l.shape[..] else {
                 return Err(Error(format!("{}: 8-bit codes are a matrix", l.name)));
             };
-            if !matches!(l.dtype.as_str(), "I8" | "U8") || scb.dtype != "F32" || scb.shape != [n]
-            {
+            if !matches!(l.dtype.as_str(), "I8" | "U8") || scb.dtype != "F32" || scb.shape != [n] {
                 return Err(Error(format!(
                     "{}: stored {} beside {} {:?}: I8 codes and {n} F32 row scales wanted",
                     l.name, l.dtype, scb.name, scb.shape
@@ -1345,8 +1344,10 @@ pub fn text_bytes_under(
             })
         })
         .collect();
-    let (items, bnb) =
-        with_bnb(items, cfg, |l| st.stored_bytes(&l.name).ok().map(|(b, _, _)| b)).ok()?;
+    let (items, bnb) = with_bnb(items, cfg, |l| {
+        st.stored_bytes(&l.name).ok().map(|(b, _, _)| b)
+    })
+    .ok()?;
     let layout = layout_of(cfg).ok()?;
     let t = translate_under(&items, layout, layers.unwrap_or(layout.layers), cfg, bnb).ok()?;
     let size = |dtype: GgmlDType, dims: &[usize]| {

@@ -567,21 +567,30 @@ async fn a_client_dropped_mid_prompt_stops_the_reading_within_a_layer() {
         }
         seen
     };
-    assert!(reported, "the prompt reading was never reported to the client");
+    assert!(
+        reported,
+        "the prompt reading was never reported to the client"
+    );
 
     // The reading stops soon after: the request leaves the engine's running count within a few
     // paused layers, not when the whole slow read would end.
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::from_millis(STOPS_WITHIN_MS);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(STOPS_WITHIN_MS);
     while running.in_flight() > 0 && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     crate::request_metrics::LAYER_PAUSE_MS.store(0, Ordering::Relaxed);
-    assert_eq!(running.in_flight(), 0, "the prompt kept reading after the client dropped it");
+    assert_eq!(
+        running.in_flight(),
+        0,
+        "the prompt kept reading after the client dropped it"
+    );
 
     // The instance serves a new short request once the abandoned reading stopped.
     let (text, cached) = answer(&state, prompt(SHORT_PROMPT_WORDS, vocab, 1)).await;
     let _ = std::fs::remove_dir_all(&root);
-    assert!(!text.is_empty(), "the instance did not answer a new request");
+    assert!(
+        !text.is_empty(),
+        "the instance did not answer a new request"
+    );
     assert_eq!(cached, 0, "a short prompt was read from the cache");
 }

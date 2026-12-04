@@ -466,7 +466,10 @@ fn validate_ollama_options_rejects_each_out_of_range_knob() {
     bad(serde_json::json!({"top_k": 2_000_000}), "top_k");
     // repeat_last_n: same shape.
     bad(serde_json::json!({"repeat_last_n": -1}), "repeat_last_n");
-    bad(serde_json::json!({"repeat_last_n": past_cap}), "repeat_last_n");
+    bad(
+        serde_json::json!({"repeat_last_n": past_cap}),
+        "repeat_last_n",
+    );
     // stop: too many entries.
     bad(
         serde_json::json!({"stop": ["a", "b", "c", "d", "e"]}),

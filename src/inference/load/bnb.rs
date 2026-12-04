@@ -236,7 +236,8 @@ impl QuantState {
 
     /// Nested scales, 0 when the block scales are not quantised.
     pub fn nested_blocks(&self) -> usize {
-        self.nested.map_or(0, |n| self.blocks().div_ceil(n.blocksize))
+        self.nested
+            .map_or(0, |n| self.blocks().div_ceil(n.blocksize))
     }
 }
 
@@ -274,11 +275,7 @@ pub enum Projection {
     /// 4-bit codes in blocks of `state`, held in `held`: the state's width or a block format.
     FourBit { state: QuantState, held: GgmlDType },
     /// 8-bit codes in rows of `k`, held in `held`.
-    EightBit {
-        n: usize,
-        k: usize,
-        held: GgmlDType,
-    },
+    EightBit { n: usize, k: usize, held: GgmlDType },
 }
 
 impl Projection {
@@ -367,9 +364,7 @@ fn sized(name: &str, got: usize, want: usize) -> Result<(), String> {
     if got == want {
         Ok(())
     } else {
-        Err(format!(
-            "BitsAndBytes {name} of {got} bytes: {want} wanted"
-        ))
+        Err(format!("BitsAndBytes {name} of {got} bytes: {want} wanted"))
     }
 }
 
@@ -420,7 +415,11 @@ impl Stored4bit<'_> {
     fn code(&self, at: usize) -> usize {
         let byte = self.packed[at / CODES_PER_BYTE];
         let high = at.is_multiple_of(CODES_PER_BYTE);
-        (if high { byte >> CODE_BITS } else { byte & (CODES as u8 - 1) }) as usize
+        (if high {
+            byte >> CODE_BITS
+        } else {
+            byte & (CODES as u8 - 1)
+        }) as usize
     }
 
     /// The value at flat index `at`, rounded to the state's width.
@@ -543,11 +542,13 @@ pub fn write_rows(
             stored.check()?;
             if format == state.dtype {
                 let width = format.type_size();
-                out.par_chunks_mut(row_bytes).enumerate().for_each(|(o, row)| {
-                    for (i, dst) in row.chunks_exact_mut(width).enumerate() {
-                        put(stored.value(o * k + i), format, dst);
-                    }
-                });
+                out.par_chunks_mut(row_bytes)
+                    .enumerate()
+                    .for_each(|(o, row)| {
+                        for (i, dst) in row.chunks_exact_mut(width).enumerate() {
+                            put(stored.value(o * k + i), format, dst);
+                        }
+                    });
                 return Ok(());
             }
             if float_width(format) {
@@ -736,7 +737,11 @@ mod tests {
             .enumerate()
             .map(|(at, v)| {
                 let spread = (1 + at / k % 7) as f32;
-                let outlier = if outliers && at % OUTLIER_EVERY == 0 { OUTLIER_SCALE } else { 1.0 };
+                let outlier = if outliers && at % OUTLIER_EVERY == 0 {
+                    OUTLIER_SCALE
+                } else {
+                    1.0
+                };
                 v * spread * outlier
             })
             .collect();
@@ -842,7 +847,10 @@ mod tests {
         let stored_bits = 8 * (K / CODES_PER_BYTE + K / BLOCK * F32_BYTES);
         for format in FOUR_BIT_HELD {
             let held_bits = 8 * format.type_size() * K / format.block_size();
-            assert!(held_bits <= stored_bits, "{format:?}: {held_bits} against {stored_bits}");
+            assert!(
+                held_bits <= stored_bits,
+                "{format:?}: {held_bits} against {stored_bits}"
+            );
         }
     }
 
@@ -967,7 +975,13 @@ mod tests {
         write_rows(&projection, &[&weight[..], &scb[..]], held, &mut rows).unwrap();
         // The same rows written F16 hold each value to half a unit of F16.
         let mut wide = vec![0u8; rows_bytes(GgmlDType::F16, N, INT8_K).unwrap()];
-        write_rows(&projection, &[&weight[..], &scb[..]], GgmlDType::F16, &mut wide).unwrap();
+        write_rows(
+            &projection,
+            &[&weight[..], &scb[..]],
+            GgmlDType::F16,
+            &mut wide,
+        )
+        .unwrap();
         let mut got_wide = vec![0f32; N * INT8_K];
         to_float_bytes(GgmlDType::F16, &wide, &mut got_wide).unwrap();
         let mut got = vec![0f32; N * INT8_K];
@@ -975,7 +989,10 @@ mod tests {
         let want: Vec<f32> = words(INT8_F32, 8).into_iter().map(f32::from_bits).collect();
         for (at, (g, w)) in got.iter().zip(&want).enumerate() {
             // Half a unit in the last place of an F16 scale.
-            assert!((g - w).abs() <= w.abs() * 2f32.powi(-11), "{at}: {g} against {w}");
+            assert!(
+                (g - w).abs() <= w.abs() * 2f32.powi(-11),
+                "{at}: {g} against {w}"
+            );
             assert_eq!(got_wide[at], f16::from_f32(*w).to_f32(), "{at}");
         }
         // A 4-bit projection is written in its state's width only.
@@ -993,7 +1010,10 @@ mod tests {
         assert_eq!(eight_bit_held(block, &le(&[1.0, 0.0])), GgmlDType::Q8_0);
         assert_eq!(eight_bit_held(block + 1, &le(&[1.0])), GgmlDType::F16);
         assert_eq!(eight_bit_held(block, &le(&[1e-4])), GgmlDType::F16);
-        assert_eq!(common_held(GgmlDType::Q8_0, GgmlDType::F16), Some(GgmlDType::F16));
+        assert_eq!(
+            common_held(GgmlDType::Q8_0, GgmlDType::F16),
+            Some(GgmlDType::F16)
+        );
         assert_eq!(common_held(GgmlDType::BF16, GgmlDType::F16), None);
     }
 
@@ -1003,7 +1023,10 @@ mod tests {
     fn bnb_state_is_read_from_its_json_bytes() {
         let nested = br#"{"quant_type": "nf4", "blocksize": 64, "dtype": "float32", "shape": [8, 64], "nested_blocksize": 256, "nested_dtype": "float32", "nested_offset": 2.6499216556549072}"#;
         let s = QuantState::parse(nested).unwrap();
-        assert_eq!((s.n, s.k, s.blocksize, s.dtype), (8, 64, 64, GgmlDType::F32));
+        assert_eq!(
+            (s.n, s.k, s.blocksize, s.dtype),
+            (8, 64, 64, GgmlDType::F32)
+        );
         assert_eq!(
             s.nested,
             Some(Nested {
@@ -1012,14 +1035,21 @@ mod tests {
             })
         );
         assert_eq!((s.blocks(), s.absmax_bytes(), s.nested_blocks()), (8, 8, 1));
-        let plain = br#"{"quant_type": "fp4", "blocksize": 64, "dtype": "bfloat16", "shape": [8, 64]}"#;
+        let plain =
+            br#"{"quant_type": "fp4", "blocksize": 64, "dtype": "bfloat16", "shape": [8, 64]}"#;
         let s = QuantState::parse(plain).unwrap();
-        assert_eq!((s.dtype, s.nested, s.absmax_bytes()), (GgmlDType::BF16, None, 32));
-        assert!(QuantState::parse(br#"{"blocksize": 64, "dtype": "float16", "shape": [512]}"#)
-            .unwrap_err()
-            .contains("matrix"));
-        assert!(QuantState::parse(br#"{"blocksize": 64, "dtype": "int8", "shape": [8, 64]}"#)
-            .is_err());
+        assert_eq!(
+            (s.dtype, s.nested, s.absmax_bytes()),
+            (GgmlDType::BF16, None, 32)
+        );
+        assert!(
+            QuantState::parse(br#"{"blocksize": 64, "dtype": "float16", "shape": [512]}"#)
+                .unwrap_err()
+                .contains("matrix")
+        );
+        assert!(
+            QuantState::parse(br#"{"blocksize": 64, "dtype": "int8", "shape": [8, 64]}"#).is_err()
+        );
         let names: Vec<String> = state_names("m.q_proj.weight").collect();
         assert_eq!(names[0], "m.q_proj.weight.quant_state.bitsandbytes__nf4");
         // The tensors stored beside the codes, as the reference names and types them.

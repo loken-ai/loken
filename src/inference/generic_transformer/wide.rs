@@ -1330,10 +1330,7 @@ impl GenericTransformerLayer {
 
     /// [`Self::state_checkpoint`] into `kept`, an earlier checkpoint of this layer: the mixer's
     /// state is copied into the buffers `kept` holds it in, and copied whole when they differ.
-    pub(super) fn state_checkpoint_into(
-        &self,
-        kept: &mut Option<mixer::MixerState>,
-    ) -> Result<()> {
+    pub(super) fn state_checkpoint_into(&self, kept: &mut Option<mixer::MixerState>) -> Result<()> {
         if self.sparse.is_none() && self.ngram.is_none() {
             return self.mixer.checkpoint_into(kept);
         }

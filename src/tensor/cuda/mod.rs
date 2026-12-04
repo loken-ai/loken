@@ -29,9 +29,9 @@ pub(crate) fn alloc_err(ctx: &str, e: crate::tensor::gpu_runtime::driver::Driver
 mod captured_graph;
 pub use captured_graph::*;
 #[cfg(test)]
-mod recorder_tests;
-#[cfg(test)]
 mod blas_workspace_tests;
+#[cfg(test)]
+mod recorder_tests;
 
 pub mod compile;
 mod device;

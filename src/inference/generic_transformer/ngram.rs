@@ -323,12 +323,19 @@ impl PleState {
 
     /// The carried rows and the token history, copied.
     pub(crate) fn parts(&self) -> (Option<Tensor>, Vec<u32>, usize) {
-        (self.conv.clone(), self.history.prev.clone(), self.history.seen)
+        (
+            self.conv.clone(),
+            self.history.prev.clone(),
+            self.history.seen,
+        )
     }
 
     /// The state built from its parts.
     pub(crate) fn from_parts(conv: Option<Tensor>, prev: Vec<u32>, seen: usize) -> Self {
-        Self { conv, history: NgramHistory { prev, seen } }
+        Self {
+            conv,
+            history: NgramHistory { prev, seen },
+        }
     }
 }
 
@@ -519,7 +526,8 @@ impl PleBlock {
             s,
             d,
             self.eps,
-        )?.reshape((seq, wide))?;
+        )?
+        .reshape((seq, wide))?;
         let hist = (self.taps - 1) * self.dilation;
         // MEMORY: bounded by the convolution's history and 1 forward's rows.
         let past = match (index_pos, self.state.as_ref()) {
@@ -537,7 +545,9 @@ impl PleBlock {
         // at the row, and the accumulator is the only sum that stays alive.
         for k in 1..self.taps {
             let w = self.conv_w.narrow(1, k, 1)?.reshape((1, wide))?;
-            let term = padded.narrow(0, k * self.dilation, seq)?.broadcast_mul(&w)?;
+            let term = padded
+                .narrow(0, k * self.dilation, seq)?
+                .broadcast_mul(&w)?;
             acc = (acc + term)?;
         }
         // The convolution's own rows are the accumulator's, passed through the activation.
@@ -728,10 +738,14 @@ mod tests {
     /// `n` values of one seed: the same run every time, so two blocks read the same weights.
     fn row_of(n: usize, salt: usize) -> Vec<f32> {
         let mut s = salt as u64;
-        (0..n).map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            ((s >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 2.0
-        }).collect()
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 2.0
+            })
+            .collect()
     }
 
     /// A block of `meta`'s shape, its weights from one seeded run.
@@ -740,9 +754,7 @@ mod tests {
         let (wide, inp) = (streams * dim, meta.heads() * meta.row_dim);
         let projection = |out: usize, salt: usize| -> QMatMul {
             let w = Tensor::from_vec(row_of(out * inp, salt), (out, inp), &Device::Cpu).unwrap();
-            QMatMul::from_qtensor(
-                QTensor::quantize_onto(&w, GgmlDType::F32, &Device::Cpu).unwrap(),
-            )
+            QMatMul::from_qtensor(QTensor::quantize_onto(&w, GgmlDType::F32, &Device::Cpu).unwrap())
                 .unwrap()
         };
         // The norms are flattened by the block, so any layout of the channel weights reads.
@@ -753,7 +765,8 @@ mod tests {
             row_of(wide * meta.conv_kernel, 23),
             (wide, meta.conv_kernel),
             &Device::Cpu,
-        ).unwrap();
+        )
+        .unwrap();
         // The key reads every channel of a stream, the value one value per stream slot.
         PleBlock::new(
             projection(wide, 1),
@@ -767,12 +780,18 @@ mod tests {
             dim,
             1e-6,
             &Device::Cpu,
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     /// The body of `PleBlock::forward` as it stood before the temporaries were reworked,
     /// kept so the two bodies can be read against each other.
-    fn forward_before(block: &mut PleBlock, r: &Tensor, emb: &Tensor, index_pos: usize) -> Result<Tensor> {
+    fn forward_before(
+        block: &mut PleBlock,
+        r: &Tensor,
+        emb: &Tensor,
+        index_pos: usize,
+    ) -> Result<Tensor> {
         let (b, seq, wide) = r.dims3()?;
         let (s, d) = (block.streams, block.dim);
         let emb = emb.to_device(&r.device())?.to_dtype(DType::F32)?;
@@ -789,7 +808,8 @@ mod tests {
         let sign = dot.broadcast_div(&(abs + 1e-30)?)?;
         let gate = crate::tensor::ops::sigmoid(&(sign * mag)?)?;
         let gated = gate.broadcast_mul(&value)?.reshape((b, seq, wide))?;
-        let normed = grouped_rms(&gated, &block.norm_conv, s, d, block.eps)?.reshape((seq, wide))?;
+        let normed =
+            grouped_rms(&gated, &block.norm_conv, s, d, block.eps)?.reshape((seq, wide))?;
         let hist = (block.taps - 1) * block.dilation;
         let past = match (index_pos, block.state.as_ref()) {
             (p, Some(st)) if p > 0 => st.clone(),
@@ -840,10 +860,13 @@ mod tests {
         let hist = (meta.conv_kernel - 1) * meta.ngram_size;
         for seq in [hist + 1, hist + 3] {
             for pos in [0, 2] {
-                let r = Tensor::from_vec(row_of(seq * wide, 11), (1, seq, wide), &Device::Cpu).unwrap();
-                let emb = Tensor::from_vec(row_of(seq * inp, 13), (1, seq, inp), &Device::Cpu).unwrap();
+                let r =
+                    Tensor::from_vec(row_of(seq * wide, 11), (1, seq, wide), &Device::Cpu).unwrap();
+                let emb =
+                    Tensor::from_vec(row_of(seq * inp, 13), (1, seq, inp), &Device::Cpu).unwrap();
                 // Both bodies start from the same carried rows.
-                let rows = Tensor::from_vec(row_of(hist * wide, 17), (hist, wide), &Device::Cpu).unwrap();
+                let rows =
+                    Tensor::from_vec(row_of(hist * wide, 17), (hist, wide), &Device::Cpu).unwrap();
                 let mut after = block(&meta, s, d);
                 let mut before = block(&meta, s, d);
                 after.restore_rows_from(&rows).unwrap();

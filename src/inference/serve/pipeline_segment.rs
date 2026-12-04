@@ -246,11 +246,13 @@ fn position(index_pos: usize) -> crate::tensor::Result<u32> {
 /// The operation byte `op`, the shape of `hidden` as two u32 LE values (tokens, hidden width)
 /// and its f32 values: the start of a PLE or a positioned boundary frame.
 fn encode_hidden_payload(op: u8, hidden: &Tensor) -> crate::tensor::Result<Vec<u8>> {
-    let h = hidden.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.contiguous()?;
+    let h = hidden
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .contiguous()?;
     let (_, tokens, width) = h.dims3()?;
-    let dim = |n: usize| {
-        u32::try_from(n).map_err(|_| invalid("pipeline segment: boundary too wide"))
-    };
+    let dim =
+        |n: usize| u32::try_from(n).map_err(|_| invalid("pipeline segment: boundary too wide"));
     let mut bytes = vec![op];
     bytes.extend(dim(tokens)?.to_le_bytes());
     bytes.extend(dim(width)?.to_le_bytes());
@@ -286,7 +288,10 @@ fn decode_hidden_payload(payload: &[u8]) -> crate::tensor::Result<(Tensor, &[u8]
         .and_then(|n| n.checked_mul(4))
         .and_then(|n| n.checked_add(9))
         .ok_or_else(short)?;
-    let hidden = f32_tensor(payload.get(9..hidden_end).ok_or_else(short)?, vec![1, tokens, width])?;
+    let hidden = f32_tensor(
+        payload.get(9..hidden_end).ok_or_else(short)?,
+        vec![1, tokens, width],
+    )?;
     Ok((hidden, &payload[hidden_end..]))
 }
 
@@ -312,7 +317,10 @@ fn decode_ple_payload(
 ) -> crate::tensor::Result<(Tensor, Vec<Tensor>)> {
     let (hidden, rest) = decode_hidden_payload(payload)?;
     let tokens = hidden.dim(1)?;
-    let per_layer = tokens.checked_mul(ple_dim).and_then(|n| n.checked_mul(4)).unwrap_or(0);
+    let per_layer = tokens
+        .checked_mul(ple_dim)
+        .and_then(|n| n.checked_mul(4))
+        .unwrap_or(0);
     if per_layer == 0 || !rest.len().is_multiple_of(per_layer) {
         return Err(invalid(
             "pipeline segment: PLE boundary inputs do not fill whole layers",
@@ -605,9 +613,8 @@ fn encode_narrow(
     let Some((tag, rows)) = encoded else {
         return Ok(None);
     };
-    let dim = |n: usize| {
-        u32::try_from(n).map_err(|_| invalid("pipeline segment: boundary too wide"))
-    };
+    let dim =
+        |n: usize| u32::try_from(n).map_err(|_| invalid("pipeline segment: boundary too wide"));
     // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
     let mut bytes = Vec::with_capacity(NARROW_HEAD + rows.len());
     bytes.extend([OP_NARROW, tag, dtype as u8, u8::from(exact)]);
@@ -943,7 +950,13 @@ impl SegmentLink {
         let pos = position(index_pos)?;
         let pos = if all_rows { pos | ALL_ROWS } else { pos };
         self.link
-            .post(self.sequence, pos, WireDType::Q8, vec![bytes.len() as u32], &bytes)
+            .post(
+                self.sequence,
+                pos,
+                WireDType::Q8,
+                vec![bytes.len() as u32],
+                &bytes,
+            )
             .map_err(link_error)
     }
 
@@ -958,7 +971,13 @@ impl SegmentLink {
         let bytes = encode_ple_payload(hidden, ple)?;
         let pos = position(index_pos)? | MORE;
         self.link
-            .send(self.sequence, pos, WireDType::Q8, vec![bytes.len() as u32], &bytes)
+            .send(
+                self.sequence,
+                pos,
+                WireDType::Q8,
+                vec![bytes.len() as u32],
+                &bytes,
+            )
             .map_err(link_error)
     }
 
@@ -974,7 +993,13 @@ impl SegmentLink {
         let bytes = encode_positioned_payload(hidden, pos)?;
         let at = position(index_pos)?;
         self.link
-            .post(self.sequence, at, WireDType::Q8, vec![bytes.len() as u32], &bytes)
+            .post(
+                self.sequence,
+                at,
+                WireDType::Q8,
+                vec![bytes.len() as u32],
+                &bytes,
+            )
             .map_err(link_error)
     }
 
@@ -989,7 +1014,13 @@ impl SegmentLink {
         let bytes = encode_positioned_payload(hidden, pos)?;
         let at = position(index_pos)? | MORE;
         self.link
-            .send(self.sequence, at, WireDType::Q8, vec![bytes.len() as u32], &bytes)
+            .send(
+                self.sequence,
+                at,
+                WireDType::Q8,
+                vec![bytes.len() as u32],
+                &bytes,
+            )
             .map_err(link_error)
     }
 
@@ -1226,8 +1257,11 @@ fn handle(seg: &mut Segment<'_>, h: &FrameHeader, payload: &[u8]) -> Option<Repl
                 Err(e) => answer_or_hand_on(seg, h, Reply::failure(&e.to_string())),
             };
         }
-        Some(Some(OP_WIDE)) | Some(Some(OP_PLE)) | Some(Some(OP_POSITIONED))
-        | Some(Some(OP_NARROW)) | None => {}
+        Some(Some(OP_WIDE))
+        | Some(Some(OP_PLE))
+        | Some(Some(OP_POSITIONED))
+        | Some(Some(OP_NARROW))
+        | None => {}
         Some(_) => {
             // A cut or an end gives up any streamed prompt of the sequence.
             seg.streams.remove(&seq);
@@ -1306,7 +1340,13 @@ fn probe(
     // MEMORY: bounded by 1 prompt chunk's boundary, the largest frame a head sends.
     let mut relay = payload.to_vec();
     relay[1..PROBE_HEAD].copy_from_slice(&count.to_le_bytes());
-    down.forward(h, h.layer_id, WireDType::Q8, vec![relay.len() as u32], &relay)?;
+    down.forward(
+        h,
+        h.layer_id,
+        WireDType::Q8,
+        vec![relay.len() as u32],
+        &relay,
+    )?;
     Ok(None)
 }
 
@@ -1657,10 +1697,11 @@ mod tests {
     #[test]
     fn a_ple_boundary_reads_back_as_written() {
         let values = |n: usize, from: f32| (0..n).map(|i| from + i as f32).collect::<Vec<_>>();
-        let hidden = Tensor::from_vec(values(2 * 3, 0.0), (1usize, 2usize, 3usize), &Device::Cpu)
-            .unwrap();
-        let layer = |from| Tensor::from_vec(values(2 * 4, from), (1usize, 2usize, 4usize), &Device::Cpu)
-            .unwrap();
+        let hidden =
+            Tensor::from_vec(values(2 * 3, 0.0), (1usize, 2usize, 3usize), &Device::Cpu).unwrap();
+        let layer = |from| {
+            Tensor::from_vec(values(2 * 4, from), (1usize, 2usize, 4usize), &Device::Cpu).unwrap()
+        };
         let bytes = encode_ple_payload(&hidden, vec![layer(10.0), layer(20.0)]).unwrap();
         assert_eq!(bytes[0], OP_PLE);
         let (h, ple) = decode_ple_payload(&bytes, 4).unwrap();
@@ -1797,7 +1838,10 @@ mod tests {
         let mut link = SegmentLink::connect(addr).unwrap();
         // A boundary of the wrong width.
         let bad = Tensor::zeros((1usize, 1usize, 3usize), DType::F32).unwrap();
-        let err = link.boundary(&bad, 0, Duration::ZERO).unwrap_err().to_string();
+        let err = link
+            .boundary(&bad, 0, Duration::ZERO)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("pipeline segment"), "{err}");
         // The link still answers.
         link.cut(0).unwrap();
@@ -1808,7 +1852,9 @@ mod tests {
 
     /// The f32 values of `t` and the rows of a decoded narrowed frame of it in `form`.
     fn through(t: &Tensor, form: Form, exact: bool) -> (Vec<f32>, Vec<f32>, u8, DType) {
-        let bytes = encode_narrow(t, form, exact).unwrap().expect("the form holds the rows");
+        let bytes = encode_narrow(t, form, exact)
+            .unwrap()
+            .expect("the form holds the rows");
         let (back, got, _) = decode_narrow(&bytes).unwrap();
         assert_eq!(got, form);
         let dtype = back.dtype();
@@ -1897,7 +1943,14 @@ mod tests {
         // 1.05 ms in 8 bits.
         let form = |fidelity, ms: f64| {
             let forms = allowed_forms(fidelity).0;
-            choose_form(forms, &speed, 512, 4096, 4, Duration::from_secs_f64(ms * 1e-3))
+            choose_form(
+                forms,
+                &speed,
+                512,
+                4096,
+                4,
+                Duration::from_secs_f64(ms * 1e-3),
+            )
         };
         use Fidelity::{Balanced, Fast, Reference};
         for level in [Reference, Balanced, Fast] {
@@ -1977,7 +2030,10 @@ mod tests {
         let path = tiny_model::write("probe", LAYERS);
         let cuts = [1, 2, 3];
         let (mut link, threads) = chain(&path, &cuts);
-        let speed = link.measure(1 << 16).unwrap().expect("every segment reads the probe");
+        let speed = link
+            .measure(1 << 16)
+            .unwrap()
+            .expect("every segment reads the probe");
         assert_eq!(speed.cuts, cuts.len());
         assert!(speed.secs_per_byte >= 0.0 && speed.latency_secs > 0.0);
         drop(link);
@@ -2055,7 +2111,10 @@ mod tests {
         tokens: &[u32],
     ) -> Vec<Vec<f32>> {
         let (mut link, threads) = chain(path, cuts);
-        let measured = link.measure(1 << 12).unwrap().expect("every segment narrows");
+        let measured = link
+            .measure(1 << 12)
+            .unwrap()
+            .expect("every segment narrows");
         let slow = LinkSpeed {
             secs_per_byte: f64::INFINITY,
             ..measured

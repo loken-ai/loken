@@ -342,7 +342,13 @@ pub(crate) async fn continued_piece(engine: &LlmEngine, before: &str, piece: &st
     }
     let tokens = |text: &str| {
         let text = text.to_string();
-        async move { engine.tokenize(&text, false).await?.ok().map(|(ids, _)| ids) }
+        async move {
+            engine
+                .tokenize(&text, false)
+                .await?
+                .ok()
+                .map(|(ids, _)| ids)
+        }
     };
     let decode = |ids: Vec<u32>| async move { engine.detokenize(&ids).await?.ok() };
     let (Some(head), Some(own)) = (tokens(before.trim()).await, tokens(piece).await) else {

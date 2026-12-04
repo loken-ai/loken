@@ -141,9 +141,9 @@ mod layer_rows_cpu;
 mod layer_tier;
 mod loader;
 #[cfg(test)]
-mod loading_tests;
-#[cfg(test)]
 mod loader_expert_copies_tests;
+#[cfg(test)]
+mod loading_tests;
 pub mod mamba3;
 pub mod merged;
 #[cfg(test)]
@@ -179,9 +179,9 @@ mod speculate;
 mod splice;
 pub(crate) use splice::mrope_next;
 #[cfg(test)]
-pub(crate) mod state_cache_tests;
-#[cfg(test)]
 mod latent_cache_state_tests;
+#[cfg(test)]
+pub(crate) mod state_cache_tests;
 #[cfg(test)]
 pub(crate) mod tiny_model;
 mod tp_forward;
@@ -308,8 +308,8 @@ pub(crate) fn stage_trace(end: bool) -> Vec<(&'static str, Vec<f32>)> {
 mod window_verify_tests;
 pub use config::*;
 pub use dense::{text_bytes, BlockScaledCheckpoint, DenseCheckpoint, TableRows};
-pub(crate) use loader::{tp_awq_refusal, tp_file_refusal};
 pub use loader::HostMixerBytes;
+pub(crate) use loader::{tp_awq_refusal, tp_file_refusal};
 pub use moe_weights::*;
 pub use segment::LayerRates;
 pub use wide::set_prefill_settle;

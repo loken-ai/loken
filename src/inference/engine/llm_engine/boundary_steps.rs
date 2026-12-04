@@ -118,7 +118,9 @@ mod tests {
         let vocab = tiny_model::VOCAB as u32;
         let text: Vec<u32> = (0..48u32).map(|i| (i * 7 + 3) % vocab).collect();
         head.size_boundaries(Fidelity::Fast, Some(text), "calibrate-yield".into());
-        let id = head.calibration_pending().expect("the lossy forms wait for a calibration");
+        let id = head
+            .calibration_pending()
+            .expect("the lossy forms wait for a calibration");
         let head = Arc::new(std::sync::Mutex::new(head));
         let active = Arc::new(AtomicUsize::new(0));
         let calibrating = {
@@ -146,8 +148,16 @@ mod tests {
         };
         drop(admitted);
         let mut whole = tiny_model::load(&path, LAYERS);
-        assert_eq!(got, row(&whole.forward(&x, 0).unwrap()), "the request's logits");
-        assert_eq!(pending, Some(id), "the request waited for the calibration to end");
+        assert_eq!(
+            got,
+            row(&whole.forward(&x, 0).unwrap()),
+            "the request's logits"
+        );
+        assert_eq!(
+            pending,
+            Some(id),
+            "the request waited for the calibration to end"
+        );
         // The calibration resumes once the request is gone, and ends.
         calibrating.join().unwrap();
         assert_eq!(head.lock().unwrap().calibration_pending(), None);

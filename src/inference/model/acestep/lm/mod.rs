@@ -1002,7 +1002,7 @@ impl Qwen3Lm {
         let half = d / 2;
         let dev = &self.device;
         let row = self.embed_row(chosen)?; // [1,1,H]
-        // MEMORY: bounded by 1 decode step: 2 rows of `H`.
+                                           // MEMORY: bounded by 1 decode step: 2 rows of `H`.
         let x = Tensor::cat(&[&row, &row], 0)?; // [2,1,H]
                                                 // per-row RoPE rows (gathered from the precomputed table), stacked.
         let mut cos_rows = Vec::with_capacity(2);

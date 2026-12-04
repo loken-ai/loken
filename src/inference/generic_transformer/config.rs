@@ -1464,7 +1464,10 @@ mod arch_facts_tests {
                 (format!("blk.{il}.attn_q.weight"), vec![heads * hd, hidden]),
                 (format!("blk.{il}.attn_k.weight"), vec![heads * hd, hidden]),
                 (format!("blk.{il}.attn_v.weight"), vec![heads * hd, hidden]),
-                (format!("blk.{il}.attn_output.weight"), vec![hidden, heads * hd]),
+                (
+                    format!("blk.{il}.attn_output.weight"),
+                    vec![hidden, heads * hd],
+                ),
                 (format!("blk.{il}.ffn_norm.weight"), vec![hidden]),
                 (format!("blk.{il}.ffn_gate.weight"), vec![ffn, hidden]),
                 (format!("blk.{il}.ffn_up.weight"), vec![ffn, hidden]),
@@ -1473,7 +1476,10 @@ mod arch_facts_tests {
         }
         if drafts.is_some() {
             tensors.extend([
-                ("blk.2.nextn.eh_proj.weight".into(), vec![hidden, 2 * hidden]),
+                (
+                    "blk.2.nextn.eh_proj.weight".into(),
+                    vec![hidden, 2 * hidden],
+                ),
                 ("blk.2.nextn.enorm.weight".into(), vec![hidden]),
                 ("blk.2.nextn.hnorm.weight".into(), vec![hidden]),
                 ("blk.2.nextn.shared_head_norm.weight".into(), vec![hidden]),

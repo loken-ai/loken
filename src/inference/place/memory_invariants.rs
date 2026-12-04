@@ -124,7 +124,8 @@ const MEMORY_DEBT: &[(&str, usize)] = &[
 fn the_scanner_counts_an_unclassified_site_and_skips_a_classified_one() {
     let bare = "fn f() {\n    let w = q.dequantize(&dev)?;\n}\n";
     assert_eq!(unclassified("x.rs", bare), vec![2]);
-    let above = "fn f() {\n    // MEMORY: bounded by 1 expert.\n    let w = q.dequantize(&dev)?;\n}\n";
+    let above =
+        "fn f() {\n    // MEMORY: bounded by 1 expert.\n    let w = q.dequantize(&dev)?;\n}\n";
     assert!(unclassified("x.rs", above).is_empty());
     let same = "let v = t.to_vec1::<f32>()?; // MEMORY: budget room::free_now\n";
     assert!(unclassified("x.rs", same).is_empty());
