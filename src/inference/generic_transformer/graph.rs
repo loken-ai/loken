@@ -2203,6 +2203,131 @@ impl GenericHeteroTransformer {
             .unwrap_or(0)
     }
 
+    /// The states kept for this model's conversations that a prompt can resume, as the restore
+    /// paths take them.
+    /// `resident` is the sequence whose rows the resident cache holds, its first row first.
+    /// It reads no row of the cache.
+    /// A state that left rows in the cache is listed while the tests below show they are its own.
+    ///
+    /// A state that left no row in the cache holds a copy of each.
+    /// A state that left its rows there is listed while `resident` begins with its tokens up
+    /// to its length: the cache holds the rows of those tokens.
+    /// A state that set its first rows aside is listed while the cache holds no row past them
+    /// and no buffer under them was made anew.
+    /// A state whose rows are the first rows of such a state goes with it.
+    pub fn kept_prefixes(&self, resident: &[u32]) -> Vec<super::KeptPrefix> {
+        let whole = self.is_recurrent();
+        let expires = |s: &super::KvSnapshot| self.kv_lease.map(|lease| s.used + lease);
+        self.kv_snapshots
+            .iter()
+            // A model that is not recurrent resumes only a copy on the cards, without logits.
+            .filter(|s| whole || (s.logits.is_none() && s.resident.is_none() && !s.on_host))
+            .filter(|s| self.kept_rows_hold(s, resident))
+            // MEMORY: bounded by the states kept: 4 bytes a token of each, beside its rows.
+            .map(|s| super::KeptPrefix {
+                tokens: match whole {
+                    true => s.tokens.clone(),
+                    false => s.tokens[..s.kv_len.min(s.tokens.len())].to_vec(),
+                },
+                kv_len: s.kv_len,
+                whole,
+                logits: s.logits.is_some(),
+                copied: s.resident.is_none(),
+                scope: s.scope,
+                expires: expires(s),
+            })
+            .collect()
+    }
+
+    /// Whether the rows `snap` left in the resident cache are still its own, by the tests
+    /// [`Self::kept_prefixes`] names; true for a state that left none.
+    fn kept_rows_hold(&self, snap: &super::KvSnapshot, resident: &[u32]) -> bool {
+        let Some(mark) = snap.resident.as_ref() else {
+            return true;
+        };
+        if let Some(aside) = mark.aside.as_ref() {
+            return self.aside_holds(snap, aside);
+        }
+        let same_layers = mark.left.len() == self.layers.len()
+            && self
+                .layers
+                .iter()
+                .zip(&mark.left)
+                .all(|(l, &left)| !left || rows_cut_back(l));
+        let held = self
+            .layers
+            .get(mark.layer)
+            .map_or(0, super::state_cache::resident_len);
+        let in_place = same_layers
+            && held >= snap.kv_len
+            && snap.tokens.len() >= snap.kv_len
+            && resident.len() >= snap.kv_len
+            && resident[..snap.kv_len] == snap.tokens[..snap.kv_len];
+        if in_place {
+            return true;
+        }
+        // The rows of a state that set its rows aside begin with this state's rows.
+        let Some(tick) = aside_covering(&self.kv_snapshots, snap) else {
+            return false;
+        };
+        self.kv_snapshots
+            .iter()
+            .find(|s| s.tick == tick)
+            .and_then(|s| Some((s, aside_of(s)?)))
+            .is_some_and(|(s, aside)| self.aside_holds(s, aside))
+    }
+
+    /// Whether the kept state of `tokens` and `kv_len`, which left its rows in the cache in
+    /// place, holds them by the tests a restore makes: its mark row, then the hash of every
+    /// row.
+    /// `None` for a state that left no rows in place, or whose rows a state that set its rows
+    /// aside brings back.
+    #[cfg(test)]
+    pub(super) fn rows_own_exactly(&self, tokens: &[u32], kv_len: usize) -> Option<bool> {
+        let snap = self
+            .kv_snapshots
+            .iter()
+            .filter(|s| s.resident.as_ref().is_some_and(|r| r.aside.is_none()))
+            .filter(|s| aside_covering(&self.kv_snapshots, s).is_none())
+            .find(|s| s.tokens == tokens && s.kv_len == kv_len)?;
+        Some(self.holds_resident(snap) && self.rows_intact(snap))
+    }
+
+    /// Whether the states kept hold one that left rows in the resident cache.
+    #[cfg(test)]
+    pub(super) fn keeps_rows_in_place(&self) -> bool {
+        self.kv_snapshots.iter().any(|s| s.resident.is_some())
+    }
+
+    /// Whether the rows `snap` left in the cache past those it set aside in `aside` are still
+    /// its own: it copied them all, or the cache holds no row past them and no buffer under
+    /// them was made anew.
+    fn aside_holds(&self, snap: &super::KvSnapshot, aside: &super::RowsAside) -> bool {
+        if aside.layers.len() != self.layers.len() {
+            return false;
+        }
+        if aside.rows >= snap.kv_len {
+            return true;
+        }
+        let Some(mark) = snap.resident.as_ref() else {
+            return true;
+        };
+        let written = self
+            .layers
+            .get(mark.layer)
+            .map_or(usize::MAX, super::state_cache::resident_len);
+        let moved = self
+            .layers
+            .iter()
+            .zip(aside.layers.iter().zip(&aside.moves))
+            .enumerate()
+            .any(|(i, (l, (copy, &moves)))| {
+                let held = copy.is_some() || aside.host.get(i).is_some_and(Option::is_some);
+                held && buffer_moves(l) != moves
+            });
+        written <= aside.rows && !moved
+    }
+
     /// Starts the model cold for `prompt`, as `trim_kv(0)` does, except for the rows a state
     /// kept for `prompt` left in the resident cache: the layers that hold them cut their cache
     /// back to that state's length.

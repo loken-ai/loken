@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::membership::{Membership, NodeId, NodeState};
-use super::routing::{choose, NodeRates, RequestShape};
+use super::routing::{choose, NodeRates, PrefixAnswer, RequestShape};
 
 /// Policy. The fabric is discovered, so only these are configured.
 #[derive(Debug, Clone)]
@@ -397,7 +397,7 @@ impl Cluster {
         // What each peer answered when asked how much of this prompt it already holds. Asked
         // rather than derived: only the node that owns the model can tokenise for it and look
         // in its own cache, so the question travels instead of a hashing convention.
-        cached: &std::collections::HashMap<NodeId, u32>,
+        cached: &std::collections::HashMap<NodeId, PrefixAnswer>,
     ) -> Decision {
         // Every verdict says why, one line per request: a decision to stay home looks exactly
         // like a healthy cluster until it explains itself. At info, beside the hand-over it is
@@ -437,7 +437,7 @@ impl Cluster {
         req: &RequestShape,
         now_ms: u64,
         already_forwarded: bool,
-        cached: &std::collections::HashMap<NodeId, u32>,
+        cached: &std::collections::HashMap<NodeId, PrefixAnswer>,
     ) -> Decision {
         if !self.config.is_clustered() {
             return Decision::Local {
@@ -953,7 +953,7 @@ mod tests {
     }
 
     /// Nobody answered - every node priced as holding none of the prompt.
-    fn nothing_cached() -> std::collections::HashMap<NodeId, u32> {
+    fn nothing_cached() -> std::collections::HashMap<NodeId, PrefixAnswer> {
         std::collections::HashMap::new()
     }
 
@@ -1347,7 +1347,14 @@ mod tests {
             ..shape()
         };
         let answered = |here: u32, b: u32| {
-            HashMap::from([("self".to_string(), here), ("b".to_string(), b)])
+            let credit = |tokens| PrefixAnswer {
+                cached_tokens: tokens,
+                resident_shared_tokens: Some(tokens),
+            };
+            HashMap::from([
+                ("self".to_string(), credit(here)),
+                ("b".to_string(), credit(b)),
+            ])
         };
         let c = holding_x_beside(true, x_held);
         match c.decide(&y, 0, false, &answered(system, 0)) {
@@ -1364,6 +1371,28 @@ mod tests {
             c.decide(&y, 0, false, &answered(system, 0)),
             Decision::Local { .. }
         ));
+    }
+
+    /// The body a node sends on `/api/cluster/prefix` reads back as the answer it sent.
+    /// A body from a node that sends no shared count reads as its credit alone.
+    /// A body without a credit is no answer.
+    #[test]
+    fn a_prefix_answer_round_trips_through_its_body() {
+        let sent = PrefixAnswer {
+            cached_tokens: 40_000,
+            resident_shared_tokens: Some(2_000),
+        };
+        let body = serde_json::to_value(sent).unwrap();
+        assert_eq!(body["resident_shared_tokens"], 2_000);
+        assert_eq!(PrefixAnswer::parse(body), Some(sent));
+        assert_eq!(
+            PrefixAnswer::parse(serde_json::json!({ "cached_tokens": 40_000 })),
+            Some(PrefixAnswer {
+                cached_tokens: 40_000,
+                resident_shared_tokens: None,
+            })
+        );
+        assert_eq!(PrefixAnswer::parse(serde_json::json!({})), None);
     }
 
     /// A peer that stops gossiping leaves the table, and the request comes home rather than
@@ -1417,7 +1446,7 @@ impl Cluster {
         model: &str,
         prompt: &str,
         now_ms: u64,
-    ) -> HashMap<NodeId, u32> {
+    ) -> HashMap<NodeId, PrefixAnswer> {
         let mut out = HashMap::new();
         if !self.config.is_clustered() {
             return out;
@@ -1461,8 +1490,7 @@ impl Cluster {
                 )
                 .await
                 .ok()?;
-                let v: serde_json::Value = r.json().await.ok()?;
-                Some((node, v.get("cached_tokens")?.as_u64()? as u32))
+                Some((node, PrefixAnswer::parse(r.json().await.ok()?)?))
             }
         });
         for answer in futures::future::join_all(asks).await.into_iter().flatten() {

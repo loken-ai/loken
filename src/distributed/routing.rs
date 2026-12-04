@@ -41,6 +41,26 @@ pub struct RequestShape {
     pub yields: bool,
 }
 
+/// A node's answer to how much of a prompt it holds: the body of `/api/cluster/prefix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrefixAnswer {
+    /// Tokens of the prompt the node does not read again.
+    pub cached_tokens: u32,
+    /// Tokens the prompt shares with the sequence the node's resident cache holds.
+    /// Serving the prompt there keeps these rows of that sequence.
+    /// `None` from a node that does not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_shared_tokens: Option<u32>,
+}
+
+impl PrefixAnswer {
+    /// The answer a node sends in a body of `/api/cluster/prefix`.
+    /// `None` when the body carries no `cached_tokens`.
+    pub fn parse(body: serde_json::Value) -> Option<Self> {
+        serde_json::from_value(body).ok()
+    }
+}
+
 /// What a node is worth for one request, all of it derived from published state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeEstimate {
@@ -172,7 +192,7 @@ pub fn can_serve(state: &NodeState, model: &str) -> bool {
 /// new request roughly `1 - l` of itself. It is coarse, and it is measured rather than guessed,
 /// which is what matters - the alternative is a rule that cannot see a saturated node at all.
 ///
-/// `cached_tokens` is the node's answer to how much of the prompt it holds.
+/// `answer` is the node's answer to how much of the prompt it holds.
 /// `None` means the node did not answer.
 pub fn estimate(
     node: &NodeId,
@@ -180,23 +200,24 @@ pub fn estimate(
     rates: NodeRates,
     req: &RequestShape,
     rtt_ms: f64,
-    cached_tokens: Option<u32>,
+    answer: Option<PrefixAnswer>,
 ) -> NodeEstimate {
     // What the node says it already holds, never more than the prompt itself: a peer that
     // over-reports would win every request and then prefill from scratch anyway.
-    let hits = cached_tokens.unwrap_or(0).min(req.prompt_tokens) as usize;
+    let hits = answer.map_or(0, |a| a.cached_tokens.min(req.prompt_tokens)) as usize;
     // The node's resident cache holds one sequence of this model, a conversation's.
     // This request keeps the rows it shares with that sequence and writes over the rest.
-    // That conversation's next turn reads the rows written over again, at this node's rate.
+    // A kept copy brings back the rows it holds of that sequence.
+    // That conversation's next turn reads the rows neither keeps again, at this node's rate.
     //
+    // A node that does not say what the prompt shares with that sequence is priced on its
+    // credit.
     // A node that did not answer is charged nothing: the prompt may be that conversation's.
-    let displaced_tokens = cached_tokens.map_or(0, |held| {
-        state
-            .resident_tokens_by_model
-            .get(&req.model)
-            .copied()
-            .unwrap_or(0)
-            .saturating_sub(held)
+    let displaced_tokens = answer.map_or(0, |a| {
+        let of = |by_model: &HashMap<String, u32>| by_model.get(&req.model).copied().unwrap_or(0);
+        let copied = of(&state.resident_copied_by_model);
+        let shared = a.resident_shared_tokens.unwrap_or(a.cached_tokens);
+        of(&state.resident_tokens_by_model).saturating_sub(shared.max(copied))
     });
     let displaced_ms = f64::from(displaced_tokens) / rates.prefill_tok_per_s * 1000.0;
     let to_prefill = f64::from(req.prompt_tokens) - hits as f64;
@@ -278,7 +299,7 @@ pub fn choose(
     // absent from the map answered nothing and is priced as holding none of it - the safe
     // direction: it may be pleasantly surprised, never disappointed.
     // It is priced as writing over no conversation either.
-    cached: &HashMap<NodeId, u32>,
+    cached: &HashMap<NodeId, PrefixAnswer>,
     // Peers serving a penalty for a failed hand-over. Not a ranking input: a node that fails
     // quickly scores WELL, so the only honest treatment is to leave it out of the comparison.
     barred: &std::collections::HashSet<NodeId>,
@@ -432,9 +453,22 @@ mod tests {
         );
     }
 
-    /// What peers answered when asked how much of the prompt they hold.
-    fn cached(pairs: &[(&str, u32)]) -> HashMap<NodeId, u32> {
-        pairs.iter().map(|(n, v)| (n.to_string(), *v)).collect()
+    /// What peers answered when asked how much of the prompt they hold, each without the
+    /// tokens the prompt shares with its resident sequence.
+    fn cached(pairs: &[(&str, u32)]) -> HashMap<NodeId, PrefixAnswer> {
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), credit(*v)))
+            .collect()
+    }
+
+    /// An answer that credits `tokens` and does not say what the prompt shares with the
+    /// resident sequence.
+    fn credit(tokens: u32) -> PrefixAnswer {
+        PrefixAnswer {
+            cached_tokens: tokens,
+            resident_shared_tokens: None,
+        }
     }
 
     fn fast() -> NodeRates {
@@ -972,7 +1006,7 @@ mod tests {
         let m = members(&[("a", holding(x_held)), ("b", node(&["qwen3:8b"], 0.0, &[]))]);
         let rates = HashMap::from([("a".to_string(), fast()), ("b".to_string(), fast())]);
         let rtt = HashMap::from([("b".to_string(), 1.0)]);
-        let pick = |prompt: u32, held: &HashMap<NodeId, u32>| {
+        let pick = |prompt: u32, held: &HashMap<NodeId, PrefixAnswer>| {
             choose(
                 &"a".to_string(),
                 &m,
@@ -1000,7 +1034,7 @@ mod tests {
         let m = members(&[("a", holding(x_held)), ("b", holding(y_held))]);
         let rates = HashMap::from([("a".to_string(), fast()), ("b".to_string(), fast())]);
         let rtt = HashMap::from([("b".to_string(), 1.0)]);
-        let pick = |prompt: u32, held: &HashMap<NodeId, u32>| {
+        let pick = |prompt: u32, held: &HashMap<NodeId, PrefixAnswer>| {
             choose(
                 &"a".to_string(),
                 &m,
@@ -1044,6 +1078,100 @@ mod tests {
         assert_eq!(got.terms.displaced_tokens, 58_000);
     }
 
+    /// A request is charged only the rows of the resident sequence that no kept copy brings
+    /// back.
+    /// A sequence copied whole leaves its node free to take the request.
+    #[test]
+    fn rows_a_kept_copy_brings_back_are_not_charged() {
+        let (x_held, system) = (60_000, 2_000);
+        let copied = |tokens: u32| {
+            let mut state = holding(x_held);
+            state.resident_copied_by_model = HashMap::from([("qwen3:8b".to_string(), tokens)]);
+            state
+        };
+        let a = "a".to_string();
+        let charged = |state: &NodeState, held: u32| {
+            let got = estimate(&a, state, fast(), &req(30_000), 0.0, Some(credit(held)));
+            got.terms.displaced_tokens
+        };
+        assert_eq!(charged(&copied(x_held), system), 0);
+        assert_eq!(charged(&copied(50_000), system), 10_000);
+        assert_eq!(charged(&copied(50_000), 55_000), 5_000);
+        let m = members(&[("a", copied(x_held)), ("b", node(&["qwen3:8b"], 0.0, &[]))]);
+        let rates = HashMap::from([("a".to_string(), fast()), ("b".to_string(), fast())]);
+        let got = choose(
+            &"a".to_string(),
+            &m,
+            0,
+            &rates,
+            &HashMap::from([("b".to_string(), 1.0)]),
+            &req(30_000),
+            &cached(&[("a", system), ("b", 0)]),
+            &no_bar(),
+            &none_sent(),
+        )
+        .unwrap();
+        assert_eq!(got.node, "a", "a copied sequence sent the request away");
+    }
+
+    /// A prompt that resumes a kept state `z` on a node whose resident sequence is `x` keeps
+    /// only the rows the prompt shares with `x`.
+    /// It is charged the rest of `x`, less the rows a kept copy brings back.
+    /// That charge sends it to a free node.
+    #[test]
+    fn a_resumed_kept_state_is_charged_the_rows_of_the_resident_sequence_it_does_not_share() {
+        let (x_held, z_kept, common) = (60_000, 40_000, 2_000);
+        let answer = PrefixAnswer {
+            cached_tokens: z_kept,
+            resident_shared_tokens: Some(common),
+        };
+        let a = "a".to_string();
+        let charged = |state: &NodeState| {
+            let got = estimate(&a, state, fast(), &req(z_kept + 1_000), 0.0, Some(answer));
+            assert_eq!(
+                got.prefix_hits, z_kept as usize,
+                "the kept state lost its credit"
+            );
+            got.terms.displaced_tokens
+        };
+        assert_eq!(charged(&holding(x_held)), x_held - common);
+        let mut copied = holding(x_held);
+        copied.resident_copied_by_model = HashMap::from([("qwen3:8b".to_string(), 50_000)]);
+        assert_eq!(charged(&copied), x_held - 50_000);
+
+        let m = members(&[("a", holding(x_held)), ("b", node(&["qwen3:8b"], 0.0, &[]))]);
+        let rates = HashMap::from([("a".to_string(), fast()), ("b".to_string(), fast())]);
+        let got = choose(
+            &a,
+            &m,
+            0,
+            &rates,
+            &HashMap::from([("b".to_string(), 1.0)]),
+            &req(z_kept + 1_000),
+            &HashMap::from([("a".to_string(), answer), ("b".to_string(), credit(0))]),
+            &no_bar(),
+            &none_sent(),
+        )
+        .unwrap();
+        assert_eq!(got.node, "b", "the resumed state wrote over x on a");
+    }
+
+    /// A node that does not say what the prompt shares with its resident sequence is charged
+    /// that sequence less its credit, as before the count existed.
+    #[test]
+    fn a_node_without_the_shared_count_is_priced_on_its_credit() {
+        let (x_held, z_kept) = (60_000, 40_000);
+        let got = estimate(
+            &"a".to_string(),
+            &holding(x_held),
+            fast(),
+            &req(z_kept + 1_000),
+            0.0,
+            Some(credit(z_kept)),
+        );
+        assert_eq!(got.terms.displaced_tokens, x_held - z_kept);
+    }
+
     /// A node that did not answer is charged nothing for the sequence it holds: the prompt may
     /// be that sequence's next turn.
     #[test]
@@ -1051,7 +1179,14 @@ mod tests {
         let state = holding(60_000);
         let got = estimate(&"a".to_string(), &state, fast(), &req(30_000), 0.0, None);
         assert_eq!(got.terms.displaced_tokens, 0);
-        let got = estimate(&"a".to_string(), &state, fast(), &req(30_000), 0.0, Some(0));
+        let got = estimate(
+            &"a".to_string(),
+            &state,
+            fast(),
+            &req(30_000),
+            0.0,
+            Some(credit(0)),
+        );
         assert_eq!(got.terms.displaced_tokens, 60_000);
         assert!((got.terms.displaced_ms - 30_000.0).abs() < 1e-6);
     }

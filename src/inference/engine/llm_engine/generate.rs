@@ -47,6 +47,8 @@ impl LlmEngine {
         // request resumes into the gap. Clearing every entry is right rather than just
         // the global one - the cache is one resident KV, and it is gone for all of them.
         self.sessions.lock().await.clear();
+        // A routing ask finds nothing held once the model is gone.
+        *self.held_view.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // A speculative-decode DRAFT engine holds a whole second model. It was not
         // dropped here, so an engine that had ever drafted kept its drafter's
         // weights resident for the process lifetime - VRAM that no /api/ps entry
@@ -376,6 +378,7 @@ impl LlmEngine {
         let spec_engine = self.clone_for_spec();
         // In-memory global prompt cache (captured into the blocking closure).
         let sessions = self.sessions.clone();
+        let held_view = self.held_view.clone();
         // Owned: the meter is fed from inside the blocking closure, which cannot borrow self.
         let metered_model = self.config.model_id.clone();
         // A prompt read for a peer is not handed over: the peer that asked waits for it.
@@ -2386,6 +2389,12 @@ impl LlmEngine {
                     }
                 }
             }
+            // A routing ask reads what this request leaves in the caches.
+            super::stream::refresh_held_view(
+                &held_view,
+                state,
+                sessions.blocking_lock().get(GLOBAL_PROMPT_CACHE_KEY),
+            );
 
             // Decode output tokens
             // Token ids decode straight back to the text, so they are content too.

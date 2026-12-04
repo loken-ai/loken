@@ -863,3 +863,86 @@ fn a_kept_answer_leaves_the_next_turn_its_boundary_state_on_a_card() {
         }
     }
 }
+
+/// The tokens of `prompt` the states kept spare its read, as a routing ask counts them, with
+/// `resident` the sequence the resident cache holds.
+/// Every state listed with rows left in place passes the tests a restore makes.
+fn credited(m: &GenericHeteroTransformer, resident: &[u32], prompt: &[u32]) -> usize {
+    let kept = m.kept_prefixes(resident);
+    for k in kept.iter().filter(|k| !k.copied) {
+        assert_ne!(
+            m.rows_own_exactly(&k.tokens, k.kv_len),
+            Some(false),
+            "the state at token {} is listed with rows that are not its own",
+            k.kv_len
+        );
+    }
+    kept.iter().map(|k| k.covers(prompt)).max().unwrap_or(0)
+}
+
+/// A state whose rows stay in the cache is credited to a prompt while its rows are its own,
+/// and the credit is the tokens the prompt's read is spared.
+/// Rows set aside with no row written past them keep the state.
+/// An answer that writes past them, or a forward that writes over the rows without a cut,
+/// takes the credit away.
+#[test]
+fn a_kept_state_is_credited_while_its_rows_are_its_own() {
+    let f = Fixture::new("conv-kept-credit");
+    let mut b = GenericBackend(f.model());
+    let _room = RoomForStatesOnly::new();
+
+    let first = prompt(60);
+    request(&mut b, &first, 50);
+    let second = next_turn(&first, 50, 20, 3);
+    let credit = credited(&b.0, &first, &second);
+    assert_eq!(credit, 50, "the state at the boundary is credited");
+    let (_, n) = request(&mut b, &second, 60);
+    assert_eq!(second.len() - n, credit);
+
+    // A short request sets the first rows aside and writes no row past them.
+    let side = conversation(9, 12);
+    b.set_answer_tokens(5);
+    let (logits, _) = request(&mut b, &side, 11);
+    answer(&mut b, &side, &logits, 5);
+    b.set_answer_tokens(0);
+    let third = next_turn(&second, 60, 15, 5);
+    let credit = credited(&b.0, &side, &third);
+    assert_eq!(
+        credit, 60,
+        "the state whose rows were set aside is credited"
+    );
+    let (_, n) = request(&mut b, &third, 70);
+    assert_eq!(third.len() - n, credit);
+
+    // A short request whose answer writes past the rows set aside.
+    let side = conversation(4, 9);
+    b.set_answer_tokens(2);
+    let (logits, _) = request(&mut b, &side, 8);
+    answer(&mut b, &side, &logits, 40);
+    b.set_answer_tokens(0);
+    let fourth = next_turn(&third, 70, 10, 7);
+    assert_eq!(
+        credited(&b.0, &side, &fourth),
+        0,
+        "rows past those set aside were written"
+    );
+    let (_, n) = request(&mut b, &fourth, 75);
+    assert_eq!(n, fourth.len(), "the turn is read whole");
+
+    // A forward from position 0 writes over the rows without a cut.
+    let other = conversation(9, 90);
+    let x = Tensor::new(&other[..], &Device::Cpu)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap();
+    b.0.forward(&x, 0).unwrap();
+    assert!(b.0.keeps_rows_in_place(), "the state is still kept");
+    let fifth = next_turn(&fourth, 75, 10, 9);
+    assert_eq!(
+        credited(&b.0, &other, &fifth),
+        0,
+        "its rows were written over"
+    );
+    let (_, n) = request(&mut b, &fifth, 80);
+    assert_eq!(n, fifth.len(), "the turn is read whole");
+}

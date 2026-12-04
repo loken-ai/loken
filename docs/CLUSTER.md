@@ -69,9 +69,9 @@ Peers send no key, so a node with `require_auth` on refuses their polls.
 
 | Route | Request | Answer |
 |---|---|---|
-| `GET /api/cluster/state` | none | What this node publishes: `node_id`, `models` resident, `serves` (what it could load), `load`, `busy`, `lanes`, `devices`, `cards` (bytes each card admits whole), measured rates, `prefix_blocks`, the cost of a layer per model, the bytes its cards carry per model, the round trips it timed to its peers, and the tokens of the sequence its resident cache holds per model. |
+| `GET /api/cluster/state` | none | What this node publishes: `node_id`, `models` resident, `serves` (what it could load), `load`, `busy`, `lanes`, `devices`, `cards` (bytes each card admits whole), measured rates, `prefix_blocks`, the cost of a layer per model, the bytes its cards carry per model, the round trips it timed to its peers, the tokens of the sequence its resident cache holds per model, and how many of them a kept copy brings back. |
 | `GET /api/cluster/peers` | none | `clustered` and `peers`. Each peer has `node_id`, `endpoint`, `alive`, `phi`, `rtt_ms`, `is_self` and `state`. |
-| `POST /api/cluster/prefix` | `model`, `prompt` | `cached_tokens`: how many tokens of the prompt this node holds in its prefix cache. A model that is not resident answers 0. |
+| `POST /api/cluster/prefix` | `model`, `prompt` | `cached_tokens`: how many tokens of the prompt this node holds, in its resident cache or in a conversation state it keeps. `resident_shared_tokens`: how many tokens the prompt shares with the sequence its resident cache holds. A model that is not resident answers 0 for both. |
 | `POST /api/cluster/measure` | `model` | `card_ms`, `host_ms`, `card_bytes`: what a layer of the model costs on this node. A head that plans the cut of a dense model asks it of a peer that has no cost for the model yet. |
 | `POST /api/cluster/prefill` | `model`, `prompt` | `application/octet-stream`: the KV cache after reading the prompt, which the asking node imports and decodes from. A node whose `Accept` names `application/vnd.loken.prefill-stream` gets lines of JSON instead: `done` and `total` as the reading goes, then `handover` with the byte length of the KV cache that follows. A failed reading sends `error`. |
 | `POST /api/cluster/manifest` | `model` | The manifest of an Ollama model this node lists. A model it does not list answers `404`. |
@@ -128,7 +128,11 @@ flowchart TD
    The deciding node answers for itself as its peers do.
    A node's resident cache holds the sequence of one conversation.
    A request that shares fewer tokens with that sequence writes over the rest of its rows.
-   The estimate adds the time that node takes to read those rows again, at its prefill rate.
+   A request that resumes another kept state shares only the tokens both begin with.
+   A kept copy of that sequence brings back the rows it holds.
+   The estimate adds the time that node takes to read the other rows again, at its prefill rate.
+   While a node serves a request, it answers from what its last request left in its caches.
+   A node that answers without `resident_shared_tokens` is priced as sharing its `cached_tokens` with that sequence.
    A node that does not answer on `/api/cluster/prefix` before the deadline is charged nothing for it.
 6. The lowest estimate wins.
    A peer that failed a hand-over is out for 10 gossip intervals.

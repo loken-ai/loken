@@ -809,6 +809,7 @@ impl LlmEngine {
         let model_state = self.model_state.clone();
         let drawn_logprobs = params.drawn_logprobs.clone();
         let sessions = self.sessions.clone();
+        let held_view = self.held_view.clone();
         let session_id = params.session_id.clone();
         let cache_scope = params.cache_scope;
         let config = self.config.clone();
@@ -3446,26 +3447,23 @@ impl LlmEngine {
                             _ => (None, 0),
                         }
                     };
+                    let resident = SessionState {
+                        tokens: full.clone(),
+                        model_name,
+                        kv_len: pos,
+                        image_hash,
+                        image_prefix_len,
+                        scope: cache_scope,
+                    };
                     let mut sess_guard = sessions.blocking_lock();
-                    {
-                        // Mirror the resident KV for sessionless prefix reuse.
-                        sess_guard.insert(
-                            GLOBAL_PROMPT_CACHE_KEY.to_string(),
-                            SessionState {
-                                tokens: full.clone(),
-                                model_name,
-                                kv_len: pos,
-                                image_hash,
-                                image_prefix_len,
-                                scope: cache_scope,
-                            },
-                        );
-                    }
+                    // Mirror the resident KV for sessionless prefix reuse.
+                    // MEMORY: bounded by the context of the model: 4 bytes a token.
+                    sess_guard.insert(GLOBAL_PROMPT_CACHE_KEY.to_string(), resident.clone());
                     // Never two locks at once: the sessions table is released before the
                     // model is taken.
                     drop(sess_guard);
+                    let mut g = model_state.blocking_lock();
                     if image_hash.is_none() {
-                        let mut g = model_state.blocking_lock();
                         if let Some(s) = g.as_mut() {
                             s.model.set_cache_scope(cache_scope);
                             // A copy off the cards serves a peer, which asks without a stream.
@@ -3488,6 +3486,10 @@ impl LlmEngine {
                                 }
                             }
                         }
+                    }
+                    // A routing ask reads what this request leaves in the caches.
+                    if let Some(s) = g.as_ref() {
+                        refresh_held_view(&held_view, s, Some(&resident));
                     }
                 }
             }
@@ -3514,34 +3516,30 @@ impl LlmEngine {
     ///
     /// `None` when the model is not resident - the caller must read that as "holds nothing",
     /// never as zero-because-measured.
-    pub async fn cached_prompt_tokens(&self, model_name: &str, prompt: &str) -> Option<usize> {
-        let guard = self.model_state.lock().await;
-        let state = guard.as_ref()?;
-        let encoding = super::encode_prompt(&state.tokenizer, prompt).ok()?;
-        let tokens: Vec<u32> = encoding.get_ids().to_vec();
-        let sessions = self.sessions.lock().await;
-        let Some(s) = sessions.get(GLOBAL_PROMPT_CACHE_KEY) else {
-            tracing::debug!("cluster prefix: no resident session to compare against");
-            return Some(0);
-        };
-        // The resident prompt answers only the caller that wrote it.
-        if s.scope != crate::inference::engine::cache_scope::CacheScope::current() {
-            return Some(0);
-        }
-        // The session records the engine's own name for the model; a peer asks with the name
-        // it was given. They are the same string today and a mismatch would silently answer
-        // "nothing cached" forever, so it is logged rather than assumed.
-        if s.model_name != model_name {
+    ///
+    /// The answer counts the resident sequence and every kept state the prompt resumes.
+    /// It also counts the tokens the prompt shares with the resident sequence.
+    /// It reads the view the last request left.
+    /// A request holding the model does not delay it.
+    pub async fn cached_prompt_tokens(&self, model_name: &str, prompt: &str) -> Option<PromptHeld> {
+        let view = self.routing_view()?;
+        let encoding = super::encode_prompt(&view.tokenizer, prompt).ok()?;
+        // The engine records its own name for the model; a peer asks with the name it was
+        // given.
+        // A mismatch would answer "nothing cached" forever, so it is logged.
+        if view.model_name != model_name {
             tracing::debug!(
-                "cluster prefix: resident session is for '{}', asked about '{model_name}'",
-                s.model_name
+                "cluster prefix: the caches hold '{}', asked about '{model_name}'",
+                view.model_name
             );
-            return Some(0);
+            return Some(PromptHeld::default());
         }
-        if s.image_hash.is_some() {
-            return Some(0);
-        }
-        Some(reusable_prefix(&s.tokens, &tokens, s.kv_len))
+        // What is held answers only the caller that wrote it.
+        Some(view.held(
+            encoding.get_ids(),
+            crate::inference::engine::cache_scope::CacheScope::current(),
+            std::time::Instant::now(),
+        ))
     }
 
     /// What has to agree between a target and its drafter: the id of every ordinary piece.
@@ -3718,6 +3716,123 @@ fn prepend_message(
         }
     });
     rx
+}
+
+/// What a routing ask reads of an engine's caches: the tokeniser, the sequence the resident
+/// cache holds and the states kept beside it.
+/// The engine makes it anew at the end of each request.
+/// An ask that finds a model loaded with no view, and the model free, makes it.
+/// An ask reads it without waiting for the model.
+pub(crate) struct HeldView {
+    tokenizer: std::sync::Arc<tokenizers::Tokenizer>,
+    model_name: String,
+    /// The sequence the resident cache holds; `None` when it holds none.
+    resident: Option<HeldResident>,
+    kept: Vec<crate::inference::generic_transformer::KeptPrefix>,
+}
+
+/// The sequence the resident cache holds, as a [`HeldView`] keeps it.
+struct HeldResident {
+    /// Its tokens up to the rows the cache holds; empty when its rows begin with an image's or
+    /// a clip's, which no text prompt shares.
+    // MEMORY: bounded by the context of the model: 4 bytes a token.
+    tokens: Vec<u32>,
+    /// The rows the cache holds.
+    kv_len: usize,
+    /// The caller whose prompt it holds.
+    scope: crate::inference::engine::cache_scope::CacheScope,
+}
+
+/// What the caches of an engine hold of a prompt, as a routing ask reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PromptHeld {
+    /// Tokens of the prompt the engine does not read again.
+    /// It is the longest run the resident sequence shares with the prompt, or the longest kept
+    /// state the prompt resumes.
+    pub tokens: usize,
+    /// Tokens the prompt shares with the resident sequence.
+    /// Serving the prompt keeps these rows of that sequence.
+    /// A resident sequence of another caller shares none.
+    pub resident_shared: usize,
+}
+
+/// Where an engine keeps its [`HeldView`]: the lock is held only to take or replace it.
+pub(crate) type HeldSlot = Arc<std::sync::Mutex<Option<Arc<HeldView>>>>;
+
+impl HeldView {
+    /// The view of `state`, whose resident cache holds `resident`.
+    pub(super) fn of(state: &LoadedModelState, resident: Option<&SessionState>) -> Self {
+        let resident = resident
+            .filter(|s| s.model_name == state.name && s.kv_len > 0 && !s.tokens.is_empty())
+            .map(|s| HeldResident {
+                tokens: match s.image_hash {
+                    Some(_) => Vec::new(),
+                    // MEMORY: bounded by the context of the model: 4 bytes a token.
+                    None => s.tokens[..s.kv_len.min(s.tokens.len())].to_vec(),
+                },
+                kv_len: s.kv_len,
+                scope: s.scope,
+            });
+        let rows_of = resident.as_ref().map_or(&[][..], |r| r.tokens.as_slice());
+        let kept = state.model.kept_prefixes(rows_of);
+        Self {
+            tokenizer: state.tokenizer.clone(),
+            model_name: state.name.clone(),
+            resident,
+            kept,
+        }
+    }
+
+    /// What the caches hold of `prompt` for caller `scope` at `now`.
+    pub(super) fn held(
+        &self,
+        prompt: &[u32],
+        scope: crate::inference::engine::cache_scope::CacheScope,
+        now: std::time::Instant,
+    ) -> PromptHeld {
+        let resident = self
+            .resident
+            .as_ref()
+            .filter(|r| r.scope == scope)
+            .map_or(0, |r| reusable_prefix(&r.tokens, prompt, r.kv_len));
+        let kept = self
+            .kept
+            .iter()
+            .filter(|k| k.scope == scope && k.alive_at(now))
+            .map(|k| k.covers(prompt))
+            .max()
+            .unwrap_or(0);
+        PromptHeld {
+            tokens: resident.max(kept),
+            resident_shared: resident,
+        }
+    }
+
+    /// The rows the resident cache holds at `now`, and how many of them a kept copy brings
+    /// back to the conversation that wrote them.
+    pub(super) fn resident_rows(&self, now: std::time::Instant) -> (usize, usize) {
+        let Some(r) = self.resident.as_ref() else {
+            return (0, 0);
+        };
+        let copied = self
+            .kept
+            .iter()
+            .filter(|k| k.copied && k.scope == r.scope && k.alive_at(now))
+            .map(|k| k.covers(&r.tokens))
+            .max()
+            .unwrap_or(0);
+        (r.kv_len, copied.min(r.kv_len))
+    }
+}
+
+/// Makes anew in `slot` the view of `state`, whose resident cache holds `resident`.
+pub(super) fn refresh_held_view(
+    slot: &HeldSlot,
+    state: &LoadedModelState,
+    resident: Option<&SessionState>,
+) {
+    let view = Arc::new(HeldView::of(state, resident));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
 }
 
 #[cfg(test)]
@@ -3955,5 +4070,176 @@ mod tests {
             resumed(vec![Err(GROWTH.into())]),
         );
         assert_eq!(all(rx).await, vec![Err(GROWTH.into())]);
+    }
+}
+
+#[cfg(test)]
+mod held_view_tests {
+    use super::{HeldResident, HeldView, PromptHeld};
+    use crate::inference::engine::cache_scope::CacheScope;
+    use crate::inference::engine::InferenceEngine;
+    use crate::inference::generic_transformer::KeptPrefix;
+    use std::sync::Arc;
+
+    /// A tokeniser that reads the word `t<i>` as token `i`.
+    fn words() -> Arc<tokenizers::Tokenizer> {
+        let vocab: ahash::AHashMap<String, u32> = (0..512).map(|i| (format!("t{i}"), i)).collect();
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("t0".into())
+            .build()
+            .unwrap();
+        let mut tokenizer = tokenizers::Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace {}));
+        Arc::new(tokenizer)
+    }
+
+    /// The text [`words`] reads as `tokens`.
+    fn text(tokens: &[u32]) -> String {
+        tokens
+            .iter()
+            .map(|t| format!("t{t}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// `n` tokens that begin with `first`.
+    fn conversation(first: u32, n: usize) -> Vec<u32> {
+        (0..n as u32).map(|i| first + i).collect()
+    }
+
+    /// A state kept for `tokens`, resumed whole, of the common caller.
+    fn kept(tokens: &[u32], copied: bool) -> KeptPrefix {
+        KeptPrefix {
+            tokens: tokens.to_vec(),
+            kv_len: tokens.len(),
+            whole: true,
+            logits: false,
+            copied,
+            scope: CacheScope::COMMON,
+            expires: None,
+        }
+    }
+
+    /// A view of model `m` whose resident cache holds `resident`, beside the states `kept`.
+    fn view(resident: &[u32], kept: Vec<KeptPrefix>) -> HeldView {
+        HeldView {
+            tokenizer: words(),
+            model_name: "m".into(),
+            resident: Some(HeldResident {
+                tokens: resident.to_vec(),
+                kv_len: resident.len(),
+                scope: CacheScope::COMMON,
+            }),
+            kept,
+        }
+    }
+
+    /// A conversation whose state is kept beside another conversation's resident sequence is
+    /// credited the tokens of that state.
+    /// A state of another caller, or past its lease, is credited nothing.
+    #[test]
+    fn a_kept_state_the_prompt_resumes_is_credited() {
+        let x = conversation(10, 60);
+        let y = conversation(200, 30);
+        let now = std::time::Instant::now();
+        let mut next_x = x.clone();
+        next_x.extend(conversation(300, 20));
+        let v = view(&y, vec![kept(&x, false)]);
+        let common = CacheScope::COMMON;
+        assert_eq!(v.held(&next_x, common, now).tokens, 60);
+        assert_eq!(
+            v.held(&y, common, now).tokens,
+            30,
+            "the resident sequence still counts"
+        );
+
+        let mut other = kept(&x, false);
+        other.scope = CacheScope::of_key("someone else");
+        let v = view(&y, vec![other]);
+        assert_eq!(v.held(&next_x, common, now).tokens, 0);
+
+        let mut past = kept(&x, false);
+        past.expires = Some(now);
+        let v = view(&y, vec![past]);
+        assert_eq!(v.held(&next_x, common, now).tokens, 0);
+    }
+
+    /// A prompt that resumes a kept state `z` beside the resident sequence `x` is credited `z`.
+    /// It shares with `x` only the tokens both begin with.
+    /// A resident sequence of another caller shares none.
+    #[test]
+    fn a_resumed_kept_state_shares_with_the_resident_sequence_only_their_common_prefix() {
+        let system = conversation(1, 8);
+        let mut x = system.clone();
+        x.extend(conversation(100, 52));
+        let mut z = system.clone();
+        z.extend(conversation(300, 32));
+        let mut next_z = z.clone();
+        next_z.extend(conversation(400, 10));
+        let now = std::time::Instant::now();
+        let common = CacheScope::COMMON;
+        let v = view(&x, vec![kept(&z, true)]);
+        assert_eq!(
+            v.held(&next_z, common, now),
+            PromptHeld {
+                tokens: z.len(),
+                resident_shared: system.len(),
+            }
+        );
+        let mut next_x = x.clone();
+        next_x.extend(conversation(400, 10));
+        assert_eq!(
+            v.held(&next_x, common, now),
+            PromptHeld {
+                tokens: x.len(),
+                resident_shared: x.len(),
+            }
+        );
+        let mut theirs = view(&x, Vec::new());
+        theirs.resident.as_mut().unwrap().scope = CacheScope::of_key("someone else");
+        assert_eq!(theirs.held(&next_x, common, now), PromptHeld::default());
+    }
+
+    /// The rows of the resident sequence a kept copy holds are published as brought back.
+    /// A state that left its rows in the resident cache brings none back.
+    #[test]
+    fn a_copy_of_the_resident_sequence_brings_its_rows_back() {
+        let x = conversation(10, 60);
+        let now = std::time::Instant::now();
+        assert_eq!(
+            view(&x, vec![kept(&x[..50], true)]).resident_rows(now),
+            (60, 50)
+        );
+        assert_eq!(
+            view(&x, vec![kept(&x[..50], false)]).resident_rows(now),
+            (60, 0)
+        );
+        assert_eq!(view(&x, Vec::new()).resident_rows(now), (60, 0));
+    }
+
+    /// An ask made while a request holds the model is answered from the view the last request
+    /// left, before the deadline of an ask.
+    #[tokio::test]
+    async fn an_ask_is_answered_while_a_generation_holds_the_model() {
+        let x = conversation(10, 60);
+        let y = conversation(200, 30);
+        let engine = super::LlmEngine::new();
+        *engine.held_view.lock().unwrap() = Some(Arc::new(view(&y, vec![kept(&x, false)])));
+        let _generation = engine.model_state.lock().await;
+        let mut next_x = x.clone();
+        next_x.extend(conversation(300, 20));
+        let answer = tokio::time::timeout(
+            crate::distributed::cluster::PREFIX_ASK_DEADLINE,
+            engine.cached_prompt_tokens("m", &text(&next_x)),
+        )
+        .await;
+        assert_eq!(
+            answer.expect("the ask waited for the model"),
+            Some(PromptHeld {
+                tokens: 60,
+                resident_shared: 0,
+            })
+        );
     }
 }

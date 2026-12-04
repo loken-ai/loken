@@ -1225,6 +1225,15 @@ pub(crate) trait ModelBackend: Send {
     fn best_kv_snapshot(&self, _prompt: &[u32]) -> Option<(usize, usize)> {
         None
     }
+    /// The states kept for this model's conversations that a prompt can resume, read without
+    /// their rows; `resident` is the sequence whose rows the resident cache holds.
+    /// Default: none kept.
+    fn kept_prefixes(
+        &self,
+        _resident: &[u32],
+    ) -> Vec<crate::inference::generic_transformer::KeptPrefix> {
+        Vec::new()
+    }
     fn restore_kv_snapshot(&mut self, _index: usize) -> crate::tensor::Result<(Vec<u32>, usize)> {
         Err(crate::tensor::Error::msg(
             "kv snapshots: unsupported backend".to_string(),
@@ -3010,6 +3019,12 @@ impl ModelBackend for GenericBackend {
     }
     fn best_kv_snapshot(&self, prompt: &[u32]) -> Option<(usize, usize)> {
         self.0.best_kv_snapshot(prompt)
+    }
+    fn kept_prefixes(
+        &self,
+        resident: &[u32],
+    ) -> Vec<crate::inference::generic_transformer::KeptPrefix> {
+        self.0.kept_prefixes(resident)
     }
     fn restore_kv_snapshot(&mut self, index: usize) -> crate::tensor::Result<(Vec<u32>, usize)> {
         self.0.restore_kv_snapshot(index)

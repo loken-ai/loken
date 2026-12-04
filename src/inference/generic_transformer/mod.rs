@@ -898,6 +898,62 @@ pub struct NgramModel {
     pub before: Option<(usize, ngram::NgramHistory)>,
 }
 
+/// A conversation state a prompt can resume, as a routing ask reads it: its tokens and how it
+/// is resumed, without its rows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeptPrefix {
+    /// The tokens of the prompt it was kept for.
+    // MEMORY: bounded by the states kept: 4 bytes a token of each, beside the rows it holds.
+    pub tokens: Vec<u32>,
+    /// The rows it brings back.
+    pub kv_len: usize,
+    /// Whether only a prompt that begins with all its tokens resumes it.
+    /// Otherwise a prompt resumes the tokens it shares with it.
+    pub whole: bool,
+    /// Whether it holds the logits of its last token.
+    pub logits: bool,
+    /// Whether it holds a copy of every row it brings back, so a prompt that writes over the
+    /// resident cache leaves it whole.
+    pub copied: bool,
+    /// The caller whose prompt it holds.
+    pub scope: crate::inference::engine::cache_scope::CacheScope,
+    /// When its lease runs out; `None` for a state kept without a lease.
+    pub expires: Option<std::time::Instant>,
+}
+
+impl KeptPrefix {
+    /// The tokens of `prompt` this state spares reading: 0 when `prompt` does not resume it.
+    /// A whole state is resumed by a prompt that begins with all its tokens and goes on past
+    /// them, unless it holds the logits of its last token.
+    pub fn covers(&self, prompt: &[u32]) -> usize {
+        match self.whole {
+            true => {
+                let resumes = prompt.starts_with(&self.tokens)
+                    && (self.logits || self.tokens.len() < prompt.len());
+                if resumes {
+                    self.kv_len
+                } else {
+                    0
+                }
+            }
+            false => {
+                let shared = self
+                    .tokens
+                    .iter()
+                    .zip(prompt)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                shared.min(self.kv_len)
+            }
+        }
+    }
+
+    /// Whether the lease of this state still runs at `now`.
+    pub fn alive_at(&self, now: std::time::Instant) -> bool {
+        self.expires.is_none_or(|at| now < at)
+    }
+}
+
 /// A resident sequence copied aside: its tokens and every layer's KV, taken after a
 /// request so a later one can resume from it instead of prefilling.
 pub struct KvSnapshot {

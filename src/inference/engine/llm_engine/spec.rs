@@ -35,6 +35,7 @@ impl LlmEngine {
             planned_kv: self.planned_kv.clone(),
             prefill_row_bytes: self.prefill_row_bytes.clone(),
             pace: self.pace.clone(),
+            held_view: self.held_view.clone(),
         }
     }
 }

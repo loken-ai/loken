@@ -29,6 +29,8 @@ struct Resident<'a> {
     pace: &'a super::pace::Pace,
     /// The tokens the request's answer is expected to write.
     answer_tokens: usize,
+    /// What a routing ask reads of the caches.
+    held_view: &'a super::stream::HeldSlot,
 }
 
 /// The grammar a sequential decode holds its tokens to.
@@ -438,6 +440,14 @@ fn decode_on_selection(
     if shares_rows {
         leave_resident(state, &resident, tokens.clone(), pos, scope);
     }
+    // A routing ask reads what this request leaves in the caches.
+    let sessions = resident.sessions.blocking_lock();
+    super::stream::refresh_held_view(
+        resident.held_view,
+        state,
+        sessions.get(GLOBAL_PROMPT_CACHE_KEY),
+    );
+    drop(sessions);
     Ok(GenerationResult {
         text,
         tokens,
@@ -618,6 +628,7 @@ impl LlmEngine {
     ) -> Result<GenerationResult, Box<dyn std::error::Error>> {
         let model_state = self.model_state.clone();
         let sessions = self.sessions.clone();
+        let held_view = self.held_view.clone();
         let kv_disk = self.kv_disk.clone();
         let config = self.config.clone();
         let pace = self.pace.clone();
@@ -646,6 +657,7 @@ impl LlmEngine {
                     model_state: &model_state,
                     pace: &pace,
                     answer_tokens,
+                    held_view: &held_view,
                 },
                 Outlet {
                     text: &mut |_| true,
@@ -677,6 +689,7 @@ impl LlmEngine {
         }
         let model_state = self.model_state.clone();
         let sessions = self.sessions.clone();
+        let held_view = self.held_view.clone();
         let kv_disk = self.kv_disk.clone();
         let config = self.config.clone();
         let pace = self.pace.clone();
@@ -708,6 +721,7 @@ impl LlmEngine {
                     model_state: &model_state,
                     pace: &pace,
                     answer_tokens,
+                    held_view: &held_view,
                 },
                 Outlet {
                     text: &mut |piece| tx.blocking_send(Ok(piece)).is_ok(),

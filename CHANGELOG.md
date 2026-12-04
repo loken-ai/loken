@@ -56,6 +56,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 ### Fixed
 
 - API: keep the space where a continued assistant message meets its continuation.
+- Cluster: send a conversation to the node that keeps its state, even while it serves.
 - Cluster: send a conversation to a node where it writes over no other one's cache.
 - Serving: read a long prompt without buffers that grow with its whole length.
 - Cluster: let a peer never measured on a model serve it while every lane here is busy.

@@ -281,6 +281,8 @@ pub struct LlmEngine {
     prefill_row_bytes: Arc<std::sync::atomic::AtomicU64>,
     /// Pace tracking: decode rate, expected end times for running requests.
     pace: std::sync::Arc<pace::Pace>,
+    /// What a routing ask reads of the caches without waiting for the model.
+    held_view: stream::HeldSlot,
 }
 
 impl InferenceEngine for LlmEngine {
@@ -310,6 +312,7 @@ impl InferenceEngine for LlmEngine {
             draft_length: Arc::default(),
             pld_cost: Arc::default(),
             pace: Default::default(),
+            held_view: Arc::default(),
         }
     }
 
@@ -374,6 +377,7 @@ impl LlmEngine {
             draft_length: Arc::default(),
             pld_cost: Arc::default(),
             pace: Default::default(),
+            held_view: Arc::default(),
         }
     }
 
@@ -979,15 +983,45 @@ impl LlmEngine {
             .is_some_and(|s| !s.tokens.is_empty())
     }
 
-    /// Tokens of the sequence the resident key-value cache holds, 0 when it holds none.
-    /// A request that shares fewer tokens with it writes over the rest of its rows.
-    pub async fn resident_tokens(&self) -> usize {
-        self.sessions
+    /// The rows of the sequence the resident key-value cache holds, 0 when it holds none, and
+    /// how many of them a kept copy brings back to the conversation that wrote them.
+    /// A request that shares fewer tokens with that sequence writes over the rest of its rows.
+    pub fn resident_tokens(&self) -> (usize, usize) {
+        self.routing_view()
+            .map_or((0, 0), |v| v.resident_rows(std::time::Instant::now()))
+    }
+
+    /// What a routing ask reads of the caches: the view the last request left.
+    /// A model loaded since no request ended has its view made here, when the model is free.
+    /// `None` when no model is loaded.
+    /// It never waits for the model.
+    pub(crate) fn routing_view(&self) -> Option<Arc<stream::HeldView>> {
+        let left = self
+            .held_view
             .lock()
-            .await
-            .get(GLOBAL_PROMPT_CACHE_KEY)
-            .filter(|s| !s.tokens.is_empty())
-            .map_or(0, |s| s.kv_len)
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Ok(guard) = self.model_state.try_lock() else {
+            return left;
+        };
+        let Some(state) = guard.as_ref() else {
+            *self.held_view.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return None;
+        };
+        if left.is_some() {
+            return left;
+        }
+        if let Ok(sessions) = self.sessions.try_lock() {
+            stream::refresh_held_view(
+                &self.held_view,
+                state,
+                sessions.get(GLOBAL_PROMPT_CACHE_KEY),
+            );
+        }
+        self.held_view
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub async fn get_last_error(&self) -> Option<String> {

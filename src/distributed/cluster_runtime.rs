@@ -71,6 +71,10 @@ pub struct PeerReport {
     /// Defaulted so a peer that publishes none still parses.
     #[serde(default)]
     pub resident_tokens_by_model: HashMap<String, u32>,
+    /// Per model, the tokens of that sequence a kept copy brings back; see `NodeState`.
+    /// Defaulted so a peer that publishes none still parses.
+    #[serde(default)]
+    pub resident_copied_by_model: HashMap<String, u32>,
 }
 
 impl PeerReport {
@@ -103,6 +107,7 @@ impl PeerReport {
             card_bytes_by_model: self.card_bytes_by_model,
             peer_rtt_ms: self.peer_rtt_ms,
             resident_tokens_by_model: self.resident_tokens_by_model,
+            resident_copied_by_model: self.resident_copied_by_model,
         };
         (self.node_id, state, rates)
     }
@@ -353,6 +358,7 @@ mod tests {
             card_bytes_by_model: HashMap::new(),
             peer_rtt_ms: HashMap::new(),
             resident_tokens_by_model: HashMap::new(),
+            resident_copied_by_model: HashMap::new(),
         };
         let (_, _, rates) = r.split();
         assert!(rates.prefill_tok_per_s > 0.0);
@@ -383,6 +389,7 @@ mod tests {
             card_bytes_by_model: HashMap::new(),
             peer_rtt_ms: HashMap::new(),
             resident_tokens_by_model: HashMap::new(),
+            resident_copied_by_model: HashMap::new(),
         };
         let (id, state, rates) = r.split();
         assert_eq!(id, "gpu-b");
@@ -424,6 +431,7 @@ mod tests {
             card_bytes_by_model: HashMap::new(),
             peer_rtt_ms: HashMap::new(),
             resident_tokens_by_model: HashMap::from([("m".to_string(), 75194)]),
+            resident_copied_by_model: HashMap::from([("m".to_string(), 75000)]),
         };
         let s = serde_json::to_string(&r).unwrap();
         let back: PeerReport = serde_json::from_str(&s).unwrap();
@@ -434,6 +442,11 @@ mod tests {
             state.resident_tokens_by_model.get("m"),
             Some(&75194),
             "the resident sequence did not reach the routing table"
+        );
+        assert_eq!(
+            state.resident_copied_by_model.get("m"),
+            Some(&75000),
+            "the copy of the resident sequence did not reach the routing table"
         );
     }
 }

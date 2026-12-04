@@ -1411,11 +1411,16 @@ impl APIServer {
         engine.holds_a_conversation().await
     }
 
-    /// Per model loaded, the tokens of the sequence its resident cache holds.
-    /// A model whose resident cache holds no sequence is left out.
+    /// Per model loaded, the tokens of the sequence its resident cache holds, and the tokens of
+    /// it a kept copy brings back.
+    /// A model whose resident cache holds no sequence is left out of the first.
+    /// A model whose sequence no copy brings back is left out of the second.
     pub(crate) async fn resident_tokens_by_model(
         &self,
-    ) -> std::collections::HashMap<String, u32> {
+    ) -> (
+        std::collections::HashMap<String, u32>,
+        std::collections::HashMap<String, u32>,
+    ) {
         let engines: Vec<(String, Arc<LlmEngine>)> = self
             .engines
             .read()
@@ -1423,14 +1428,19 @@ impl APIServer {
             .iter()
             .map(|e| (e.model_id.clone(), e.engine.clone()))
             .collect();
-        let mut out = std::collections::HashMap::new();
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let mut resident = std::collections::HashMap::new();
+        let mut copied = std::collections::HashMap::new();
         for (model, engine) in engines {
-            let held = engine.resident_tokens().await;
+            let (held, copy) = engine.resident_tokens();
             if held > 0 {
-                out.insert(model, u32::try_from(held).unwrap_or(u32::MAX));
+                resident.insert(model.clone(), count(held));
+            }
+            if copy > 0 {
+                copied.insert(model, count(copy));
             }
         }
-        out
+        (resident, copied)
     }
 
     pub(crate) async fn get_engine(&self, model_id: &str) -> Result<Arc<LlmEngine>, ApiError> {

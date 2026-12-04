@@ -866,10 +866,7 @@ pub(crate) async fn route_to_holder(
     )
     .await;
     if let Ok(Some(held)) = own {
-        cached.insert(
-            cluster.config.node_id.clone(),
-            u32::try_from(held).unwrap_or(u32::MAX),
-        );
+        cached.insert(cluster.config.node_id.clone(), held);
     }
     let decision = cluster.decide(&shape, now, already_forwarded, &cached);
     let crate::distributed::cluster::Decision::Forward { peer, url, reason } = decision else {
@@ -1430,11 +1427,16 @@ impl APIServer {
         self.cluster = Some(cluster);
     }
 
-    /// How much of `prompt` this node holds for `model`, in tokens.
+    /// How much of `prompt` this node holds for `model`, in tokens, and how many tokens it
+    /// shares with the sequence the resident cache holds.
     ///
     /// Only the engine holding the model can answer: the tokeniser is its own, and so is the
     /// cache. `None` from the engine means not resident, which the caller reads as none.
-    pub(crate) async fn cached_prompt_tokens(&self, model: &str, prompt: &str) -> Option<usize> {
+    pub(crate) async fn cached_prompt_tokens(
+        &self,
+        model: &str,
+        prompt: &str,
+    ) -> Option<crate::distributed::routing::PrefixAnswer> {
         // The template first: the session holds the tokens the generation path prefilled, and
         // that path templates the prompt unless the caller asked for raw. Comparing against the
         // bare text diverges at token zero and answers zero forever.
@@ -1442,7 +1444,12 @@ impl APIServer {
             super::handlers::ollama::templated_prompt(self, model, prompt, None, None, false).await;
         let engines = self.engines.read().await;
         let entry = engines.iter().find(|e| e.model_id == model)?;
-        entry.engine.cached_prompt_tokens(model, &templated).await
+        let held = entry.engine.cached_prompt_tokens(model, &templated).await?;
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        Some(crate::distributed::routing::PrefixAnswer {
+            cached_tokens: count(held.tokens),
+            resident_shared_tokens: Some(count(held.resident_shared)),
+        })
     }
 
     /// The endpoints of the peers that list `model_id`, the nearest first: where a pull of an
@@ -1575,6 +1582,8 @@ impl APIServer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // What the resident caches hold, and what a kept copy of it brings back.
+        let (resident, copied) = self.resident_tokens_by_model().await;
         crate::distributed::cluster_runtime::PeerReport {
             node_id,
             models,
@@ -1638,7 +1647,8 @@ impl APIServer {
                 .as_ref()
                 .map(|c| c.measured_rtts())
                 .unwrap_or_default(),
-            resident_tokens_by_model: self.resident_tokens_by_model().await,
+            resident_tokens_by_model: resident,
+            resident_copied_by_model: copied,
             prefill_tok_per_s: rates.prefill_tok_per_s,
             decode_tok_per_s: rates.decode_tok_per_s,
             model_load_s: rates.model_load_s,

@@ -1271,7 +1271,7 @@ pub(crate) async fn cluster_state(
 pub(crate) async fn cluster_prefix(
     State(state): State<APIServer>,
     Json(body): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<crate::distributed::routing::PrefixAnswer>, ApiError> {
     let model = body
         .get("model")
         .and_then(|v| v.as_str())
@@ -1280,8 +1280,14 @@ pub(crate) async fn cluster_prefix(
         .get("prompt")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let cached = state.cached_prompt_tokens(model, prompt).await.unwrap_or(0);
-    Ok(Json(serde_json::json!({ "cached_tokens": cached })))
+    // A model not resident here holds none of the prompt and no sequence to share with it.
+    let answer = state.cached_prompt_tokens(model, prompt).await.unwrap_or(
+        crate::distributed::routing::PrefixAnswer {
+            cached_tokens: 0,
+            resident_shared_tokens: Some(0),
+        },
+    );
+    Ok(Json(answer))
 }
 
 #[cfg(test)]

@@ -68,6 +68,10 @@ pub struct NodeState {
     /// A request that shares fewer tokens with that sequence writes over the rest of its rows.
     /// Absent for a model whose resident cache holds no sequence.
     pub resident_tokens_by_model: HashMap<String, u32>,
+    /// Per model it holds: the tokens of that sequence a kept copy brings back.
+    /// A request that writes over them costs that conversation no read.
+    /// Absent for a model whose sequence no copy brings back.
+    pub resident_copied_by_model: HashMap<String, u32>,
 }
 
 impl NodeState {
@@ -404,6 +408,7 @@ mod tests {
             card_bytes_by_model: HashMap::from([("gemma4:12b".to_string(), 9 << 30)]),
             peer_rtt_ms: HashMap::from([("c".to_string(), 0.8)]),
             resident_tokens_by_model: HashMap::from([("gemma4:12b".to_string(), 75194)]),
+            resident_copied_by_model: HashMap::from([("gemma4:12b".to_string(), 75000)]),
         };
         m.observe(&"a".to_string(), 0, state.clone());
         assert_eq!(m.state_of(&"a".to_string()), Some(&state));
