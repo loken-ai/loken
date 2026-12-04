@@ -191,11 +191,21 @@ fn load(tensors: &Floats) -> GenericHeteroTransformer {
 
 /// The checkpoint `tensors` loaded as [`load`] loads it, its layers placed as `plan` says.
 fn load_on(tensors: &Floats, plan: &HeteroPlan) -> GenericHeteroTransformer {
+    load_from(&vector_dir(), tensors, plan)
+}
+
+/// The checkpoint `tensors` with the configuration of the test vectors in `vectors`, loaded as
+/// [`load`] loads it, its layers placed as `plan` says.
+fn load_from(
+    vectors: &std::path::Path,
+    tensors: &Floats,
+    plan: &HeteroPlan,
+) -> GenericHeteroTransformer {
     use crate::inference::engine::llm_engine::FloatWeights;
     use crate::inference::generic_transformer::set_float_weights;
     use crate::inference::load::awq_loader as awql;
     let dir = scratch("model");
-    std::fs::copy(vector_dir().join("config.json"), dir.join("config.json")).unwrap();
+    std::fs::copy(vectors.join("config.json"), dir.join("config.json")).unwrap();
     std::fs::write(dir.join("tokenizer.json"), "{}").unwrap();
     write_floats(&dir.join("model.safetensors"), tensors);
     let dir_str = dir.to_string_lossy().to_string();
@@ -415,7 +425,12 @@ fn the_placement_counts_the_adapter_bytes() {
     let want = bytes(true);
 
     let hidden = tensors["model.embed_tokens.weight"].0[1];
-    let widths = AdapterWidths { hidden, qkv };
+    let widths = AdapterWidths {
+        hidden,
+        qkv,
+        delta_in: 0,
+        gated_q: false,
+    };
     let layers = layer_count();
     let narrow: Floats = attention_adapter()
         .tensors(&tensors)
@@ -823,5 +838,158 @@ fn a_cut_model_applies_the_selected_adapters_on_every_segment() {
         drop(head);
         server.join().unwrap();
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The tiny checkpoint of `tests/vectors/hf/qwen35`: delta-rule layers and an attention layer
+/// whose q projection holds an output gate.
+fn hybrid_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/hf/qwen35")
+}
+
+/// The projections of a hybrid checkpoint an adapter trained on whole layers corrects.
+const HYBRID_TARGETS: [&str; 12] = [
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+    "linear_attn.in_proj_qkv",
+    "linear_attn.in_proj_z",
+    "linear_attn.in_proj_a",
+    "linear_attn.in_proj_b",
+    "linear_attn.out_proj",
+];
+
+/// An adapter of rank `rank` on every projection of `base` that [`HYBRID_TARGETS`] names, keyed
+/// as PEFT saves an adapter of a decoder without its head, then `base` with it merged at
+/// `alpha / rank`.
+fn hybrid_adapter(base: &Floats, rank: usize, alpha: f32) -> (Floats, Floats) {
+    let mut seed = 41u32;
+    let mut draw = |n: usize| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 16) as f32 / 65536.0 - 0.5) * 0.5
+            })
+            .collect()
+    };
+    let scale = alpha / rank as f32;
+    let mut adapter = Floats::new();
+    let mut merged = base.clone();
+    for (name, (shape, _)) in base {
+        let Some(module) = name
+            .strip_prefix("model.")
+            .and_then(|n| n.strip_suffix(".weight"))
+        else {
+            continue;
+        };
+        if shape.len() != 2 || !HYBRID_TARGETS.iter().any(|t| module.ends_with(t)) {
+            continue;
+        }
+        let (rows, cols) = (shape[0], shape[1]);
+        let down = draw(rank * cols);
+        let up = draw(rows * rank);
+        let w = &mut merged.get_mut(name).unwrap().1;
+        for i in 0..rows {
+            for j in 0..cols {
+                let d: f32 = (0..rank)
+                    .map(|k| up[i * rank + k] * down[k * cols + j])
+                    .sum();
+                w[i * cols + j] += scale * d;
+            }
+        }
+        let key = format!("base_model.model.{module}");
+        adapter.insert(format!("{key}.lora_A.weight"), (vec![rank, cols], down));
+        adapter.insert(format!("{key}.lora_B.weight"), (vec![rows, rank], up));
+    }
+    (adapter, merged)
+}
+
+/// The PEFT adapter a hybrid checkpoint carries, attached as the checkpoint's own, gives the
+/// logits of the checkpoint merged with it at its configuration's `lora_alpha / r`.
+/// It corrects every projection it names: the parts of the delta-rule input, the delta-rule
+/// output, the q and its output gate, k, v, o and the feed-forward.
+/// It stays attached when the attached set is emptied.
+#[test]
+fn a_checkpoint_adapter_on_a_hybrid_model_gives_the_merged_logits() {
+    use crate::inference::load::lora::{checkpoint_adapter, LoraFile};
+    let base = read_floats(&hybrid_dir().join("model.safetensors"));
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(hybrid_dir().join("config.json")).unwrap())
+            .unwrap();
+    let layers = config["num_hidden_layers"].as_u64().unwrap() as usize;
+    let plan = HeteroPlan::calculate_with_kv(layers, 1 << 20, &[], &[], 1.0, 0);
+    let (adapter, merged) = hybrid_adapter(&base, 2, 6.0);
+    let dir = scratch("hybrid");
+    let inner = dir.join("lora");
+    std::fs::create_dir_all(&inner).unwrap();
+    write_floats(&inner.join("adapter_model.safetensors"), &adapter);
+    std::fs::write(
+        inner.join("adapter_config.json"),
+        r#"{"peft_type": "LORA", "r": 2, "lora_alpha": 6, "bias": "none", "alpha_pattern": {}}"#,
+    )
+    .unwrap();
+    let (weights, config) = checkpoint_adapter(&dir)
+        .unwrap()
+        .expect("the adapter is found");
+    let file = LoraFile::load_peft(&weights, &config).unwrap();
+    assert_eq!(
+        file.scale_of("base_model.model.layers.0.mlp.down_proj"),
+        Some(3.0)
+    );
+
+    let mut model = load_from(&hybrid_dir(), &base, &plan);
+    let plain = run(&mut model);
+    let corrected = model.attach_checkpoint_adapter("own", file).unwrap();
+    assert_eq!(
+        corrected,
+        adapter.len() / 2,
+        "every pair corrects its projection"
+    );
+    let want = run(&mut load_from(&hybrid_dir(), &merged, &plan));
+    let got = run(&mut model);
+    assert_close("the attached adapter", &got, &want);
+    assert_apart("the attached adapter against the base", &got, &plain);
+
+    model.set_adapters(&[]).unwrap();
+    assert_eq!(model.adapters(), ["own"]);
+    assert_close("the adapter after an empty set", &run(&mut model), &want);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A PEFT configuration scales every pair by `lora_alpha / r`, by `lora_alpha / sqrt(r)` under
+/// `use_rslora`, and is refused when it sets a scale the pairs do not carry.
+#[test]
+fn a_peft_configuration_sets_the_scale_of_every_pair() {
+    use crate::inference::load::lora::LoraFile;
+    let dir = scratch("peft");
+    let path = dir.join("adapter_model.safetensors");
+    let key = "base_model.model.layers.0.mlp.down_proj";
+    let pair: Floats = [
+        (format!("{key}.lora_A.weight"), (vec![4, 3], vec![0.5; 12])),
+        (format!("{key}.lora_B.weight"), (vec![3, 4], vec![0.5; 12])),
+    ]
+    .into_iter()
+    .collect();
+    write_floats(&path, &pair);
+    let file = || LoraFile::load(&path.to_string_lossy(), &Device::Cpu).unwrap();
+    let scale =
+        |config: serde_json::Value| file().with_peft_config(&config).map(|f| f.scale_of(key));
+    assert_eq!(
+        scale(serde_json::json!({"lora_alpha": 8})).unwrap(),
+        Some(2.0)
+    );
+    assert_eq!(
+        scale(serde_json::json!({"lora_alpha": 8, "use_rslora": true})).unwrap(),
+        Some(4.0)
+    );
+    assert_eq!(scale(serde_json::json!({})).unwrap(), Some(1.0));
+    let per_module = serde_json::json!({"lora_alpha": 8, "alpha_pattern": {"down_proj": 2}});
+    assert!(scale(per_module).is_err());
+    assert!(scale(serde_json::json!({"lora_alpha": 8, "use_dora": true})).is_err());
+    assert!(scale(serde_json::json!({"peft_type": "IA3"})).is_err());
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -792,6 +792,40 @@ Between 2 questions, the model goes back to the state:
 
 The model goes back to the end of a question's prompt between 2 options of several tokens in the same way.
 
+### A checkpoint with a decision head
+
+A checkpoint directory may carry a decision head in place of the options' tokens.
+The head is the safetensors file directly in the directory that holds `norm`, `q` and `k`, each a weight and a bias.
+The route then answers every question with the head:
+
+| Step | What the head does |
+|---|---|
+| Query | The hidden state after the final norm at the last token of the question's prompt, through the head's LayerNorm and `q`. |
+| Key | The hidden state at the last token of each option's line, through the same LayerNorm and `k`. |
+| Logit | The key's dot product with the query, over the square root of the width of `q`. |
+| Temperature | The logits of a question are divided by the temperature of its type. |
+| Probability | The softmax of the question's logits. |
+
+The temperatures come from the checkpoint's JSON file that declares `temperature_by_kind`.
+A type it leaves out takes its `temperature`, else 1.
+Its `max_length` bounds the state and a question together.
+`logprob` is then the logarithm of `probability`.
+
+The prompt is the one the head was trained on:
+
+| Part | How it is written |
+|---|---|
+| Types | `choice`, `score`, and `noul` for a `yes_no` question. |
+| A `yes_no` question | The lines `false` and `true`, each followed by ` — ` and the description the reference gives it. `yes` stands for `true`. |
+| A `score` | Each level under its index from 0, followed by ` — ` and the level's text. |
+| A question without text | Its line stays, empty. |
+| Tokens | The state's part encoded with the tokenizer's special tokens, each question's part encoded apart without them. |
+
+A checkpoint directory may also carry a PEFT adapter: an `adapter_model.safetensors` beside its `adapter_config.json`, in the directory or in a directory inside it.
+The adapter is attached at the load and stays attached whatever adapters a request selects.
+Each pair is scaled by `lora_alpha / r` of its configuration.
+It corrects the projections of attention, feed-forward and delta-rule layers.
+
 The route writes over the model's cache.
 The prompt a later request shares with an earlier one is then read again.
 

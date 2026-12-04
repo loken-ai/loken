@@ -112,6 +112,7 @@ pub(super) async fn engine_holding(
         pools: false,
         multi_vector: None,
         classifier: None,
+        decision_head: None,
         generation_defaults: Default::default(),
     });
     let prompt = prompt()

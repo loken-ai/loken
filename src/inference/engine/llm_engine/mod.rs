@@ -1997,6 +1997,7 @@ pub use beam::{BeamAnswer, BeamOutcome, BeamSearch, EarlyStopping};
 mod classify;
 mod decide;
 pub use decide::{DecisionAnswer, DecisionKind, DecisionOutcome, DecisionQuestion};
+mod decide_head;
 pub(crate) mod discover;
 mod embed;
 mod end_tokens;

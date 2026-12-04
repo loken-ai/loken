@@ -581,6 +581,21 @@ pub const ADAPTER_SITES: [(&str, bool); 7] = [
     ("mlp.down_proj", false),
 ];
 
+/// The projections of a delta-rule layer a text adapter may correct, by checkpoint name.
+///
+/// The first 4 are the parts of the layer's input projection, in the order the layer fuses them.
+/// The last is its output projection.
+pub const DELTA_ADAPTER_SITES: [&str; 5] = [
+    "linear_attn.in_proj_qkv",
+    "linear_attn.in_proj_z",
+    "linear_attn.in_proj_a",
+    "linear_attn.in_proj_b",
+    "linear_attn.out_proj",
+];
+
+/// The index of the output projection in [`DELTA_ADAPTER_SITES`].
+pub const DELTA_OUT: usize = 4;
+
 /// The widths of a model that decide what its adapters take.
 #[derive(Debug, Clone, Copy)]
 pub struct AdapterWidths {
@@ -588,18 +603,26 @@ pub struct AdapterWidths {
     pub hidden: usize,
     /// The outputs of q, k and v together, the width of a fused QKV projection.
     pub qkv: usize,
+    /// The outputs of a delta-rule layer's fused input projection, 0 for a model without one.
+    pub delta_in: usize,
+    /// The q projection holds an output gate, which takes a pair of its own.
+    pub gated_q: bool,
 }
 
 /// Bytes the text adapters of the adapter directory take beside the layers `layers` of a
 /// model of the widths `widths`.
 ///
 /// Read from the files' headers.
-/// A pair counts when it names a projection of [`ADAPTER_SITES`] in one of those layers and its
-/// hidden side is `widths.hidden` wide.
+/// A pair counts when it names a projection of [`ADAPTER_SITES`] or [`DELTA_ADAPTER_SITES`] in
+/// one of those layers and its hidden side is `widths.hidden` wide.
 /// The `up` of a q, k or v pair counts at the width of the fused QKV projection, the most it
 /// takes.
+/// Under `widths.gated_q` the q and its gate take a pair each: the `down` of a q pair counts
+/// twice, and the gate's half of its `up` counts beside the q's.
 /// The `up` of a gate or up pair counts at twice its width, the width of a fused gate and up
 /// projection.
+/// The `up` of a pair on a delta-rule input projection counts at `widths.delta_in`, the width of
+/// the fused projection.
 /// A pair counts at the width of F32, the width [`LoraFile::load`] holds it in.
 pub fn text_adapter_bytes(layers: std::ops::Range<usize>, widths: AdapterWidths) -> u64 {
     lora_dir().map_or(0, |dir| text_adapter_bytes_in(dir, layers, widths))
@@ -621,7 +644,18 @@ pub fn text_adapter_bytes_in(
         .sum()
 }
 
-/// The bytes one adapter file's fitting pairs take; see [`text_adapter_bytes`].
+/// The bytes the fitting pairs of the adapter file at `path` take beside the layers `layers`.
+///
+/// A pair counts as [`text_adapter_bytes`] counts it.
+pub fn adapter_file_bytes(
+    path: &Path,
+    layers: std::ops::Range<usize>,
+    widths: AdapterWidths,
+) -> u64 {
+    file_text_bytes(path, layers, widths)
+}
+
+/// The bytes one adapter file's fitting pairs take; see [`adapter_file_bytes`].
 fn file_text_bytes(path: &Path, layers: std::ops::Range<usize>, widths: AdapterWidths) -> u64 {
     let Some(header) = header_at(path) else {
         return 0;
@@ -656,9 +690,30 @@ fn file_text_bytes(path: &Path, layers: std::ops::Range<usize>, widths: AdapterW
                 let side = if hidden_in { down[1] } else { up[0] };
                 // The first 3 sites are q, k and v, the next 2 the gate and the up.
                 let up_width = match site {
+                    // The q half widens to the fused QKV projection, the gate half keeps its own.
+                    0 if widths.gated_q => widths.qkv.max(up[0] / 2) + up[0] / 2,
                     0..=2 => widths.qkv.max(up[0]),
                     4 | 5 => 2 * up[0],
                     _ => up[0],
+                };
+                if side == widths.hidden {
+                    let downs = if site == 0 && widths.gated_q { 2 } else { 1 };
+                    let values = downs * down[0] * down[1] + up_width * up[1];
+                    bytes += (values * DType::F32.size_in_bytes()) as u64;
+                }
+                break;
+            }
+        }
+        for (site, projection) in DELTA_ADAPTER_SITES.into_iter().enumerate() {
+            for key in transformer_keys(layer, projection) {
+                let (Some(down), Some(up)) = (half(&key, &DOWN_SUFFIXES), half(&key, &UP_SUFFIXES))
+                else {
+                    continue;
+                };
+                // Stored `down` `[r, in]` and `up` `[out, r]`.
+                let (side, up_width) = match site {
+                    DELTA_OUT => (up[0], up[0]),
+                    _ => (down[1], widths.delta_in.max(up[0])),
                 };
                 if side == widths.hidden {
                     let values = down[0] * down[1] + up_width * up[1];
@@ -669,6 +724,110 @@ fn file_text_bytes(path: &Path, layers: std::ops::Range<usize>, widths: AdapterW
         }
     }
     bytes
+}
+
+/// The file name PEFT gives an adapter's configuration.
+pub const PEFT_CONFIG: &str = "adapter_config.json";
+/// The file name PEFT gives an adapter's weights.
+pub const PEFT_WEIGHTS: &str = "adapter_model.safetensors";
+
+/// The PEFT adapter a checkpoint directory carries, as `(weights, configuration)`.
+///
+/// It is looked for in the directory, then in each directory inside it.
+/// `None` when no [`PEFT_CONFIG`] lies beside a [`PEFT_WEIGHTS`].
+/// An error when several do: the checkpoint does not say which one it runs with.
+pub fn checkpoint_adapter(dir: &Path) -> std::result::Result<Option<(PathBuf, PathBuf)>, String> {
+    let mut places = vec![dir.to_path_buf()];
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let mut inner: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        inner.sort();
+        places.extend(inner);
+    }
+    let found: Vec<(PathBuf, PathBuf)> = places
+        .into_iter()
+        .map(|p| (p.join(PEFT_WEIGHTS), p.join(PEFT_CONFIG)))
+        .filter(|(w, c)| w.is_file() && c.is_file())
+        .collect();
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.into_iter().next()),
+        n => Err(format!(
+            "{}: {n} adapters ({:?}), and a checkpoint runs with 1",
+            dir.display(),
+            found
+                .iter()
+                .map(|(w, _)| w.display().to_string())
+                .collect::<Vec<_>>()
+        )),
+    }
+}
+
+impl LoraFile {
+    /// The file with the scale its PEFT configuration `config` gives every pair.
+    ///
+    /// A pair's scale is `lora_alpha / r`, or `lora_alpha / sqrt(r)` under `use_rslora`.
+    /// `r` is the pair's own rank, read from its `down`.
+    /// A configuration without `lora_alpha` scales every pair by 1.
+    /// A configuration that sets a rank or an alpha per module, a bias, or a variant of the pairs
+    /// is refused: the pairs alone do not carry it.
+    pub fn with_peft_config(mut self, config: &serde_json::Value) -> Result<Self> {
+        let refuse = |what: String| Err(Error(format!("adapter configuration: {what}")));
+        if let Some(kind) = config.get("peft_type").and_then(|v| v.as_str()) {
+            if kind != "LORA" {
+                return refuse(format!("{kind} is not a LoRA"));
+            }
+        }
+        let set = |key: &str| match config.get(key) {
+            None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
+            Some(serde_json::Value::Object(m)) => !m.is_empty(),
+            Some(_) => true,
+        };
+        for key in ["alpha_pattern", "rank_pattern", "use_dora", "lora_bias"] {
+            if set(key) {
+                return refuse(format!("`{key}` is set"));
+            }
+        }
+        if config
+            .get("bias")
+            .and_then(|v| v.as_str())
+            .is_some_and(|b| b != "none")
+        {
+            return refuse("the pairs carry a bias".into());
+        }
+        let alpha = config.get("lora_alpha").and_then(|v| v.as_f64());
+        let rs = config
+            .get("use_rslora")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        for (down, _, scale) in self.entries.values_mut() {
+            let r = down.dims()[0].max(1) as f64;
+            *scale = match (alpha, rs) {
+                (None, _) => DEFAULT_ALPHA_IS_RANK,
+                (Some(a), false) => (a / r) as f32,
+                (Some(a), true) => (a / r.sqrt()) as f32,
+            };
+        }
+        Ok(self)
+    }
+
+    /// The adapter of a checkpoint, its weights at `weights` and its PEFT configuration at
+    /// `config`, read on the host.
+    pub fn load_peft(weights: &Path, config: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(config)
+            .map_err(|e| Error(format!("{}: {e}", config.display())))?;
+        let config: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| Error(format!("{}: {e}", config.display())))?;
+        Self::load(&weights.to_string_lossy(), &Device::Cpu)?.with_peft_config(&config)
+    }
+
+    /// The scale of the pair stored under `key`.
+    pub fn scale_of(&self, key: &str) -> Option<f32> {
+        self.entries.get(key).map(|(_, _, s)| *s)
+    }
 }
 
 /// The names a PEFT adapter may use for one projection of one transformer layer.

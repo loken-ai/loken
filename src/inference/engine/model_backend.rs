@@ -1010,6 +1010,17 @@ pub(crate) trait ModelBackend: Send {
         crate::tensor::bail!("embeddings require a dense llama-arch (GenericHetero) model")
     }
 
+    /// Reads `x` `[1, seq]` at `index_pos` after the rows the cache holds, and returns the hidden
+    /// state of its last row after the final norm, `[hidden]`.
+    /// The cache keeps the rows read.
+    fn last_hidden_at(
+        &mut self,
+        _x: &Tensor,
+        _index_pos: usize,
+    ) -> crate::tensor::Result<Vec<f32>> {
+        crate::tensor::bail!("this model gives no hidden state")
+    }
+
     /// Whether `embed_last_hidden` and `embed_all_hidden` read the final hidden states.
     fn reads_hidden_states(&self) -> bool {
         false
@@ -2786,6 +2797,11 @@ impl ModelBackend for GenericBackend {
         self.0.embed_all_hidden(x)
     }
 
+    fn last_hidden_at(&mut self, x: &Tensor, index_pos: usize) -> crate::tensor::Result<Vec<f32>> {
+        self.0
+            .step_within_card_room(|m| m.last_hidden_at(x, index_pos))
+    }
+
     fn reads_hidden_states(&self) -> bool {
         true
     }
@@ -3393,6 +3409,10 @@ impl ModelBackend for GenericVisionBackend {
 
     fn embed_all_hidden(&mut self, x: &Tensor) -> crate::tensor::Result<Vec<Vec<f32>>> {
         self.text.embed_all_hidden(x)
+    }
+
+    fn last_hidden_at(&mut self, x: &Tensor, index_pos: usize) -> crate::tensor::Result<Vec<f32>> {
+        self.text.last_hidden_at(x, index_pos)
     }
 
     fn reads_hidden_states(&self) -> bool {

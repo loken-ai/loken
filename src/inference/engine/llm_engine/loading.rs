@@ -1073,6 +1073,20 @@ impl LlmEngine {
                             }
                             model.place_wide_experts(expert_variants);
                             model.set_expert_quality(quality);
+                            // A checkpoint directory that carries an adapter runs with it attached.
+                            if let Some((dir, _)) = awq.as_ref() {
+                                let found = crate::inference::load::lora::checkpoint_adapter(std::path::Path::new(dir))
+                                    .map_err(|e| anyhow!("{model_id_clone}: {e}"))?;
+                                if let Some((weights, config)) = found {
+                                    let file = crate::inference::load::lora::LoraFile::load_peft(&weights, &config)
+                                        .map_err(|e| anyhow!("{model_id_clone}: {e}"))?;
+                                    let name = weights.display().to_string();
+                                    let n = model
+                                        .attach_checkpoint_adapter(&name, file)
+                                        .map_err(|e| anyhow!("{model_id_clone}: {e}"))?;
+                                    info!("adapter {name}: {n} projections");
+                                }
+                            }
                             if quality != QualityLevel::Exact && layer_share.is_none() {
                                 let bos = get_gguf_u32(&content, "tokenizer.ggml.bos_token_id");
                                 let file_len = std::fs::metadata(&model_file).map_or(0, |m| m.len());
@@ -1246,6 +1260,19 @@ impl LlmEngine {
                         info!("classification head: {} labels", h.num_labels());
                         std::sync::Arc::new(h)
                     }),
+                decision_head: match awq.as_ref() {
+                    Some((dir, _)) => super::decide_head::read_decision_head(std::path::Path::new(dir), hidden_size)
+                        .map_err(|e| anyhow!("{model_id_clone}: {e}"))?
+                        .map(|h| {
+                            info!(
+                                "decision head: {} wide over {} hidden values",
+                                h.width(),
+                                h.hidden()
+                            );
+                            std::sync::Arc::new(h)
+                        }),
+                    None => None,
+                },
                 generation_defaults: generation_defaults.clone(),
             };
             let mut guard = model_state.blocking_lock();

@@ -1182,9 +1182,28 @@ pub(crate) fn plan(
     };
     // The adapters a request may select sit beside the layers they correct.
     let (from, to) = layer_share.unwrap_or((0, num_layers));
+    let rows = |layer: usize, stem: &str| {
+        content
+            .tensor_infos
+            .get(&format!("blk.{layer}.{stem}.weight"))
+            .map(|info| info.shape.dims()[0])
+    };
+    // A delta-rule layer's input projection is as wide as its parts together.
+    let delta_in = (0..num_layers)
+        .find_map(|l| {
+            let parts = ["attn_qkv", "attn_gate", "ssm_alpha", "ssm_beta"];
+            parts.into_iter().map(|s| rows(l, s)).sum::<Option<usize>>()
+        })
+        .unwrap_or(0);
+    // A q projection twice as wide as the heads holds an output gate.
+    let gated_q = (0..num_layers)
+        .find_map(|l| rows(l, "attn_q"))
+        .is_some_and(|n| n == 2 * dims.num_heads * dims.head_dim);
     let adapter_widths = crate::inference::load::lora::AdapterWidths {
         hidden: dims.hidden_size,
         qkv: (dims.num_heads + 2 * dims.num_kv_heads) * dims.head_dim,
+        delta_in,
+        gated_q,
     };
     let adapter_bytes = crate::inference::load::lora::text_adapter_bytes(from..to, adapter_widths);
     if adapter_bytes > 0 {
@@ -1193,7 +1212,23 @@ pub(crate) fn plan(
             adapter_bytes as f64 / 1e6
         );
     }
-    let block_bytes = block_bytes + adapter_bytes;
+    // MEMORY: budget the adapter the checkpoint carries, beside the layers it corrects.
+    let own_adapter_bytes = awq_dir
+        .and_then(|dir| {
+            crate::inference::load::lora::checkpoint_adapter(std::path::Path::new(dir))
+                .ok()
+                .flatten()
+        })
+        .map_or(0, |(weights, _)| {
+            crate::inference::load::lora::adapter_file_bytes(&weights, from..to, adapter_widths)
+        });
+    if own_adapter_bytes > 0 {
+        info!(
+            "placement holds {:.1} MB beside the layers for the checkpoint's adapter",
+            own_adapter_bytes as f64 / 1e6
+        );
+    }
+    let block_bytes = block_bytes + adapter_bytes + own_adapter_bytes;
     // The rows of the chunk a plan keeps room for: those at which the card's products of the
     // model's widest projection stop gaining speed per row, and for routed experts at least the
     // rows that give each expert a full tile on average.

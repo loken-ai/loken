@@ -522,6 +522,7 @@ pub(super) fn load_wide_checkpoint(
         pools: false,
         multi_vector: None,
         classifier: None,
+        decision_head: None,
         generation_defaults,
     })
 }
@@ -1259,6 +1260,8 @@ pub(crate) struct LoadedModelState {
     /// The classification head the checkpoint holds after its final norm.
     pub(super) classifier:
         Option<std::sync::Arc<crate::inference::model::reranker::head::ClassifierHead>>,
+    /// The decision head the checkpoint carries, which answers the decision route.
+    pub(super) decision_head: Option<std::sync::Arc<super::decide_head::DecisionHead>>,
     /// The sampling the model recommends, applied to every knob a request leaves unset.
     pub(super) generation_defaults: super::generation_defaults::GenerationDefaults,
 }

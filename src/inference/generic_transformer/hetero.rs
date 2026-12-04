@@ -731,8 +731,9 @@ impl GenericHeteroTransformer {
 
     /// Replace the attached adapter set, in place, without reloading the checkpoint.
     ///
-    /// An empty list detaches everything and returns every projection to the file it was read
-    /// from. Mutation stays inside this type on purpose: `layers` hands out shared references
+    /// An empty list detaches everything but the adapter the checkpoint carries.
+    /// The checkpoint's own adapter stays attached under every list.
+    /// Mutation stays inside this type on purpose: `layers` hands out shared references
     /// so that no caller can reorder the layers or swap a cache from under the plan that
     /// placed them, and an adapter walk needs none of that.
     ///
@@ -753,9 +754,16 @@ impl GenericHeteroTransformer {
         }
         self.each_adapted_projection(|p| p.clear_lora());
         self.adapters.clear();
+        // The checkpoint's own adapter is attached first, whatever the caller wants.
+        let mut report = AdapterReport::default();
+        if let Some((name, projections)) = self.reattach_checkpoint_adapter()? {
+            report.attached.push(name.clone());
+            report.projections = projections;
+            self.adapters.push(name);
+        }
         self.attach_on_accelerators()?;
         if wanted.is_empty() {
-            return Ok(AdapterReport::default());
+            return Ok(report);
         }
 
         // Read on the host, then move each delta to the card its projection sits on: a split
@@ -770,7 +778,7 @@ impl GenericHeteroTransformer {
             files.push((name.clone(), *strength, file));
         }
 
-        let mut report = AdapterReport::default();
+        let own = report.projections;
         let mut matched_entries = 0usize;
         for (name, strength, file) in &files {
             let mut sites = std::collections::BTreeSet::new();
@@ -794,7 +802,7 @@ impl GenericHeteroTransformer {
             report.attached.push(name.clone());
             self.adapters.push(name.clone());
         }
-        report.projections = matched_entries;
+        report.projections = own + matched_entries;
         report.unmatched = files
             .iter()
             .map(|(_, _, f)| f.entry_count())
@@ -1763,6 +1771,28 @@ impl GenericHeteroTransformer {
         };
         // MEMORY: bounded by 1 hidden row.
         normed
+            .flatten_all()?
+            .to_dtype(crate::tensor::DType::F32)?
+            .to_vec1::<f32>()
+    }
+
+    /// Reads `input_ids` `[1, seq]` at `index_pos` after the rows the cache holds, and returns the
+    /// hidden state of its last row after the final norm, `[hidden]`.
+    ///
+    /// The cache keeps the rows read, as any forward keeps them.
+    pub fn last_hidden_at(&mut self, input_ids: &Tensor, index_pos: usize) -> Result<Vec<f32>> {
+        self.set_capture_feature(true);
+        let res = self.forward(input_ids, index_pos);
+        self.set_capture_feature(false);
+        res?;
+        let feat = self
+            .take_last_feature()
+            .ok_or_else(|| crate::tensor::Error::msg("hidden state: no captured feature"))?;
+        // The capture precedes the final norm, whose weight is on the host.
+        let feat = feat.to_device(&crate::tensor::Device::Cpu)?;
+        // MEMORY: bounded by 1 hidden row.
+        self.output_norm
+            .forward(&feat)?
             .flatten_all()?
             .to_dtype(crate::tensor::DType::F32)?
             .to_vec1::<f32>()
