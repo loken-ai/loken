@@ -29,7 +29,7 @@ const SHORT_PROMPT_WORDS: usize = 8;
 /// Requests of its own a busy peer serves while it reads a prompt for another instance.
 const OWN_REQUESTS: usize = 4;
 /// Positions the copied checkpoint declares: room for a long prompt and its answer.
-const CONTEXT: usize = 4096;
+pub(super) const CONTEXT: usize = 4096;
 
 /// The scratch directory of a test, with the checkpoint copied as the hub snapshot of
 /// [`MODEL`], its context widened to [`CONTEXT`], and a word-level vocabulary of its size.

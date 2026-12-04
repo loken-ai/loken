@@ -6,6 +6,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Added
 
+- Cluster: finish a chat answer here when the peer serving it drops out.
 - Models: convert any safetensors checkpoint the generic route serves to GGUF.
 - Models: serve GLM-5.3 from the GGUF files llama.cpp writes.
 - Models: read and write IQ2_XS tensors.
@@ -51,6 +52,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- API: keep the space where a continued assistant message meets its continuation.
 - Serving: read a long prompt without buffers that grow with its whole length.
 - Cluster: let a peer never measured on a model serve it while every lane here is busy.
 - API: format chats with the template of a hub GGUF named with its quantisation.

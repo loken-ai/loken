@@ -63,6 +63,7 @@ mod anthropic_api;
 pub(crate) mod audio;
 mod catalogue;
 mod chat_prompt;
+mod chat_resume;
 pub(crate) use chat_prompt::path_chat_format;
 mod media_catalogue;
 pub(crate) use media_catalogue::*;
@@ -485,6 +486,9 @@ pub struct APIServer {
     /// not clustered must take exactly the code path it took before any of this existed, and
     /// `None` makes that structural instead of a condition somebody can forget to write.
     cluster: Option<Arc<crate::distributed::cluster::Cluster>>,
+    /// The base URL this node's API answers on, from the address it listens on.
+    /// `None` until the binary sets it.
+    own_url: Option<String>,
 }
 
 /// Relay a request to a peer and stream its answer back as it arrives.
@@ -558,6 +562,8 @@ pub(crate) struct Relay {
     /// Whether a request that does not say streams, which the Ollama routes do and the
     /// OpenAI and Messages routes do not.
     pub streams_by_default: bool,
+    /// Whether a stream the peer stopped mid-answer is continued by this node.
+    pub resumes: bool,
 }
 
 impl Relay {
@@ -575,30 +581,35 @@ pub(crate) const OLLAMA_GENERATE: Relay = Relay {
     markers: OLLAMA_TERMINATORS,
     closing: "{\"response\":\"\",\"done\":true,\"done_reason\":\"peer_failed\",\"error\":\"the node serving this request stopped before finishing it\"}\n",
     streams_by_default: true,
+    resumes: false,
 };
 pub(crate) const OLLAMA_CHAT: Relay = Relay {
     path: "/api/chat",
     markers: OLLAMA_TERMINATORS,
     closing: "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"peer_failed\",\"error\":\"the node serving this request stopped before finishing it\"}\n",
     streams_by_default: true,
+    resumes: false,
 };
 pub(crate) const OPENAI_CHAT: Relay = Relay {
     path: "/v1/chat/completions",
     markers: OPENAI_TERMINATORS,
     closing: "data: {\"error\":{\"message\":\"the node serving this request stopped before finishing it\",\"type\":\"peer_failed\"}}\n\ndata: [DONE]\n\n",
     streams_by_default: false,
+    resumes: true,
 };
 pub(crate) const OPENAI_COMPLETIONS: Relay = Relay {
     path: "/v1/completions",
     markers: OPENAI_TERMINATORS,
     closing: "data: {\"error\":{\"message\":\"the node serving this request stopped before finishing it\",\"type\":\"peer_failed\"}}\n\ndata: [DONE]\n\n",
     streams_by_default: false,
+    resumes: false,
 };
 pub(crate) const MESSAGES: Relay = Relay {
     path: "/v1/messages",
     markers: MESSAGES_TERMINATORS,
     closing: "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"peer_failed\",\"message\":\"the node serving this request stopped before finishing it\"}}\n\n",
     streams_by_default: false,
+    resumes: false,
 };
 
 /// Media answers are whole bodies or event streams with no terminal chunk to restore, so
@@ -608,54 +619,63 @@ pub(crate) const IMAGES: Relay = Relay {
     markers: &[],
     closing: "",
     streams_by_default: false,
+    resumes: false,
 };
 pub(crate) const VIDEO: Relay = Relay {
     path: "/v1/video/generations",
     markers: &[],
     closing: "",
     streams_by_default: false,
+    resumes: false,
 };
 pub(crate) const AUDIO_GENERATIONS: Relay = Relay {
     path: "/v1/audio/generations",
     markers: &[],
     closing: "",
     streams_by_default: false,
+    resumes: false,
 };
 pub(crate) const AUDIO_SPEECH: Relay = Relay {
     path: "/v1/audio/speech",
     markers: &[],
     closing: "",
     streams_by_default: false,
+    resumes: false,
 };
 pub(crate) const EMBEDDINGS: Relay = Relay {
     path: "/v1/embeddings",
     markers: &[],
     closing: "",
     streams_by_default: false,
+    resumes: false,
 };
 pub(crate) const OLLAMA_EMBED: Relay = Relay {
     path: "/api/embed",
     markers: &[],
     closing: "",
     streams_by_default: false,
+    resumes: false,
 };
 pub(crate) const OLLAMA_EMBEDDINGS: Relay = Relay {
     path: "/api/embeddings",
     markers: &[],
     closing: "",
     streams_by_default: false,
+    resumes: false,
 };
 pub(crate) const RERANK: Relay = Relay {
     path: "/v1/rerank",
     markers: &[],
     closing: "",
     streams_by_default: false,
+    resumes: false,
 };
 pub(crate) const CONVERSATION: Relay = Relay {
     path: "/conversation",
     markers: &[],
     closing: "",
     streams_by_default: false,
+    resumes: false,
 };
 
 /// The peer a media request goes to when this node cannot run it: it lacks the weights, or
@@ -735,6 +755,7 @@ pub(crate) async fn route_media_to_holder(
         headers,
         body,
         crate::api::gate::Priority::Interactive,
+        None,
     )
     .await
     {
@@ -864,7 +885,16 @@ pub(crate) async fn route_to_holder(
         return None;
     };
     tracing::info!("forwarding to {peer}: {reason}");
-    match forward_to_peer(&url, relay, headers, body, priority).await {
+    match forward_to_peer(
+        &url,
+        relay,
+        headers,
+        body,
+        priority,
+        state.own_url.as_deref(),
+    )
+    .await
+    {
         Ok(relayed) => Some(relayed),
         // The peer never got as far as answering; nothing has reached the client, so the
         // request is served here rather than failed with someone else's outage.
@@ -892,12 +922,15 @@ pub(crate) fn relayed_headers(headers: &axum::http::HeaderMap) -> Vec<(String, S
     .collect()
 }
 
+/// `own_url` is this node's base URL, where a resumable answer the peer stopped is continued.
+/// `None` closes such an answer with the relay's closing chunk.
 pub(crate) async fn forward_to_peer(
     url: &str,
     relay: &Relay,
     request_headers: &axum::http::HeaderMap,
     body: &serde_json::Value,
     priority: crate::api::gate::Priority,
+    own_url: Option<&str>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
     let mut relayed = relayed_headers(request_headers);
@@ -919,16 +952,53 @@ pub(crate) async fn forward_to_peer(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
+    // A whole text answer is read to its end before it is passed on.
+    // A peer that stops before that end fails the hand-over, and this node serves the request.
+    if !relay.markers.is_empty() && !relay.streams(body) && status.is_success() {
+        let whole = resp
+            .bytes()
+            .await
+            .map_err(|e| ApiError::Internal(format!("the peer stopped before its answer: {e}")))?;
+        return Ok((
+            code,
+            [(axum::http::header::CONTENT_TYPE, content_type)],
+            whole,
+        )
+            .into_response());
+    }
     if relay.markers.is_empty() || !relay.streams(body) || !status.is_success() {
-        // A whole body is passed on as it comes; cut short, it fails to parse, which is the
-        // error the client sees. A relay without a marker has no ending to restore either,
-        // and a refusal from the peer is one JSON body, not a stream that could stop early.
+        // A relay without a marker passes its body on as it comes.
+        // Cut short, that body fails to parse, which is the error the client sees.
+        // A refusal from the peer is one JSON body, not a stream that could stop early.
         return Ok((
             code,
             [(axum::http::header::CONTENT_TYPE, content_type)],
             axum::body::Body::from_stream(resp.bytes_stream()),
         )
             .into_response());
+    }
+    if let Some(own_url) = own_url.filter(|_| relay.resumes) {
+        let upstream = futures::StreamExt::filter_map(
+            futures::StreamExt::take_while(resp.bytes_stream(), |item| {
+                futures::future::ready(item.is_ok())
+            }),
+            |item| futures::future::ready(item.ok()),
+        );
+        let own_url = own_url.to_string();
+        let path = relay.path;
+        let original = body.clone();
+        let resume = move |text: String, pieces: u64| async move {
+            continue_here(&own_url, path, &relayed, &original, &text, pieces).await
+        };
+        let stream = chat_resume::resuming_stream(upstream, resume, relay.closing);
+        let mut response = axum::body::Body::from_stream(stream).into_response();
+        *response.status_mut() = code;
+        if let Ok(v) = axum::http::HeaderValue::from_str(&content_type) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::CONTENT_TYPE, v);
+        }
+        return Ok(response);
     }
     // Each chunk is handed on the moment it arrives. What the relay must add is an ending:
     // when the serving node dies mid-generation the body simply stops, with no error and no
@@ -976,6 +1046,60 @@ pub(crate) async fn forward_to_peer(
             .insert(axum::http::header::CONTENT_TYPE, v);
     }
     Ok(response)
+}
+
+/// The stream of this node's own continuation of an answer a peer stopped.
+///
+/// The request is signed and marked forwarded, so this node serves it and does not route it.
+/// `None` when the continuation is refused or this node does not answer.
+async fn continue_here(
+    own_url: &str,
+    path: &str,
+    headers: &[(String, String)],
+    original: &serde_json::Value,
+    text: &str,
+    pieces: u64,
+) -> Option<futures::stream::BoxStream<'static, axum::body::Bytes>> {
+    let body = chat_resume::continuation_body(original, text, pieces)?;
+    let (status, _, resp) =
+        match crate::distributed::cluster_runtime::forward_request(own_url, path, headers, &body)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(e) => {
+                tracing::warn!("cluster: continuing a stopped answer here failed: {e}");
+                return None;
+            }
+        };
+    if !status.is_success() {
+        tracing::warn!("cluster: continuing a stopped answer here was refused: {status}");
+        return None;
+    }
+    let stream = futures::StreamExt::filter_map(
+        futures::StreamExt::take_while(resp.bytes_stream(), |item| {
+            futures::future::ready(item.is_ok())
+        }),
+        |item| futures::future::ready(item.ok()),
+    );
+    Some(futures::StreamExt::boxed(stream))
+}
+
+/// The base URL a process reaches its own API by, listening on `host` and `port`.
+///
+/// An address that listens on every interface is reached on loopback.
+/// An IPv6 address is written in brackets.
+fn own_base_url(host: &str, port: u16) -> String {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) if ip.is_unspecified() => {
+            format!("http://{}:{port}", std::net::Ipv4Addr::LOCALHOST)
+        }
+        Ok(std::net::IpAddr::V6(ip)) if ip.is_unspecified() => {
+            format!("http://[{}]:{port}", std::net::Ipv6Addr::LOCALHOST)
+        }
+        Ok(ip) => format!("http://{}", std::net::SocketAddr::new(ip, port)),
+        Err(_) => format!("http://{host}:{port}"),
+    }
 }
 
 /// What the auth middleware needs, resolved once at startup.
@@ -1281,6 +1405,11 @@ impl APIServer {
     /// The monotonic origin the failure detector measures from.
     pub fn cluster_started(&self) -> std::time::Instant {
         *CLUSTER_EPOCH.get_or_init(std::time::Instant::now)
+    }
+
+    /// Record the address the API listens on, which this node reaches itself by.
+    pub fn set_listen_address(&mut self, host: &str, port: u16) {
+        self.own_url = Some(own_base_url(host, port));
     }
 
     /// Join a cluster. Called once at startup when peers are configured or discovered.
@@ -1607,6 +1736,7 @@ impl APIServer {
             auth: Arc::new(AuthGate::new(false, &[], &[], 0, 10)),
             // Off until the binary joins one; `attach_cluster` is what turns it on.
             cluster: None,
+            own_url: None,
         };
         // Register every engine's idle resident with the central VRAM authority. The
         // hooks fire ONLY under the pressure protocol (a hot component that would otherwise
@@ -3959,6 +4089,8 @@ mod panic_isolation_gate {
 }
 
 #[cfg(test)]
+mod cluster_dropout_tests;
+#[cfg(test)]
 mod handover_route_tests;
 #[cfg(all(test, feature = "gpu"))]
 mod level_tests;
@@ -4114,6 +4246,39 @@ mod relay_terminator_tests {
         let relayed = super::relayed_headers(&h);
         let names: Vec<&str> = relayed.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["authorization", "anthropic-version"]);
+    }
+
+    /// A node reaches its own API on loopback when it listens on every interface.
+    #[test]
+    fn a_node_reaches_itself_where_it_listens() {
+        assert_eq!(super::own_base_url("0.0.0.0", 80), "http://127.0.0.1:80");
+        assert_eq!(super::own_base_url("::", 80), "http://[::1]:80");
+        assert_eq!(super::own_base_url("[fe80::2]", 80), "http://[fe80::2]:80");
+        assert_eq!(super::own_base_url("10.0.0.2", 8), "http://10.0.0.2:8");
+        assert_eq!(super::own_base_url("localhost", 8), "http://localhost:8");
+    }
+
+    /// Only the OpenAI chat relay continues an answer its peer stopped.
+    #[test]
+    fn only_the_openai_chat_relay_resumes() {
+        let all = [
+            &super::OLLAMA_GENERATE,
+            &super::OLLAMA_CHAT,
+            &super::OPENAI_CHAT,
+            &super::OPENAI_COMPLETIONS,
+            &super::MESSAGES,
+            &super::IMAGES,
+            &super::VIDEO,
+            &super::AUDIO_GENERATIONS,
+            &super::AUDIO_SPEECH,
+            &super::EMBEDDINGS,
+            &super::OLLAMA_EMBED,
+            &super::OLLAMA_EMBEDDINGS,
+            &super::RERANK,
+            &super::CONVERSATION,
+        ];
+        let resuming: Vec<&str> = all.iter().filter(|r| r.resumes).map(|r| r.path).collect();
+        assert_eq!(resuming, ["/v1/chat/completions"]);
     }
 
     /// The SSE relays match the framed terminator: a model writing the bare word in its

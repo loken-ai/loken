@@ -483,16 +483,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // Create router
-            let router = api_server.create_router();
-
-            // Start server. Disable Nagle on every accepted connection: each
-            // streamed token is a small write, and with Nagle on the kernel can
-            // hold it waiting for the peer's ACK, adding ~1-2 ms/token of
-            // streaming latency for clients that ACK lazily. Go's net/http (what
-            // Ollama uses) sets TCP_NODELAY by default; hyper does not. tap_io
-            // applies it per-connection.
-            use axum::serve::ListenerExt;
             // BIND WHERE THE CONFIG SAYS. This was hardcoded to 0.0.0.0, so the
             // server listened on every interface whatever `[server] host` declared -
             // and the default it advertises is 127.0.0.1. A config that promises
@@ -508,6 +498,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|h| !h.is_empty())
                 .unwrap_or_else(|| "127.0.0.1".to_string());
             let host = host.as_str();
+            // The node reaches its own API there to continue an answer a peer stopped.
+            api_server.set_listen_address(host, port);
+
+            // Create router
+            let router = api_server.create_router();
+
+            // Start server. Disable Nagle on every accepted connection: each
+            // streamed token is a small write, and with Nagle on the kernel can
+            // hold it waiting for the peer's ACK, adding ~1-2 ms/token of
+            // streaming latency for clients that ACK lazily. Go's net/http (what
+            // Ollama uses) sets TCP_NODELAY by default; hyper does not. tap_io
+            // applies it per-connection.
+            use axum::serve::ListenerExt;
             // Loopback means only this machine can reach it; anything else is at least
             // the local network. The API has no authentication, and it can DELETE
             // models, so say so plainly rather than leaving it to be discovered.

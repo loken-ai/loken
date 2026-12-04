@@ -129,7 +129,34 @@ flowchart TD
    A peer that failed a hand-over is out for 10 gossip intervals.
 7. The best peer must beat the local estimate by `min_speedup`, unless this node cannot serve the model at all.
 
-When a peer stops mid-stream, the relay appends the closing chunk of the API format so the client sees an end.
+## A peer that drops out
+
+A peer that stops before the client has the whole answer leaves the request to the node that forwarded it.
+
+| Answer | The peer stops | The forwarding node |
+|---|---|---|
+| Any | before the head of its answer | serves the request itself, as for any failed hand-over |
+| Whole, on a text route | before the end of its body | reads the answer whole before passing it on, so it serves the request itself |
+| OpenAI chat stream | mid-answer | continues the answer itself |
+| OpenAI chat stream with a tool call or several choices | mid-answer | appends the closing chunk |
+| Any other stream | mid-answer | appends the closing chunk of the API format |
+
+A node serves the request itself only where it can serve the model.
+A node that cannot answers as it would outside a cluster.
+
+The continuation of an OpenAI chat stream works this way:
+
+- The node keeps the text of the complete events it passed on.
+- It sends the original request to its own API with that text as the final assistant message and `continue_final_message` set.
+- The request carries the forwarded marker and is signed, so the node serves it without routing it.
+- The cap on the answer's tokens is lowered by the content pieces already passed on.
+- The continuation's opening chunk, which carries the role alone, is dropped.
+- The continuation's chunks carry the `id` and `created` of the relayed answer, so the client reads one answer.
+- The first text of the continuation is written as the tokenizer writes it after the text so far.
+- A continuation that is refused or stops ends the stream with the closing chunk.
+- A usage chunk, when the request asks for one, counts the continuation's request alone.
+
+At temperature 0, the client reads the text the forwarding node gives alone.
 
 ## A prompt read by another instance
 

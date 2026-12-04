@@ -544,6 +544,13 @@ pub(crate) async fn chat_completion_at(
         .prepare_prompt(&model_name, Some(&engine), &chat_prompt_spec(&request))
         .await;
     let single_tool_call = request.parallel_tool_calls == Some(false);
+    // The final assistant message an answer continues, which the answer's first text follows.
+    let continued_from = request
+        .messages
+        .last()
+        .filter(|m| request.vllm.continue_final_message == Some(true) && m.role == "assistant")
+        .map(|m| m.content.clone())
+        .filter(|c| !c.trim().is_empty());
 
     let params = GenerationParams {
         grammar,
@@ -707,6 +714,10 @@ pub(crate) async fn chat_completion_at(
                         ),
                         None => rx,
                     };
+                    let rx = match continued_from {
+                        Some(before) => chat_stream::continuing(rx, engine.clone(), before),
+                        None => rx,
+                    };
                     let events = chat_events(rx, engine_for_stats, ChatRun {
                         completion_id,
                         model: model_name_clone,
@@ -854,10 +865,7 @@ pub(crate) async fn chat_completion_at(
                     timing_prefill_ms = Some(result.prompt_eval_duration as f64 / 1_000_000.0);
                     timing_decode_ms = Some(result.eval_duration as f64 / 1_000_000.0);
                     (
-                        format!(
-                            "{echo_text}{}",
-                            vllm::strip_stop(result.text, &result.finish_reason, keep_stop)
-                        ),
+                        vllm::strip_stop(result.text, &result.finish_reason, keep_stop),
                         reason.to_string(),
                         result.eval_count as i32,
                         result.prompt_eval_count,
@@ -873,6 +881,11 @@ pub(crate) async fn chat_completion_at(
                     return Err(ApiError::Internal(format!("generate: {e}")));
                 }
             };
+        let content = match continued_from.as_deref() {
+            Some(before) => super::chat_prompt::continued_piece(&engine, before, &content).await,
+            None => content,
+        };
+        let content = format!("{echo_text}{content}");
         let energy = crate::energy_report::end_share(energy, "text", "[/v1/chat/completions]");
 
         let (reasoning, message, finish_reason) =

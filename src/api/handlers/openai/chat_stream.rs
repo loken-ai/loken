@@ -69,6 +69,34 @@ fn attach_logprobs(chunk: &mut ChatCompletionChunk, drawn: &DrawnLogprobs, ids_a
     }
 }
 
+/// `rx` with its first text written as it reads after `before`, the message the answer
+/// continues.
+/// The other items pass as they are.
+pub(super) fn continuing(
+    mut rx: Receiver<Result<String, String>>,
+    engine: Arc<LlmEngine>,
+    before: String,
+) -> Receiver<Result<String, String>> {
+    let (tx, out) = tokio::sync::mpsc::channel(rx.max_capacity());
+    tokio::spawn(async move {
+        let mut joined = false;
+        while let Some(item) = rx.recv().await {
+            let item = match item {
+                Ok(piece) if !joined && !piece.is_empty() => {
+                    joined = true;
+                    let before = before.as_str();
+                    Ok(super::super::chat_prompt::continued_piece(&engine, before, &piece).await)
+                }
+                other => other,
+            };
+            if tx.send(item).await.is_err() {
+                return;
+            }
+        }
+    });
+    out
+}
+
 /// The SSE events of an engine's token channel.
 /// A failure of the engine ends the stream with an error event.
 /// No finish chunk, usage chunk or `[DONE]` follows it.

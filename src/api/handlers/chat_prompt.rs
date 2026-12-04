@@ -325,6 +325,42 @@ fn continued(prompt: String, messages: &[Message]) -> String {
     }
 }
 
+/// `piece`, the first text of an answer that continues `before`, as the tokenizer writes it
+/// after `before`.
+///
+/// The engine decodes the first token of an answer alone.
+/// A decoder that writes a space between 2 tokens, or that drops the space of a first token,
+/// then loses the space that joins the answer to `before`.
+/// `piece` is unchanged when its tokens do not decode to it alone.
+pub(crate) async fn continued_piece(engine: &LlmEngine, before: &str, piece: &str) -> String {
+    let unchanged = || piece.to_string();
+    if piece.is_empty() {
+        return unchanged();
+    }
+    let tokens = |text: &str| {
+        let text = text.to_string();
+        async move { engine.tokenize(&text, false).await?.ok().map(|(ids, _)| ids) }
+    };
+    let decode = |ids: Vec<u32>| async move { engine.detokenize(&ids).await?.ok() };
+    let (Some(head), Some(own)) = (tokens(before.trim()).await, tokens(piece).await) else {
+        return unchanged();
+    };
+    let Some(&last) = head.last() else {
+        return unchanged();
+    };
+    if decode(own.clone()).await.as_deref() != Some(piece) {
+        return unchanged();
+    }
+    let joined: Vec<u32> = std::iter::once(last).chain(own).collect();
+    let (Some(lead), Some(joint)) = (decode(vec![last]).await, decode(joined).await) else {
+        return unchanged();
+    };
+    match joint.strip_prefix(lead.as_str()) {
+        Some(rest) if rest.ends_with(piece) => rest.to_string(),
+        _ => unchanged(),
+    }
+}
+
 /// The messages with the vision sentinel put in front of the last user turn that carries
 /// images, the only turn whose images reach the encoder.
 fn with_vision_sentinel(messages: &[Message]) -> Vec<Message> {
