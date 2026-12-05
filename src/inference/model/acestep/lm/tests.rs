@@ -190,6 +190,21 @@ fn validate_lm_prefill_vs_oracle() {
     ignore = "needs LM GGUF (config.test HF hub); two GPUs"
 )]
 fn cross_card_matches_single_card() {
+    // Cards of one architecture run the same kernels and round alike.
+    // Cards of two architectures round differently, and a sampled code follows any rounding:
+    // such a machine is said and compares nothing.
+    #[cfg(feature = "gpu")]
+    {
+        let arch = crate::inference::quantized_cuda::nvrtc_arch_of_ordinal;
+        if arch(0).is_none() || arch(0) != arch(1) {
+            eprintln!(
+                "cards 0 and 1 are of different architectures ({:?}, {:?}): nothing to compare",
+                arch(0),
+                arch(1)
+            );
+            return;
+        }
+    }
     let g = crate::inference::model::acestep::fsq::acestep_gguf("acestep-5Hz-lm-4B-Q8_0.gguf");
     let gp = g.to_str().unwrap();
     let tok = super::acestep_tokenizer(gp).unwrap();

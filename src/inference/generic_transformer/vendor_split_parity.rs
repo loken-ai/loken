@@ -1,6 +1,9 @@
-//! A model split over an NVIDIA card and an AMD card answers as the host does: its first
-//! layers on the GeForce through CUDA, the rest on the Radeon through HIP, the activations
-//! moving between them through host memory.
+//! A model split over an NVIDIA card and an AMD card answers as the model whole on either card
+//! does: its first layers on the GeForce through CUDA, the rest on the Radeon through HIP, the
+//! activations moving between them through host memory.
+//!
+//! The reference runs on a card and not on the host: a card and the host compute in different
+//! precisions, and near a tie of the top logits they pick different tokens.
 //!
 //! Ignored by default: it needs the model in the store and a card of each vendor. Run with
 //!   cargo test --features cuda,rocm --profile gate split_over_two_vendors -- --ignored
@@ -122,17 +125,19 @@ fn split_over_two_vendors() {
         host_experts_from: None,
     };
     let prompt: Vec<u32> = (0..24u32).map(|i| 1000 + (i * 37) % 20000).collect();
-    let host = greedy(
-        &mmap,
-        &cards,
-        &HeteroPlan::forced_gpu(n_layers, 0, 0),
-        &prompt,
-    );
     let both = greedy(&mmap, &cards, &split, &prompt);
-    println!("{TAG}: host {host:?}");
     println!("{TAG}: cards {nvidia} and {amd}: {both:?}");
-    assert_eq!(
-        both, host,
-        "the split model's greedy answer differs from the host's"
-    );
+    for card in [nvidia, amd] {
+        let whole = greedy(
+            &mmap,
+            &cards,
+            &HeteroPlan::forced_gpu(n_layers, n_layers, card),
+            &prompt,
+        );
+        println!("{TAG}: card {card} whole: {whole:?}");
+        assert_eq!(
+            both, whole,
+            "the split model's greedy answer differs from the model whole on card {card}"
+        );
+    }
 }
