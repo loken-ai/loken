@@ -121,11 +121,11 @@ const OP_PROBE: u8 = 9;
 const PROBED: u32 = u32::MAX;
 
 /// The bytes of a probe before the bytes that time the link: the operation and the count.
-const PROBE_HEAD: usize = 5;
+const PROBE_PREFIX: usize = 5;
 
 /// The bytes of a narrowed boundary before its rows: the operation, the form's tag, the
 /// dtype, the exact flag, the tokens and the width.
-const NARROW_HEAD: usize = 12;
+const NARROW_PREFIX: usize = 12;
 
 /// The bit of a boundary's `layer_id` that asks for the logits of every token.
 const ALL_ROWS: u32 = 1 << 31;
@@ -616,7 +616,7 @@ fn encode_narrow(
     let dim =
         |n: usize| u32::try_from(n).map_err(|_| invalid("pipeline segment: boundary too wide"));
     // MEMORY: bounded by 1 forward's rows: a prompt chunk the prefill sizing plans.
-    let mut bytes = Vec::with_capacity(NARROW_HEAD + rows.len());
+    let mut bytes = Vec::with_capacity(NARROW_PREFIX + rows.len());
     bytes.extend([OP_NARROW, tag, dtype as u8, u8::from(exact)]);
     bytes.extend(dim(tokens)?.to_le_bytes());
     bytes.extend(dim(width)?.to_le_bytes());
@@ -629,12 +629,12 @@ fn encode_narrow(
 /// A payload whose length does not match its shape and its form is an error.
 fn decode_narrow(payload: &[u8]) -> crate::tensor::Result<(Tensor, Form, bool)> {
     let short = || invalid("pipeline segment: narrowed boundary does not match its shape");
-    let head = payload.get(..NARROW_HEAD).ok_or_else(short)?;
+    let head = payload.get(..NARROW_PREFIX).ok_or_else(short)?;
     let word = |at: usize| {
         u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]) as usize
     };
     let (tokens, width) = (word(4), word(8));
-    let rows = &payload[NARROW_HEAD..];
+    let rows = &payload[NARROW_PREFIX..];
     let values = tokens.checked_mul(width).ok_or_else(short)?;
     let (form, f32s): (Form, Vec<f32>) = match head[1] {
         TAG_F16 | TAG_BF16 => {
@@ -795,7 +795,7 @@ impl SegmentLink {
     pub fn measure(&mut self, bytes: usize) -> crate::tensor::Result<Option<LinkSpeed>> {
         let small = [OP_PROBE, 0, 0, 0, 0];
         // MEMORY: bounded by 1 prompt chunk's boundary, the largest frame a head sends.
-        let mut large = vec![0u8; PROBE_HEAD + bytes];
+        let mut large = vec![0u8; PROBE_PREFIX + bytes];
         large[0] = OP_PROBE;
         let mut best = [Duration::MAX; 2];
         let mut cuts = 0;
@@ -1327,7 +1327,7 @@ fn probe(
     payload: &[u8],
 ) -> crate::tensor::Result<Option<Reply>> {
     let count = payload
-        .get(1..PROBE_HEAD)
+        .get(1..PROBE_PREFIX)
         .ok_or_else(|| invalid("a probe misses its count"))?;
     let count = u32::from_le_bytes([count[0], count[1], count[2], count[3]]).saturating_add(1);
     let Some(down) = seg.down.as_mut() else {
@@ -1339,7 +1339,7 @@ fn probe(
     };
     // MEMORY: bounded by 1 prompt chunk's boundary, the largest frame a head sends.
     let mut relay = payload.to_vec();
-    relay[1..PROBE_HEAD].copy_from_slice(&count.to_le_bytes());
+    relay[1..PROBE_PREFIX].copy_from_slice(&count.to_le_bytes());
     down.forward(
         h,
         h.layer_id,
@@ -1924,7 +1924,7 @@ mod tests {
         // A frame cut short is refused.
         let bytes = encode_narrow(&t, Form::Int8, false).unwrap().unwrap();
         assert!(decode_narrow(&bytes[..bytes.len() - 1]).is_err());
-        assert!(decode_narrow(&bytes[..NARROW_HEAD - 1]).is_err());
+        assert!(decode_narrow(&bytes[..NARROW_PREFIX - 1]).is_err());
     }
 
     /// The form is the widest the level allows whose bytes cross 1 cut within the stage's
