@@ -8,6 +8,7 @@
 //! The exact reference is the host model with every mixer projection read as dense F32 values
 //! and multiplied with the F32 row, so no activation is quantised in a mixer.
 //! The router, the experts, the engram and the layers' own projections stay as in the host.
+//! Each test computes the reference before it loads the paths it compares, once per process.
 //!
 //! The paths compared to the reference:
 //! - the host,
@@ -169,13 +170,6 @@ fn warm_totals(runs: &Runs) -> (f64, f64) {
     })
 }
 
-/// The file the reference's answers are kept in, in the build directory of the crate.
-///
-/// The reference holds the mixers as F32, so it runs alone and the paths run after it.
-fn reference_file() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/wide_sparse_exact_reference.bin")
-}
-
 /// The tokens of every prompt, and the model's meta, read from the file.
 fn prompts_of(path: &std::path::Path) -> (WideSparseMeta, Vec<Vec<u32>>) {
     let split = SplitGguf::open(path).expect("the file opens");
@@ -185,53 +179,49 @@ fn prompts_of(path: &std::path::Path) -> (WideSparseMeta, Vec<Vec<u32>>) {
     (meta, ids)
 }
 
-/// Keeps the reference's runs: per prompt, its greedy tokens and its last logits.
-fn save_reference(runs: &[Run]) {
-    let mut bytes = Vec::new();
-    bytes.extend((runs.len() as u64).to_le_bytes());
-    for r in runs {
-        bytes.extend((r.last.len() as u64).to_le_bytes());
-        bytes.extend(r.greedy.iter().flat_map(|t| t.to_le_bytes()));
-        bytes.extend(r.last.iter().flat_map(|v| v.to_le_bytes()));
-    }
-    std::fs::write(reference_file(), bytes).expect("the reference is written");
-}
+/// The reference's answers on every prompt, as `(greedy, last)` per prompt.
+type Reference = Vec<(Vec<u32>, Vec<f32>)>;
 
-/// The reference's runs kept by `save_reference`, as `(greedy, last)` per prompt.
-fn load_reference() -> Vec<(Vec<u32>, Vec<f32>)> {
-    let bytes = std::fs::read(reference_file()).expect("run the reference test first");
-    let mut at = 0;
-    let mut u64_at = |at: &mut usize| {
-        let v = u64::from_le_bytes(bytes[*at..*at + 8].try_into().unwrap());
-        *at += 8;
-        v as usize
-    };
-    let count = u64_at(&mut at);
-    (0..count)
-        .map(|_| {
-            let n = u64_at(&mut at);
-            let greedy = (0..STEPS)
-                .map(|i| u32::from_le_bytes(bytes[at + 4 * i..at + 4 * i + 4].try_into().unwrap()))
-                .collect();
-            at += 4 * STEPS;
-            let last = (0..n)
-                .map(|i| f32::from_le_bytes(bytes[at + 4 * i..at + 4 * i + 4].try_into().unwrap()))
-                .collect();
-            at += 4 * n;
-            (greedy, last)
-        })
-        .collect()
+/// The reference's answers on `prompts`, computed at the first call of the process.
+///
+/// The reference holds the mixers as F32.
+/// Its model is dropped before this returns, so the paths load after it.
+fn reference(path: &std::path::Path, prompts: &[Vec<u32>]) -> &'static Reference {
+    static REFERENCE: std::sync::OnceLock<Reference> = std::sync::OnceLock::new();
+    REFERENCE.get_or_init(|| {
+        let mut model = load_host(path);
+        let (_, s) = timed(|| dequantise_mixers(&mut model));
+        println!(
+            "reference: mixers dequantised in {s:.1}s, resident {} MB",
+            resident_mb()
+        );
+        prompts
+            .iter()
+            .enumerate()
+            .map(|(p, ids)| {
+                let r = run(&mut model, ids);
+                println!(
+                    "reference {:<6}: prefill {:.2}s, decode {:.3}s per step, greedy {:?}, resident {} MB",
+                    PROMPTS[p].0,
+                    r.prefill_secs,
+                    r.decode_secs / STEPS as f64,
+                    r.greedy,
+                    resident_mb()
+                );
+                (r.greedy, r.last)
+            })
+            .collect()
+    })
 }
 
 /// The lines of a path against the reference, and its summary line.
 ///
 /// A path passes when its tokens equal the reference's on every prompt and its distances to the
 /// reference are no larger than the host's (the host's are `host`, empty for the host itself).
-fn table(name: &str, runs: &Runs, lens: &[usize], host: &[f64]) -> Vec<f64> {
-    let reference = load_reference();
+fn table(name: &str, reference: &Reference, runs: &Runs, lens: &[usize], host: &[f64]) -> Vec<f64> {
     let mut l2s = Vec::new();
     let mut tokens_equal = true;
-    for (p, ((first, second), (greedy, last))) in runs.iter().zip(&reference).enumerate() {
+    for (p, ((first, second), (greedy, last))) in runs.iter().zip(reference).enumerate() {
         let (cos, l2) = closeness(last, &second.last);
         let equal = &second.greedy == greedy && &first.greedy == greedy;
         tokens_equal &= equal;
@@ -260,56 +250,44 @@ fn table(name: &str, runs: &Runs, lens: &[usize], host: &[f64]) -> Vec<f64> {
     l2s
 }
 
-/// The exact reference on every prompt: keeps its answers in `reference_file`.
+/// The exact reference on every prompt: each greedy step and each last row of logits is finite.
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "writes the reference the exact tests compare with"
+    ignore = "needs the released V4.1 file in the store"
 )]
 fn wide_sparse_real_exact_reference() {
     let path = blob(TAG);
     let (_, prompts) = prompts_of(&path);
-    let mut model = load_host(&path);
-    let (_, s) = timed(|| dequantise_mixers(&mut model));
-    println!(
-        "reference: mixers dequantised in {s:.1}s, resident {} MB",
-        resident_mb()
-    );
-    let runs: Vec<Run> = prompts
-        .iter()
-        .enumerate()
-        .map(|(p, ids)| {
-            let r = run(&mut model, ids);
-            println!(
-                "reference {:<6}: prefill {:.2}s, decode {:.3}s per step, greedy {:?}, resident {} MB",
-                PROMPTS[p].0,
-                r.prefill_secs,
-                r.decode_secs / STEPS as f64,
-                r.greedy,
-                resident_mb()
-            );
-            r
-        })
-        .collect();
-    save_reference(&runs);
+    let reference = reference(&path, &prompts);
+    assert_eq!(reference.len(), prompts.len());
+    for (p, (greedy, last)) in reference.iter().enumerate() {
+        assert_eq!(greedy.len(), STEPS, "{}: greedy steps", PROMPTS[p].0);
+        assert!(
+            last.iter().all(|v| v.is_finite()),
+            "{}: a logit of the last position is not finite",
+            PROMPTS[p].0
+        );
+    }
 }
 
-/// The host model against the reference kept by `wide_sparse_real_exact_reference`.
+/// The host model against the exact reference.
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "needs the released V4.1 file and its reference in the store"
+    ignore = "needs the released V4.1 file in the store"
 )]
 fn wide_sparse_real_exact_host() {
     let path = blob(TAG);
     let (_, prompts) = prompts_of(&path);
     let lens: Vec<usize> = prompts.iter().map(Vec::len).collect();
+    let reference = reference(&path, &prompts);
     let mut host = load_host(&path);
     let runs = both_runs(&mut host, &prompts);
-    table("host", &runs, &lens, &[]);
+    table("host", reference, &runs, &lens, &[]);
 }
 
-/// Each card path against the reference kept by `wide_sparse_real_exact_reference`.
+/// Each card path against the exact reference.
 ///
 /// The host distances come from the log of `wide_sparse_real_exact_host`: the summary line of
 /// a card path counts the prompts where it is nearer than the host from `HOST_L2`, which this
@@ -317,7 +295,7 @@ fn wide_sparse_real_exact_host() {
 #[test]
 #[cfg_attr(
     not(all(feature = "card-tests", feature = "model-tests")),
-    ignore = "needs the released V4.1 file and its reference in the store, and a CUDA card"
+    ignore = "needs the released V4.1 file in the store and a CUDA card"
 )]
 fn wide_sparse_real_exact_card() {
     assert!(
@@ -327,6 +305,7 @@ fn wide_sparse_real_exact_card() {
     let path = blob(TAG);
     let (meta, prompts) = prompts_of(&path);
     let lens: Vec<usize> = prompts.iter().map(Vec::len).collect();
+    let reference = reference(&path, &prompts);
     let longest = *lens.iter().max().unwrap();
     let mut host = load_host(&path);
     let facts = Facts {
@@ -335,7 +314,7 @@ fn wide_sparse_real_exact_card() {
     };
     let host_l2 = {
         let runs = both_runs(&mut host, &prompts);
-        table("host", &runs, &lens, &[])
+        table("host", reference, &runs, &lens, &[])
     };
     drop(host);
     evict(&path);
@@ -348,7 +327,7 @@ fn wide_sparse_real_exact_card() {
         .try_init();
     route::clear();
     let runs = both_runs(&mut card, &prompts);
-    table("card_chosen", &runs, &lens, &host_l2);
+    table("card_chosen", reference, &runs, &lens, &host_l2);
     for (name, r) in [
         ("card_q8k", Route::HostSteps),
         ("card_q8_1", Route::Q81),
@@ -356,7 +335,7 @@ fn wide_sparse_real_exact_card() {
     ] {
         route::set(r);
         let runs = both_runs(&mut card, &prompts);
-        table(name, &runs, &lens, &host_l2);
+        table(name, reference, &runs, &lens, &host_l2);
     }
     route::clear();
     // The load's split puts the weights every token reads on the card, by measurement.
@@ -375,10 +354,10 @@ fn wide_sparse_real_exact_card() {
         card.wide_card_rooms()
     );
     let runs = both_runs(&mut card, &prompts);
-    table("card_always", &runs, &lens, &host_l2);
+    table("card_always", reference, &runs, &lens, &host_l2);
     route::set(Route::HostSteps);
     let runs = both_runs(&mut card, &prompts);
-    table("always_q8k", &runs, &lens, &host_l2);
+    table("always_q8k", reference, &runs, &lens, &host_l2);
     route::clear();
 }
 
@@ -459,7 +438,7 @@ fn parting(a: &[u32], b: &[u32]) -> usize {
 }
 
 /// The single decoded row over the card stream against the host's batched decode, both against
-/// the reference kept by `wide_sparse_real_exact_reference`, in 1 process.
+/// the exact reference, in 1 process.
 ///
 /// The model loads its mixers on the card by the plan and places the weights every token reads
 /// as the load does.
@@ -478,7 +457,7 @@ fn parting(a: &[u32], b: &[u32]) -> usize {
 #[test]
 #[cfg_attr(
     not(all(feature = "card-tests", feature = "model-tests")),
-    ignore = "needs the released V4.1 file and its reference in the store, and a CUDA card"
+    ignore = "needs the released V4.1 file in the store and a CUDA card"
 )]
 fn wide_sparse_real_exact_card_stream() {
     use crate::inference::place::expert_variants::VariantChoice;
@@ -493,6 +472,7 @@ fn wide_sparse_real_exact_card_stream() {
     let path = blob(TAG);
     let (meta, prompts) = prompts_of(&path);
     let lens: Vec<usize> = prompts.iter().map(Vec::len).collect();
+    let reference = reference(&path, &prompts);
     let longest = *lens.iter().max().unwrap();
     let content = SplitGguf::open(&path)
         .expect("the file opens")
@@ -545,7 +525,6 @@ fn wide_sparse_real_exact_card_stream() {
         model.layers.len(),
         resident_mb()
     );
-    let reference = load_reference();
 
     // The host path: every layer's Sinkhorn mixers off the card.
     let mut kept: Vec<_> = model
@@ -555,7 +534,7 @@ fn wide_sparse_real_exact_card_stream() {
         .collect();
     let host: Vec<(GatePath, Vec<Vec<f32>>)> = prompts
         .iter()
-        .zip(&reference)
+        .zip(reference)
         .map(|(ids, (g, l))| gate_path(&mut model, ids, (g, l), FREE_STEPS))
         .collect();
 
@@ -637,7 +616,7 @@ fn wide_sparse_real_exact_card_stream() {
 }
 
 /// The card model with and without the routed experts the load gives the card, against the
-/// reference kept by `wide_sparse_real_exact_reference`.
+/// exact reference.
 ///
 /// 1 model in the process: the mixers go to the card by the plan, the prompts run without card
 /// experts, then the load's measure places the card tier and the prompts run again.
@@ -646,7 +625,7 @@ fn wide_sparse_real_exact_card_stream() {
 #[test]
 #[cfg_attr(
     not(all(feature = "card-tests", feature = "model-tests")),
-    ignore = "needs the released V4.1 file and its reference in the store, and a CUDA card"
+    ignore = "needs the released V4.1 file in the store and a CUDA card"
 )]
 fn wide_sparse_real_exact_card_tier() {
     use crate::inference::place::expert_variants::VariantChoice;
@@ -661,6 +640,7 @@ fn wide_sparse_real_exact_card_tier() {
     let path = blob(TAG);
     let (meta, prompts) = prompts_of(&path);
     let lens: Vec<usize> = prompts.iter().map(Vec::len).collect();
+    let reference = reference(&path, &prompts);
     let longest = *lens.iter().max().unwrap();
     let content = SplitGguf::open(&path)
         .expect("the file opens")
@@ -677,7 +657,7 @@ fn wide_sparse_real_exact_card_tier() {
     let (mut card, ordinal) = load(&path, &|_, _| plan.clone());
     println!("card: resident {} MB, ordinal {ordinal}", resident_mb());
     let bare = both_runs(&mut card, &prompts);
-    let bare_l2 = table("card_bare", &bare, &lens, &[]);
+    let bare_l2 = table("card_bare", reference, &bare, &lens, &[]);
     card.note_wide_card_rooms(
         &plan,
         &[],
@@ -694,7 +674,7 @@ fn wide_sparse_real_exact_card_tier() {
     );
     evict(&path);
     let tier = both_runs(&mut card, &prompts);
-    table("card_tier", &tier, &lens, &bare_l2);
+    table("card_tier", reference, &tier, &lens, &bare_l2);
     let pairs: u64 = card
         .layers
         .iter()
