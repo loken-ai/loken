@@ -829,7 +829,7 @@ mod rms_norm_on_device {
     #[test]
     #[cfg_attr(not(feature = "card-tests"), ignore = "needs an OpenCL device")]
     fn a_short_row_length_normalises_each_head_on_its_own() {
-        let devices = enumerate_opencl_devices();
+        let devices = layer_devices();
         assert!(
             !devices.is_empty(),
             "no OpenCL device - this test cannot say anything; on the Arc laptop set \
@@ -930,7 +930,7 @@ mod pipeline_sources {
         use opencl3::context::Context;
         use opencl3::device::Device;
         use opencl3::program::Program;
-        for id in super::enumerate_opencl_devices() {
+        for id in super::layer_devices() {
             let context = Context::from_device(&Device::new(id)).expect("context");
             let build = |src: &str| match Program::create_and_build_from_source(&context, src, "") {
                 Ok(_) => "builds".to_string(),

@@ -1399,7 +1399,7 @@ pub unsafe fn write_buffer_raw_pub(
 #[cfg(test)]
 mod tiled_gemm_on_device {
     use super::*;
-    use crate::inference::kernel::opencl::enumerate_opencl_devices;
+    use crate::inference::kernel::opencl::layer_devices;
 
     const M: usize = 70;
     const N: usize = 130;
@@ -1464,7 +1464,7 @@ mod tiled_gemm_on_device {
     #[test]
     #[cfg_attr(not(feature = "card-tests"), ignore = "needs an OpenCL device")]
     fn the_tiled_products_match_the_host() {
-        let devices = enumerate_opencl_devices();
+        let devices = layer_devices();
         assert!(!devices.is_empty(), "no OpenCL device");
         let a = values(M * K, 7);
         for form in [WeightForm::F32, WeightForm::F16, WeightForm::Bf16] {
