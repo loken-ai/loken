@@ -8815,16 +8815,26 @@ mod tests {
 
     /// Bytes whose f16 scales are not finite in the rooms of a wide batch: what another layer
     /// may have left there.
+    ///
+    /// The bytes are written on the card's compute stream, the stream that frees the rooms.
+    /// They have landed when this returns: no copy into a room and no free of one runs beside
+    /// them.
     fn poison_rooms(stager: &CardStager) {
         use crate::tensor::gpu_runtime::driver::DevicePtr;
         let cd = stager.dev.as_cuda_device().unwrap();
         cd.0.context().bind_to_thread().unwrap();
+        let stream = cd.0.stream();
         let full = stager.full.lock().unwrap();
         for buffer in full.as_ref().expect("the rooms of a wide batch are made") {
             for arena in &buffer.arenas {
                 let base = arena.device_ptr(arena.stream()).0;
                 let r = unsafe {
-                    crate::tensor::gpu_runtime::driver::sys::cuMemsetD8_v2(base, 0xFF, arena.len())
+                    crate::tensor::gpu_runtime::driver::sys::cuMemsetD8Async(
+                        base,
+                        0xFF,
+                        arena.len(),
+                        stream.cu_stream(),
+                    )
                 };
                 assert_eq!(
                     r,
@@ -8832,6 +8842,7 @@ mod tests {
                 );
             }
         }
+        stream.synchronize().unwrap();
     }
 
     /// The bytes of each stack of `moe` and the stager of a card for a layer of its shape.
