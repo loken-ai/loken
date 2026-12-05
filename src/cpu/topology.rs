@@ -145,6 +145,7 @@ fn physical_core_leaders(total_cores: usize) -> Vec<usize> {
 }
 
 /// A kernel cpulist ("0-11", "0,2,4-7"), as the logical CPUs it names.
+#[cfg(target_os = "linux")]
 fn parse_cpulist(list: &str) -> Vec<usize> {
     let mut cpus = Vec::new();
     for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
@@ -168,6 +169,7 @@ fn parse_cpulist(list: &str) -> Vec<usize> {
 /// `/sys/devices/cpu_atom/cpus`, present on hybrid parts), `None` where it declares nothing.
 /// The frequency tiers are only a stand-in for this: the favoured cores of a part boost a step
 /// above their siblings, and a tier read from `cpuinfo_max_freq` then holds two of the twelve.
+#[cfg(target_os = "linux")]
 fn declared_hybrid_cores(total_cores: usize) -> Option<(Vec<usize>, Vec<usize>)> {
     let read = |kind: &str| {
         std::fs::read_to_string(format!("/sys/devices/{kind}/cpus"))
@@ -182,6 +184,7 @@ fn declared_hybrid_cores(total_cores: usize) -> Option<(Vec<usize>, Vec<usize>)>
     Some((cores, atoms))
 }
 
+#[cfg(target_os = "linux")]
 fn detect_linux_topology(total_cores: usize) -> Option<CpuTopology> {
     use std::collections::BTreeMap;
     if let Some((cores, atoms)) = declared_hybrid_cores(total_cores) {
@@ -467,6 +470,7 @@ mod tests {
 
     /// A cpulist names ranges and single CPUs; the kernel's lists for a hybrid part are what
     /// `declared_hybrid_cores` reads.
+    #[cfg(target_os = "linux")]
     #[test]
     fn cpulists_are_read_as_the_kernel_writes_them() {
         assert_eq!(parse_cpulist("0-11\n"), (0..=11).collect::<Vec<_>>());

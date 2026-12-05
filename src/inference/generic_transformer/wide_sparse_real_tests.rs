@@ -250,6 +250,7 @@ fn wide_sparse_real_generic_against_v41() {
 /// Drops the file's pages from the page cache, so a run that follows starts cold.
 ///
 /// The mappings of the file must be gone: a mapped page stays.
+#[cfg(unix)]
 pub(super) fn evict(path: &std::path::Path) {
     use std::os::unix::io::AsRawFd;
     let file = std::fs::File::open(path).expect("the file opens");
@@ -257,6 +258,10 @@ pub(super) fn evict(path: &std::path::Path) {
     let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
     assert_eq!(rc, 0, "posix_fadvise refused");
 }
+
+/// Outside Unix the file's pages stay in the page cache.
+#[cfg(not(unix))]
+pub(super) fn evict(_path: &std::path::Path) {}
 
 /// Seconds a closure takes, with its value.
 pub(super) fn timed<R>(f: impl FnOnce() -> R) -> (R, f64) {

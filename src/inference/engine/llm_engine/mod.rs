@@ -2234,7 +2234,7 @@ mod alibi_placement_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod sleep_tests {
     use super::*;
     use crate::inference::place::sleep::Sleepers;

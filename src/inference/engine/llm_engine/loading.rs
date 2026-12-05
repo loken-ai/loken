@@ -1455,6 +1455,7 @@ impl LlmEngine {
 /// `blk.N.*` tensors are covered: embeddings and the output head are placed elsewhere and
 /// are small next to the layers.
 /// One mapping's share of the page advice: its byte ranges, in the mapping's own offsets.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct MappedAdvice {
     mmap: std::sync::Arc<memmap2::Mmap>,
     ranges: Vec<(usize, usize, usize, bool)>,
@@ -1479,6 +1480,16 @@ fn page_ranges_of(content: &gguf_file::Content) -> Vec<(usize, usize, usize, boo
         .collect()
 }
 
+/// Outside Unix the kernel is given no page advice.
+#[cfg(not(unix))]
+fn advise_pages_by_placement(
+    _advice: &[MappedAdvice],
+    _dist: &[(String, usize, u32, u32)],
+    _host_experts_from: Option<usize>,
+) {
+}
+
+#[cfg(unix)]
 fn advise_pages_by_placement(
     advice: &[MappedAdvice],
     dist: &[(String, usize, u32, u32)],

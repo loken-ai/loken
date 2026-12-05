@@ -55,17 +55,39 @@ fn routed_experts<G: GgufSource>(g: &G) -> BTreeMap<(String, usize), Vec<usize>>
     out
 }
 
+/// Fill `buf` with the bytes of `file` at `offset`.
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+/// Fill `buf` with the bytes of `file` at `offset`.
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset)? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether `len` bytes at `offset` of `file` equal `want`, read in pieces of `piece` bytes; the pages read are
 /// dropped from the page cache once compared, so the check leaves the memory as it found it.
 fn file_equals(file: &std::fs::File, offset: u64, want: &[u8], piece: usize) -> Result<bool> {
-    use std::os::unix::fs::FileExt;
     let piece = piece.max(1);
     let mut buf = vec![0u8; piece.min(want.len())];
     let mut at = 0usize;
     let mut same = true;
     while at < want.len() {
         let n = piece.min(want.len() - at);
-        file.read_exact_at(&mut buf[..n], offset + at as u64)
+        read_exact_at(file, &mut buf[..n], offset + at as u64)
             .map_err(|e| Error::msg(format!("expert variants: read: {e}")))?;
         if buf[..n] != want[at..at + n] {
             same = false;

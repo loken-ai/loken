@@ -512,7 +512,7 @@ impl DeviceManager {
 
         // Use WMIC to get video controller info
         let output = Command::new("wmic")
-            .args(&["path", "win32_VideoController", "get", "name,AdapterRAM"])
+            .args(["path", "win32_VideoController", "get", "name,AdapterRAM"])
             .output()?;
 
         let output_str = String::from_utf8_lossy(&output.stdout);
@@ -570,7 +570,7 @@ impl DeviceManager {
         {
             use std::process::Command;
             let output = Command::new("wmic")
-                .args(&["path", "win32_VideoController", "get", "name"])
+                .args(["path", "win32_VideoController", "get", "name"])
                 .output()?;
 
             let output_str = String::from_utf8_lossy(&output.stdout);
@@ -608,7 +608,7 @@ impl DeviceManager {
         {
             use std::process::Command;
             let output = Command::new("wmic")
-                .args(&["path", "win32_VideoController", "get", "name"])
+                .args(["path", "win32_VideoController", "get", "name"])
                 .output()?;
 
             let output_str = String::from_utf8_lossy(&output.stdout);

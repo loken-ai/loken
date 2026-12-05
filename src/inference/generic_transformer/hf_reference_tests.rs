@@ -1002,6 +1002,7 @@ fn verify_gives_its_decode_steps(name: &str, prompt: &[u32], cards: &HashMap<usi
 /// The layers cover a dense feed-forward, routed experts and both rotations.
 /// The checkpoint is read through a scratch directory that links its shards and holds its
 /// configuration cut to those layers.
+#[cfg(unix)]
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),

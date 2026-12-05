@@ -179,7 +179,12 @@ impl PeerBook {
 /// each hear half the announcements - which is true of unicast and not of multicast: measured
 /// with two listeners and six datagrams, both received all six. What refusing the bind actually
 /// prevented was a passive observer on the same host, and a second daemon for testing.
+///
+/// Outside Unix the port is bound without sharing it.
 pub fn bind_discovery(interface: Ipv4Addr) -> io::Result<UdpSocket> {
+    #[cfg(not(unix))]
+    let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT))?;
+    #[cfg(unix)]
     let sock = {
         use std::os::fd::{FromRawFd, IntoRawFd};
         // Set before the bind, which is the only moment it has any effect.

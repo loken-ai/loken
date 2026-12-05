@@ -287,6 +287,7 @@ pub fn settle_block_tokens(
 }
 
 /// Free bytes on the filesystem holding `dir`.
+#[cfg(unix)]
 pub fn free_space(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
@@ -296,6 +297,12 @@ pub fn free_space(dir: &Path) -> Option<u64> {
         return None;
     }
     Some(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+/// Free bytes on the filesystem holding `dir`.
+#[cfg(not(unix))]
+pub fn free_space(dir: &Path) -> Option<u64> {
+    crate::inference::load::model_dirs::free_bytes(dir)
 }
 
 #[cfg(test)]

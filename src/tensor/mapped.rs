@@ -13,6 +13,12 @@ pub fn page_size() -> Option<usize> {
     }
 }
 
+/// The size of a memory page, `None` when the system does not say.
+#[cfg(not(unix))]
+pub fn page_size() -> Option<usize> {
+    None
+}
+
 /// Give the kernel `advice` about the pages behind `bytes`: the pages wholly inside the slice when
 /// `inward`, every page the slice touches otherwise. Advice only; a refusal changes nothing.
 #[cfg(unix)]
@@ -241,22 +247,20 @@ impl MappedBytes {
                 libc::MADV_WILLNEED,
                 false,
             );
-            #[cfg(not(unix))]
-            let _ = self
-                .map
-                .advise_range(memmap2::Advice::WillNeed, self.offset + start, len);
         }
     }
 
     /// Tell the kernel these bytes are read at random: read-ahead around a row nobody asked for
     /// pulls megabytes per lookup and evicts what the model is using.
     pub fn advise_random(&self) {
+        #[cfg(unix)]
         advise_bytes(self.as_slice(), libc::MADV_RANDOM, true);
     }
 
     /// Tell the kernel these bytes are read once, in order: read-ahead runs well ahead of the
     /// reader.
     pub fn advise_sequential(&self) {
+        #[cfg(unix)]
         advise_bytes(self.as_slice(), libc::MADV_SEQUENTIAL, true);
     }
 
@@ -266,6 +270,7 @@ impl MappedBytes {
     pub fn dont_need(&self) {
         // Safety: the mapping is read-only over a file that is not written while served, so
         // discarding its pages loses nothing; they are read back from the file on demand.
+        #[cfg(unix)]
         let _ = unsafe {
             self.map.unchecked_advise_range(
                 memmap2::UncheckedAdvice::DontNeed,

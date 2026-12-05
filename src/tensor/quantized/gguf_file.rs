@@ -522,7 +522,10 @@ pub fn advise_if_it_fits(maps: &[&memmap2::Mmap]) {
     // The memory this process may take, its control group included.
     if total <= crate::inference::place::layer_executor::available_host_ram_bytes() {
         for m in maps {
+            #[cfg(unix)]
             let _ = m.advise(memmap2::Advice::WillNeed);
+            #[cfg(not(unix))]
+            let _ = m;
         }
     }
 }
@@ -845,6 +848,14 @@ impl Content {
 
     /// `release_layer_pages` for a mapping the caller names: the offsets of this header are
     /// relative to `mmap`, which for a part of a split set is the part's own.
+    ///
+    /// Outside Unix no page is released.
+    #[cfg(not(unix))]
+    pub fn release_layer_pages_in(&self, _mmap: &memmap2::Mmap, _layer: usize) {}
+
+    /// `release_layer_pages` for a mapping the caller names: the offsets of this header are
+    /// relative to `mmap`, which for a part of a split set is the part's own.
+    #[cfg(unix)]
     pub fn release_layer_pages_in(&self, mmap: &memmap2::Mmap, layer: usize) {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
         let prefix = format!("blk.{layer}.");

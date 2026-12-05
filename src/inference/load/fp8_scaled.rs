@@ -431,6 +431,7 @@ fn declare_requantised(loader: &SafeTensorsLoader, weight_dtype: GgmlDType) {
 
 /// Free bytes on the filesystem holding `path`'s parent (0 when the query fails, which
 /// disables the sidecar write rather than risking filling the model disk).
+#[cfg(unix)]
 fn fs_available_bytes(path: &std::path::Path) -> u64 {
     let Some(dir) = path.parent() else { return 0 };
     let Ok(cstr) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
@@ -442,6 +443,15 @@ fn fs_available_bytes(path: &std::path::Path) -> u64 {
         return 0;
     }
     (st.f_bavail as u64).saturating_mul(st.f_frsize as u64)
+}
+
+/// Free bytes on the filesystem holding `path`'s parent (0 when the query fails, which
+/// disables the sidecar write rather than risking filling the model disk).
+#[cfg(not(unix))]
+fn fs_available_bytes(path: &std::path::Path) -> u64 {
+    path.parent()
+        .and_then(crate::inference::load::model_dirs::free_bytes)
+        .unwrap_or(0)
 }
 
 /// `<stem>.<dtype>.gguf` next to the checkpoint - single-shard checkpoints only (the sharded

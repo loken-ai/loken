@@ -71,6 +71,7 @@ fn existing_ancestor(dir: &Path) -> Option<&Path> {
 }
 
 /// Free bytes on the filesystem a directory is, or will be, created on.
+#[cfg(unix)]
 pub fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let at = existing_ancestor(dir)?;
@@ -81,6 +82,19 @@ pub fn free_bytes(dir: &Path) -> Option<u64> {
         return None;
     }
     Some(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+/// Free bytes on the filesystem a directory is, or will be, created on.
+///
+/// The filesystem is the mounted disk whose mount point is the longest prefix of the directory.
+#[cfg(not(unix))]
+pub fn free_bytes(dir: &Path) -> Option<u64> {
+    let at = std::path::absolute(existing_ancestor(dir)?).ok()?;
+    sysinfo::Disks::new_with_refreshed_list()
+        .iter()
+        .filter(|d| at.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .map(|d| d.available_space())
 }
 
 /// Refuse a write of `need` bytes when `free`, the free bytes where it goes, holds fewer, naming
