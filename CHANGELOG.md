@@ -12,6 +12,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Speech: read a Piper text that starts with a dash as text, never as an option.
 - API: refuse a model name whose tag leaves the model store.
 - Music: count both rows of a guided decode's cache when placing ACE-Step.
 - Cluster: compute every expert of a mixture split over cards of 2 vendors.

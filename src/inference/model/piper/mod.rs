@@ -925,6 +925,11 @@ impl PiperVoice {
             }
         }
         let espeak_voice = cfg["espeak"]["voice"].as_str().unwrap_or("fr").to_string();
+        if !is_espeak_voice_name(&espeak_voice) {
+            return Err(err(format!(
+                "piper json {json_path}: espeak voice {espeak_voice:?} is not a voice name"
+            )));
+        }
         let sample_rate = cfg["audio"]["sample_rate"].as_u64().unwrap_or(22050) as u32;
         Ok(Self {
             model,
@@ -947,10 +952,7 @@ impl PiperVoice {
     /// told can install espeak-ng or pick a French voice in a minute. Guessing costs
     /// them the time to work out why their English sounds like that.
     fn phonemize(&self, text: &str) -> Result<Vec<String>> {
-        if let Ok(out) = std::process::Command::new("espeak-ng")
-            .args(["-q", "-v", &self.espeak_voice, "--ipa=3", text])
-            .output()
-        {
+        if let Ok(out) = run_espeak("espeak-ng", &self.espeak_voice, text) {
             if out.status.success() {
                 let ipa = String::from_utf8_lossy(&out.stdout);
                 return Ok(ipa
@@ -1045,6 +1047,42 @@ impl Default for SynthOpts {
             length_scale: 1.0,
         }
     }
+}
+
+/// Runs `program` as espeak-ng on `text` in `voice` and returns what it printed.
+///
+/// The text goes on standard input, never on the command line.
+/// No text is therefore read as an option, whatever it starts with.
+fn run_espeak(program: &str, voice: &str, text: &str) -> std::io::Result<std::process::Output> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(program)
+        .args(["-q", "-v", voice, "--ipa=3", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("espeak-ng: no input pipe"))?;
+    // A separate writer keeps a full output pipe from blocking the input.
+    let text = text.to_owned();
+    let writer = std::thread::spawn(move || input.write_all(text.as_bytes()));
+    let out = child.wait_with_output()?;
+    writer
+        .join()
+        .map_err(|_| std::io::Error::other("espeak-ng: the input writer panicked"))??;
+    Ok(out)
+}
+
+/// Whether `name` from a voice's configuration is an espeak voice name: not empty, no
+/// leading `-`, no path separator and no control character.
+fn is_espeak_voice_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
 }
 
 /// Native rule-based French grapheme->IPA converter (no external G2P). Approximate (espeak is
@@ -1420,5 +1458,42 @@ impl PiperModel {
     /// Where this model's layers sit, by device.
     pub fn placement(&self) -> Vec<crate::inference::serve::progress::placement::Placed> {
         crate::inference::serve::progress::placement::whole(&self.device, self.enc.layers.len())
+    }
+}
+
+#[cfg(test)]
+mod espeak_tests {
+    use super::{is_espeak_voice_name, run_espeak};
+
+    /// A run that starts with `-` reaches espeak-ng as text on its input, never as an argument.
+    /// The stub prints its arguments, a separator line, then its input.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_shaped_like_an_option_is_spoken_as_text() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_dir("loken_espeak_stub");
+        let stub = dir.join("espeak-ng");
+        std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\necho ===\ncat\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let text = "-w/written --path=/elsewhere";
+        let out = run_espeak(stub.to_str().unwrap(), "en-us", text).unwrap();
+        assert!(out.status.success());
+        let printed = String::from_utf8(out.stdout).unwrap();
+        let (args, input) = printed.split_once("===\n").unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(args, ["-q", "-v", "en-us", "--ipa=3", "--stdin"]);
+        assert_eq!(input, text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A voice name from a configuration file is refused when it reads as an option or a path.
+    #[test]
+    fn a_voice_name_is_neither_an_option_nor_a_path() {
+        for name in ["fr", "en-us", "fr_FR", "pt-br"] {
+            assert!(is_espeak_voice_name(name), "{name}");
+        }
+        for name in ["", "-w/out", "--path=/x", "../voices/x", "a\\b", "fr\n"] {
+            assert!(!is_espeak_voice_name(name), "{name:?}");
+        }
     }
 }
