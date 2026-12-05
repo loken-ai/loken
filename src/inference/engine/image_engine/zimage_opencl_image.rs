@@ -6,7 +6,7 @@
 //! The test prints the time of each stage and the host memory after each one.
 //!
 //! The checkpoint is the Z-Image-Turbo snapshot in the hub cache of the test configuration.
-//! The picture is written in the working directory as `zimage-opencl.ppm` or `zimage-host.ppm`.
+//! The picture is written in the test directory as `zimage-opencl.ppm` or `zimage-host.ppm`.
 //!
 //! The GPU is the first OpenCL GPU that shares the host's memory, else the first one listed.
 //!
@@ -101,7 +101,7 @@ fn a_whole_image_runs_on_the_host() {
     whole_image(DeviceKind::Cpu, "zimage-host.ppm");
 }
 
-/// The render with every main block on `kind`, its picture written to `out`.
+/// The render with every main block on `kind`, its picture written to `out` in the test directory.
 fn whole_image(kind: DeviceKind, out: &str) {
     let snapshot = crate::inference::model::zimage::test_snapshot();
     let dir = snapshot.as_path();
@@ -243,6 +243,8 @@ fn whole_image(kind: DeviceKind, out: &str) {
     println!("picture: mean {mean:.1}, deviation {spread:.1} of 255");
     let mut ppm = format!("P6\n{SIDE} {SIDE}\n255\n").into_bytes();
     ppm.extend_from_slice(&rgb);
-    std::fs::write(out, ppm).unwrap();
+    let path = crate::test_dir("zimage_opencl_image").join(out);
+    std::fs::write(&path, ppm).unwrap();
+    println!("picture written to {}", path.display());
     assert!(spread > 1.0, "a flat picture");
 }
