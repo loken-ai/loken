@@ -3599,10 +3599,11 @@ impl APIServer {
 /// GGUF file, or a `vision_config` in its checkpoint directory's `config.json`.
 fn files_carry_vision(path: &std::path::Path) -> bool {
     if path.is_dir() {
-        return std::fs::read_to_string(path.join("config.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .is_some_and(|c| c.get("vision_config").is_some());
+        return crate::inference::model::pixtral::checkpoint_has_tower(path)
+            || std::fs::read_to_string(path.join("config.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .is_some_and(|c| c.get("vision_config").is_some());
     }
     let Some(dir) = path.parent() else {
         return false;

@@ -89,6 +89,13 @@ impl LlmEngine {
             debug!("📍 Found projector blob: {}", blob.display());
             return Some(blob);
         }
+        // A native checkpoint that carries a vision tower beside its text model: the tower is
+        // read from the checkpoint itself.
+        if let Some(dir) = self.find_model_file(model_id) {
+            if crate::inference::model::pixtral::checkpoint_has_tower(&dir) {
+                return Some(dir);
+            }
+        }
         // A checkpoint that is a speech tower beside the name of its text model: the tower is
         // read from the checkpoint itself.
         #[cfg(feature = "audio")]

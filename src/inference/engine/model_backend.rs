@@ -1917,6 +1917,37 @@ pub(crate) struct GenericBackend(pub GenericHeteroTransformer);
 /// Lets vision models shipped as dual-blob Ollama packages use the generic
 /// LM hot path (Q8 KV unblock, fused phi2 kernels, shared-Q8_1 QKV) instead
 /// of the kernel-poor legacy QuantizedMoondream branch.
+/// The tokens of a Pixtral image request before and after the image's rows.
+///
+/// The image opens the last user turn: the prefix runs through the prompt's last `[INST]`.
+/// A prompt without `[INST]` takes `<s>[INST]` as its prefix, after its own `<s>`.
+/// The suffix starts with `[IMG_END]` and ends with `[/INST]`, which is added when missing.
+/// The ids are the fixed control ids of the tekken vocabulary:
+/// 1 `<s>`, 3 `[INST]`, 4 `[/INST]`, 13 `[IMG_END]`.
+pub(crate) fn pixtral_splice(prompt: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    const BOS: u32 = 1;
+    const INST: u32 = 3;
+    const INST_END: u32 = 4;
+    const IMG_END: u32 = 13;
+    let (mut prefix, rest) = match prompt.iter().rposition(|&t| t == INST) {
+        Some(at) => (prompt[..=at].to_vec(), &prompt[at + 1..]),
+        None => (vec![INST], prompt.strip_prefix(&[BOS]).unwrap_or(prompt)),
+    };
+    if prefix.first() != Some(&BOS) {
+        prefix.insert(0, BOS);
+    }
+    let mut suffix: Vec<u32> = Vec::with_capacity(rest.len() + 2);
+    suffix.push(IMG_END);
+    suffix.extend_from_slice(rest);
+    // Raw (untemplated) prompts don't close the turn - without [/INST] the
+    // model continues the user text instead of answering. Templated chat
+    // prompts already end with it; only append when missing.
+    if suffix.last() != Some(&INST_END) {
+        suffix.push(INST_END);
+    }
+    (prefix, suffix)
+}
+
 pub(crate) struct GenericVisionBackend {
     pub text: GenericHeteroTransformer,
     pub vision: VisionTower,
@@ -3638,36 +3669,15 @@ impl ModelBackend for GenericVisionBackend {
         embeds: &Tensor,
         device: &Device,
     ) -> crate::tensor::Result<(Tensor, usize)> {
-        // Mistral-tekken fixed control ids (pixtral-12b): 1=<s> 3=[INST] 4=[/INST] 13=[IMG_END].
-        const BOS: u32 = 1;
-        const INST: u32 = 3;
-        const INST_END: u32 = 4;
-        const IMG_END: u32 = 13;
         if !self.is_pixtral_vision() {
             return Err(crate::tensor::Error::msg(
                 "forward_pixtral_spliced is pixtral-only".to_string(),
             ));
         }
-        let mut rest = prompt_ids;
-        let mut prefix: Vec<u32> = vec![BOS];
-        if rest.first() == Some(&BOS) {
-            rest = &rest[1..];
-        }
-        if rest.first() == Some(&INST) {
-            rest = &rest[1..];
-        }
-        prefix.push(INST);
-        let mut suffix: Vec<u32> = Vec::with_capacity(rest.len() + 2);
-        suffix.push(IMG_END);
-        suffix.extend_from_slice(rest);
-        // Raw (untemplated) prompts don't close the turn - without [/INST] the
-        // model continues the user text instead of answering. Templated chat
-        // prompts already end with it; only append when missing.
-        if suffix.last() != Some(&INST_END) {
-            suffix.push(INST_END);
-        }
+        let (prefix, suffix) = pixtral_splice(prompt_ids);
         let total = prefix.len() + embeds.dim(1)? + suffix.len();
-        let prefix_t = Tensor::from_vec(prefix, &[1usize, 2][..], device)?;
+        let prefix_len = prefix.len();
+        let prefix_t = Tensor::from_vec(prefix, &[1usize, prefix_len][..], device)?;
         let suffix_len = suffix.len();
         let suffix_t = Tensor::from_vec(suffix, &[1usize, suffix_len][..], device)?;
         let logits = self

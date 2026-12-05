@@ -1163,3 +1163,172 @@ fn the_published_translators_match_the_reference() {
     }
     eprintln!("{read} published translators compared");
 }
+
+/// The released Mistral Large 4 checkpoint with every layer on the host, and its snapshot.
+/// `None` when the test store lacks it.
+fn released_mistral_large4() -> Option<(GenericHeteroTransformer, std::path::PathBuf)> {
+    const REPO: &str = "models--mistralai--Mistral-Large-4-1T-A52B";
+    let Some(snapshot) = crate::inference::load::hf_config::tests::speech_snapshot_of(REPO) else {
+        eprintln!("the released checkpoint is not in the test store");
+        return None;
+    };
+    let config: Json =
+        serde_json::from_str(&std::fs::read_to_string(snapshot.join("config.json")).unwrap())
+            .unwrap();
+    let layers = config["text_config"]["num_hidden_layers"].as_u64().unwrap() as usize;
+    let dir_str = snapshot.to_string_lossy().to_string();
+    let (_, shards) = crate::inference::load::awq_loader::checkpoint_shards(&snapshot).unwrap();
+    let plan = host_plan(layers);
+    let model = GenericWeights::Awq {
+        dir: &dir_str,
+        shards: &shards,
+    }
+    .build(
+        &HashMap::new(),
+        &plan,
+        crate::inference::engine::llm_engine::KvQuant::Off,
+        None,
+        false,
+        false,
+    )
+    .unwrap_or_else(|e| panic!("the released checkpoint did not load: {e}"));
+    Some((model, snapshot))
+}
+
+/// The prompts of a reference file, and each prompt's 10 largest logits as ids and values.
+fn next_token_cases(file: &str) -> Vec<(Vec<u32>, Vec<usize>, Vec<f32>)> {
+    let reference: Json = serde_json::from_str(
+        &std::fs::read_to_string(crate::test_reference("mistral_large4", file)).unwrap(),
+    )
+    .unwrap();
+    let ids = |v: &Json, key: &str| -> Vec<u64> {
+        v[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap())
+            .collect()
+    };
+    reference
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|want| {
+            let prompt_key = if want.get("text_ids").is_some() {
+                "text_ids"
+            } else {
+                "ids"
+            };
+            (
+                ids(want, prompt_key)
+                    .into_iter()
+                    .map(|i| i as u32)
+                    .collect(),
+                ids(want, "top_ids")
+                    .into_iter()
+                    .map(|i| i as usize)
+                    .collect(),
+                floats(want, "top_logits"),
+            )
+        })
+        .collect()
+}
+
+/// Checks the last row's logits `got` of a prompt against the reference's 10 largest: the
+/// largest is the same token.
+/// Prints the 10 largest of `got` and the largest difference at the reference's ids.
+fn check_next_token(what: &str, got: &[f32], top_ids: &[usize], top_logits: &[f32]) {
+    let mut order: Vec<usize> = (0..got.len()).collect();
+    order.sort_by(|&a, &b| got[b].total_cmp(&got[a]));
+    let worst = top_ids
+        .iter()
+        .zip(top_logits)
+        .fold(0f32, |m, (&i, want)| m.max((got[i] - want).abs()));
+    eprintln!(
+        "{what}: top ids {:?}, reference {top_ids:?}, largest logit difference at the \
+         reference's ids {worst:.4}",
+        &order[..top_ids.len()],
+    );
+    assert_eq!(order[0], top_ids[0], "{what}: the next token");
+}
+
+/// The released Mistral Large 4 checkpoint, every layer on the host, gives over each prompt the
+/// next token the transformers classes give, with the reference's 10 largest logits.
+///
+/// The reference holds each prompt with the ids and the values of the last row's 10 largest
+/// logits, from the whole model run in float32.
+/// It is written by `scripts/mistral_large4_transformers.py logits`.
+#[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the released checkpoint in the model store"
+)]
+fn the_released_model_gives_the_reference_next_tokens() {
+    let Some((mut model, _)) = released_mistral_large4() else {
+        return;
+    };
+    for (case, (prompt, top_ids, top_logits)) in
+        next_token_cases("logits.json").into_iter().enumerate()
+    {
+        model.trim_kv(0);
+        let got = logits(&mut model, &prompt, 0);
+        let what = format!("prompt {case} ({} tokens)", prompt.len());
+        check_next_token(&what, &got, &top_ids, &top_logits);
+    }
+}
+
+/// The released Mistral Large 4 checkpoint, every layer on the host and its vision tower beside
+/// them, gives over each chat prompt with an image the next token the transformers classes give,
+/// with the reference's 10 largest logits.
+///
+/// The tower reads the pixels the reference's processor gave.
+/// The image opens the prompt's last user turn, as the served path splices it.
+/// The reference is written by `scripts/mistral_large4_transformers.py image` from the tower's
+/// rows `scripts/mistral_large4_vision_vectors.py released` writes.
+#[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the released checkpoint in the model store"
+)]
+fn the_released_model_answers_an_image_as_the_reference() {
+    use crate::inference::engine::model_backend::{GenericVisionBackend, ModelBackend};
+    let Some((model, snapshot)) = released_mistral_large4() else {
+        return;
+    };
+    let vision: Json = serde_json::from_str(
+        &std::fs::read_to_string(crate::test_reference("mistral_large4", "vision.json")).unwrap(),
+    )
+    .unwrap();
+    let shape: Vec<usize> = vision["pixels_shape"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_u64().unwrap() as usize)
+        .collect();
+    let pixels = Tensor::from_vec(floats(&vision, "pixels"), shape, &Device::Cpu).unwrap();
+    let tower =
+        crate::inference::model::pixtral::PixtralVision::from_checkpoint(&snapshot, &Device::Cpu)
+            .unwrap();
+    let embeds = tower.encode_pixels_with_breaks(&pixels).unwrap();
+    let mut backend = GenericVisionBackend {
+        text: model,
+        vision: crate::inference::engine::llm_engine::VisionTower::Pixtral(tower),
+    };
+    for (case, (prompt, top_ids, top_logits)) in
+        next_token_cases("image.json").into_iter().enumerate()
+    {
+        backend.text.trim_kv(0);
+        let (got, _) = backend
+            .forward_pixtral_spliced(&prompt, &embeds, &Device::Cpu)
+            .unwrap();
+        let got = got
+            .flatten_all()
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let what = format!("image prompt {case} ({} text tokens)", prompt.len());
+        check_next_token(&what, &got, &top_ids, &top_logits);
+    }
+}

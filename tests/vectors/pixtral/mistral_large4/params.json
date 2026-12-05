@@ -1,0 +1,23 @@
+{
+  "dim": 24,
+  "norm_eps": 1e-05,
+  "vocab_size": 16,
+  "vision_encoder": {
+    "image_token_id": 10,
+    "image_break_token_id": 12,
+    "image_end_token_id": 13,
+    "intermediate_size": 48,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "mm_projector_id": "patch_merge",
+    "spatial_merge_size": 2,
+    "hidden_size": 32,
+    "num_channels": 3,
+    "image_size": 64,
+    "max_image_size": 64,
+    "patch_size": 4,
+    "rope_theta": 10000.0,
+    "add_pre_mm_projector_layer_norm": true,
+    "adapter_bias": false
+  }
+}

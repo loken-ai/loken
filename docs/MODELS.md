@@ -348,6 +348,14 @@ Across machines, the model splits into runs of layers as a dense stack does, see
 | Video clip | The Qwen vision lines | A base64 `data:` URL in a `video_url` part of `/v1/chat/completions`, or `videos` of an `/api/chat` message. A remote clip and an `input_video` part of `/v1/responses` are refused |
 | Speech | `voxtral`, `ultravox` | Base64 clip in a chat turn |
 
+A Pixtral tower comes from one of 2 sources:
+
+- The `mmproj*.gguf` beside a text GGUF.
+- A native layout whose `params.json` declares a `vision_encoder`, as the Mistral Large 4 checkpoint does.
+  Its tower merges each square of `spatial_merge_size` patches into one row.
+
+A Pixtral image opens the last user turn of the prompt, right after its `[INST]`.
+
 A Qwen vision prompt gives the tokens of an image or of a frame of a clip the positions of their grid.
 The position of the next token then runs behind the cache length.
 Such a request decodes one step at a time, streamed or not, without the recorded step and without drafts.

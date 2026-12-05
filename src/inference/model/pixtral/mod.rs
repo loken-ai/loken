@@ -6,6 +6,12 @@
 //! embedding (inserted between image rows in the decoder stream). The width, depth, heads,
 //! patch, image size, normalisation and epsilon come from the `clip.vision.*` metadata.
 //!
+//! Also loaded from a checkpoint in the vendor's native layout whose `params.json` declares a
+//! `vision_encoder`: `vision_encoder.*` = the ViT, `vision_language_adapter.*` = the projector.
+//! Such a tower may merge each square of `spatial_merge_size` patches into one row
+//! (`patch_merger.merging_layer`) after a norm (`pre_mm_projector_norm`).
+//! The [IMG_BREAK] embedding is then the row of the token table at `image_break_token_id`.
+//!
 //! Pixtral-ViT (bias-free attention, RMSNorm, SwiGLU, 2D-RoPE θ=10000; ln_pre then blocks, NO final
 //! norm): image [1,3,H,W] -> patch Conv2d -> [gh.gw,dim] -> ln_pre -> blocks[rms->attn(+rope)->res,
 //! rms->SwiGLU->res] -> projector mm.1->GELU->mm.2 -> [gh.gw, proj].
@@ -21,6 +27,7 @@ use crate::inference::model::mmproj::MmprojVision;
 use crate::tensor::layer::{Conv2d, Conv2dConfig};
 use crate::tensor::{Device, Result, Tensor};
 
+/// The rotary base of the towers an `mmproj` carries: the file does not state it.
 const THETA: f32 = 10000.0;
 
 fn err(m: String) -> crate::tensor::Error {
@@ -31,12 +38,16 @@ fn err(m: String) -> crate::tensor::Error {
 /// ratio = max(h,w)/longest_edge; if >1 floor-scale both; grid = CEIL(dim/patch); resize the
 /// ORIGINAL straight to (gh.patch, gw.patch) with bicubic (CatmullRom = PIL BICUBIC);
 /// normalise with the mmproj's statistics. Returns native `[1,3,H,W]` + the patch grid.
+///
+/// Each side is a whole number of `merge x merge` squares of patches.
 fn preprocess(
     img: &image::RgbImage,
     geo: &MmprojVision,
+    merge: usize,
     dev: &Device,
 ) -> Result<(Tensor, usize, usize)> {
-    let (longest_edge, patch) = (geo.image_size, geo.patch);
+    let longest_edge = geo.image_size;
+    let patch = geo.patch * merge.max(1);
     let (w0, h0) = (img.width() as usize, img.height() as usize);
     let ratio = (h0 as f32 / longest_edge as f32).max(w0 as f32 / longest_edge as f32);
     let (mut h, mut w) = (h0, w0);
@@ -69,7 +80,7 @@ fn preprocess(
         }
     }
     let t = Tensor::from_vec_f32(v, (1usize, 3usize, h, w))?.to_device(dev)?;
-    Ok((t, gh, gw))
+    Ok((t, h / geo.patch, w / geo.patch))
 }
 
 /// `x [n,in] . wᵀ` (`w` is `[out,in]`) -> `[n,out]`, optional bias.
@@ -123,12 +134,18 @@ fn rotate_half(x: &Tensor) -> Result<Tensor> {
 }
 
 /// Pixtral 2D-RoPE cos/sin for a grid of `ghxgw` patches (row-major). Returns `([n,hd],[n,hd])`.
-fn rope_cos_sin(gh: usize, gw: usize, hd: usize, dev: &Device) -> Result<(Tensor, Tensor)> {
+fn rope_cos_sin(
+    gh: usize,
+    gw: usize,
+    hd: usize,
+    theta: f32,
+    dev: &Device,
+) -> Result<(Tensor, Tensor)> {
     let half = hd / 2;
     let nf = half / 2;
     // freqs[i] = 1/θ^(i/half), i∈0..half ; h uses even indices, w uses odd.
     let freqs: Vec<f32> = (0..half)
-        .map(|i| 1.0f32 / THETA.powf(i as f32 / half as f32))
+        .map(|i| 1.0f32 / theta.powf(i as f32 / half as f32))
         .collect();
     let fh: Vec<f32> = (0..nf).map(|i| freqs[2 * i]).collect();
     let fw: Vec<f32> = (0..nf).map(|i| freqs[2 * i + 1]).collect();
@@ -213,17 +230,145 @@ impl Block {
     }
 }
 
+/// The map from the tower's patch rows to the language model's embedding space.
+///
+/// An optional norm and an optional merge of squares of patches come first.
+/// 2 linear maps around a GELU follow.
+struct Projector {
+    /// The RMS norm of each patch row before the merge, and its epsilon.
+    norm: Option<(Tensor, f32)>,
+    /// `[width, width * merge * merge]`: the map of one square of patches to one row.
+    merger: Option<Tensor>,
+    w1: Tensor,
+    b1: Option<Tensor>,
+    w2: Tensor,
+    b2: Option<Tensor>,
+}
+
 pub struct PixtralVision {
     patch: Conv2d,
     pre_ln_w: Tensor,
     blocks: Vec<Block>,
-    mm1_w: Tensor,
-    mm1_b: Tensor,
-    mm2_w: Tensor,
-    mm2_b: Tensor,
+    projector: Projector,
     img_break: Tensor, // [proj] - inserted between image rows in the decoder stream
     geo: MmprojVision,
+    /// Patches on a side of the square one embedding row covers.
+    merge: usize,
+    /// The base of the 2D rotation.
+    theta: f32,
     dev: Device,
+}
+
+/// The rows of a `gh x gw` patch grid `[gh * gw, d]` gathered by squares of `m x m` patches,
+/// `[gh / m * gw / m, d * m * m]`, merged rows in row-major order.
+///
+/// Lane `c * m * m + ki * m + kj` of merged row `(i, j)` holds lane `c` of patch
+/// `(i * m + ki, j * m + kj)`.
+fn gather_squares(x: &Tensor, gh: usize, gw: usize, m: usize) -> Result<Tensor> {
+    let d = x.dim(1)?;
+    let (mh, mw) = (gh / m, gw / m);
+    // MEMORY: bounded by 1 image: the patch rows of the grid, once.
+    let v = x
+        .to_device(&Device::Cpu)?
+        .to_dtype(crate::tensor::DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let wide = d * m * m;
+    let mut out = vec![0f32; mh * mw * wide];
+    for i in 0..mh {
+        for j in 0..mw {
+            let row = (i * mw + j) * wide;
+            for ki in 0..m {
+                for kj in 0..m {
+                    let src = ((i * m + ki) * gw + (j * m + kj)) * d;
+                    for c in 0..d {
+                        out[row + c * m * m + ki * m + kj] = v[src + c];
+                    }
+                }
+            }
+        }
+    }
+    Tensor::from_vec_f32(out, (mh * mw, wide))?.to_device(&x.device())
+}
+
+/// The tensors of a native checkpoint that belong to the tower.
+const CHECKPOINT_TOWER: [&str; 4] = [
+    "vision_encoder.",
+    "vision_language_adapter.",
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+];
+
+/// The table whose row at the break token is the [IMG_BREAK] embedding.
+const TOKEN_TABLE: &str = "tok_embeddings.weight";
+
+/// The `params.json` of a native checkpoint that declares a `vision_encoder`.
+fn declared_tower(dir: &std::path::Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(dir.join("params.json")).ok()?;
+    let params: serde_json::Value = serde_json::from_str(&text).ok()?;
+    params.get("vision_encoder").filter(|v| v.is_object())?;
+    Some(params)
+}
+
+/// Whether `dir` is a native checkpoint whose `params.json` declares a vision encoder.
+pub fn checkpoint_has_tower(dir: &std::path::Path) -> bool {
+    dir.is_dir()
+        && declared_tower(dir).is_some()
+        && crate::inference::load::awq_loader::checkpoint_shards(dir)
+            .is_ok_and(|(native, _)| native)
+}
+
+/// Bytes the tower of the checkpoint at `dir` holds once loaded: every tensor is F32 then.
+pub fn resident_bytes(dir: &std::path::Path) -> u64 {
+    let Ok((_, shards)) = crate::inference::load::awq_loader::checkpoint_shards(dir) else {
+        return 0;
+    };
+    let Ok(st) = (unsafe { crate::tensor::safetensors::MmapedSafetensors::multi(&shards) }) else {
+        return 0;
+    };
+    let width = st.shape_of(TOKEN_TABLE).and_then(|d| d.last().copied());
+    st.names()
+        .iter()
+        .filter(|n| CHECKPOINT_TOWER.iter().any(|p| n.starts_with(p)))
+        .filter_map(|n| st.shape_of(n))
+        .map(|d| d.iter().product::<usize>())
+        .chain(width)
+        .map(|n| n as u64 * std::mem::size_of::<f32>() as u64)
+        .sum()
+}
+
+/// Row `row` of the 2-D tensor `name` as F32, read from the mapping alone.
+fn table_row(
+    st: &crate::tensor::safetensors::MmapedSafetensors,
+    name: &str,
+    row: usize,
+) -> Result<Vec<f32>> {
+    use crate::tensor::DType as CDType;
+    let (bytes, dims, dtype) = st.stored_bytes(name)?;
+    let (rows, width) = match dims.as_slice() {
+        [r, w] => (*r, *w),
+        _ => return Err(err(format!("{name}: {dims:?} is not a table"))),
+    };
+    if row >= rows {
+        return Err(err(format!("{name}: no row {row} in {rows}")));
+    }
+    let size = dtype.size_in_bytes();
+    let at = &bytes[row * width * size..(row + 1) * width * size];
+    match dtype {
+        CDType::BF16 => Ok(at
+            .chunks_exact(2)
+            .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect()),
+        CDType::F16 => Ok(at
+            .chunks_exact(2)
+            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect()),
+        CDType::F32 => Ok(at
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()),
+        other => Err(err(format!("{name}: a table stored as {other:?}"))),
+    }
 }
 
 impl PixtralVision {
@@ -312,18 +457,223 @@ impl PixtralVision {
             patch,
             pre_ln_w: t1(pre)?,
             blocks,
-            mm1_w: t2(m1, m1d[0], m1d[1])?,
-            mm1_b: t1(m1b)?,
-            mm2_w: t2(m2, m2d[0], m2d[1])?,
-            mm2_b: t1(m2b)?,
+            projector: Projector {
+                norm: None,
+                merger: None,
+                w1: t2(m1, m1d[0], m1d[1])?,
+                b1: Some(t1(m1b)?),
+                w2: t2(m2, m2d[0], m2d[1])?,
+                b2: Some(t1(m2b)?),
+            },
             img_break: t1(ib)?,
             geo,
+            merge: 1,
+            theta: THETA,
             dev: dev.clone(),
         })
     }
 
-    /// `img [1,3,H,W]` (H,W multiples of the patch, normalized) -> patch embeds `[gh.gw, proj]` and the
-    /// grid `(gh, gw)` (for img_break row insertion by the caller).
+    /// The tower of the native checkpoint at `dir`, on `dev`.
+    ///
+    /// `params.json` gives the shapes, the merge, the rotary base, the norm epsilon and the
+    /// break token.
+    /// `processor_config.json` gives the image statistics and the longest edge.
+    /// The tensors present decide the pre-merge norm, the merge and the projector biases.
+    pub fn from_checkpoint(dir: &std::path::Path, dev: &Device) -> Result<Self> {
+        use crate::tensor::DType as CDType;
+        let params = declared_tower(dir).ok_or_else(|| {
+            err(format!(
+                "{}: params.json declares no vision encoder",
+                dir.display()
+            ))
+        })?;
+        let ve = &params["vision_encoder"];
+        let n = |key: &str| -> Result<usize> {
+            ve.get(key)
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .ok_or_else(|| err(format!("vision_encoder.{key}: missing")))
+        };
+        let processor: serde_json::Value =
+            std::fs::read_to_string(dir.join("processor_config.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .ok_or_else(|| err(format!("{}: no processor_config.json", dir.display())))?;
+        let image = processor.get("image_processor").unwrap_or(&processor);
+        let rgb = |key: &str| -> Result<[f32; 3]> {
+            let v: Vec<f32> = image
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_f64())
+                        .map(|x| x as f32)
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.try_into()
+                .map_err(|v: Vec<f32>| err(format!("{key}: {} channels", v.len())))
+        };
+        let longest_edge = match image
+            .get("size")
+            .and_then(|s| s.get("longest_edge"))
+            .and_then(|v| v.as_u64())
+        {
+            Some(edge) => edge as usize,
+            None => n("max_image_size").or_else(|_| n("image_size"))?,
+        };
+
+        let (native, shards) = crate::inference::load::awq_loader::checkpoint_shards(dir)
+            .map_err(|e| err(e.to_string()))?;
+        if !native {
+            return Err(err(format!("{}: not a native checkpoint", dir.display())));
+        }
+        let st = unsafe { crate::tensor::safetensors::MmapedSafetensors::multi(&shards)? };
+        let read = |name: &str| -> Result<(Vec<f32>, Vec<usize>)> {
+            // MEMORY: bounded by 1 weight: the tower reads 1 tensor at a time.
+            let t = st
+                .load(name, &Device::Cpu)
+                .and_then(|t| t.to_dtype(CDType::F32))
+                .map_err(|e| err(format!("{name}: {e}")))?;
+            let dims = t.dims().to_vec();
+            let v = t.flatten_all()?.to_vec1::<f32>()?;
+            Ok((v, dims))
+        };
+        let matrix = |name: &str| -> Result<Tensor> {
+            let (v, d) = read(name)?;
+            match d.as_slice() {
+                [r, c] => Tensor::from_vec_f32(v, (*r, *c))?.to_device(dev),
+                _ => Err(err(format!("{name}: {d:?} is not a matrix"))),
+            }
+        };
+        let vector = |name: &str| -> Result<Tensor> {
+            let (v, _) = read(name)?;
+            let len = v.len();
+            Tensor::from_vec_f32(v, (len,))?.to_device(dev)
+        };
+        let optional = |name: &str| -> Result<Option<Tensor>> {
+            match st.shape_of(name) {
+                Some(_) => vector(name).map(Some),
+                None => Ok(None),
+            }
+        };
+
+        let (width, heads, depth) = (
+            n("hidden_size")?,
+            n("num_attention_heads")?,
+            n("num_hidden_layers")?,
+        );
+        let eps = params
+            .get("norm_eps")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .ok_or_else(|| err("norm_eps: missing".into()))?;
+        let theta = ve
+            .get("rope_theta")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .ok_or_else(|| err("vision_encoder.rope_theta: missing".into()))?;
+        let w_out = st
+            .shape_of("vision_language_adapter.w_out.weight")
+            .ok_or_else(|| err("vision_language_adapter.w_out.weight: missing".into()))?;
+        let geo = MmprojVision {
+            width,
+            heads,
+            blocks: depth,
+            feed_forward: n("intermediate_size")?,
+            patch: n("patch_size")?,
+            image_size: longest_edge,
+            projection: w_out[0],
+            eps,
+            mean: rgb("image_mean")?,
+            std: rgb("image_std")?,
+        };
+        let hd = geo.head_dim();
+
+        let (pw, pd) = read("vision_encoder.patch_conv.weight")?;
+        let patch = match pd.as_slice() {
+            [o, i, kh, kw] => Conv2d::new(
+                Tensor::from_vec_f32(pw, (*o, *i, *kh, *kw))?.to_device(dev)?,
+                None,
+                Conv2dConfig {
+                    padding: 0,
+                    stride: geo.patch,
+                    ..Default::default()
+                },
+            ),
+            _ => return Err(err(format!("vision_encoder.patch_conv.weight: {pd:?}"))),
+        };
+
+        // The native layout stores the Q and K rows of each head in interleaved rotation
+        // pairs, as the `mmproj` does.
+        // They are put back in split halves for `rotate_half`.
+        let qk = |name: &str| -> Result<Tensor> {
+            let (w, _) = read(name)?;
+            Tensor::from_vec_f32(deinterleave_qk(w, width, width, hd), (width, width))?
+                .to_device(dev)
+        };
+        let mut blocks = Vec::with_capacity(depth);
+        for i in 0..depth {
+            let p = format!("vision_encoder.transformer.layers.{i}");
+            blocks.push(Block {
+                ln1_w: vector(&format!("{p}.attention_norm.weight"))?,
+                ln2_w: vector(&format!("{p}.ffn_norm.weight"))?,
+                q_w: qk(&format!("{p}.attention.wq.weight"))?,
+                k_w: qk(&format!("{p}.attention.wk.weight"))?,
+                v_w: matrix(&format!("{p}.attention.wv.weight"))?,
+                o_w: matrix(&format!("{p}.attention.wo.weight"))?,
+                gate_w: matrix(&format!("{p}.feed_forward.w1.weight"))?,
+                up_w: matrix(&format!("{p}.feed_forward.w3.weight"))?,
+                down_w: matrix(&format!("{p}.feed_forward.w2.weight"))?,
+                heads,
+                hd,
+                eps,
+            });
+        }
+
+        let merger = match st.shape_of("patch_merger.merging_layer.weight") {
+            Some(_) => Some(matrix("patch_merger.merging_layer.weight")?),
+            None => None,
+        };
+        let merge = match &merger {
+            Some(m) => {
+                let side = n("spatial_merge_size")?;
+                if m.dims() != [width, width * side * side] {
+                    return Err(err(format!(
+                        "patch_merger.merging_layer.weight: {:?} for a merge of {side}",
+                        m.dims()
+                    )));
+                }
+                side
+            }
+            None => 1,
+        };
+        let norm = optional("pre_mm_projector_norm.weight")?.map(|w| (w, eps));
+        let img_break = table_row(&st, TOKEN_TABLE, n("image_break_token_id")?)?;
+        let len = img_break.len();
+        Ok(Self {
+            patch,
+            pre_ln_w: vector("vision_encoder.ln_pre.weight")?,
+            blocks,
+            projector: Projector {
+                norm,
+                merger,
+                w1: matrix("vision_language_adapter.w_in.weight")?,
+                b1: optional("vision_language_adapter.w_in.bias")?,
+                w2: matrix("vision_language_adapter.w_out.weight")?,
+                b2: optional("vision_language_adapter.w_out.bias")?,
+            },
+            img_break: Tensor::from_vec_f32(img_break, (len,))?.to_device(dev)?,
+            geo,
+            merge,
+            theta,
+            dev: dev.clone(),
+        })
+    }
+
+    /// `img [1,3,H,W]` (H,W multiples of the patch times the merge, normalized) -> embeds
+    /// `[rows, proj]`, one row a merged square of patches, and the grid of those rows
+    /// `(rows down, rows across)` (for img_break row insertion by the caller).
     pub fn forward(&self, img: &Tensor) -> Result<(Tensor, (usize, usize))> {
         let (_, e, g) = self.forward_hidden(img)?;
         Ok((e, g))
@@ -340,16 +690,42 @@ impl PixtralVision {
         let x = self.patch.forward(&img)?; // [1,dim,gh,gw]
         let x = x.reshape((dim, gh * gw))?.transpose(0, 1)?.contiguous()?; // [gh.gw, dim]
         let mut x = rmsnorm(&x, &self.pre_ln_w, self.geo.eps)?;
-        let (cos, sin) = rope_cos_sin(gh, gw, self.geo.head_dim(), &self.dev)?;
+        let (cos, sin) = rope_cos_sin(gh, gw, self.geo.head_dim(), self.theta, &self.dev)?;
         for b in self.blocks.iter() {
             x = b.forward(&x, &cos, &sin)?;
         }
         let vit_out = x.clone(); // [gh.gw, dim] pre-projector
-                                 // projector: mm.1 -> GELU -> mm.2
-        let h = lin(&x, &self.mm1_w, Some(&self.mm1_b))?;
-        let h = h.gelu_erf()?;
-        let x = lin(&h, &self.mm2_w, Some(&self.mm2_b))?; // [gh.gw, proj]
-        Ok((vit_out, x, (gh, gw)))
+        let (x, grid) = self.project(&x, gh, gw)?;
+        Ok((vit_out, x, grid))
+    }
+
+    /// The projector over the ViT rows of a `gh x gw` patch grid: the embeds and their grid.
+    fn project(&self, x: &Tensor, gh: usize, gw: usize) -> Result<(Tensor, (usize, usize))> {
+        let p = &self.projector;
+        let x = match &p.norm {
+            Some((w, eps)) => rmsnorm(x, w, *eps)?,
+            None => x.clone(),
+        };
+        let m = self.merge;
+        let (x, grid) = match &p.merger {
+            Some(w) => (
+                lin(&gather_squares(&x, gh, gw, m)?, w, None)?,
+                (gh / m, gw / m),
+            ),
+            None => (x, (gh, gw)),
+        };
+        let h = lin(&x, &p.w1, p.b1.as_ref())?.gelu_erf()?;
+        Ok((lin(&h, &p.w2, p.b2.as_ref())?, grid))
+    }
+
+    /// The normalised pixels `[1,3,H,W]` of `img` and its patch grid, as the tower reads them.
+    pub fn preprocess(&self, img: &image::RgbImage) -> Result<(Tensor, usize, usize)> {
+        preprocess(img, &self.geo, self.merge, &self.dev)
+    }
+
+    /// Width of the projector's output rows.
+    pub fn embedding_width(&self) -> usize {
+        self.geo.projection
     }
 
     /// The [IMG_BREAK] embedding (`[proj]`) - inserted between image rows in the decoder stream.
@@ -357,13 +733,19 @@ impl PixtralVision {
         &self.img_break
     }
 
-    /// Engine entry: raw RGB image -> decoder-ready image embeds `[1, gh.gw + gh-1, proj]` (compat,
-    /// CPU) with the `[IMG_BREAK]` embedding interleaved between patch rows (one per row except the
-    /// last - the caller closes the region with the `[IMG_END]` TOKEN in the text suffix). The
-    /// longest edge is the model's image_size, HF-exact preprocessing.
+    /// Engine entry: raw RGB image -> decoder-ready image embeds `[1, rows + rows down - 1, proj]`
+    /// (compat, CPU) with the `[IMG_BREAK]` embedding interleaved between rows of the grid (one
+    /// per grid row except the last - the caller closes the region with the `[IMG_END]` TOKEN in
+    /// the text suffix). The longest edge is the model's image_size, HF-exact preprocessing.
     pub fn encode_image_with_breaks(&self, img: &image::RgbImage) -> Result<crate::tensor::Tensor> {
-        let (px, gh, gw) = preprocess(img, &self.geo, &self.dev)?;
-        let (patch_emb, _) = self.forward(&px)?;
+        let (px, _, _) = self.preprocess(img)?;
+        self.encode_pixels_with_breaks(&px)
+    }
+
+    /// [`Self::encode_image_with_breaks`] over normalised pixels `[1,3,H,W]`, each side a whole
+    /// number of merged squares of patches.
+    pub fn encode_pixels_with_breaks(&self, px: &Tensor) -> Result<crate::tensor::Tensor> {
+        let (patch_emb, (gh, gw)) = self.forward(px)?;
         let proj = patch_emb.dim(1)?;
         let pv = patch_emb.to_vec_f32(); // [gh.gw, proj]
         let bv = self.img_break.to_vec_f32(); // [proj]
@@ -383,3 +765,6 @@ impl PixtralVision {
         .map_err(|e| err(format!("embeds: {e}")))
     }
 }
+
+#[cfg(test)]
+mod tests;

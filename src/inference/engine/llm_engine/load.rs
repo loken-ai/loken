@@ -758,6 +758,9 @@ pub(super) fn try_wrap_with_vision(
     // and leaves the model text-only when they differ). Any other type, or a
     // projector without the key, leaves the model text-only.
     // A directory is a checkpoint carrying the tower; a file is an `mmproj`.
+    if crate::inference::model::pixtral::checkpoint_has_tower(blob) {
+        return Ok(attach_checkpoint_vision(text, blob, keep));
+    }
     #[cfg(feature = "audio")]
     if blob.is_dir() {
         return Ok(attach_audio_tower(text, blob, keep));
@@ -868,6 +871,72 @@ pub(super) fn try_wrap_with_vision(
         Err(e) => {
             warn!("⚠️  {tower} vision load failed ({e}); model will work for text only");
             Ok(Box::new(GenericBackend(text)))
+        }
+    }
+}
+
+/// The Pixtral tower of the native checkpoint at `dir`, loaded beside the text model it feeds.
+/// The tower runs once per image, so it is offered the cards the text model holds no layer on
+/// first, then the text model's cards with `keep` left free. A tower that does not load, or
+/// whose rows are not as wide as the text model's, leaves the model text only.
+fn attach_checkpoint_vision(
+    text: GenericHeteroTransformer,
+    dir: &std::path::Path,
+    keep: u64,
+) -> BoxedModelBackend {
+    let bytes = crate::inference::model::pixtral::resident_bytes(dir);
+    let need = bytes.saturating_add(crate::inference::place::runtime_demand::load_runtime_floor(
+        bytes,
+    ));
+    let hot: Vec<usize> = text.layer_cuda_ordinals().into_iter().collect();
+    let cards = crate::inference::place::ladder::aside(
+        &crate::inference::place::ladder::cards(0),
+        &hot,
+        keep,
+    );
+    let t0 = std::time::Instant::now();
+    let placed = crate::inference::place::ladder::load_whole_on(
+        "Pixtral vision tower",
+        need,
+        need,
+        &cards,
+        None,
+        |on| {
+            // The tower takes a plain card handle, not the placement's stream-bound one.
+            let device = match on.location() {
+                crate::tensor::DeviceLocation::Cuda { gpu_id } => {
+                    crate::tensor::Device::new_cuda(gpu_id)?
+                }
+                _ => crate::tensor::Device::Cpu,
+            };
+            info!(
+                "📷 Loading the Pixtral vision tower from {} onto {:?}",
+                dir.display(),
+                device.location()
+            );
+            crate::inference::model::pixtral::PixtralVision::from_checkpoint(dir, &device)
+                .map_err(|e| anyhow!("{e}"))
+        },
+    );
+    match placed {
+        Ok((vision, _)) if vision.embedding_width() == text.hidden_size() => {
+            info!("✅ Vision tower loaded in {} ms", t0.elapsed().as_millis());
+            Box::new(GenericVisionBackend {
+                text,
+                vision: VisionTower::Pixtral(vision),
+            })
+        }
+        Ok((vision, _)) => {
+            warn!(
+                "⚠️  the vision tower projects to {} and the model is {} wide; text only",
+                vision.embedding_width(),
+                text.hidden_size()
+            );
+            Box::new(GenericBackend(text))
+        }
+        Err(e) => {
+            warn!("⚠️  Pixtral vision load failed ({e}); model will work for text only");
+            Box::new(GenericBackend(text))
         }
     }
 }
