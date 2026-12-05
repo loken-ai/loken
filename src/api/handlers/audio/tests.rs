@@ -1738,6 +1738,8 @@ async fn transcribe_wav(state: &APIServer, model: &str, language: &str, wav: Vec
 }
 
 /// The answer of the transcription route to the WAV `wav` and the form fields `fields`.
+///
+/// The request goes through the route with the body limit the server gives it.
 async fn transcribe_form(
     state: &APIServer,
     fields: &[(&str, &str)],
@@ -1760,24 +1762,30 @@ async fn transcribe_form(
     );
     body.extend(wav);
     body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(
-        axum::http::header::CONTENT_TYPE,
-        format!("multipart/form-data; boundary={boundary}")
-            .parse()
-            .unwrap(),
-    );
-    let response = super::wav::audio_transcriptions(
-        axum::extract::State(state.clone()),
-        headers,
-        axum::http::Extensions::default(),
-        body.into(),
-    )
-    .await;
-    assert_eq!(response.status().as_u16(), 200);
+    use tower::ServiceExt;
+    let route = "/v1/audio/transcriptions";
+    let app = axum::Router::new()
+        .route(
+            route,
+            axum::routing::post(super::wav::audio_transcriptions)
+                .layer(crate::api::handlers::upload_body_limit()),
+        )
+        .with_state(state.clone());
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(route)
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 24)
         .await
         .unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
     serde_json::from_slice(&bytes).unwrap()
 }
 
@@ -1898,7 +1906,10 @@ async fn a_recording_longer_than_a_window_returns_the_time_of_each_word() {
         students from the university next door. The director, a patient man named Thomas Lee, \
         told reporters that they had waited seven years for this day. He explained that the \
         building once housed the first radio station of the city. Why wait so long? Money, \
-        paperwork, and a roof that leaked every winter.";
+        paperwork, and a roof that leaked every winter. The first exhibition shows old radios, \
+        maps of the harbour and photographs of the workers who built the hall. Tickets stay \
+        free for children until the end of the year, and the restaurant on the top floor opens \
+        next month.";
     let spoken = super::decode::audio_speech(
         axum::extract::State(state.clone()),
         axum::http::HeaderMap::new(),
@@ -1917,7 +1928,7 @@ async fn a_recording_longer_than_a_window_returns_the_time_of_each_word() {
     let seconds = pcm.len() as f64 / rate as f64;
     assert!(
         seconds > window,
-        "the paragraph is spoken in more than 1 window"
+        "the paragraph is spoken in more than 1 window: {seconds:.1} s against {window} s"
     );
 
     let fields = [
