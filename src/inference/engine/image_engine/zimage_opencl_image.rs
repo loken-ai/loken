@@ -5,18 +5,16 @@
 //! The caption encoder is dropped before the transformer is loaded.
 //! The test prints the time of each stage and the host memory after each one.
 //!
-//! The checkpoint is the snapshot directory linked as `zimage-turbo` in the working directory.
-//! The picture is written there as `zimage-opencl.ppm` or `zimage-host.ppm`.
+//! The checkpoint is the Z-Image-Turbo snapshot in the hub cache of the test configuration.
+//! The picture is written in the working directory as `zimage-opencl.ppm` or `zimage-host.ppm`.
 //!
-//! The GPU is the first one that shares the host's memory, else the first one listed.
+//! The GPU is the first OpenCL GPU that shares the host's memory, else the first one listed.
 //!
 //! Ignored by default: it needs that checkpoint and an OpenCL device.
 
 use super::state::{ZIMAGE_BASE_SEQ_LEN, ZIMAGE_BASE_SHIFT, ZIMAGE_MAX_SEQ_LEN, ZIMAGE_MAX_SHIFT};
 use super::{decoded_to_cpu_u8, encode_ids, format_prompt_for_qwen3, zimage_euler_step};
-use crate::inference::kernel::opencl::{
-    enumerate_opencl_devices, shares_host_memory, OpenCLPipelines,
-};
+use crate::inference::kernel::opencl::{layer_devices, shares_host_memory, OpenCLPipelines};
 use crate::inference::model::zimage::dit::Config;
 use crate::inference::model::zimage::hetero::HeteroZImage;
 use crate::inference::model::zimage::sampling::{
@@ -88,7 +86,7 @@ fn files(dir: &std::path::Path, sub: &str) -> Vec<String> {
 #[test]
 #[cfg_attr(
     not(all(feature = "card-tests", feature = "model-tests")),
-    ignore = "needs the Z-Image-Turbo snapshot linked as zimage-turbo and an OpenCL device"
+    ignore = "needs the Z-Image-Turbo snapshot and an OpenCL device"
 )]
 fn a_whole_image_runs_through_opencl() {
     whole_image(DeviceKind::OpenCL(0), "zimage-opencl.ppm");
@@ -97,7 +95,7 @@ fn a_whole_image_runs_through_opencl() {
 #[test]
 #[cfg_attr(
     not(feature = "model-tests"),
-    ignore = "needs the Z-Image-Turbo snapshot linked as zimage-turbo"
+    ignore = "needs the Z-Image-Turbo snapshot"
 )]
 fn a_whole_image_runs_on_the_host() {
     whole_image(DeviceKind::Cpu, "zimage-host.ppm");
@@ -105,7 +103,8 @@ fn a_whole_image_runs_on_the_host() {
 
 /// The render with every main block on `kind`, its picture written to `out`.
 fn whole_image(kind: DeviceKind, out: &str) {
-    let dir = std::path::Path::new("zimage-turbo");
+    let snapshot = crate::inference::model::zimage::test_snapshot();
+    let dir = snapshot.as_path();
     println!("start: {}", memory());
 
     // The caption, encoded on the host, then the encoder is dropped.
@@ -147,7 +146,7 @@ fn whole_image(kind: DeviceKind, out: &str) {
     };
     let start = Instant::now();
     let pipelines = matches!(kind, DeviceKind::OpenCL(_)).then(|| {
-        let devices = enumerate_opencl_devices();
+        let devices = layer_devices();
         assert!(!devices.is_empty(), "no OpenCL device");
         let device = devices
             .iter()

@@ -1,20 +1,17 @@
 //! A denoising step of Z-Image through OpenCL against the host: the same weights, the same
 //! inputs, the output of both and the time of each.
 //!
-//! The step is taken over a checkpoint trimmed to what a step needs to be measured - the stem,
-//! one block of each refiner and the first `LAYERS` blocks of the stack, with the real
-//! dimensions - which `zimage-trim.safetensors` in the working directory holds. The cost of a
-//! block is the difference between a stack of `LAYERS` and a stack of one.
+//! The step reads the Z-Image-Turbo snapshot in the hub cache of the test configuration.
+//! The model holds the stem, one block of each refiner and the first `LAYERS` blocks of the stack.
+//! The cost of a block is the difference between a stack of `LAYERS` and a stack of one.
 //!
-//! The GPU is the first one that shares the host's memory, else the first one listed.
+//! The GPU is the first OpenCL GPU that shares the host's memory, else the first one listed.
 //!
-//! Ignored by default: it needs that file and an OpenCL device.
+//! Ignored by default: it needs that snapshot and an OpenCL device.
 
 use super::dit::Config;
 use super::hetero::HeteroZImage;
-use crate::inference::kernel::opencl::{
-    enumerate_opencl_devices, shares_host_memory, OpenCLPipelines,
-};
+use crate::inference::kernel::opencl::{layer_devices, shares_host_memory, OpenCLPipelines};
 use crate::inference::place::layer_executor::{DeviceKind, HeteroPlan, HeteroSegment};
 use crate::tensor::{DType, Device, Tensor};
 use std::sync::Arc;
@@ -30,7 +27,7 @@ const CAPTION: usize = 32;
 
 /// The first listed GPU that shares the host's memory, else the first one listed.
 fn device() -> opencl3::types::cl_device_id {
-    let devices = enumerate_opencl_devices();
+    let devices = layer_devices();
     assert!(!devices.is_empty(), "no OpenCL device");
     devices
         .iter()
@@ -87,8 +84,18 @@ fn build(layers: usize, kind: DeviceKind, pipelines: Option<Arc<OpenCLPipelines>
     let mut cfg = Config::z_image_turbo();
     cfg.n_layers = layers;
     cfg.n_refiner_layers = 1;
+    let dir = super::test_snapshot().join("transformer");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    let refs: Vec<&str> = files.iter().map(String::as_str).collect();
     HeteroZImage::from_safetensors(
-        &["zimage-trim.safetensors"],
+        &refs,
         None,
         &cfg,
         &plan(kind, layers),
@@ -126,7 +133,7 @@ fn host_vec(t: &Tensor) -> Vec<f32> {
 #[test]
 #[cfg_attr(
     not(all(feature = "card-tests", feature = "model-tests")),
-    ignore = "needs zimage-trim.safetensors in the working directory and an OpenCL device"
+    ignore = "needs the Z-Image-Turbo snapshot and an OpenCL device"
 )]
 fn a_denoising_step_on_opencl_matches_the_host() {
     let pipelines = Arc::new(OpenCLPipelines::new(device()).unwrap());
@@ -168,7 +175,7 @@ fn a_denoising_step_on_opencl_matches_the_host() {
 #[test]
 #[cfg_attr(
     not(all(feature = "card-tests", feature = "model-tests")),
-    ignore = "needs zimage-trim.safetensors in the working directory and an OpenCL device"
+    ignore = "needs the Z-Image-Turbo snapshot and an OpenCL device"
 )]
 fn where_the_opencl_block_departs() {
     let pipelines = Arc::new(OpenCLPipelines::new(device()).unwrap());
