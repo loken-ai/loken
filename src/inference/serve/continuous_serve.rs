@@ -1168,6 +1168,15 @@ unsafe impl<T> Send for SendWrap<T> {}
 type Worker =
     std::thread::JoinHandle<SendWrap<(Option<GenericHeteroTransformer>, Option<ParkedPool>)>>;
 
+/// The message a panic carried, or a word saying it carried none that reads as text.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string())
+}
+
 /// Starts the worker thread over `adapter`, and the channel requests reach it through.
 ///
 /// The adapter crosses to the thread once the thread runs.
@@ -1190,15 +1199,23 @@ fn launch<M: Served + 'static>(
             let Ok(SendWrap(adapter)) = hand_rx.recv() else {
                 return SendWrap((None, None));
             };
-            let ended = worker_loop(
-                adapter,
-                eos,
-                num_blocks,
-                block_size,
-                max_running,
-                max_prefill_tokens,
-                submit_rx,
-            );
+            // A step that panics ends the worker without its model.
+            // Its requests then end with an error, as their channels close.
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker_loop(
+                    adapter,
+                    eos,
+                    num_blocks,
+                    block_size,
+                    max_running,
+                    max_prefill_tokens,
+                    submit_rx,
+                )
+            }))
+            .unwrap_or_else(|panic| {
+                tracing::error!("the batch worker panicked: {}", panic_text(&*panic));
+                None
+            });
             let Some((model, stores)) = ended.map(Served::into_parts) else {
                 return SendWrap((None, None));
             };
@@ -1493,8 +1510,8 @@ impl ContinuousServer {
         scope: CacheScope,
     ) -> Receiver<CbToken> {
         let (tx, rx) = mpsc::channel();
-        // If the worker is gone, the receiver just yields nothing.
-        let _ = self.submit_tx.send(Submission {
+        // A worker that has ended answers the request with an error at once.
+        if let Err(refused) = self.submit_tx.send(Submission {
             prompt,
             max_new,
             sampling,
@@ -1502,7 +1519,12 @@ impl ContinuousServer {
             probe,
             cancel,
             scope: scope.folded(),
-        });
+        }) {
+            let _ = refused
+                .0
+                .tx
+                .send(CbToken::Failed("the batch worker has ended".to_string()));
+        }
         rx
     }
 }
@@ -1527,6 +1549,11 @@ pub trait BatchedServer: Send + Sync {
 
     /// The tokens the cache of the worker holds, its sequences together.
     fn cache_tokens(&self) -> usize;
+
+    /// Whether the worker has ended: it answers no request any more.
+    fn ended(&self) -> bool {
+        false
+    }
 }
 
 impl BatchedServer for ContinuousServer {
@@ -1544,6 +1571,10 @@ impl BatchedServer for ContinuousServer {
 
     fn cache_tokens(&self) -> usize {
         self.cache_tokens
+    }
+
+    fn ended(&self) -> bool {
+        self.worker.is_finished()
     }
 }
 
@@ -1735,5 +1766,54 @@ fn worker_loop<M: BatchedModel>(
             }
         }
         emit(batch);
+    }
+}
+
+#[cfg(test)]
+mod panic_tests {
+    use super::*;
+
+    /// An adapter whose every step panics.
+    struct Panics;
+
+    impl BatchedModel for Panics {
+        fn step(&mut self, _items: &[StepItem]) -> crate::tensor::Result<Vec<u32>> {
+            panic!("a step that panics")
+        }
+    }
+
+    impl Served for Panics {
+        fn into_parts(self) -> (Option<GenericHeteroTransformer>, Option<Vec<PagedKvStore>>) {
+            (None, None)
+        }
+    }
+
+    /// A step that panics ends the request it served without a finished answer, the worker
+    /// says it has ended, and the next request is answered with an error at once.
+    #[test]
+    fn a_panicking_step_ends_the_worker_and_its_requests_with_an_error() {
+        let (submit_tx, worker) = launch(Panics, Vec::new(), 4, CB_BLOCK_SIZE, 1, 64, 64)
+            .map_err(|(_, e)| e)
+            .expect("the worker starts");
+        let server = ContinuousServer {
+            submit_tx,
+            worker,
+            model: None,
+            cache_tokens: 4 * CB_BLOCK_SIZE,
+        };
+        let first = server.submit_cancellable(vec![1, 2], 4, SamplingParams::default(), None, None);
+        let tokens: Vec<CbToken> = first.iter().collect();
+        assert!(
+            !tokens.iter().any(|t| matches!(t, CbToken::Done(_))),
+            "the request in flight ended as a finished answer"
+        );
+        while !server.ended() {
+            std::thread::yield_now();
+        }
+        let next = server.submit_cancellable(vec![1, 2], 4, SamplingParams::default(), None, None);
+        assert!(
+            matches!(next.recv(), Ok(CbToken::Failed(_))),
+            "a request to the ended worker got no error"
+        );
     }
 }

@@ -336,6 +336,16 @@ impl LlmEngine {
         }
     }
 
+    /// Whether the model is served by a batch worker that has ended.
+    pub(super) async fn batch_worker_ended(&self) -> bool {
+        self.model_state.lock().await.as_ref().is_some_and(|state| {
+            state
+                .model
+                .batched_server()
+                .is_some_and(|server| server.ended())
+        })
+    }
+
     /// Streams `tokens` through the continuous-batch worker. A `resume` continues an answer
     /// begun on the serial path: its tokens are part of `tokens`, its text was sent, and the
     /// figures of the request are those the serial path recorded.
@@ -806,6 +816,16 @@ impl LlmEngine {
             && self.hands_over_to_worker().await
         {
             self.serve_batched().await;
+        }
+        // A batch worker that ended, its step panicked, holds no model that answers.
+        // The model is loaded again and the request is served by the new load.
+        if self.batch_worker_ended().await {
+            error!(
+                "{}: the batch worker ended; the model loads again",
+                self.config.model_id
+            );
+            self.unload().await?;
+            self.load_model_for_request().await?;
         }
         // Continuous-batch delegation: a CB-served model bypasses the serial
         // lock+forward decode entirely - submit to the background worker and
