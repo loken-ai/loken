@@ -12,9 +12,6 @@ use crate::tensor::quantized::gguf_source::SplitGguf;
 /// The repository of the Hugging Face tree the test reads.
 const PARITY_REPO: &str = "models--ISTA-DASLab--Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
 
-/// The card the test runs on.
-const PARITY_CARD: usize = 0;
-
 /// The decode steps the test runs.
 const PARITY_STEPS: usize = 320;
 
@@ -75,8 +72,9 @@ fn open_with_head(path: &std::path::Path) -> SplitGguf {
     split
 }
 
-/// The model with every layer on [`PARITY_CARD`] and every routed expert on the host, the Q8
-/// cache a served model gets, and the card. `None` without the model or a card.
+/// The model with every layer on the card the generic route places the most layers on and
+/// every routed expert on the host, the Q8 cache a served model gets, and the card.
+/// `None` without the model, or when the route places no layer on a card.
 fn load(ctx: usize) -> Option<(GenericHeteroTransformer, Device)> {
     load_as(ctx, None, false)
 }
@@ -93,10 +91,11 @@ fn load_as(
         eprintln!("the model is not in the tree");
         return None;
     };
-    let Ok(card) = Device::new_cuda(PARITY_CARD) else {
-        eprintln!("no CUDA device");
+    let Some(index) = card_of_most_layers(&path) else {
+        eprintln!("the route places no layer on a card: the test has nothing to compare");
         return None;
     };
+    let card = Device::new_cuda(index).expect("the routed card opens");
     let split = if head {
         open_with_head(&path)
     } else {
@@ -104,10 +103,10 @@ fn load_as(
     };
     let layers = super::wide_sparse_real_card_tests::layers_of(&split);
     let free = crate::inference::place::expert_cache::free_now(&card);
-    let mut plan = HeteroPlan::forced_gpu(layers, layers, PARITY_CARD);
+    let mut plan = HeteroPlan::forced_gpu(layers, layers, index);
     plan.segments[0].free_memory_bytes = budget.unwrap_or(free.saturating_sub(CARD_RESERVE));
     plan.host_experts_from = Some(0);
-    let cards: HashMap<usize, Device> = [(PARITY_CARD, card.clone())].into_iter().collect();
+    let cards: HashMap<usize, Device> = [(index, card.clone())].into_iter().collect();
     let m = GenericHeteroTransformer::from_split_gguf(
         &split,
         &cards,
@@ -119,6 +118,23 @@ fn load_as(
     )
     .expect("the model loads");
     Some((m, card))
+}
+
+/// The card the generic route places the most layers of the split set at `path` on.
+/// `None` when the route places no layer on a card.
+fn card_of_most_layers(path: &std::path::Path) -> Option<usize> {
+    let plan = crate::inference::engine::llm_engine::planned_now(path)
+        .expect("the route plans the model")?;
+    plan.segments
+        .iter()
+        .filter_map(|s| match s.kind {
+            crate::inference::place::layer_executor::DeviceKind::Cuda(index) => {
+                Some((s.layer_end - s.layer_start, index))
+            }
+            _ => None,
+        })
+        .max()
+        .map(|(_, index)| index)
 }
 
 fn host_rows(t: &Tensor) -> Vec<Vec<f32>> {

@@ -182,6 +182,34 @@ impl LlmEngine {
     }
 }
 
+/// The plan the generic route builds now for `model_file`, with nothing configured: the cards
+/// read as they are and the model's own window.
+/// `None` for a file its own loader places whole.
+#[cfg(test)]
+pub(crate) fn planned_now(model_file: &std::path::Path) -> AnyResult<Option<HeteroPlan>> {
+    let ask = Ask {
+        model_id: model_file.to_string_lossy().into_owned(),
+        pin: None,
+        cards_off: !crate::gpu::cards_allowed(),
+        kv_quant: KvQuant::default(),
+        fidelity: Fidelity::default(),
+        context_length: 0,
+        layer_share: None,
+        prefill_row_bytes: 0,
+        given_back: Vec::new(),
+        context_parallel: false,
+        longest_context: 0,
+        answer_tokens: 0,
+        expert_profile: None,
+    };
+    let file_len = std::fs::metadata(model_file)
+        .map_err(|e| anyhow!("{}: {e}", model_file.display()))?
+        .len();
+    plan_file(model_file, file_len, &ask, |_, layers, _| {
+        layers.planned_rung()
+    })
+}
+
 /// What is read of a layered plan: the opened model, the plan and the configuration's ask.
 type Report<T> = fn(&Source<'_>, &Layers, &Ask) -> T;
 

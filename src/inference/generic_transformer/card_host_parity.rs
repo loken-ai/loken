@@ -48,6 +48,53 @@ fn parity_dir() -> String {
         .into_owned()
 }
 
+/// Where the generic route places the first layers of a model: the card, opened, the layers
+/// from the first it holds there, and the first layer whose routed experts it keeps on the host.
+struct Routed {
+    index: usize,
+    card: Device,
+    held: usize,
+    experts_from: Option<usize>,
+}
+
+impl Routed {
+    /// The first `on_card` layers on the card, the rest on the host, the experts kept where the
+    /// route keeps them.
+    fn plan(&self, n_layers: usize, on_card: usize) -> HeteroPlan {
+        let mut plan = HeteroPlan::forced_gpu(n_layers, on_card, self.index);
+        plan.host_experts_from = self.experts_from;
+        plan
+    }
+}
+
+/// Where the generic route places the first layers of the model at `path`.
+/// `None`, said on the output, when the route keeps the first layer on the host.
+fn routed_card(path: &std::path::Path) -> Option<Routed> {
+    let plan = crate::inference::engine::llm_engine::planned_now(path)
+        .expect("the route plans the model")
+        .expect("the route plans the model by layers");
+    let routed = plan.segments.first().and_then(|s| match s.kind {
+        crate::inference::place::layer_executor::DeviceKind::Cuda(index)
+            if s.layer_start == 0 && s.layer_end > 0 =>
+        {
+            Some(Routed {
+                index,
+                card: Device::new_cuda(index).ok()?,
+                held: s.layer_end,
+                experts_from: plan.host_experts_from,
+            })
+        }
+        _ => None,
+    });
+    if routed.is_none() {
+        eprintln!(
+            "the route keeps the first layer of {} on the host: no card to compare",
+            path.display()
+        );
+    }
+    routed
+}
+
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
     let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -77,11 +124,11 @@ fn card_and_host_agree() {
     })
     .unwrap()
     .n_layers;
-    let Ok(card) = Device::new_cuda(0) else {
-        eprintln!("no CUDA device");
+    let Some(routed) = routed_card(&path) else {
         return;
     };
-    let cards: HashMap<usize, Device> = [(0usize, card)].into_iter().collect();
+    let (index, card, held) = (routed.index, routed.card.clone(), routed.held);
+    let cards: HashMap<usize, Device> = [(index, card)].into_iter().collect();
     // A prompt long enough to take several prefill chunks.
     let ids: Vec<u32> = (0..300u32).map(|i| 1000 + (i * 37) % 20000).collect();
     let input = Tensor::new(ids.as_slice(), &Device::Cpu)
@@ -89,14 +136,14 @@ fn card_and_host_agree() {
         .unsqueeze(0)
         .unwrap();
     let hidden = |on_card: usize| {
-        let plan = HeteroPlan::forced_gpu(n_layers, on_card, 0);
+        let plan = routed.plan(n_layers, on_card);
         let mut m = GenericHeteroTransformer::from_gguf(read(), &mmap[..], &cards, &plan).unwrap();
         m.embed_last_hidden(&input).unwrap()
     };
     let host = hidden(0);
     let mut counts = vec![1usize, 2, 4, 8, 16];
-    counts.push(n_layers);
-    counts.retain(|&n| n <= n_layers);
+    counts.push(held);
+    counts.retain(|&n| n <= held);
     for n in counts {
         let h = hidden(n);
         let worst = host
@@ -126,11 +173,11 @@ fn first_layer_operations_agree() {
     let read = || {
         gguf_file::Content::read_mapped(&mut std::io::Cursor::new(&mmap[..]), mmap.clone()).unwrap()
     };
-    let Ok(card) = Device::new_cuda(0) else {
-        eprintln!("no CUDA device");
+    let Some(routed) = routed_card(&path) else {
         return;
     };
-    let cards: HashMap<usize, Device> = [(0usize, card.clone())].into_iter().collect();
+    let (index, card, held) = (routed.index, routed.card.clone(), routed.held);
+    let cards: HashMap<usize, Device> = [(index, card.clone())].into_iter().collect();
     let n_layers = {
         let c = read();
         let arch = c.metadata["general.architecture"]
@@ -152,7 +199,7 @@ fn first_layer_operations_agree() {
         read(),
         &mmap[..],
         &cards,
-        &HeteroPlan::forced_gpu(n_layers, n_layers, 0),
+        &routed.plan(n_layers, held),
     )
     .unwrap();
     let layer = PARITY_LAYER;
@@ -310,7 +357,7 @@ fn first_layer_operations_agree() {
         read(),
         &mmap[..],
         &cards,
-        &HeteroPlan::forced_gpu(n_layers, n_layers, 0),
+        &routed.plan(n_layers, held),
     )
     .unwrap();
     let mask = hl.make_mask(300, 0, None).ok();
@@ -348,11 +395,11 @@ fn card_and_host_decode_alike() {
     let read = || {
         gguf_file::Content::read_mapped(&mut std::io::Cursor::new(&mmap[..]), mmap.clone()).unwrap()
     };
-    let Ok(card) = Device::new_cuda(0) else {
-        eprintln!("no CUDA device");
+    let Some(routed) = routed_card(&path) else {
         return;
     };
-    let cards: HashMap<usize, Device> = [(0usize, card)].into_iter().collect();
+    let (index, card, held) = (routed.index, routed.card.clone(), routed.held);
+    let cards: HashMap<usize, Device> = [(index, card)].into_iter().collect();
     let n_layers = {
         let c = read();
         let arch = c.metadata["general.architecture"]
@@ -365,7 +412,7 @@ fn card_and_host_decode_alike() {
     };
     let prompt: Vec<u32> = (0..300u32).map(|i| 1000 + (i * 37) % 20000).collect();
     let run = |on_card: usize| -> Vec<(u32, Vec<f32>)> {
-        let plan = HeteroPlan::forced_gpu(n_layers, on_card, 0);
+        let plan = routed.plan(n_layers, on_card);
         let mut m = GenericHeteroTransformer::from_gguf(read(), &mmap[..], &cards, &plan).unwrap();
         let mut out = Vec::new();
         let mut input = Tensor::new(prompt.as_slice(), &Device::Cpu)
@@ -403,7 +450,7 @@ fn card_and_host_decode_alike() {
         out
     };
     let host = run(0);
-    for n in [n_layers] {
+    for n in [held] {
         let on_card = run(n);
         println!("{tag}: {n} layers on the card");
         for (i, ((ht, hl), (ct, cl))) in host.iter().zip(&on_card).enumerate() {
@@ -559,11 +606,11 @@ fn each_layer_decodes_alike() {
     let read = || {
         gguf_file::Content::read_mapped(&mut std::io::Cursor::new(&mmap[..]), mmap.clone()).unwrap()
     };
-    let Ok(card) = Device::new_cuda(0) else {
-        eprintln!("no CUDA device");
+    let Some(routed) = routed_card(&path) else {
         return;
     };
-    let cards: HashMap<usize, Device> = [(0usize, card.clone())].into_iter().collect();
+    let (index, card, held) = (routed.index, routed.card.clone(), routed.held);
+    let cards: HashMap<usize, Device> = [(index, card.clone())].into_iter().collect();
     let n_layers = {
         let c = read();
         let arch = c.metadata["general.architecture"]
@@ -585,7 +632,7 @@ fn each_layer_decodes_alike() {
         read(),
         &mmap[..],
         &cards,
-        &HeteroPlan::forced_gpu(n_layers, n_layers, 0),
+        &routed.plan(n_layers, held),
     )
     .unwrap();
     let embed = |m: &GenericHeteroTransformer, ids: &[u32]| {
@@ -620,7 +667,7 @@ fn each_layer_decodes_alike() {
     let card_mask = mask.to_device(&card).unwrap();
     let mut xp = embed(&hm, &prompt);
     let mut xd = embed(&hm, &[4815u32]);
-    for l in 0..n_layers {
+    for l in 0..held {
         let hp = hm.layers[l]
             .forward(&xp, Some(&mask), 0, None, None, None, None)
             .unwrap();
@@ -682,11 +729,11 @@ fn card_decodes_the_same_twice() {
     let read = || {
         gguf_file::Content::read_mapped(&mut std::io::Cursor::new(&mmap[..]), mmap.clone()).unwrap()
     };
-    let Ok(card) = Device::new_cuda(0) else {
-        eprintln!("no CUDA device");
+    let Some(routed) = routed_card(&path) else {
         return;
     };
-    let cards: HashMap<usize, Device> = [(0usize, card)].into_iter().collect();
+    let (index, card, held) = (routed.index, routed.card.clone(), routed.held);
+    let cards: HashMap<usize, Device> = [(index, card)].into_iter().collect();
     let n_layers = {
         let c = read();
         let arch = c.metadata["general.architecture"]
@@ -699,7 +746,7 @@ fn card_decodes_the_same_twice() {
     };
     let prompt: Vec<u32> = (0..40u32).map(|i| 1000 + (i * 37) % 20000).collect();
     let run = || -> Vec<(u32, Vec<f32>)> {
-        let plan = HeteroPlan::forced_gpu(n_layers, n_layers, 0);
+        let plan = routed.plan(n_layers, held);
         let mut m = GenericHeteroTransformer::from_gguf(read(), &mmap[..], &cards, &plan).unwrap();
         let mut out = Vec::new();
         let mut input = Tensor::new(prompt.as_slice(), &Device::Cpu)

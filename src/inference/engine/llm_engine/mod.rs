@@ -2016,6 +2016,8 @@ mod loading;
 mod pace;
 pub(crate) use pace::{Kept, Pace};
 mod placement;
+#[cfg(test)]
+pub(crate) use placement::planned_now;
 pub use placement::DryPlan;
 #[cfg(test)]
 pub(crate) mod placement_tests;
