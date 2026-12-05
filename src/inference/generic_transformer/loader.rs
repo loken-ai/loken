@@ -232,6 +232,11 @@ enum RawMixer {
         settings: super::diff_tpa::DiffTpaSettings,
         gate: super::diff_tpa::GateSettings,
     },
+    /// A Dragon block's tensors on the host, each under the name its loader reads.
+    Dragon {
+        tensors: Vec<(&'static str, QTensor)>,
+        settings: super::dragon::DragonSettings,
+    },
     Mla {
         query: RawMlaQuery,
         /// The projection to the latent row and its norm; `None` on a layer that reads
@@ -303,6 +308,81 @@ const DIFF_ATTENTION_TENSORS: [(&str, &str, Held); 12] = [
     ("attn_gate.weight", "gate_proj.weight", Held::AsStored),
 ];
 
+/// The tensors of a Dragon block: the stem the loader lists, the name the mixer's loader reads,
+/// and how the mixer holds it.
+///
+/// The key norm is absent from a block that reads the keys of the block before.
+/// The differential weights and the position scale are held by a differential block only.
+const DRAGON_TENSORS: [(&str, &str, Held); 16] = [
+    (
+        "attn_linear_qkv.weight",
+        "attn.linear_qkv.weight",
+        Held::AsStored,
+    ),
+    ("attn_query_norm.weight", "attn.q_norm.weight", Held::F32),
+    ("attn_key_norm.weight", "attn.k_norm.weight", Held::F32),
+    ("attn_lambda_q1", "attn.lambda_q1", Held::F32),
+    ("attn_lambda_k1", "attn.lambda_k1", Held::F32),
+    ("attn_lambda_q2", "attn.lambda_q2", Held::F32),
+    ("attn_lambda_k2", "attn.lambda_k2", Held::F32),
+    ("attn_softmax_scaler", "attn.softmax_scaler", Held::F32),
+    (
+        "attn_group_norm.weight",
+        "attn_group_norm.weight",
+        Held::F32,
+    ),
+    (
+        "lin_attn_in_gate.weight",
+        "lin_attn.in_gate_proj.weight",
+        Held::AsStored,
+    ),
+    (
+        "lin_attn_q_conv.weight",
+        "lin_attn.q_conv1d.weight",
+        Held::F32,
+    ),
+    (
+        "lin_attn_k_conv.weight",
+        "lin_attn.k_conv1d.weight",
+        Held::F32,
+    ),
+    (
+        "lin_attn_v_conv.weight",
+        "lin_attn.v_conv1d.weight",
+        Held::F32,
+    ),
+    ("lin_attn_a_log", "lin_attn.A_log", Held::F32),
+    ("lin_attn_dt_bias", "lin_attn.dt_bias", Held::F32),
+    (
+        "lin_attn_group_norm.weight",
+        "lin_attn_group_norm.weight",
+        Held::F32,
+    ),
+];
+
+/// The settings of the Dragon block `il` of `config`'s file, read from its header.
+fn dragon_settings(
+    content: &gguf_file::Content,
+    config: &GenericTransformerConfig,
+    il: usize,
+) -> super::dragon::DragonSettings {
+    let arch = config.arch.as_str();
+    let window = |key: &str| meta_u32(content, arch, key).map(|w| w as usize);
+    let cap = |key: &str| meta_f32(content, arch, key).filter(|c| *c > 0.0);
+    super::dragon::DragonSettings {
+        layer: il,
+        heads: config.n_head,
+        kv_heads: config.n_kv_head,
+        head_dim: config.head_dim,
+        eps: config.rms_norm_eps as f32,
+        rope_theta: config.rope_freq_base,
+        window: window("attention.local_window"),
+        differential_window: window("attention.differential_window"),
+        local_softcap: cap("attention.local_softcap"),
+        differential_softcap: cap("attention.differential_softcap"),
+    }
+}
+
 /// The table of the host mixer `kind`, `None` for a mixer the host does not hold this way.
 fn host_mixer_table(
     kind: super::mixer::MixerKind,
@@ -310,6 +390,7 @@ fn host_mixer_table(
     match kind {
         super::mixer::MixerKind::Mamba3 => Some(&MAMBA3_TENSORS),
         super::mixer::MixerKind::DiffAttention => Some(&DIFF_ATTENTION_TENSORS),
+        super::mixer::MixerKind::Dragon => Some(&DRAGON_TENSORS),
         _ => None,
     }
 }
@@ -343,10 +424,16 @@ pub(crate) fn host_mixer_tensor_bytes(content: &gguf_file::Content, il: usize) -
 /// A differential attention holds its cache of key and value rows, which grows with the tokens
 /// up to its window.
 pub struct HostMixerBytes {
-    /// The F32 copies beyond the stored bytes, and the Mamba-3 states.
+    /// The F32 copies beyond the stored bytes, and the Mamba-3 and delta rule states.
     fixed: u64,
     /// Each differential attention's settings, and whether it shifts its keys and values.
     caches: Vec<(super::diff_tpa::DiffTpaSettings, bool)>,
+    /// Each Dragon block's settings, its attention, and the rows of its delta rule's input.
+    dragon: Vec<(
+        super::dragon::DragonSettings,
+        super::dragon::DragonAttention,
+        usize,
+    )>,
 }
 
 impl HostMixerBytes {
@@ -355,7 +442,16 @@ impl HostMixerBytes {
         use super::mixer::MixerKind;
         let mut fixed = 0u64;
         let mut caches = Vec::new();
+        let mut dragon = Vec::new();
         let mut config: Option<GenericTransformerConfig> = None;
+        let arch_of = |content: &gguf_file::Content| {
+            content
+                .metadata
+                .get("general.architecture")
+                .and_then(|v| v.to_string().ok())
+                .cloned()
+                .ok_or_else(|| crate::tensor::Error::msg("no general.architecture"))
+        };
         for il in layers {
             let (held, stored) = host_mixer_tensor_bytes(content, il);
             fixed += held.saturating_sub(stored);
@@ -377,14 +473,58 @@ impl HostMixerBytes {
                         shape("ssm_b_bias")?,
                     );
                 }
+                MixerKind::Dragon => {
+                    if config.is_none() {
+                        let arch = arch_of(content)?;
+                        config = Some(GenericTransformerConfig::from_gguf(content, &arch)?);
+                    }
+                    let Some(config) = config.as_ref() else {
+                        continue;
+                    };
+                    let dims = |stem: &str| -> Result<Vec<usize>> {
+                        Ok(content
+                            .tensor_infos
+                            .get(&format!("{prefix}.{stem}"))
+                            .ok_or_else(|| {
+                                crate::tensor::Error::msg(format!(
+                                    "missing tensor: {prefix}.{stem}"
+                                ))
+                            })?
+                            .shape
+                            .dims()
+                            .to_vec())
+                    };
+                    let settings = dragon_settings(content, config, il);
+                    let q = dims("lin_attn_q_conv.weight")?;
+                    let v = dims("lin_attn_v_conv.weight")?;
+                    let kernel = *q.last().unwrap_or(&1);
+                    let heads = settings.heads.max(1);
+                    fixed += super::dragon::Dragon::state_bytes_of(
+                        2 * q[0] + v[0],
+                        kernel,
+                        heads,
+                        q[0] / heads,
+                        v[0] / heads,
+                    );
+                    let kind = if content
+                        .tensor_infos
+                        .contains_key(&format!("{prefix}.attn_lambda_q1"))
+                    {
+                        super::dragon::DragonAttention::Differential
+                    } else if dims("attn_linear_qkv.weight")?[0]
+                        == settings.heads * settings.head_dim
+                    {
+                        super::dragon::DragonAttention::Shared
+                    } else {
+                        super::dragon::DragonAttention::Local
+                    };
+                    let delta_rows = dims("lin_attn_in_gate.weight")?[0];
+                    dragon.push((settings, kind, delta_rows));
+                }
                 MixerKind::DiffAttention => {
                     if config.is_none() {
-                        let arch = content
-                            .metadata
-                            .get("general.architecture")
-                            .and_then(|v| v.to_string().ok())
-                            .ok_or_else(|| crate::tensor::Error::msg("no general.architecture"))?;
-                        config = Some(GenericTransformerConfig::from_gguf(content, arch)?);
+                        let arch = arch_of(content)?;
+                        config = Some(GenericTransformerConfig::from_gguf(content, &arch)?);
                     }
                     let Some(config) = config.as_ref() else {
                         continue;
@@ -398,7 +538,11 @@ impl HostMixerBytes {
                 _ => {}
             }
         }
-        Ok(Self { fixed, caches })
+        Ok(Self {
+            fixed,
+            caches,
+            dragon,
+        })
     }
 
     /// The bytes at a sequence of `tokens` positions.
@@ -409,6 +553,11 @@ impl HostMixerBytes {
                 .iter()
                 .map(|(s, shift)| super::diff_tpa::DiffKv::bytes_at(s, *shift, tokens))
                 .sum::<u64>()
+            + self
+                .dragon
+                .iter()
+                .map(|(s, kind, _)| super::dragon::Dragon::cache_bytes_at(s, *kind, tokens))
+                .sum::<u64>()
     }
 
     /// The most bytes a forward of `rows` rows takes in a host mixer beyond what [`Self::at`]
@@ -416,11 +565,14 @@ impl HostMixerBytes {
     /// The layers run one after the other: the largest layer's counts.
     pub fn forward_at(&self, tokens: usize, rows: usize) -> u64 {
         let tile = super::diff_tpa::query_tile_rows();
-        self.caches
+        let diff = self
+            .caches
             .iter()
-            .map(|(s, _)| super::diff_tpa::DiffKv::forward_bytes_at(s, tokens, rows, tile))
-            .max()
-            .unwrap_or(0)
+            .map(|(s, _)| super::diff_tpa::DiffKv::forward_bytes_at(s, tokens, rows, tile));
+        let dragon = self.dragon.iter().map(|(s, kind, delta_rows)| {
+            super::dragon::Dragon::forward_bytes_at(s, *kind, *delta_rows, tokens, rows)
+        });
+        diff.chain(dragon).max().unwrap_or(0)
     }
 }
 
@@ -3533,6 +3685,14 @@ fn build_generic_layer(
                 |name| held.get(name).cloned(),
             )?)
         }
+        RawMixer::Dragon { tensors, settings } => {
+            let held = host_mixer_tensors(tensors);
+            super::mixer::Mixer::Dragon(super::dragon::Dragon::load(
+                settings,
+                |name| held.get(name).cloned(),
+                Default::default(),
+            )?)
+        }
         RawMixer::Absent => super::mixer::Mixer::Absent,
     };
     let attends = matches!(mixer, super::mixer::Mixer::Attention);
@@ -5748,6 +5908,21 @@ impl GenericHeteroTransformer {
                         },
                     )
                 }
+                super::mixer::MixerKind::Dragon => {
+                    let mut tensors = Vec::with_capacity(DRAGON_TENSORS.len());
+                    for (stem, name, _) in DRAGON_TENSORS {
+                        if let Some(t) = opt_cpu!(&format!("{prefix}.{stem}"))? {
+                            tensors.push((name, t));
+                        }
+                    }
+                    (
+                        req!(&format!("{prefix}.{attn_output_stem}.weight"))?,
+                        RawMixer::Dragon {
+                            tensors,
+                            settings: dragon_settings(content, &config, idx),
+                        },
+                    )
+                }
                 super::mixer::MixerKind::DiffAttention => {
                     let mut tensors = Vec::with_capacity(DIFF_ATTENTION_TENSORS.len());
                     for (stem, name, _) in DIFF_ATTENTION_TENSORS {
@@ -6479,6 +6654,7 @@ impl GenericHeteroTransformer {
             };
         let (mut layers, mut layer_devs): (Vec<GenericTransformerLayer>, Vec<LayerDevice>) =
             built.into_iter().unzip();
+        super::dragon::lend_caches(layers.iter_mut().map(|l| &mut l.mixer))?;
         let draft_built = draft_kind.map(|_| {
             (
                 layers.pop().expect("the draft head's layer was built"),

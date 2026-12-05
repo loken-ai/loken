@@ -55,6 +55,8 @@ pub(super) enum Rule {
     Experts(&'static str),
     /// A flat `[experts * rows, cols]` as `[experts, cols, rows]`.
     ExpertsTransposed(&'static str),
+    /// A norm scale of a Dragon block, times the depth factor the block scales its normed rows by.
+    DragonDepth(&'static str),
 }
 
 pub(super) type Table = &'static [(&'static str, Rule)];
@@ -944,6 +946,54 @@ const LATENT_MOE: Layout = Layout {
     ..LLAMA
 };
 
+/// The Dragon block: an attention and a gated delta rule over the same normed row, whose mean the
+/// mixer projection takes, then an ungated feed-forward.
+/// Both norms are scaled by the block's depth factor.
+const DRAGON: Layout = Layout {
+    embed: &["embedding.weight"],
+    top: &[("final_norm.weight", Same("output_norm.weight"))],
+    head: HEAD,
+    layer: &[&[
+        ("input_norm.weight", DragonDepth("attn_norm.weight")),
+        ("postmixer_norm.weight", DragonDepth("ffn_norm.weight")),
+        ("attn.linear_qkv.weight", Same("attn_linear_qkv.weight")),
+        ("attn.q_norm.weight", Same("attn_query_norm.weight")),
+        ("attn.k_norm.weight", Same("attn_key_norm.weight")),
+        ("attn.lambda_q1", Same("attn_lambda_q1")),
+        ("attn.lambda_k1", Same("attn_lambda_k1")),
+        ("attn.lambda_q2", Same("attn_lambda_q2")),
+        ("attn.lambda_k2", Same("attn_lambda_k2")),
+        ("attn.softmax_scaler", Same("attn_softmax_scaler")),
+        ("attn_group_norm.weight", Same("attn_group_norm.weight")),
+        (
+            "lin_attn.in_gate_proj.weight",
+            Same("lin_attn_in_gate.weight"),
+        ),
+        (
+            "lin_attn.q_conv1d.weight",
+            Squeeze("lin_attn_q_conv.weight"),
+        ),
+        (
+            "lin_attn.k_conv1d.weight",
+            Squeeze("lin_attn_k_conv.weight"),
+        ),
+        (
+            "lin_attn.v_conv1d.weight",
+            Squeeze("lin_attn_v_conv.weight"),
+        ),
+        ("lin_attn.A_log", Same("lin_attn_a_log")),
+        ("lin_attn.dt_bias", Same("lin_attn_dt_bias")),
+        (
+            "lin_attn_group_norm.weight",
+            Same("lin_attn_group_norm.weight"),
+        ),
+        ("mixer_proj.weight", Same("attn_output.weight")),
+        ("mlp.fc_1.weight", Same("ffn_up.weight")),
+        ("mlp.fc_2.weight", Same("ffn_down.weight")),
+    ]],
+    ..LLAMA
+};
+
 const NEMOTRON_H: Layout = Layout {
     embed: &["embeddings.weight"],
     top: &[("norm_f.weight", Same("output_norm.weight"))],
@@ -1108,6 +1158,7 @@ pub(super) fn layout(kind: LayoutKind) -> &'static Layout {
         LayoutKind::Qwen35 => &QWEN35,
         LayoutKind::Qwen35Moe => &QWEN35MOE,
         LayoutKind::NemotronH => &NEMOTRON_H,
+        LayoutKind::Dragon => &DRAGON,
         LayoutKind::GlmMoeDsa => &LATENT_MOE,
         LayoutKind::NativeLatent => &NATIVE_LATENT,
         LayoutKind::Qwen3Tts => &QWEN3_TTS,

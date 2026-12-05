@@ -64,6 +64,8 @@ enum Op {
     },
     /// Every value through a function, written F32.
     Map(fn(f32) -> f32),
+    /// Every value times a factor, written F32.
+    Scale(f32),
     /// Each source pair is fp8 e4m3 bytes `[rows, cols]` and the f32 scale of each `block x
     /// block` tile, `[ceil(rows / block), ceil(cols / block)]`; the pairs are dequantised one
     /// after another, written F32.
@@ -1049,9 +1051,52 @@ impl Translation {
                 );
             }
             Rule::Stack(_) => unreachable!("stacks are built from their group"),
+            Rule::DragonDepth(_) => unreachable!("a depth factor is applied with its block"),
         }
         Ok(())
     }
+
+    /// The norm scale `l` of the Dragon block `n` times the block's depth factor, named `t`.
+    fn apply_dragon_depth(
+        &mut self,
+        t: &str,
+        l: &Listed,
+        n: usize,
+        cfg: &AwqConfigJson,
+        name: &dyn Fn(&str) -> String,
+    ) -> Result<()> {
+        float_dtype(l)?;
+        let factor = dragon_depth_factor(cfg, n)?;
+        let source = Self::source(l)?;
+        self.put_assembly(
+            name(t),
+            Assembly {
+                dtype: GgmlDType::F32,
+                dims: l.shape.clone(),
+                srcs: vec![source],
+                op: Op::Scale(factor),
+            },
+        );
+        Ok(())
+    }
+}
+
+/// The factor the Dragon block `n` scales its normed rows by: `1 / sqrt(n + 2)` for a checkpoint
+/// trained with the first offset, `1 / sqrt(n + 1)` otherwise.
+/// A checkpoint trained with unit scaling scales its projections too, which no rule reads.
+fn dragon_depth_factor(cfg: &AwqConfigJson, n: usize) -> Result<f32> {
+    if lookup_b(&cfg.root, &["use_uscaling"]) == Some(true) {
+        return Err(Error(
+            "a Dragon checkpoint trained with unit scaling scales its projections, which no \
+             rule reads"
+                .into(),
+        ));
+    }
+    let offset = match lookup_b(&cfg.root, &["old_lns"]) {
+        Some(true) => 2,
+        _ => 1,
+    };
+    Ok(1.0 / ((n + offset) as f32).sqrt())
 }
 
 /// The shortest prefix the first block of `layers` is listed under.
@@ -1169,6 +1214,7 @@ fn translate_under(
                 (Rule::Stack(t), Some(e)) => {
                     stacks.entry(block(t)).or_default().insert(e, l);
                 }
+                (Rule::DragonDepth(t), _) => out.apply_dragon_depth(t, l, n, cfg, &block)?,
                 _ => out.apply(rule, l, &by_name, &shapes, &block)?,
             }
         }
@@ -1553,7 +1599,7 @@ impl Assembly {
                 }
                 out
             }
-            Op::Map(f) => {
+            Op::Map(_) | Op::Scale(_) => {
                 let dtype = self.srcs[0].1.ggml_dtype;
                 let mut out = Vec::with_capacity(sources[0].len() / width * 4);
                 for v in sources[0].chunks_exact(width) {
@@ -1562,7 +1608,12 @@ impl Assembly {
                         GgmlDType::F16 => half::f16::from_le_bytes([v[0], v[1]]).to_f32(),
                         _ => half::bf16::from_le_bytes([v[0], v[1]]).to_f32(),
                     };
-                    out.extend_from_slice(&f(x).to_le_bytes());
+                    let y = match &self.op {
+                        Op::Map(f) => f(x),
+                        Op::Scale(s) => x * s,
+                        _ => unreachable!("a value op"),
+                    };
+                    out.extend_from_slice(&y.to_le_bytes());
                 }
                 out
             }

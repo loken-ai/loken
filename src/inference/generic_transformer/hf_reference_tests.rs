@@ -214,6 +214,11 @@ fn check_files(name: &str, files: &[&str]) {
         };
         assert_eq!(got.len(), want.len(), "{name}: logits are the vocabulary's");
         let cos = cosine(&got, want);
+        let error = got
+            .iter()
+            .zip(want)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        eprintln!("{name}: step {i}: cosine {cos}, largest logit error {error}");
         assert!(
             cos >= MIN_COSINE,
             "{name}: step {i}: cosine {cos} with the reference's logits"
@@ -265,10 +270,12 @@ macro_rules! reference_logits {
 
 reference_logits! {
     llama_matches_reference: "llama";
+    llama_fp8_matches_reference: "llama_fp8";
     mistral_matches_reference: "mistral";
     mixtral_matches_reference: "mixtral";
     qwen2_matches_reference: "qwen2";
     qwen3_matches_reference: "qwen3";
+    qwen3_fp8_matches_reference: "qwen3_fp8";
     qwen3moe_matches_reference: "qwen3moe";
     qwen3next_matches_reference: "qwen3next";
     qwen35_matches_reference: "qwen35";
@@ -298,6 +305,7 @@ reference_logits! {
     lfm2_matches_reference: "lfm2";
     lfm2moe_matches_reference: "lfm2moe";
     nemotron_h_moe_matches_reference: "nemotron_h_moe";
+    dragon_matches_reference: "dragon";
     gemma4_keqv_matches_reference: "gemma4_keqv";
     gemma4_moe_matches_reference: "gemma4_moe";
     mistral3_matches_reference: "mistral3";
@@ -347,6 +355,27 @@ fn an_fp8_checkpoint_is_read_in_place() {
                     "{name}: layer {i}: the FFN"
                 ),
             }
+        }
+    }
+}
+
+/// A dense checkpoint that stores every projection as fp8 tiles keeps its attention output and
+/// its FFN as the tiles on the host.
+#[test]
+fn a_dense_fp8_checkpoint_is_read_in_place() {
+    for name in ["llama_fp8", "qwen3_fp8"] {
+        let model = load_files(name, files_of(name));
+        for (i, layer) in model.layers.iter().enumerate() {
+            assert_eq!(
+                layer.attn_output.format_name(),
+                "f8_e4m3",
+                "{name}: layer {i}: the output"
+            );
+            assert_eq!(
+                layer.ffn_down.format_name(),
+                "f8_e4m3",
+                "{name}: layer {i}: the FFN"
+            );
         }
     }
 }
@@ -1331,4 +1360,219 @@ fn the_released_model_answers_an_image_as_the_reference() {
         let what = format!("image prompt {case} ({} text tokens)", prompt.len());
         check_next_token(&what, &got, &top_ids, &top_logits);
     }
+}
+
+/// The first layers of the released checkpoint `repo` of the test store, its configuration cut to
+/// the layers `scripts/layers_reference.py` ran into `tests/references/{name}/layers.json`, give
+/// the outputs it wrote, each layer run on the output of the layer before it.
+/// A checkpoint stored as fp8 tiles keeps its attention output and its feed-forward as the tiles.
+/// Nothing runs when the store holds no snapshot of `repo`.
+fn released_layers_match(repo: &str, name: &str, fp8: bool) {
+    let Some(snapshot) = crate::inference::load::hf_config::tests::speech_snapshot_of(repo) else {
+        eprintln!("{repo} is not in the test store");
+        return;
+    };
+    let reference: Json = serde_json::from_str(
+        &std::fs::read_to_string(crate::test_reference(name, "layers.json")).unwrap(),
+    )
+    .unwrap();
+    let prompt: Vec<u32> = reference["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_u64().unwrap() as u32)
+        .collect();
+    let layers = reference["layers"].as_array().unwrap();
+    let dir = scratch(&format!("{name}-released"));
+    let mut config: Json =
+        serde_json::from_str(&std::fs::read_to_string(snapshot.join("config.json")).unwrap())
+            .unwrap();
+    let root = config.as_object_mut().unwrap();
+    root.insert("num_hidden_layers".into(), layers.len().into());
+    if let Some(types) = root.get_mut("layer_types").and_then(Json::as_array_mut) {
+        types.truncate(layers.len());
+    }
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), "{}").unwrap();
+    for entry in std::fs::read_dir(&snapshot).unwrap().flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        if file.ends_with(".safetensors") || file == "model.safetensors.index.json" {
+            std::os::unix::fs::symlink(entry.path(), dir.join(&*file)).unwrap();
+        }
+    }
+    let dir_str = dir.to_string_lossy().to_string();
+    let (_, shards) =
+        crate::inference::load::awq_loader::checkpoint_shards(std::path::Path::new(&dir_str))
+            .unwrap();
+    let mut model = GenericWeights::Awq {
+        dir: &dir_str,
+        shards: &shards,
+    }
+    .build(
+        &HashMap::new(),
+        &host_plan(layers.len()),
+        crate::inference::engine::llm_engine::KvQuant::Off,
+        None,
+        false,
+        false,
+    )
+    .unwrap_or_else(|e| panic!("{repo} did not load: {e}"));
+    if fp8 {
+        for (i, layer) in model.layers.iter().enumerate() {
+            assert_eq!(
+                layer.attn_output.format_name(),
+                "f8_e4m3",
+                "{repo}: layer {i}"
+            );
+            assert_eq!(layer.ffn_down.format_name(), "f8_e4m3", "{repo}: layer {i}");
+        }
+    }
+    let ids = Tensor::from_vec(prompt.clone(), (1usize, prompt.len()), &Device::Cpu).unwrap();
+    let (mut hidden, _) = model.embed_stage(&ids, 0).unwrap();
+    for (i, want) in layers.iter().enumerate() {
+        hidden = model
+            .run_layers_in(hidden, None, 0, prompt.len(), i, i + 1)
+            .unwrap()
+            .0;
+        let got = hidden
+            .flatten_all()
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let cos = cosine(&got, &floats(want, "hidden"));
+        eprintln!("{repo}: layer {i}: cosine {cos}");
+        assert!(
+            cos >= MIN_COSINE,
+            "{repo}: layer {i}: cosine {cos} with the reference's output"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+macro_rules! released_layers {
+    ($($test:ident: $repo:literal, $name:literal, $fp8:literal;)*) => {
+        $(
+            #[test]
+            #[cfg_attr(
+                not(feature = "model-tests"),
+                ignore = "needs the released checkpoint in the model store"
+            )]
+            fn $test() {
+                released_layers_match($repo, $name, $fp8);
+            }
+        )*
+    };
+}
+
+released_layers! {
+    qwen_open_finance_f32_layers_match_the_reference:
+        "models--OVHaiLLM--Qwen-Open-Finance-R-8B", "qwen-open-finance-r-8b", false;
+    qwen_open_finance_fp8_layers_match_the_reference:
+        "models--OVHaiLLM--Qwen-Open-Finance-R-8B-FP8", "qwen-open-finance-r-8b-fp8", true;
+    llama_open_finance_f32_layers_match_the_reference:
+        "models--OVHaiLLM--Llama-Open-Finance-8B", "llama-open-finance-8b", false;
+    llama_open_finance_fp8_layers_match_the_reference:
+        "models--OVHaiLLM--Llama-Open-Finance-8B-FP8", "llama-open-finance-8b-fp8", true;
+}
+
+/// The released Dragon checkpoint of the test store, from a prompt, gives the greedy ids
+/// `scripts/dragon_vectors.py real` wrote into `tests/references/dragon/greedy.json` with the
+/// checkpoint's own code, and each step's id is among the reference's most likely.
+/// The reference runs in the checkpoint's bfloat16: an id is compared where the reference's 2 top
+/// log-probabilities are further apart than [`DRAGON_TIE`].
+#[test]
+#[cfg_attr(
+    not(feature = "model-tests"),
+    ignore = "needs the released checkpoint in the model store"
+)]
+fn the_released_dragon_gives_the_reference_greedy_ids() {
+    const REPO: &str = "models--OVHaiLLM--Dragon-3B-Base-alpha";
+    let Some(snapshot) = crate::inference::load::hf_config::tests::speech_snapshot_of(REPO) else {
+        eprintln!("{REPO} is not in the test store");
+        return;
+    };
+    let reference: Json = serde_json::from_str(
+        &std::fs::read_to_string(crate::test_reference("dragon", "greedy.json")).unwrap(),
+    )
+    .unwrap();
+    let ids = |v: &Json| -> Vec<u32> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u32)
+            .collect()
+    };
+    let prompt = ids(&reference["prompt"]);
+    let next = ids(&reference["next_ids"]);
+    let steps = reference["steps"].as_array().unwrap();
+    let dir_str = snapshot.to_string_lossy().to_string();
+    let (_, shards) =
+        crate::inference::load::awq_loader::checkpoint_shards(std::path::Path::new(&dir_str))
+            .unwrap();
+    let layers = crate::inference::load::awq_loader::parse_config_json(&dir_str)
+        .unwrap()
+        .n_layers;
+    let mut model = GenericWeights::Awq {
+        dir: &dir_str,
+        shards: &shards,
+    }
+    .build(
+        &HashMap::new(),
+        &host_plan(layers),
+        crate::inference::engine::llm_engine::KvQuant::Off,
+        None,
+        false,
+        false,
+    )
+    .unwrap_or_else(|e| panic!("{REPO} did not load: {e}"));
+    for (i, step) in steps.iter().enumerate() {
+        let got = match i {
+            0 => logits(&mut model, &prompt, 0),
+            _ => logits(&mut model, &[next[i - 1]], prompt.len() + i - 1),
+        };
+        let top = ids(&step["ids"]);
+        let lp = floats(step, "logprobs");
+        let picked = argmax(&got) as u32;
+        eprintln!(
+            "dragon step {i}: id {picked}, reference {} ({:?})",
+            top[0],
+            &top[..5.min(top.len())]
+        );
+        assert!(
+            top.contains(&picked),
+            "dragon step {i}: id {picked} is not among the reference's most likely {top:?}"
+        );
+        if lp[0] - lp[1] > DRAGON_TIE {
+            assert_eq!(picked, top[0], "dragon step {i}: greedy id");
+        }
+    }
+}
+
+/// The gap between 2 log-probabilities under which the bfloat16 reference and the model may
+/// order them differently.
+const DRAGON_TIE: f32 = 0.1;
+
+/// A Dragon model's mixer states copied after the prompt and put back give the same next step:
+/// a local block's cache, which the block after it reads, comes back with them.
+#[test]
+fn a_dragon_state_put_back_gives_the_same_step() {
+    let reference = reference_of("dragon");
+    let (prompt, next) = prompt_and_next(&reference);
+    let mut model = load_files("dragon", COMPOSITE);
+    logits(&mut model, &prompt, 0);
+    let kept: Vec<_> = model
+        .layers
+        .iter()
+        .map(|l| l.mixer.snapshot().unwrap())
+        .collect();
+    let first = logits(&mut model, &[next[0]], prompt.len());
+    logits(&mut model, &[next[1]], prompt.len() + 1);
+    for (layer, state) in model.layers.iter_mut().zip(&kept) {
+        layer.mixer.restore(state.as_ref().unwrap()).unwrap();
+    }
+    let again = logits(&mut model, &[next[0]], prompt.len());
+    assert_eq!(first, again, "the step after the states put back");
 }

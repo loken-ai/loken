@@ -401,6 +401,7 @@ fn generic_config(
             is_phi2_simple_ffn: false,
             use_gelu: false,
             erf_gelu: false,
+            relu2_ffn: false,
             value_rms_norm: false,
             // The rotated lanes of a head pair up adjacent.
             use_rope_i: true,

@@ -2225,6 +2225,9 @@ impl GenericHeteroTransformer {
                 super::mixer::Mixer::DiffAttention(m) => {
                     Some(m.forward_bytes_at(self.kv_capacity(), shape.reserve_rows))
                 }
+                super::mixer::Mixer::Dragon(m) => {
+                    Some(m.forward_bytes(self.kv_capacity(), shape.reserve_rows))
+                }
                 _ => None,
             })
             .max()

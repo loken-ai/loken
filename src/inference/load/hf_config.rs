@@ -40,6 +40,7 @@ pub enum LayoutKind {
     Qwen35,
     Qwen35Moe,
     NemotronH,
+    Dragon,
     GlmMoeDsa,
     NativeLatent,
     Qwen3Tts,
@@ -302,6 +303,7 @@ pub const CLASSES: &[HfClass] = &[
         "nemotron_h_moe",
         LayoutKind::NemotronH,
     ),
+    class("DragonForCausalLM", "dragon", LayoutKind::Dragon),
     sigmoid(class(
         "GlmMoeDsaForCausalLM",
         "glm_moe_dsa",
@@ -712,6 +714,35 @@ pub fn hf_metadata(cfg: &AwqConfigJson) -> Vec<(String, Value)> {
             &["linear_num_key_heads", "n_groups", "mamba_n_groups"],
         );
         put("ssm.group_count", Value::U32(groups.unwrap_or(1) as u32));
+    }
+
+    // The Dragon block's attention: its head width, the windows of its local and differential
+    // attentions, and the caps of their scores.
+    // The local window is bounded by the differential one when both are set.
+    if class.is_some_and(|c| c.layout == LayoutKind::Dragon) {
+        let expand = lookup_u(root, &["expand_factor"]).unwrap_or(1);
+        let width = (cfg.hidden_size * expand / cfg.n_head.max(1)) as u32;
+        put("attention.key_length", Value::U32(width));
+        put("attention.value_length", Value::U32(width));
+        let differential = lookup_u(root, &["slw_wsize"]).filter(|w| *w > 0);
+        let local = lookup_u(root, &["sliding_window_size"]).map(|w| match differential {
+            Some(d) => w.min(d),
+            None => w,
+        });
+        if let Some(w) = local {
+            put("attention.local_window", Value::U32(w as u32));
+        }
+        if let Some(w) = differential {
+            put("attention.differential_window", Value::U32(w as u32));
+        }
+        for (key, name) in [
+            ("attention.local_softcap", "softcap_local_attn"),
+            ("attention.differential_softcap", "softcap_global_attn"),
+        ] {
+            if let Some(c) = lookup_f(root, &[name]).filter(|c| *c > 0.0) {
+                put(key, Value::F32(c));
+            }
+        }
     }
     out
 }

@@ -71,6 +71,7 @@ mod dense_convert_tests;
 mod dense_layouts;
 pub mod diff_tpa;
 mod draft_head;
+pub mod dragon;
 pub use draft_head::set_probe_dir;
 #[cfg(test)]
 pub(crate) use loader::LEVEL_LOCK;

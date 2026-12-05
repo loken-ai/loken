@@ -96,6 +96,8 @@ pub struct GenericLayerFlags {
     pub use_gelu: bool,
     /// The ungated feed-forward runs the error-function GELU instead of its tanh form.
     pub erf_gelu: bool,
+    /// The ungated feed-forward squares the ReLU of its up projection instead of a GELU.
+    pub relu2_ffn: bool,
     /// The attention values are RMS-normalised without a weight before caching.
     pub value_rms_norm: bool,
     /// Llama/Mistral: use interleaved RoPE (rope_i) vs non-interleaved (rope)
@@ -204,6 +206,7 @@ impl GenericLayerFlags {
             use_gelu: facts.gelu_ffn || has("blk.0.layer_output_scale.weight"),
             // A GGUF file's ungated feed-forward runs the tanh form.
             erf_gelu: false,
+            relu2_ffn: facts.relu2_ffn,
             // The same marker stands for the value norm of that build.
             value_rms_norm: facts.value_rms_norm || has("blk.0.layer_output_scale.weight"),
             // parallel-attn (phi2): one input norm feeds both attn+ffn, so

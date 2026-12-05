@@ -35,7 +35,7 @@ PROMPTS = {name: LONG_PROMPT for name in ("glm_moe_dsa", "glm_moe_dsa_dense", "g
 # The models whose reference also records every decoder layer's output over the prompt.
 PER_LAYER = set(PROMPTS)
 # The models whose checkpoint stores its projections in fp8.
-FP8 = {"glm_moe_dsa_fp8"}
+FP8 = {"glm_moe_dsa_fp8", "llama_fp8", "qwen3_fp8"}
 STEPS = 4
 VOCAB = 128
 HIDDEN = 32
@@ -64,6 +64,9 @@ def legacy(**kw):
     del out["head_dim"]
     return out
 
+
+# A dense model wide enough that its projections span several fp8 tiles.
+FP8_DENSE = base(hidden_size=256, intermediate_size=384, num_attention_heads=4, num_key_value_heads=2, head_dim=64)
 
 MOE = dict(num_experts=4, num_experts_per_tok=2, moe_intermediate_size=HIDDEN)
 
@@ -143,6 +146,8 @@ ARCHS = {
     # value, so that the reference runs on what the checkpoint says.
     "glm_moe_dsa_fp8": ("GlmMoeDsaConfig", "GlmMoeDsaForCausalLM", dict(GLM)),
     "llama": ("LlamaConfig", "LlamaForCausalLM", base()),
+    # A dense model whose every projection is stored in fp8 tiles, several tiles to a matrix.
+    "llama_fp8": ("LlamaConfig", "LlamaForCausalLM", dict(FP8_DENSE)),
     "mistral": ("MistralConfig", "MistralForCausalLM", base(sliding_window=None)),
     "mixtral": (
         "MixtralConfig",
@@ -151,6 +156,7 @@ ARCHS = {
     ),
     "qwen2": ("Qwen2Config", "Qwen2ForCausalLM", base()),
     "qwen3": ("Qwen3Config", "Qwen3ForCausalLM", base()),
+    "qwen3_fp8": ("Qwen3Config", "Qwen3ForCausalLM", dict(FP8_DENSE)),
     "qwen3moe": (
         "Qwen3MoeConfig",
         "Qwen3MoeForCausalLM",
@@ -632,6 +638,9 @@ def route_gap(model, ids, used):
 
 # The modules whose weights a fp8 release stores as e4m3 bytes with a scale per 128 x 128 tile.
 FP8_FRAGMENTS = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
     "q_a_proj",
     "q_b_proj",
     "kv_a_proj_with_mqa",

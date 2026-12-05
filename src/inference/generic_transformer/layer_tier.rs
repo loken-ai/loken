@@ -31,7 +31,7 @@ impl GenericTransformerLayer {
             Mixer::Mla(_) | Mixer::LatentMqa(_) | Mixer::CompressedBand(_) => {
                 return Some("it attends over latent rows of its own")
             }
-            Mixer::DiffAttention(_) => {
+            Mixer::DiffAttention(_) | Mixer::Dragon(_) => {
                 return Some("it attends over key and value rows of its own")
             }
             _ => return None,

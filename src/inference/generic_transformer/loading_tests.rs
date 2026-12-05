@@ -958,7 +958,9 @@ fn every_architecture_has_a_loading_test() {
         crate::inference::model_facts::architectures().collect();
     // Some architectures' structure is too wide for a recipe: each test loads a file of its own.
     // `olala` loads the reference's tiny model in `olala_model_tests`.
-    let own_file: std::collections::BTreeSet<&str> = ["qwen4exp", "olala"].into_iter().collect();
+    // `dragon` loads the reference's tiny checkpoint in `hf_reference_tests`.
+    let own_file: std::collections::BTreeSet<&str> =
+        ["qwen4exp", "olala", "dragon"].into_iter().collect();
     let covered = tested.union(&own_file).copied().collect();
     assert_eq!(known, covered);
     safetensors_coverage(&known);
@@ -3761,7 +3763,8 @@ const READ_AS: [(&str, &str, &str); 6] = [
 
 /// Architectures whose safetensors are tested only against the reference's logits, in
 /// `hf_reference_tests.rs`: the architecture and its folder under `tests/vectors/hf`.
-const REFERENCE_TESTED: [(&str, &str); 4] = [
+const REFERENCE_TESTED: [(&str, &str); 5] = [
+    ("dragon", "dragon"),
     ("gemma4", "gemma4"),
     ("glm_moe_dsa", "glm_moe_dsa"),
     ("gptneox", "gpt_neox"),

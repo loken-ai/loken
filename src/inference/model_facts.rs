@@ -70,6 +70,8 @@ pub struct ArchFacts {
     pub softmax_topk_renormalised: bool,
     /// The feed-forward gate is GELU rather than SiLU.
     pub gelu_ffn: bool,
+    /// The ungated feed-forward squares the ReLU of its up projection.
+    pub relu2_ffn: bool,
     /// The attention values are RMS-normalised, without a weight, before they are cached.
     pub value_rms_norm: bool,
     /// The norms subtract the mean, as a layer norm does, though the file holds no bias.
@@ -127,6 +129,7 @@ impl ArchFacts {
             sigmoid_weights_norm: None,
             softmax_topk_renormalised: true,
             gelu_ffn: false,
+            relu2_ffn: false,
             value_rms_norm: false,
             mean_norm: false,
             embed_scale_sqrt_width: false,
@@ -338,6 +341,15 @@ const FACTS: &[(&str, ArchFacts)] = &[
             embed_l2_norm: true,
             norm_gains_folded: true,
             sigmoid_weights_norm: Some(true),
+            ..UNUSED
+        },
+    ),
+    // The block's mixer rotates its own heads, and its ungated feed-forward squares a ReLU: the
+    // checkpoint's configuration names the activation in a key of its own code.
+    (
+        "dragon",
+        ArchFacts {
+            relu2_ffn: true,
             ..UNUSED
         },
     ),

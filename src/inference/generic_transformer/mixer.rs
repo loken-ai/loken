@@ -10,6 +10,7 @@
 
 use super::compressed_band::{BandState, CompressedBand};
 use super::diff_tpa::{DiffAttention, DiffKv};
+use super::dragon::{Dragon, DragonSnapshot};
 use super::latent_mqa::{LatentMqa, LatentMqaState};
 use super::mamba3::{Mamba3Mimo, Mamba3State};
 use super::mla::{Mla, MlaState};
@@ -43,6 +44,11 @@ pub enum MixerKind {
     /// `attn_lambda` with `attn_q`, `attn_w{a,b}_{k,v}`, `attn_shift_{k,v}`, `attn_{q,k}_norm`,
     /// `attn_softmax_scaler`, `attn_gate` and `attn_output`.
     DiffAttention,
+    /// The Dragon block's attention and gated delta rule side by side, each with its own state:
+    /// `lin_attn_in_gate.weight` with `attn_linear_qkv.weight`, the delta rule's taps, decay,
+    /// step bias and output norm, the attention's norms, and the differential attention's
+    /// `attn_lambda_*` and `attn_softmax_scaler` on a block that runs it.
+    Dragon,
     /// No mixing sublayer: the block is a feed-forward alone.
     Absent,
 }
@@ -50,7 +56,10 @@ pub enum MixerKind {
 impl MixerKind {
     /// The mixer has no card form: it runs on the host, its state or its cache with it.
     pub fn host_only(self) -> bool {
-        matches!(self, MixerKind::Mamba3 | MixerKind::DiffAttention)
+        matches!(
+            self,
+            MixerKind::Mamba3 | MixerKind::DiffAttention | MixerKind::Dragon
+        )
     }
 }
 
@@ -65,6 +74,8 @@ pub fn layer_mixer_kind(content: &gguf_file::Content, il: usize) -> MixerKind {
     let has_either = |stem: &str| has(stem) || has(&format!("{stem}.weight"));
     if has("ssm_mimo_x") {
         MixerKind::Mamba3
+    } else if has("lin_attn_in_gate.weight") {
+        MixerKind::Dragon
     } else if has("attn_lambda.weight") {
         MixerKind::DiffAttention
     } else if has("attn_kv_a_mqa.weight") || has("attn_kv_b.weight") || has("attn_k_b.weight") {
@@ -129,6 +140,8 @@ pub enum Mixer {
     Mamba3(Mamba3Mimo),
     /// Differential attention, which keeps its own cache of key and value rows on the host.
     DiffAttention(DiffAttention),
+    /// The Dragon block's attention and delta rule, whose state and cache are kept on the host.
+    Dragon(Dragon),
     /// The block has no mixing sublayer.
     Absent,
 }
@@ -144,6 +157,7 @@ pub enum MixerState {
     CompressedBand(Option<BandState>),
     Mamba3(Option<Mamba3State>),
     DiffAttention(Option<DiffKv>),
+    Dragon(DragonSnapshot),
     /// A wide-residual layer's: its mixer's state beside the caches of its indexer and of its
     /// n-gram features.
     Wide(Box<WideState>),
@@ -185,7 +199,8 @@ impl MixerState {
             | MixerState::LatentMqa(_)
             | MixerState::CompressedBand(_)
             | MixerState::Mamba3(_)
-            | MixerState::DiffAttention(_) => 0,
+            | MixerState::DiffAttention(_)
+            | MixerState::Dragon(_) => 0,
             MixerState::Wide(w) => {
                 w.mixer.as_ref().map_or(0, MixerState::device_bytes)
                     + w.ngram.as_ref().map_or(0, |n| n.device_bytes())
@@ -220,7 +235,9 @@ impl MixerState {
             MixerState::ShortConv(s) => MixerState::ShortConv(s.as_ref().map(conv).transpose()?),
             MixerState::Ssm(s) => MixerState::Ssm(s.as_ref().map(ssm).transpose()?),
             MixerState::DeltaNet(s) => MixerState::DeltaNet(s.as_ref().map(ssm).transpose()?),
-            MixerState::Mamba3(_) | MixerState::DiffAttention(_) => self.clone(),
+            MixerState::Mamba3(_) | MixerState::DiffAttention(_) | MixerState::Dragon(_) => {
+                self.clone()
+            }
             MixerState::Wide(w) => MixerState::Wide(Box::new(WideState {
                 mixer: w.mixer.as_ref().map(|m| m.on_device(device)).transpose()?,
                 index: w.index.clone(),
@@ -636,7 +653,7 @@ impl Mixer {
             // Its window is kept on the host.
             Mixer::LatentMqa(_) | Mixer::CompressedBand(_) => false,
             // Its state and its cache are kept on the host.
-            Mixer::Mamba3(_) | Mixer::DiffAttention(_) => false,
+            Mixer::Mamba3(_) | Mixer::DiffAttention(_) | Mixer::Dragon(_) => false,
         }
     }
 
@@ -683,7 +700,7 @@ impl Mixer {
                     "a latent cache has no buffer to keep in place",
                 ))
             }
-            Mixer::Mamba3(_) | Mixer::DiffAttention(_) => {
+            Mixer::Mamba3(_) | Mixer::DiffAttention(_) | Mixer::Dragon(_) => {
                 return Err(crate::tensor::Error::msg(
                     "a state kept on the host has no buffer to keep in place",
                 ))
@@ -708,7 +725,8 @@ impl Mixer {
             | Mixer::LatentMqa(_)
             | Mixer::CompressedBand(_)
             | Mixer::Mamba3(_)
-            | Mixer::DiffAttention(_) => return self.restore(state),
+            | Mixer::DiffAttention(_)
+            | Mixer::Dragon(_) => return self.restore(state),
         };
         match current {
             Some(cur) if held_on_card(&cur) && held_on_card(state) => {
@@ -738,6 +756,7 @@ impl Mixer {
             Mixer::CompressedBand(m) => m.forward(x, index_pos),
             Mixer::Mamba3(m) => m.forward(x, index_pos),
             Mixer::DiffAttention(m) => m.forward(x, index_pos),
+            Mixer::Dragon(m) => m.forward(x, index_pos),
         }
     }
 
@@ -777,6 +796,7 @@ impl Mixer {
                     m.moves += 1;
                 }
             }
+            Mixer::Dragon(m) => m.reset(),
         }
     }
 
@@ -792,6 +812,7 @@ impl Mixer {
             Mixer::CompressedBand(m) => m.moves,
             Mixer::Mamba3(m) => m.moves,
             Mixer::DiffAttention(m) => m.moves,
+            Mixer::Dragon(m) => m.moves,
         }
     }
 
@@ -811,6 +832,7 @@ impl Mixer {
             Mixer::CompressedBand(m) => Some(MixerState::CompressedBand(m.state.clone())),
             Mixer::Mamba3(m) => Some(MixerState::Mamba3(m.state.clone())),
             Mixer::DiffAttention(m) => Some(MixerState::DiffAttention(m.state.clone())),
+            Mixer::Dragon(m) => Some(MixerState::Dragon(m.snapshot()?)),
         })
     }
 
@@ -834,7 +856,8 @@ impl Mixer {
             | Mixer::LatentMqa(_)
             | Mixer::CompressedBand(_)
             | Mixer::Mamba3(_)
-            | Mixer::DiffAttention(_) => 0,
+            | Mixer::DiffAttention(_)
+            | Mixer::Dragon(_) => 0,
         }
     }
 
@@ -858,6 +881,7 @@ impl Mixer {
                 .map_or(0, |s| floats(&s.rows) + floats(&s.index_keys)),
             Mixer::Mamba3(m) => m.state.as_ref().map_or(0, Mamba3State::bytes),
             Mixer::DiffAttention(m) => m.state.as_ref().map_or(0, DiffKv::bytes),
+            Mixer::Dragon(m) => m.snapshot().map_or(0, |s| s.bytes()),
             _ => 0,
         }
     }
@@ -906,6 +930,7 @@ impl Mixer {
                 m.moves += 1;
                 Ok(())
             }
+            (Mixer::Dragon(m), MixerState::Dragon(s)) => m.restore(s),
             _ => Err(crate::tensor::Error::msg(
                 "mixer state restored onto a mixer of another kind",
             )),
@@ -2285,7 +2310,7 @@ fn delta_host(
 /// One value head's step of the delta rule over its state `s` `[v_dim, k_dim]`: each row
 /// decays by `decay`, takes the correction `beta . (v - row . k)` along `k`, and is read by `q`
 /// into `o` `[v_dim]`. Returns the sum of the squares of `o`.
-fn delta_head(
+pub(super) fn delta_head(
     s: &mut [f32],
     o: &mut [f32],
     q: &[f32],
