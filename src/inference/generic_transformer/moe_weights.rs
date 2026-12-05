@@ -670,6 +670,18 @@ pub struct SigmoidRouting {
 }
 
 impl SigmoidRouting {
+    /// Whether the choice among `n_experts` experts runs on a card.
+    /// A score, a count or a bias no routing kernel serves is chosen on the host.
+    #[cfg(feature = "gpu")]
+    pub fn chooses_on_card(&self, n_experts: usize) -> bool {
+        matches!(self.score, RouterScore::Sigmoid)
+            && crate::inference::moe_cuda::topk_sigmoid_serves(n_experts)
+            && self
+                .selection_bias
+                .as_ref()
+                .is_none_or(|b| b.dtype() == crate::tensor::DType::F32 && b.dims() == [n_experts])
+    }
+
     /// Floor of the renormalising sum, the smallest normal F16.
     const SUM_FLOOR: f32 = 6.103_515_6e-5;
 
@@ -1172,6 +1184,16 @@ impl MoeWeights {
     /// memory and the cache on the card does not hold them all.
     pub fn decodes_through_host(&self) -> bool {
         self.experts_on_host() && !self.tier.as_ref().is_some_and(|t| t.is_resident())
+    }
+
+    /// Whether the router chooses the experts of a row on the card.
+    /// An expert count no routing kernel serves is chosen by a sort on the host.
+    #[cfg(feature = "gpu")]
+    pub fn chooses_on_card(&self) -> bool {
+        match self.sigmoid_routing.as_ref() {
+            Some(sigmoid) => sigmoid.chooses_on_card(self.n_experts),
+            None => crate::inference::moe_cuda::topk_softmax_serves(self.n_experts),
+        }
     }
 
     /// Whether a recorded step can run this layer's experts.

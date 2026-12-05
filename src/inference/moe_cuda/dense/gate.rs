@@ -72,11 +72,17 @@ pub fn gate_topk_softmax(
     Ok(Some((weights, ids)))
 }
 
+/// Whether [`topk_sigmoid_post`] chooses among `n_experts` experts.
+pub fn topk_sigmoid_serves(n_experts: usize) -> bool {
+    matches!(n_experts, 32 | 64 | 128 | 256)
+}
+
 /// POST-matmul sigmoid router: takes pre-computed logits [n_rows, n_experts]
 /// (from the fast cuBLAS gemv) and fuses sigmoid + bias-select top-k +
 /// gather(unbiased) + renorm + scale into ONE launch - keeps the gemv, erases
 /// the ~7 tiny post-ops (incl. the asort) that dominate launch-bound MoE decode.
 /// Returns `Ok(None)` if the shape/expert-count isn't supported.
+/// The expert counts it serves are those [`topk_sigmoid_serves`] accepts.
 pub fn topk_sigmoid_post(
     logits: &Tensor,
     bias: Option<&Tensor>,
@@ -93,7 +99,7 @@ pub fn topk_sigmoid_post(
         return Ok(None);
     }
     let (n_rows, n_experts) = (d[0], d[1]);
-    if !matches!(n_experts, 32 | 64 | 128 | 256) {
+    if !topk_sigmoid_serves(n_experts) {
         return Ok(None);
     }
     if n_expert_used == 0 || n_expert_used > n_experts {

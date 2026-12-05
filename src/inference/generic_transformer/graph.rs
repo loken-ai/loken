@@ -328,6 +328,11 @@ impl GenericHeteroTransformer {
         if l.moe.as_ref().is_some_and(|m| !m.records_its_experts()) {
             return Some("some routed experts are in host memory");
         }
+        // A recorded step runs no host work: a router that sorts on the host runs eagerly.
+        #[cfg(feature = "gpu")]
+        if l.moe.as_ref().is_some_and(|m| !m.chooses_on_card()) {
+            return Some("its router chooses the experts on the host");
+        }
         None
     }
 

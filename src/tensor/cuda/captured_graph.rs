@@ -340,10 +340,18 @@ pub fn end_capture(
     flags: sys::CUgraphInstantiate_flags,
 ) -> Result<Option<CapturedGraph>, DriverError> {
     let ctx = stream.context();
-    ctx.bind_to_thread()?;
+    // The capture ends even when the context reports an earlier error.
+    // A stream left capturing refuses every later call.
+    let bound = ctx.bind_to_thread();
     let ended = end_on(stream);
     let kept = take_recorded();
     let cu_graph = ended?;
+    if let Err(error) = bound {
+        if !cu_graph.is_null() {
+            ctx.record_err(unsafe { result::graph::destroy(cu_graph) });
+        }
+        return Err(error);
+    }
     if cu_graph.is_null() {
         return Ok(None);
     }
