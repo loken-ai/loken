@@ -1196,6 +1196,22 @@ mod concurrent_admission_tests {
 }
 
 #[cfg(test)]
+mod kept_pressure_tests {
+    /// The bytes a card keeps back for a model after an out-of-memory error go back when the
+    /// model's pressure is reset, as a fresh load resets it.
+    #[test]
+    fn a_reset_gives_back_what_the_cards_keep_for_the_model() {
+        let owner = "test/kept-pressure";
+        let card = 0;
+        // What a raise that `Pressure::keep_cards` keeps leaves behind.
+        super::with_pressure(owner, |p| p.cards.push((card, 1 << 20)));
+        assert_eq!(super::card_pressure_for(owner, card), 1 << 20);
+        super::degrade_reset_for(owner);
+        assert_eq!(super::card_pressure_for(owner, card), 0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::pick_ranked;
 
@@ -1662,11 +1678,14 @@ pub fn degrade_lower_for(owner: &str, rungs: u64) {
     });
 }
 
-/// Reset the degradation level of `owner` to 0.
+/// Reset the degradation level of `owner` to 0, and give back what each card keeps for it.
+/// A fresh load of the model then starts from no pressure of its own, and the ladder answers
+/// a new shortfall.
 pub fn degrade_reset_for(owner: &str) {
     with_pressure(owner, |p| {
         p.level = 0;
         p.first = 0;
+        p.cards.clear();
     });
 }
 

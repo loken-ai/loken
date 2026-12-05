@@ -22,6 +22,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Pull: ask a source again when it accepts the connection and sends no answer.
 - Serving: load a model again when a panic ends its batch worker.
 - Serving: end an answer with an error when its generation thread panics.
+- Placement: give back the card room kept for a model when it loads again.
 
 ## [0.6.0] - 2026-12-05
 
