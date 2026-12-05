@@ -80,7 +80,7 @@ fn load(ctx: usize) -> Option<(GenericHeteroTransformer, Device)> {
 }
 
 /// [`load`] with the card's budget for the layers and the experts' cache set to `budget`
-/// bytes when given, and the draft head beside the model when `head`. A budget the layers
+/// bytes when given, and the draft head beside the model when `head`, `None` without it. A budget the layers
 /// take whole leaves the cache no slot.
 fn load_as(
     ctx: usize,
@@ -95,6 +95,15 @@ fn load_as(
         eprintln!("the route places no layer on a card: the test has nothing to compare");
         return None;
     };
+    // The head is a companion file placed beside the model.
+    // A machine without it says so.
+    if head && crate::tensor::quantized::gguf_source::draft_head_beside(&path).is_none() {
+        eprintln!(
+            "no draft head beside {}: the test has nothing to compare",
+            path.display()
+        );
+        return None;
+    }
     let card = Device::new_cuda(index).expect("the routed card opens");
     let split = if head {
         open_with_head(&path)
