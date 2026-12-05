@@ -1746,12 +1746,13 @@ impl LlmEngine {
                     return;
                 }
             };
-            let pld_capable = {
+            // A model whose eager rows are not its decode steps verifies drafts through its
+            // recorded windows alone.
+            let (pld_capable, eager_verify_exact) = {
                 let guard = model_state.blocking_lock();
-                guard
-                    .as_ref()
-                    .map(|s| s.model.capabilities().pld)
-                    .unwrap_or(false)
+                guard.as_ref().map_or((false, false), |s| {
+                    (s.model.capabilities().pld, s.model.eager_verify_exact())
+                })
             };
 
             // -- PLD (Prompt-Lookup Decoding) ---------------------------
@@ -2328,7 +2329,15 @@ impl LlmEngine {
                             _ => true,
                         }
                     };
+                    // A copy is drafted only where its verify runs: a draft no verify takes
+                    // would only move its step off the recorded step.
+                    #[cfg(feature = "gpu")]
+                    let copies_verified =
+                        eager_verify_exact || (config.recorded_drafts && step_graph.replays());
+                    #[cfg(not(feature = "gpu"))]
+                    let copies_verified = eager_verify_exact;
                     let copy_ready = pld_enabled
+                        && copies_verified
                         && copies_pay
                         && pld_cooldown == 0
                         && pld_cost.worth_trying()
@@ -2541,7 +2550,10 @@ impl LlmEngine {
                     // ctx the n-gram accept rate collapses so the per-position verify GEMVs
                     // are a net loss on both devices (qwen3/deepcoder 2.5K loss->tie once
                     // gated). (Proper fix = cpu_q8_kv::attention_multi.)
-                    let pld_active = pld_enabled && pld_cooldown == 0 && pld_cost.worth_trying();
+                    let pld_active = pld_enabled
+                        && copies_verified
+                        && pld_cooldown == 0
+                        && pld_cost.worth_trying();
                     pld_cooldown = pld_cooldown.saturating_sub(1);
                     // Spec-decode: draft K from the drafter model when active,
                     // else the n-gram PLD draft. Verify below re-samples every position.

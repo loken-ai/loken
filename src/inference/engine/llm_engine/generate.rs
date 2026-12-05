@@ -813,6 +813,9 @@ impl LlmEngine {
             // engine-level `device` to CPU but route most layers to GPU
             // internally; speculative decoding still pays off there.
             let pld_capable = state.model.capabilities().pld;
+            // A model whose eager rows are not its decode steps verifies drafts through its
+            // recorded windows alone.
+            let eager_verify_exact = state.model.eager_verify_exact();
             // The buffer holds the prompt and the whole reply, as the streamed path's does.
             let mut pld_cache = super::decode::request_lookup(prompt_tokens.len(), max_tokens);
             if pld_capable {
@@ -1234,9 +1237,20 @@ impl LlmEngine {
                     if head_on && head_draft.is_empty() {
                         head_empty += 1;
                     }
+                    // A copy is drafted only where its verify runs: a draft no verify takes
+                    // would only move its step off the recorded step.
+                    let copies_verified = eager_verify_exact
+                        || (config.recorded_drafts
+                            && graph_auto_on_cached
+                            && kv_safe_cached
+                            && use_graph_mode
+                            && !graph_disabled_this_request);
                     let verify_step = spec_on
                         || !head_draft.is_empty()
-                        || (pld_enabled && pld_cooldown == 0 && copies.draft(&pld_cache).len() >= 2);
+                        || (pld_enabled
+                            && copies_verified
+                            && pld_cooldown == 0
+                            && copies.draft(&pld_cache).len() >= 2);
                     let graph_enabled = graph_auto_on_cached && kv_safe_cached && !verify_step;
                     // Option-E split path (commit 787986a): F-dtype-only
                     // models route through prepare_all_kv (uncaptured) +
@@ -1989,7 +2003,10 @@ impl LlmEngine {
                     // CPU-only" gate was wrong: on GPU too, PLD's long-ctx accept collapse
                     // makes the per-position verify GEMVs a net loss (qwen3/deepcoder 2.5K
                     // loss->tie once gated). (Proper fix = cpu_q8_kv::attention_multi.)
-                    let pld_active = pld_enabled && pld_cooldown == 0 && pld_cost.worth_trying();
+                    let pld_active = pld_enabled
+                        && copies_verified
+                        && pld_cooldown == 0
+                        && pld_cost.worth_trying();
                     pld_cooldown = pld_cooldown.saturating_sub(1);
                     // Spec-decode: when a drafter is active, draft K tokens from
                     // it (its KV is at `pos`, in lockstep with the target). Otherwise
