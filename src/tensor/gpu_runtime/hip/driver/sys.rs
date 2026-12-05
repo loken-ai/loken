@@ -888,8 +888,25 @@ pub unsafe fn cuDeviceCanAccessPeer(can: *mut c_int, dev: CUdevice, peer: CUdevi
     unsafe { hip!(hipDeviceCanAccessPeer(can, dev, peer)) }
 }
 
+/// The devices whose primary context was retained since their last reset.
+///
+/// HIP reports a device's primary context active from its first use to the end of the process,
+/// across a reset.
+/// [`cuDevicePrimaryCtxGetState`] answers from this set instead: a device is active from a
+/// retain to the next reset, as a CUDA card holds its context until it is reset.
+static RETAINED: std::sync::Mutex<std::collections::BTreeSet<CUdevice>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn retained() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<CUdevice>> {
+    RETAINED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub unsafe fn cuDevicePrimaryCtxRetain(ctx: *mut CUcontext, dev: CUdevice) -> CUresult {
-    unsafe { hip!(hipDevicePrimaryCtxRetain(ctx, dev)) }
+    let r = unsafe { hip!(hipDevicePrimaryCtxRetain(ctx, dev)) };
+    if r == CUresult::CUDA_SUCCESS {
+        retained().insert(dev);
+    }
+    r
 }
 
 pub unsafe fn cuDevicePrimaryCtxRelease_v2(dev: CUdevice) -> CUresult {
@@ -897,7 +914,12 @@ pub unsafe fn cuDevicePrimaryCtxRelease_v2(dev: CUdevice) -> CUresult {
 }
 
 pub unsafe fn cuDevicePrimaryCtxReset_v2(dev: CUdevice) -> CUresult {
-    unsafe { hip!(hipDevicePrimaryCtxReset(dev)) }
+    let mut held = retained();
+    let r = unsafe { hip!(hipDevicePrimaryCtxReset(dev)) };
+    if r == CUresult::CUDA_SUCCESS {
+        held.remove(&dev);
+    }
+    r
 }
 
 pub unsafe fn cuDevicePrimaryCtxGetState(
@@ -905,7 +927,11 @@ pub unsafe fn cuDevicePrimaryCtxGetState(
     flags: *mut c_uint,
     active: *mut c_int,
 ) -> CUresult {
-    unsafe { hip!(hipDevicePrimaryCtxGetState(dev, flags, active)) }
+    let r = unsafe { hip!(hipDevicePrimaryCtxGetState(dev, flags, active)) };
+    if r == CUresult::CUDA_SUCCESS && !active.is_null() && !retained().contains(&dev) {
+        unsafe { *active = 0 };
+    }
+    r
 }
 
 pub unsafe fn cuCtxPushCurrent_v2(ctx: CUcontext) -> CUresult {
