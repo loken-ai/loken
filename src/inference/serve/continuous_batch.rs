@@ -242,8 +242,14 @@ impl<M: BatchedModel> ContinuousBatchEngine<M> {
     }
 
     pub fn submit(&mut self, req: GenReq) {
+        self.submit_scoped(req, 0);
+    }
+
+    /// [`Self::submit`] for a caller of `scope`: its prompt reuses only the cached prompt
+    /// blocks of the same scope. 0 is the common scope.
+    pub fn submit_scoped(&mut self, req: GenReq, scope: u64) {
         self.sched
-            .add_request(req.id, req.prompt.clone(), req.max_new);
+            .add_scoped_request(req.id, req.prompt.clone(), req.max_new, scope);
         self.reqs.insert(
             req.id,
             ReqState {

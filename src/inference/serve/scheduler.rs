@@ -48,6 +48,8 @@ pub struct Sequence {
     /// Prompt token ids - kept so the allocator can content-hash the prefix for
     /// automatic prefix caching at admission. Empty when caching is disabled.
     prompt: Vec<u32>,
+    /// The caller scope its prompt reuses cached blocks in. 0 is the common scope.
+    scope: u64,
 }
 
 impl Sequence {
@@ -137,6 +139,12 @@ impl Scheduler {
     /// Enqueue a new request (FCFS). `max_new` is the generation budget. `prompt`
     /// tokens are kept only for prefix-cache hashing (cleared if caching is off).
     pub fn add_request(&mut self, id: SeqId, prompt: Vec<u32>, max_new: usize) {
+        self.add_scoped_request(id, prompt, max_new, 0);
+    }
+
+    /// [`Self::add_request`] for a caller of `scope`: its prompt reuses only the cached blocks
+    /// of the same scope.
+    pub fn add_scoped_request(&mut self, id: SeqId, prompt: Vec<u32>, max_new: usize, scope: u64) {
         let arrival = self.next_arrival;
         self.next_arrival += 1;
         let prompt_len = prompt.len();
@@ -153,6 +161,7 @@ impl Scheduler {
             status: SeqStatus::Waiting,
             arrival,
             prompt,
+            scope,
         });
     }
 
@@ -268,7 +277,7 @@ impl Scheduler {
                 // the prefix KV via the (full) block table.
                 let cached = self
                     .alloc
-                    .allocate_with_prefix(s.id, &s.prompt)
+                    .allocate_with_prefix_in(s.id, &s.prompt, s.scope)
                     .expect("can_append checked");
                 if need > s.prompt_len {
                     self.alloc

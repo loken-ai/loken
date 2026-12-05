@@ -45,6 +45,8 @@ struct SeqBlocks {
     /// the last ref drops). The remaining blocks are seq-owned (partial prompt tail
     /// + decode growth) and freed directly. Empty unless prefix caching is enabled.
     held_hashes: Vec<u64>,
+    /// The caller scope its prompt blocks are hashed under. 0 is the common scope.
+    scope: u64,
 }
 
 /// Fixed-size-block KV allocator. All sizes are in BLOCKS except `len`/token
@@ -158,6 +160,7 @@ impl PagedKvAllocator {
                 blocks,
                 len: prompt_tokens,
                 held_hashes: Vec::new(),
+                scope: 0,
             },
         );
         Ok(())
@@ -174,6 +177,17 @@ impl PagedKvAllocator {
     /// published to the cache later via [`commit_prefix`] (after prefill computes
     /// their KV). The caller MUST `commit_prefix` then eventually `free`.
     pub fn allocate_with_prefix(&mut self, seq: SeqId, prompt: &[u32]) -> Result<usize, AllocErr> {
+        self.allocate_with_prefix_in(seq, prompt, 0)
+    }
+
+    /// [`Self::allocate_with_prefix`] for a caller of `scope`.
+    /// It reuses only the blocks a prompt of the same scope published.
+    pub fn allocate_with_prefix_in(
+        &mut self,
+        seq: SeqId,
+        prompt: &[u32],
+        scope: u64,
+    ) -> Result<usize, AllocErr> {
         debug_assert!(!self.seqs.contains_key(&seq), "seq {seq} already allocated");
         let prompt_tokens = prompt.len();
         if self.prefix.is_none() {
@@ -182,7 +196,11 @@ impl PagedKvAllocator {
         }
         // Acquire the longest contiguous cached prefix (refs incremented in the
         // cache). Borrow of `self.prefix` is scoped to this statement.
-        let (mut cached_blocks, mut held) = self.prefix.as_mut().unwrap().acquire_prefix(prompt);
+        let (mut cached_blocks, mut held) = self
+            .prefix
+            .as_mut()
+            .unwrap()
+            .acquire_prefix_in(prompt, scope);
         // NEVER cache the ENTIRE prompt: the prefill must compute at least the last
         // token to produce the next-token logits. If the cached prefix covers every
         // token (block-aligned prompt fully cached), drop the last cached block so a
@@ -218,6 +236,7 @@ impl PagedKvAllocator {
                 blocks,
                 len: prompt_tokens,
                 held_hashes: held,
+                scope,
             },
         );
         Ok(cached_tokens)
@@ -236,7 +255,7 @@ impl PagedKvAllocator {
         let Some(s) = self.seqs.get_mut(&seq) else {
             return;
         };
-        let hashes = block_hashes(prompt, self.block_size);
+        let hashes = block_hashes_in(s.scope, prompt, self.block_size);
         let already = s.held_hashes.len(); // leading blocks already cache-managed
         for (bi, &h) in hashes.iter().enumerate().skip(already) {
             let phys = s.blocks[bi];
@@ -357,9 +376,16 @@ impl PagedKvAllocator {
 /// Only FULL blocks are hashed (a partial trailing block isn't cacheable). Mirrors
 /// vLLM's prefix-caching block hash. FNV-1a over the token ids + the parent hash.
 pub fn block_hashes(tokens: &[u32], block_size: usize) -> Vec<u64> {
+    block_hashes_in(0, tokens, block_size)
+}
+
+/// [`block_hashes`] under the caller scope `scope`.
+/// The scope seeds the root, so 2 scopes never share a hash chain.
+/// Scope 0 gives the hashes of [`block_hashes`].
+pub fn block_hashes_in(scope: u64, tokens: &[u32], block_size: usize) -> Vec<u64> {
     let nfull = tokens.len() / block_size;
     let mut hashes = Vec::with_capacity(nfull);
-    let mut parent: u64 = 0xcbf2_9ce4_8422_2325; // FNV offset basis (root prefix)
+    let mut parent: u64 = 0xcbf2_9ce4_8422_2325 ^ scope; // FNV offset basis (root prefix)
     for b in 0..nfull {
         let mut h = parent;
         h ^= 0x9e37_79b9_7f4a_7c15; // separate the parent fold from token folds
@@ -417,7 +443,12 @@ impl PrefixCache {
     /// returned hash (on sequence free / trim) to avoid leaking the block. Matching
     /// is CONTIGUOUS: it stops at the first uncached block (a hole can't be reused).
     pub fn acquire_prefix(&mut self, tokens: &[u32]) -> (Vec<u32>, Vec<u64>) {
-        let hashes = block_hashes(tokens, self.block_size);
+        self.acquire_prefix_in(tokens, 0)
+    }
+
+    /// [`Self::acquire_prefix`] among the blocks of the caller scope `scope`.
+    pub fn acquire_prefix_in(&mut self, tokens: &[u32], scope: u64) -> (Vec<u32>, Vec<u64>) {
+        let hashes = block_hashes_in(scope, tokens, self.block_size);
         let mut blocks = Vec::new();
         let mut held = Vec::new();
         for h in hashes {
@@ -746,6 +777,33 @@ impl PagedKvStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt cached in one caller scope serves that scope again and no other.
+    /// The common scope hashes as an unscoped prompt does.
+    #[test]
+    fn a_cached_prefix_serves_only_its_scope() {
+        let (a, b) = (11u64, 22u64);
+        let prompt: Vec<u32> = (1..=13).collect();
+        assert_eq!(block_hashes_in(0, &prompt, 4), block_hashes(&prompt, 4));
+        assert_ne!(
+            block_hashes_in(a, &prompt, 4),
+            block_hashes_in(b, &prompt, 4)
+        );
+        let mut alloc = PagedKvAllocator::new_with_prefix(16, 4);
+        assert_eq!(alloc.allocate_with_prefix_in(1, &prompt, a).unwrap(), 0);
+        alloc.commit_prefix(1, &prompt);
+        assert_eq!(
+            alloc.allocate_with_prefix_in(2, &prompt, b).unwrap(),
+            0,
+            "scope b reuses the blocks of scope a"
+        );
+        assert_eq!(
+            alloc.allocate_with_prefix(3, &prompt).unwrap(),
+            0,
+            "the common scope"
+        );
+        assert_eq!(alloc.allocate_with_prefix_in(4, &prompt, a).unwrap(), 12);
+    }
 
     #[test]
     fn block_hashes_match_shared_prefix_and_diverge_after() {

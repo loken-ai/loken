@@ -631,6 +631,7 @@ A cached prompt belongs to the API key that wrote it.
 Another key never finds it, so the time to a first token and the count of cached tokens tell a caller nothing about what others sent.
 
 - Covered: the prompt held in memory, the saved copies of the KV cache, the KV and decode-state caches on disk, and `POST /api/cluster/prefix`.
+- Covered: the prompt blocks the batch worker shares between requests, and the earlier answers a request drafts from.
 - Covered: the renders in flight. `GET /v1/renders` lists those of the calling key, and `POST /v1/renders/{id}/cancel` stops only those.
 - Covered: a stored Responses object. Only its key reads it, continues it with `previous_response_id` or deletes it.
 - With `require_auth` off, or with no distinct key, every caller shares a scope and cached prompts are shared as before.

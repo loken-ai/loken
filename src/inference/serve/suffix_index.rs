@@ -12,6 +12,7 @@
 //! - Between the request's own tokens and the index, the longer match drafts.
 //! - The request's own tokens draft on a tie.
 //!
+//! An answer drafts only for the requests of the caller scope that wrote it.
 //! The index of a model is emptied when the model unloads.
 //! It gives back its oldest answers first.
 //! It does so to stay inside the host's free memory, and for any consumer short of host memory.
@@ -21,6 +22,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
+use crate::inference::engine::cache_scope::CacheScope;
 use crate::inference::engine::decode_step::{DRAFT_MAX, ODDS_FLOOR};
 use crate::inference::serve::prompt_lookup::{NgramDraftCache, MAX_NGRAM, MIN_NGRAM};
 
@@ -32,6 +34,8 @@ struct Answer {
     tokens: Vec<u32>,
     /// Tokens of the prompt at the front of `tokens`.
     lead: usize,
+    /// The caller scope its keys are hashed under. 0 is the common scope.
+    scope: u64,
 }
 
 /// One occurrence: the answer it lies in, and where its continuation starts.
@@ -74,9 +78,12 @@ fn voters() -> usize {
     (1.0 / ODDS_FLOOR).ceil() as usize
 }
 
-/// The key of an n-gram: its length and its tokens, hashed.
-fn key(tokens: &[u32]) -> u64 {
+/// The key of an n-gram in the caller scope `scope`: the scope, the n-gram's length and its
+/// tokens, hashed.
+/// 2 scopes never look up each other's keys.
+fn key(scope: u64, tokens: &[u32]) -> u64 {
     let mut h = DefaultHasher::new();
+    scope.hash(&mut h);
     tokens.hash(&mut h);
     h.finish()
 }
@@ -113,12 +120,13 @@ impl SuffixIndex {
         self.slot_bytes = 0;
     }
 
-    /// The keys of the positions of `tokens` from `lead` on, each with the position it leads to.
-    fn keys_of(tokens: &[u32], lead: usize) -> impl Iterator<Item = (usize, u64)> + '_ {
+    /// The keys of the positions of `tokens` from `lead` on in `scope`, each with the position
+    /// it leads to.
+    fn keys_of(scope: u64, tokens: &[u32], lead: usize) -> impl Iterator<Item = (usize, u64)> + '_ {
         (lead..tokens.len()).flat_map(move |j| {
             (MIN_NGRAM..=MAX_NGRAM)
                 .filter(move |&n| j >= n)
-                .map(move |n| (j, key(&tokens[j - n..j])))
+                .map(move |n| (j, key(scope, &tokens[j - n..j])))
         })
     }
 
@@ -128,6 +136,11 @@ impl SuffixIndex {
     /// The oldest answers then give way until the index fits.
     /// An answer that does not fit alone is not kept.
     pub fn insert(&mut self, prompt: &[u32], answer: &[u32], room: u64) {
+        self.insert_in(0, prompt, answer, room);
+    }
+
+    /// [`Self::insert`] for the caller scope `scope`: only lookups of that scope find it.
+    pub fn insert_in(&mut self, scope: u64, prompt: &[u32], answer: &[u32], room: u64) {
         if answer.is_empty() {
             return;
         }
@@ -139,7 +152,7 @@ impl SuffixIndex {
         tokens.extend_from_slice(answer);
         let seq = self.first_seq + self.answers.len() as u64;
         let keep = voters();
-        for (j, k) in Self::keys_of(&tokens, lead) {
+        for (j, k) in Self::keys_of(scope, &tokens, lead) {
             let list = self.keys.entry(k).or_default();
             let before = list.capacity();
             match list.last_mut() {
@@ -155,7 +168,11 @@ impl SuffixIndex {
             self.slot_bytes += ((list.capacity() - before) * SLOT_BYTES) as u64;
         }
         self.answer_bytes += (tokens.capacity() * std::mem::size_of::<u32>()) as u64;
-        self.answers.push_back(Answer { tokens, lead });
+        self.answers.push_back(Answer {
+            tokens,
+            lead,
+            scope,
+        });
         while self.bytes() > allowed && !self.answers.is_empty() {
             self.evict_oldest();
         }
@@ -169,7 +186,7 @@ impl SuffixIndex {
         let seq = self.first_seq;
         self.first_seq += 1;
         self.answer_bytes -= (answer.tokens.capacity() * std::mem::size_of::<u32>()) as u64;
-        for (_, k) in Self::keys_of(&answer.tokens, answer.lead) {
+        for (_, k) in Self::keys_of(answer.scope, &answer.tokens, answer.lead) {
             let Some(list) = self.keys.get_mut(&k) else {
                 continue;
             };
@@ -201,12 +218,14 @@ impl SuffixIndex {
     ///
     /// `min_odds` is the share of the votes the draft's tokens must keep together.
     pub fn lookup(&self, context: &[u32], max_len: usize, min_odds: f32) -> (Vec<u32>, usize) {
-        self.lookup_before(context, max_len, min_odds, u64::MAX)
+        self.lookup_before(0, context, max_len, min_odds, u64::MAX)
     }
 
-    /// The draft of [`Self::lookup`] from the answers stored before `mark` alone.
+    /// The draft of [`Self::lookup`] for the caller scope `scope`, from the answers of that
+    /// scope stored before `mark` alone.
     fn lookup_before(
         &self,
+        scope: u64,
         context: &[u32],
         max_len: usize,
         min_odds: f32,
@@ -217,7 +236,7 @@ impl SuffixIndex {
             if len < n {
                 continue;
             }
-            let Some(list) = self.keys.get(&key(&context[len - n..])) else {
+            let Some(list) = self.keys.get(&key(scope, &context[len - n..])) else {
                 continue;
             };
             // The candidates, newest first, with how far each matches.
@@ -259,12 +278,14 @@ impl SuffixIndex {
     /// The draft for a request whose tokens `cache` holds: the request's own copy or the
     /// index's, the longer match first, the request's own on a tie.
     pub fn propose(&self, cache: &NgramDraftCache, min_odds: f32) -> (Vec<u32>, usize) {
-        self.propose_before(cache, min_odds, u64::MAX)
+        self.propose_before(0, cache, min_odds, u64::MAX)
     }
 
-    /// The draft of [`Self::propose`] with the answers stored before `mark` alone.
+    /// The draft of [`Self::propose`] for the caller scope `scope`, with the answers of that
+    /// scope stored before `mark` alone.
     pub fn propose_before(
         &self,
+        scope: u64,
         cache: &NgramDraftCache,
         min_odds: f32,
         mark: u64,
@@ -273,7 +294,13 @@ impl SuffixIndex {
         if self.answers.is_empty() || mark <= self.first_seq {
             return own;
         }
-        let theirs = self.lookup_before(&cache.tail(depth()), cache.max_draft(), min_odds, mark);
+        let theirs = self.lookup_before(
+            scope,
+            &cache.tail(depth()),
+            cache.max_draft(),
+            min_odds,
+            mark,
+        );
         if theirs.1 > own.1 || (own.0.is_empty() && !theirs.0.is_empty()) {
             theirs
         } else {
@@ -314,18 +341,22 @@ fn vote(mut alive: Vec<(&[u32], usize)>, max_len: usize, min_odds: f32) -> Vec<u
 }
 
 /// What a request drafts from without a drafter model: its own tokens and the earlier answers of
-/// its model.
+/// its model written in its caller scope.
 pub(crate) struct CopyDrafts {
     index: SharedSuffixIndex,
     min_odds: f32,
+    /// The caller scope of the request, folded. 0 is the common scope.
+    scope: u64,
 }
 
 impl CopyDrafts {
-    /// Drafts from `index`, each draft's tokens keeping `min_odds` of the votes together.
-    pub(crate) fn new(index: &SharedSuffixIndex, min_odds: f32) -> Self {
+    /// Drafts from the answers of `index` written in `scope`, each draft's tokens keeping
+    /// `min_odds` of the votes together.
+    pub(crate) fn new(index: &SharedSuffixIndex, min_odds: f32, scope: CacheScope) -> Self {
         Self {
             index: Arc::clone(index),
             min_odds,
+            scope: scope.folded(),
         }
     }
 
@@ -334,7 +365,7 @@ impl CopyDrafts {
         self.index
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .propose(cache, self.min_odds)
+            .propose_before(self.scope, cache, self.min_odds, u64::MAX)
     }
 
     /// The draft after the tokens `cache` holds.
@@ -347,7 +378,7 @@ impl CopyDrafts {
         self.index
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .propose_before(cache, self.min_odds, mark)
+            .propose_before(self.scope, cache, self.min_odds, mark)
             .0
     }
 
@@ -358,7 +389,7 @@ impl CopyDrafts {
 
     /// Keeps `answer`, written after `prompt`, as [`remember`] does, and returns the mark before it.
     pub(crate) fn remember(&self, prompt: &[u32], answer: &[u32]) -> u64 {
-        remember(&self.index, prompt, answer)
+        remember(&self.index, self.scope, prompt, answer)
     }
 }
 
@@ -367,11 +398,12 @@ pub fn context_of(prompt: &[u32]) -> &[u32] {
     &prompt[prompt.len().saturating_sub(depth())..]
 }
 
-/// Keeps `answer`, written after `prompt`, in `index`, within the host's free memory.
+/// Keeps `answer`, written after `prompt` in the folded caller scope `scope`, in `index`,
+/// within the host's free memory.
 ///
 /// The room is the host's available memory less its headroom, as every host cache takes it.
 /// Returns the mark of the index before the answer.
-pub fn remember(index: &SharedSuffixIndex, prompt: &[u32], answer: &[u32]) -> u64 {
+pub fn remember(index: &SharedSuffixIndex, scope: u64, prompt: &[u32], answer: &[u32]) -> u64 {
     let room = if answer.is_empty() {
         0
     } else {
@@ -379,7 +411,7 @@ pub fn remember(index: &SharedSuffixIndex, prompt: &[u32], answer: &[u32]) -> u6
     };
     let mut index = index.write().unwrap_or_else(|e| e.into_inner());
     let mark = index.mark();
-    index.insert(prompt, answer, room);
+    index.insert_in(scope, prompt, answer, room);
     mark
 }
 
@@ -439,6 +471,26 @@ mod tests {
         let mut c = NgramDraftCache::new_cascade(MIN_NGRAM, MAX_NGRAM, DRAFT_MAX, 256);
         c.push_many(tokens);
         c
+    }
+
+    /// An answer drafts for the requests of the caller scope that wrote it and for no other.
+    #[test]
+    fn an_answer_drafts_only_for_its_scope() {
+        let index: SharedSuffixIndex = Arc::default();
+        let (a, b) = (CacheScope::of_key("a"), CacheScope::of_key("b"));
+        let answer = [10, 11, 12, 13, 14, 15];
+        CopyDrafts::new(&index, 0.5, a).remember(&[40, 41, 1, 2, 3], &answer);
+        let context = cache_of(&[50, 1, 2, 3, 10, 11, 12]);
+        assert_eq!(
+            CopyDrafts::new(&index, 0.5, a).draft(&context),
+            [13, 14, 15]
+        );
+        assert!(CopyDrafts::new(&index, 0.5, b).draft(&context).is_empty());
+        assert!(CopyDrafts::new(&index, 0.5, CacheScope::COMMON)
+            .draft(&context)
+            .is_empty());
+        index.write().unwrap().free(u64::MAX);
+        assert!(index.read().unwrap().is_empty());
     }
 
     /// A request that opens like an earlier one drafts the earlier answer, as far as its match.

@@ -1952,6 +1952,8 @@ fn _assert_generate_future_send(e: &LlmEngine, prompt: &str, params: GenerationP
 #[cfg(test)]
 mod block_draft_tests;
 #[cfg(test)]
+mod cache_scope_tests;
+#[cfg(test)]
 mod hyper_pipeline_tests;
 #[cfg(all(test, feature = "gpu"))]
 mod kept_pool_tests;

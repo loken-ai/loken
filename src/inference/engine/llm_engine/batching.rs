@@ -927,7 +927,11 @@ mod tests {
 
     /// Copies with an empty index and the odds of a policy that has measured nothing.
     fn no_answers() -> crate::inference::serve::suffix_index::CopyDrafts {
-        crate::inference::serve::suffix_index::CopyDrafts::new(&Default::default(), 0.5)
+        crate::inference::serve::suffix_index::CopyDrafts::new(
+            &Default::default(),
+            0.5,
+            Default::default(),
+        )
     }
 
     #[test]
@@ -946,7 +950,8 @@ mod tests {
     #[test]
     fn the_share_counts_the_earlier_answers_before_the_mark() {
         let index = crate::inference::serve::suffix_index::SharedSuffixIndex::default();
-        let copies = crate::inference::serve::suffix_index::CopyDrafts::new(&index, 0.5);
+        let copies =
+            crate::inference::serve::suffix_index::CopyDrafts::new(&index, 0.5, Default::default());
         let prompt: Vec<u32> = (10..60).collect();
         let answer: Vec<u32> = (100..164).collect();
         let before = copies.mark();

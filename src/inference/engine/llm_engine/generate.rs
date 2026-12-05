@@ -871,6 +871,7 @@ impl LlmEngine {
             let copies = crate::inference::serve::suffix_index::CopyDrafts::new(
                 &spec_engine.suffix_index,
                 spec_engine.draft_length.lock().unwrap_or_else(|e| e.into_inner()).min_odds(),
+                cache_scope,
             );
 
             // Stop sequence suffix buffer: only decode last few tokens instead of all (O(1) vs O(n))
@@ -2373,6 +2374,7 @@ impl LlmEngine {
             if pld_enabled {
                 crate::inference::serve::suffix_index::remember(
                     &spec_engine.suffix_index,
+                    cache_scope.folded(),
                     &prompt_tokens,
                     &generated,
                 );

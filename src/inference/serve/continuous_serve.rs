@@ -16,6 +16,7 @@
 //! A model whose layers keep each sequence's state is served by `spawn_sequences`.
 //! Its worker owns the model and holds each sequence's state, see `SequenceBatched`.
 use crate::inference::cache::paged_kv::{PagedKvStore, SeqId};
+use crate::inference::engine::cache_scope::CacheScope;
 use crate::inference::generic_transformer::wide_sparse_layer::SequenceMixers;
 use crate::inference::generic_transformer::GenericHeteroTransformer;
 use crate::inference::serve::continuous_batch::{
@@ -52,6 +53,8 @@ struct Submission {
     probe: Option<Arc<RequestProbe>>,
     /// Raised when the request is abandoned: the worker drops it at its next step.
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The caller scope its prompt reuses cached blocks in. 0 is the common scope.
+    scope: u64,
 }
 
 /// The paged KV pool of a stopped worker, kept for its next start.
@@ -1475,6 +1478,20 @@ impl ContinuousServer {
         probe: Option<Arc<RequestProbe>>,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Receiver<CbToken> {
+        self.submit_scoped(prompt, max_new, sampling, probe, cancel, CacheScope::COMMON)
+    }
+
+    /// [`Self::submit_cancellable`] for the caller `scope`: its prompt reuses only the cached
+    /// prompt blocks of the same scope.
+    pub fn submit_scoped(
+        &self,
+        prompt: Vec<u32>,
+        max_new: usize,
+        sampling: SamplingParams,
+        probe: Option<Arc<RequestProbe>>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        scope: CacheScope,
+    ) -> Receiver<CbToken> {
         let (tx, rx) = mpsc::channel();
         // If the worker is gone, the receiver just yields nothing.
         let _ = self.submit_tx.send(Submission {
@@ -1484,6 +1501,7 @@ impl ContinuousServer {
             tx,
             probe,
             cancel,
+            scope: scope.folded(),
         });
         rx
     }
@@ -1496,6 +1514,7 @@ impl ContinuousServer {
 pub trait BatchedServer: Send + Sync {
     /// Submits a request whose prompt reports its reading to `probe`.
     /// The worker drops the request at its next step once `cancel` is raised.
+    /// The prompt reuses only the cached prompt blocks of the caller `scope`.
     fn submit_cb(
         &self,
         prompt: Vec<u32>,
@@ -1503,6 +1522,7 @@ pub trait BatchedServer: Send + Sync {
         sampling: SamplingParams,
         probe: Option<Arc<RequestProbe>>,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        scope: CacheScope,
     ) -> Receiver<CbToken>;
 
     /// The tokens the cache of the worker holds, its sequences together.
@@ -1517,8 +1537,9 @@ impl BatchedServer for ContinuousServer {
         sampling: SamplingParams,
         probe: Option<Arc<RequestProbe>>,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        scope: CacheScope,
     ) -> Receiver<CbToken> {
-        self.submit_cancellable(prompt, max_new, sampling, probe, cancel)
+        self.submit_scoped(prompt, max_new, sampling, probe, cancel, scope)
     }
 
     fn cache_tokens(&self) -> usize {
@@ -1592,12 +1613,15 @@ fn worker_loop<M: BatchedModel>(
                     if let Some(cancel) = sub.cancel {
                         engine.cancel_on(id, cancel);
                     }
-                    engine.submit(GenReq {
-                        id,
-                        prompt: sub.prompt,
-                        max_new: sub.max_new,
-                        sampling: sub.sampling,
-                    });
+                    engine.submit_scoped(
+                        GenReq {
+                            id,
+                            prompt: sub.prompt,
+                            max_new: sub.max_new,
+                            sampling: sub.sampling,
+                        },
+                        sub.scope,
+                    );
                     chans.insert(id, sub.tx);
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -1623,12 +1647,15 @@ fn worker_loop<M: BatchedModel>(
                     if let Some(cancel) = sub.cancel {
                         engine.cancel_on(id, cancel);
                     }
-                    engine.submit(GenReq {
-                        id,
-                        prompt: sub.prompt,
-                        max_new: sub.max_new,
-                        sampling: sub.sampling,
-                    });
+                    engine.submit_scoped(
+                        GenReq {
+                            id,
+                            prompt: sub.prompt,
+                            max_new: sub.max_new,
+                            sampling: sub.sampling,
+                        },
+                        sub.scope,
+                    );
                     chans.insert(id, sub.tx);
                 }
                 Err(_) => return Some(engine.into_model()), // all submitters gone, no work left

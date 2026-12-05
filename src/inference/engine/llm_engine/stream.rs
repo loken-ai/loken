@@ -405,11 +405,19 @@ impl LlmEngine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .min_odds(),
+            params.cache_scope,
         );
         let cache_tokens = server.cache_tokens();
         // A resumed answer reported its prompt on the serial path.
         let watch = probe.clone().filter(|_| prior.is_none());
-        let cb_rx = server.submit_cb(tokens, max_new, sampling, watch, params.cancel.clone());
+        let cb_rx = server.submit_cb(
+            tokens,
+            max_new,
+            sampling,
+            watch,
+            params.cancel.clone(),
+            params.cache_scope,
+        );
         std::thread::spawn(move || {
             let resumed = prior.is_some();
             let mut gen: Vec<u32> = prior.unwrap_or_default();
@@ -1833,6 +1841,7 @@ impl LlmEngine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .min_odds(),
+                cache_scope,
             );
 
             // Prepare stop sequence suffix buffer (eliminates O(N) decode per token)
@@ -3903,6 +3912,7 @@ mod tests {
             _sampling: SamplingParams,
             _probe: Option<Arc<RequestProbe>>,
             _cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+            _scope: crate::inference::engine::cache_scope::CacheScope,
         ) -> std::sync::mpsc::Receiver<CbToken> {
             let (tx, rx) = std::sync::mpsc::channel();
             for &t in &self.tokens {

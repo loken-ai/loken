@@ -205,6 +205,7 @@ impl crate::inference::serve::continuous_serve::BatchedServer for IdleServer {
         _sampling: crate::inference::serve::continuous_batch::SamplingParams,
         _probe: Option<Arc<crate::request_metrics::RequestProbe>>,
         _cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        _scope: crate::inference::engine::cache_scope::CacheScope,
     ) -> std::sync::mpsc::Receiver<crate::inference::serve::continuous_serve::CbToken> {
         std::sync::mpsc::channel().1
     }
