@@ -700,7 +700,9 @@ impl LlmEngine {
         let probe = params.probe.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, String>>(64);
         let arrived = std::time::Instant::now();
+        let on_panic = super::stream::EndsOnPanic::new(tx.clone(), Some(model_state.clone()));
         std::thread::spawn(move || {
+            let _on_panic = on_panic;
             let _prefill =
                 crate::request_metrics::bind_prefill(probe.clone(), Some(cancel.clone()));
             let mut guard = model_state.blocking_lock();

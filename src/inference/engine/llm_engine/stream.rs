@@ -9,6 +9,44 @@ use super::*;
 use crate::inference::engine::decode_step::record_logprobs;
 use crate::inference::place::ladder::is_out_of_memory;
 
+/// Ends the stream of a generation thread with an error when the thread panics.
+/// The model the thread served then keeps no cache rows and no recorded step for the next
+/// request.
+/// Created first in the thread, it drops after every lock the thread took.
+pub(super) struct EndsOnPanic {
+    tx: tokio::sync::mpsc::Sender<Result<String, String>>,
+    model_state: Option<std::sync::Arc<tokio::sync::Mutex<Option<LoadedModelState>>>>,
+}
+
+impl EndsOnPanic {
+    /// A guard over the stream `tx`, and over `model_state` when the thread runs its model.
+    pub(super) fn new(
+        tx: tokio::sync::mpsc::Sender<Result<String, String>>,
+        model_state: Option<std::sync::Arc<tokio::sync::Mutex<Option<LoadedModelState>>>>,
+    ) -> Self {
+        Self { tx, model_state }
+    }
+}
+
+impl Drop for EndsOnPanic {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let _ = self
+            .tx
+            .blocking_send(Err("the generation failed: a step panicked".to_string()));
+        if let Some(state) = &self.model_state {
+            if let Some(state) = state.blocking_lock().as_mut() {
+                #[cfg(feature = "gpu")]
+                state.kept_graphs.clear();
+                state.model.invalidate_graph_state();
+                state.model.trim_kv(0);
+            }
+        }
+    }
+}
+
 impl LlmEngine {
     /// Generate stream - returns channel receiver for streaming tokens with real model inference
     /// True if the loaded model is served through the continuous-batch worker
@@ -428,7 +466,9 @@ impl LlmEngine {
             params.cancel.clone(),
             params.cache_scope,
         );
+        let on_panic = EndsOnPanic::new(tx.clone(), None);
         std::thread::spawn(move || {
+            let _on_panic = on_panic;
             let resumed = prior.is_some();
             let mut gen: Vec<u32> = prior.unwrap_or_default();
             let mut emitted = if resumed {
@@ -893,7 +933,9 @@ impl LlmEngine {
         let mut hand_over = params.top_logprobs.is_none() && self.hands_over_to_worker().await;
         let hand_over_params = params.clone();
 
+        let on_panic = EndsOnPanic::new(tx.clone(), Some(model_state.clone()));
         std::thread::spawn(move || {
+            let _on_panic = on_panic;
             let _prefill = crate::request_metrics::bind_prefill(probe.clone(), cancel);
             let stream_start = std::time::Instant::now();
             let locked;
@@ -3983,6 +4025,25 @@ mod tests {
         );
         while rx.blocking_recv().is_some() {}
         probe.end()
+    }
+
+    /// A generation thread that panics ends its stream with an error, not as a finished
+    /// answer.
+    #[test]
+    fn a_generation_thread_that_panics_ends_its_stream_with_an_error() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, String>>(4);
+        let on_panic = super::EndsOnPanic::new(tx.clone(), None);
+        let thread = std::thread::spawn(move || {
+            let _on_panic = on_panic;
+            tx.blocking_send(Ok("a word".to_string())).unwrap();
+            panic!("a step that panics");
+        });
+        assert!(thread.join().is_err());
+        assert_eq!(rx.blocking_recv(), Some(Ok("a word".to_string())));
+        assert!(
+            matches!(rx.blocking_recv(), Some(Err(_))),
+            "the stream ended as a finished answer"
+        );
     }
 
     /// An answer the worker ends at its budget ends at the token cap.
