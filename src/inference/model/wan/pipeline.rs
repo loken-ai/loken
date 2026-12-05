@@ -188,7 +188,7 @@ fn register_umt5_cache_reclaim() {
 /// A checkpoint's size, from the file. Every placement in this pipeline is charged this and
 /// never a figure typed next to it: a typed one is right until the file changes, and then it
 /// is wrong in whichever direction hurts, silently. 0 means the file could not be stat'd.
-fn checkpoint_bytes(path: &std::path::Path) -> u64 {
+pub(crate) fn checkpoint_bytes(path: &std::path::Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
@@ -232,7 +232,7 @@ fn place_vae(
 /// The encoder runs once per render and is dropped before the denoiser is placed, so it
 /// takes the fastest card that holds it rather than yielding one. An unreadable checkpoint
 /// (`weights == 0`) is charged nothing and runs on the host.
-fn load_umt5(
+pub(crate) fn load_umt5(
     staged: &Umt5Encoder,
     weights: u64,
     longest_prompt_tokens: usize,

@@ -359,6 +359,10 @@ mod tests {
     /// returns 100% NaN -> NaN latents -> saturated white frames. The GPU
     /// path must run BF16 (f32's exponent, same footprint). Asserts zero NaN
     /// and closeness to the F32 CPU reference.
+    ///
+    /// The encoder is placed as a render places it: the fastest card that holds its weights
+    /// and its encode.
+    /// A machine where no card holds it says so and checks nothing.
     #[cfg(feature = "gpu")]
     #[test]
     #[cfg_attr(
@@ -371,9 +375,17 @@ mod tests {
         let path = umt5_pth();
         let path = path.to_str().unwrap();
         let ids = umt5_tokenize("a red car driving on a coastal road").unwrap();
-        let cd = crate::tensor::cuda::CudaDevice::new(0).unwrap();
-        let dev = crate::tensor::Device::Cuda(cd);
-        let encb = Umt5Encoder::from_pth_dtype(path, dev, DType::BF16).unwrap();
+        let staged =
+            Umt5Encoder::from_pth_dtype(path, crate::tensor::Device::Cpu, DType::BF16).unwrap();
+        let weights =
+            crate::inference::model::wan::pipeline::checkpoint_bytes(std::path::Path::new(path));
+        let encb =
+            crate::inference::model::wan::pipeline::load_umt5(&staged, weights, ids.len()).unwrap();
+        drop(staged);
+        if !encb.device().is_cuda() {
+            eprintln!("no card holds the umT5 encoder and its encode: the card path is not run");
+            return;
+        }
         let outb = encb
             .encode(&ids)
             .unwrap()
