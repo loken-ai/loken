@@ -1016,6 +1016,7 @@ impl CompressedBand {
                 Ok(())
             })?;
 
+            scores_are_numbers(&scores)?;
             // The best `index_topk` reachable rows by score, ties to the lower row, compacted.
             let top = std::time::Instant::now();
             out[from * itopk..(from + rows) * itopk]
@@ -1025,9 +1026,7 @@ impl CompressedBand {
                     let qi = from + t;
                     let row = &scores[t * gtot..(t + 1) * gtot];
                     let mut order: Vec<usize> = (0..gtot).collect();
-                    let by = |a: &usize, c: &usize| {
-                        row[*c].partial_cmp(&row[*a]).unwrap().then(a.cmp(c))
-                    };
+                    let by = |a: &usize, c: &usize| row[*c].total_cmp(&row[*a]).then(a.cmp(c));
                     if topk < gtot {
                         order.select_nth_unstable_by(topk - 1, by);
                     }
@@ -1103,9 +1102,10 @@ impl CompressedBand {
             scores = apply_candidate_mask(&scores, &mask);
         }
 
+        scores_are_numbers(&scores)?;
         // The best `index_topk` rows by score, in a stable order, the reachable ones compacted.
         let mut order: Vec<usize> = (0..gtot).collect();
-        order.sort_by(|&a, &c| scores[c].partial_cmp(&scores[a]).unwrap());
+        order.sort_by(|&a, &c| scores[c].total_cmp(&scores[a]));
         let mut out = vec![-1i32; itopk];
         let reachable = order.iter().take(itopk.min(gtot)).filter(|&&t| t < reach);
         for (slot, &t) in out.iter_mut().zip(reachable) {
@@ -1324,6 +1324,16 @@ fn e2m1_round(m: f32) -> f32 {
     best
 }
 
+/// An error when a score of the sparse attention index is not a number.
+/// The step fails with it, and the request gets the error in place of a panic.
+/// The infinite scores stand for the rows a query cannot reach and the block it ends in.
+fn scores_are_numbers(scores: &[f32]) -> Result<()> {
+    match scores.iter().any(|s| s.is_nan()) {
+        true => crate::tensor::bail!("the sparse attention index scored a row as not a number"),
+        false => Ok(()),
+    }
+}
+
 /// The first level of the candidate selection. `logits` is `[n_queries, width]`, a row a query
 /// cannot reach at `-inf`. Query `q` reaches `compress_lens[q]` rows. Per query, each block of
 /// `block_size` rows scores its best row, the block of the query's newest row scores `+inf`,
@@ -1358,7 +1368,7 @@ pub fn select_candidate_blocks(
             }
             let k = topk_blocks.min(num_blocks);
             let mut order: Vec<usize> = (0..num_blocks).collect();
-            order.sort_by(|&a, &c| bscore[c].partial_cmp(&bscore[a]).unwrap());
+            order.sort_by(|&a, &c| bscore[c].total_cmp(&bscore[a]));
             for &j in order.iter().take(k) {
                 if bscore[j] > f32::NEG_INFINITY {
                     for kept in &mut row[j * block_size..((j + 1) * block_size).min(width)] {
@@ -1583,6 +1593,25 @@ mod tests {
             frozen::digest_f32(&s.filling)
         );
         frozen::expect(FROZEN, &format!("band state {when}"), &got);
+    }
+
+    /// A row that is not a number on the way to the index ends the forward with an error, in
+    /// a prompt and in a decoded token, and never panics.
+    #[test]
+    fn a_score_that_is_not_a_number_is_an_error() {
+        let with_nan = |seq: usize, seed: u64| {
+            let mut x = values(seq * HIDDEN, seed, 1.0);
+            x[(seq - 1) * HIDDEN] = f32::NAN;
+            Tensor::from_vec(x, (1, seq, HIDDEN), &Device::Cpu).unwrap()
+        };
+        let (_, mut news) = pair();
+        assert!(news[0].forward(&with_nan(11, 7), 0).is_err(), "a prompt");
+        let (_, mut news) = pair();
+        news[0].forward(&input(11, 7), 0).unwrap();
+        assert!(
+            news[0].forward(&with_nan(1, 9), 11).is_err(),
+            "a decoded token"
+        );
     }
 
     #[test]
