@@ -366,9 +366,13 @@ fn opencl_first_layer_matches_the_host() {
             "{TAG} layer 0 in the arithmetic of {} on the host: max error {card_err:.3e}",
             d.1
         );
-        // The native runtime of the card, where the build has one, sets the bound.
-        // Without it, the device's arithmetic computed on the host sets it.
-        let bound = fx.first_layer_bound(TAG, &h, prompt.len(), card_err, max_err);
+        // The bound is the larger of 2 errors.
+        // The first is the native runtime's error, where the build has a native card.
+        // The second is the error of the device's arithmetic computed on the host in f64.
+        // A device that computes its own arithmetic exactly reaches the second.
+        let bound = fx
+            .first_layer_bound(TAG, &h, prompt.len(), card_err, max_err)
+            .max(card_err);
         let err = max_err(&got);
         let off = got
             .iter()
