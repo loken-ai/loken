@@ -119,16 +119,18 @@ async fn bring(api: HubApi, id: String, revision: String, file: String) -> Resul
     if let Some(token) = &api.token {
         request = request.bearer_auth(token);
     }
-    let answer = request
-        .send()
+    // The listing waits for its answer as long as a download waits for a byte.
+    let patience = crate::inference::load::fetch::RATE_WINDOW;
+    let answer = tokio::time::timeout(patience, request.send())
         .await
+        .map_err(|_| anyhow!("{}: listing not answered within {patience:?}", id))?
         .map_err(|e| anyhow!("{}: listing not fetched: {e}", id))?;
     if !answer.status().is_success() {
         return Err(anyhow!("{}: listing answered {}", id, answer.status()));
     }
-    let listing: Listing = answer
-        .json()
+    let listing: Listing = tokio::time::timeout(patience, answer.json())
         .await
+        .map_err(|_| anyhow!("{}: listing not read within {patience:?}", id))?
         .map_err(|e| anyhow!("{}: listing unreadable: {e}", id))?;
     let sibling = listing
         .siblings

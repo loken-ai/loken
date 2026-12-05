@@ -41,7 +41,7 @@ use tracing::{info, warn};
 use crate::distributed::cluster_auth::{self, ClusterAuth};
 
 /// The span over which the rate of a connection is measured.
-const RATE_WINDOW: Duration = Duration::from_secs(10);
+pub(crate) const RATE_WINDOW: Duration = Duration::from_secs(10);
 
 /// A connection is replaced when its rate falls under the best connection rate of the download
 /// divided by this factor.
@@ -293,8 +293,19 @@ async fn follow(
     }
 }
 
+/// Takes a destination out of the running map when its download task ends, a panic included.
+/// A pull that comes after then starts a download of its own.
+struct Leaves(PathBuf);
+
+impl Drop for Leaves {
+    fn drop(&mut self) {
+        running().remove(&self.0);
+    }
+}
+
 /// The download task: it leaves the running map, then publishes its outcome.
 async fn run(source: Source, target: Target, tx: watch::Sender<Status>, pace: Pace) {
+    let leaves = Leaves(target.dest.clone());
     let name = target
         .dest
         .file_name()
@@ -315,7 +326,7 @@ async fn run(source: Source, target: Target, tx: watch::Sender<Status>, pace: Pa
         tx,
     });
     let outcome = download(&job, &target).await.map_err(Failure::from);
-    running().remove(&target.dest);
+    drop(leaves);
     job.tx.send_modify(|s| s.outcome = Some(outcome));
 }
 
@@ -878,10 +889,18 @@ async fn fetch_span(job: &Job, i: usize) -> std::result::Result<(), Stop> {
         if let Some(range) = &range {
             request = request.header(reqwest::header::RANGE, range);
         }
-        let mut resp = match cluster_auth::send_with(request, job.source.auth.as_deref()).await {
-            Ok(resp) => resp,
-            Err(e) => {
+        // The response headers are waited on with the patience the body's bytes get.
+        let patience = job.pace.window.max(longest_gap * SLOW_FACTOR);
+        let sent = cluster_auth::send_with(request, job.source.auth.as_deref());
+        let mut resp = match tokio::time::timeout(patience, sent).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => {
                 back_off(job, &mut wait, &e.to_string()).await?;
+                continue;
+            }
+            Err(_) => {
+                info!("   {}: no answer for {patience:?}; reconnecting", job.name);
+                back_off(job, &mut wait, "no response header").await?;
                 continue;
             }
         };
@@ -1079,6 +1098,8 @@ pub(crate) mod tests {
     pub(crate) enum Reply {
         Bytes(axum::body::Body),
         Fail(axum::http::StatusCode),
+        /// The connection is accepted and no header is ever sent.
+        Silent,
     }
 
     /// The `(first, last)` bytes a Range header asks of `len` bytes.
@@ -1102,6 +1123,7 @@ pub(crate) mod tests {
         use axum::http::header;
         let body = match reply {
             Reply::Bytes(body) => body,
+            Reply::Silent => unreachable!("a silent reply is never answered"),
             Reply::Fail(status) => {
                 return axum::response::Response::builder()
                     .status(status)
@@ -1163,6 +1185,9 @@ pub(crate) mod tests {
                     seen.len() - 1
                 };
                 let reply = answer(index, served(&content, range.as_deref(), ranges));
+                if matches!(reply, Reply::Silent) {
+                    std::future::pending::<()>().await;
+                }
                 respond(&content, range.as_deref(), ranges, reply)
             }
         };
@@ -1550,6 +1575,35 @@ pub(crate) mod tests {
         .unwrap();
 
         assert_eq!(requests(&server), [None, Some(format!("bytes={half}-"))]);
+        assert_complete(&dest, &content);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A source that accepts the connection and sends no header is asked again within 1 window.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_that_sends_no_header_is_asked_again() {
+        let dir = scratch("no-header");
+        let content = content(1 << 20);
+        let server = stub(content.clone(), true, |index, rest| match index {
+            0 => Reply::Silent,
+            _ => fast(rest),
+        })
+        .await;
+        let dest = dir.join("file.bin");
+        let pace = quick(200);
+        // A window waiting for the header, the longest back-off, and a window for the file.
+        let bound = pace.window * 2 + pace.backoff_last;
+        let fetched = fetch_paced(
+            source(&server.url),
+            target(&dest, &content),
+            |_, _| {},
+            pace,
+        );
+        tokio::time::timeout(bound, fetched)
+            .await
+            .expect("the pull waited for a header that never came")
+            .unwrap();
+        assert_eq!(requests(&server).len(), 2);
         assert_complete(&dest, &content);
         let _ = std::fs::remove_dir_all(dir);
     }
