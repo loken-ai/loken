@@ -48,6 +48,15 @@ impl LlmEngine {
         let mut guard = self.model_state.lock().await;
         handover_refusal(guard.as_mut()?.model.as_mut())
     }
+
+    /// The prefill chunk the loaded model reads a prompt at, where it sits.
+    /// `None` when no model is loaded.
+    #[cfg(test)]
+    pub(crate) async fn prefill_chunk(&self) -> Option<usize> {
+        let guard = self.model_state.lock().await;
+        let shape = guard.as_ref()?.model.prefill_shape();
+        Some(crate::inference::engine::model_backend::adaptive_prefill_chunk(shape))
+    }
 }
 
 /// Why `model`, where it sits, takes and gives no prompt hand-over, or `None` when it does.

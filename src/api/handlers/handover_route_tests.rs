@@ -22,14 +22,16 @@ const CHECKPOINT: &str = "tests/vectors/hf/llama";
 pub(super) const MODEL: &str = "test/handover";
 /// Tokens each answer may write.
 const MAX_TOKENS: u64 = 4;
-/// Words of a long prompt: more than the largest prefill chunk a model starts at.
-const LONG_PROMPT_WORDS: usize = 3000;
+/// Words of a long prompt: more than the prefill chunk an instance reads at.
+const LONG_PROMPT_WORDS: usize = 5000;
 /// Words of a short prompt, less than any prefill chunk.
 const SHORT_PROMPT_WORDS: usize = 8;
 /// Requests of its own a busy peer serves while it reads a prompt for another instance.
 const OWN_REQUESTS: usize = 4;
 /// Positions the copied checkpoint declares: room for a long prompt and its answer.
-pub(super) const CONTEXT: usize = 4096;
+/// A card's prefill chunk grows up to the context: this one leaves room past it for a long
+/// prompt.
+pub(super) const CONTEXT: usize = 6144;
 
 /// The scratch directory of a test, with the checkpoint copied as the hub snapshot of
 /// [`MODEL`], its context widened to [`CONTEXT`], and a word-level vocabulary of its size.
@@ -99,6 +101,11 @@ async fn instance_with(
         .load_model()
         .await
         .expect("the tiny checkpoint loads");
+    let chunk = engine.prefill_chunk().await.expect("the model is loaded");
+    assert!(
+        chunk < LONG_PROMPT_WORDS,
+        "a long prompt of {LONG_PROMPT_WORDS} words fits a prefill chunk of {chunk} rows"
+    );
     engine.hold_lone_requests_on(false);
     let state = APIServer::new(
         "/nonexistent-ollama-models".to_string(),
@@ -511,24 +518,25 @@ async fn a_prompt_the_peer_reads_is_reported_as_it_is_read() {
     assert!(usage["loken"].is_object(), "no loken object in {usage}");
 }
 
-/// Milliseconds the layers of a forward pause while a prompt is read: a slow read the test
-/// drops partway through, so the client leaves while the reading is still running.
-const LAYER_PAUSE: u64 = 20;
+/// Report periods the prefill pauses for at each chunk it reports short of the whole prompt.
+/// The client sees the reading and drops it within the first pause.
+const DROP_PAUSE_PERIODS: u32 = 8;
 
-/// How long after the client drops the request its prompt reading must stop for: a couple of
-/// paused layers, far short of the whole slow read the pause would take.
-const STOPS_WITHIN_MS: u64 = 1_500;
+/// Report periods past 1 pause within which the reading stops once the client drops it.
+/// A long prompt takes at least 2 chunks, so a reading that goes on takes 1 more pause.
+const STOPS_WITHIN_PERIODS: u32 = 2;
 
 /// A client that drops a streamed chat request while its prompt is read stops the reading
-/// within a layer: the stream holds the request's CancelGuard, so dropping the response closes
-/// the connection and raises the request's flag, and the prefill's next layer report fails with
-/// it. The engine's running-request count drops back to none soon after the drop, not when the
-/// whole slow read would end, and the instance serves a new short request.
+/// within a chunk.
+/// The stream holds the request's CancelGuard: dropping the response closes the connection and
+/// raises the request's flag.
+/// The prefill's next chunk report fails with that flag.
+/// The engine's running-request count drops back to none within the chunk being read, not when
+/// the whole slow read would end.
+/// The instance then serves a new short request.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_dropped_mid_prompt_stops_the_reading_within_a_layer() {
-    // The layers of the forward are slowed so the reading is still running when the client drops.
+async fn a_client_dropped_mid_prompt_stops_the_reading_within_a_chunk() {
     let _paused = crate::request_metrics::PREFILL_PAUSE_LOCK.lock().await;
-    crate::request_metrics::LAYER_PAUSE_MS.store(LAYER_PAUSE, Ordering::Relaxed);
     let (root, vocab) = models_dir();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -536,6 +544,11 @@ async fn a_client_dropped_mid_prompt_stops_the_reading_within_a_layer() {
     // The engine the server runs requests on, read for its running-request count.
     let running = engine(&state).await;
     let app = state.create_router();
+    // Each chunk of the reading is slowed, so the reading is still running when the client
+    // drops.
+    let period = crate::api::request_figures::PREFILL_REPORT_PERIOD;
+    let pause = period * DROP_PAUSE_PERIODS;
+    crate::request_metrics::PREFILL_PAUSE_MS.store(pause.as_millis() as u64, Ordering::Relaxed);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     // Send a streamed chat completion with a long prompt and read it until it reports the reading.
@@ -572,13 +585,13 @@ async fn a_client_dropped_mid_prompt_stops_the_reading_within_a_layer() {
         "the prompt reading was never reported to the client"
     );
 
-    // The reading stops soon after: the request leaves the engine's running count within a few
-    // paused layers, not when the whole slow read would end.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(STOPS_WITHIN_MS);
+    // The reading stops within the paused chunk: the request leaves the engine's running count
+    // before the pause of the next chunk would end.
+    let deadline = std::time::Instant::now() + pause + period * STOPS_WITHIN_PERIODS;
     while running.in_flight() > 0 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(period / DROP_PAUSE_PERIODS).await;
     }
-    crate::request_metrics::LAYER_PAUSE_MS.store(0, Ordering::Relaxed);
+    crate::request_metrics::PREFILL_PAUSE_MS.store(0, Ordering::Relaxed);
     assert_eq!(
         running.in_flight(),
         0,
