@@ -6796,6 +6796,9 @@ mod tests {
         // layer by layer from `first` rows a chunk, halved after a work shortage.
         // `short` makes the card hold the work of a chunk of half of `first` rows, not of
         // `first` rows.
+        // The work of a chunk is the one the pass checks against the card's room.
+        // It holds the rows waiting at a feed-forward, scaled as the earlier passes held their
+        // work, and the blocks the pool keeps beside it.
         let run = |first: usize, short: bool| {
             let g = crate::tensor::quantized::gguf_file::open_mapped(&path).unwrap();
             let bytes = g.mmap.clone();
@@ -6845,8 +6848,8 @@ mod tests {
             };
             let reserved = caps(&model);
             if short {
-                let half = model.layer_major_work(first / 2, prompt_len);
-                let whole = model.layer_major_work(first, prompt_len);
+                let half = model.layer_major_chunk_bytes(first / 2, prompt_len);
+                let whole = model.layer_major_chunk_bytes(first, prompt_len);
                 assert!(half < whole, "a chunk's work does not grow with its rows");
                 LAYER_MAJOR_FREE.with(|f| f.set(Some(half + (whole - half) / 2)));
             }

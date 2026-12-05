@@ -1404,7 +1404,7 @@ impl GenericHeteroTransformer {
     /// Card bytes a layer-major pass in chunks of `chunk` rows reaching position `upto` takes
     /// beside the residuals of its span: the work of one chunk and the rows waiting at a
     /// feed-forward beside it, as a pass holds them, and the blocks the pool keeps beside them.
-    fn layer_major_chunk_bytes(&self, chunk: usize, upto: usize) -> u64 {
+    pub(crate) fn layer_major_chunk_bytes(&self, chunk: usize, upto: usize) -> u64 {
         #[cfg(feature = "gpu")]
         let waiting =
             (self.ffn_group_rows(chunk, upto) as u64).saturating_mul(self.ffn_input_row_bytes());
