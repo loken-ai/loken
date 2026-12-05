@@ -1263,3 +1263,111 @@ async fn without_a_key_a_foreign_host_name_is_refused() {
         StatusCode::FORBIDDEN
     );
 }
+
+/// The credential of a request travels to a peer only on a sealed call.
+/// The API version travels in both cases.
+#[test]
+fn a_relay_carries_the_credential_only_when_sealed() {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("authorization", "Bearer the-key".parse().unwrap());
+    headers.insert("x-api-key", "the-key".parse().unwrap());
+    headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+    let names = |relayed: Vec<(String, String)>| -> Vec<String> {
+        relayed.into_iter().map(|(name, _)| name).collect()
+    };
+    assert_eq!(
+        names(relayed_headers_with(&headers, false)),
+        ["anthropic-version"]
+    );
+    assert_eq!(
+        names(relayed_headers_with(&headers, true)),
+        ["authorization", "x-api-key", "anthropic-version"]
+    );
+    // This process installs no cluster secret.
+    assert_eq!(names(relayed_headers(&headers)), ["anthropic-version"]);
+}
+
+/// A node of a cluster without a secret hands no request to a peer and copies no model from
+/// it, although it sees the peer hold the model and run it far faster.
+/// The same cluster with a secret asks the peer.
+#[tokio::test]
+async fn a_cluster_without_a_secret_relays_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_url = format!("http://{}", listener.local_addr().unwrap());
+    let contacts = Arc::new(AtomicUsize::new(0));
+    let counted = contacts.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let model = "tiny:1b";
+    let node = |authenticated: bool| {
+        let mut state = APIServer::new(
+            "/nonexistent-ollama-models".to_string(),
+            "/nonexistent-hf-models".to_string(),
+        );
+        let cluster =
+            crate::distributed::cluster::Cluster::new(crate::distributed::cluster::ClusterConfig {
+                join: vec![peer_url.clone()],
+                node_id: "a".to_string(),
+                authenticated,
+                ..Default::default()
+            });
+        state.attach_cluster(cluster.clone());
+        let fast = crate::distributed::routing::NodeRates {
+            prefill_tok_per_s: 1e9,
+            decode_tok_per_s: 1e9,
+            model_load_s: 0.0,
+            agg_tok_per_s: 1e9,
+        };
+        cluster.observe_peer(
+            &"b".to_string(),
+            &peer_url,
+            crate::distributed::cluster_runtime::now_ms(state.cluster_started()),
+            crate::distributed::membership::NodeState {
+                models: vec![model.to_string()],
+                serves: Some(vec![model.to_string()]),
+                ..Default::default()
+            },
+            fast,
+            std::collections::HashMap::from([(model.to_string(), fast)]),
+            std::collections::HashMap::new(),
+            0.0,
+        );
+        state
+    };
+    let body = serde_json::json!({"model": model, "prompt": "hello", "stream": false});
+    let relay = |state: APIServer| {
+        let body = body.clone();
+        async move {
+            route_to_holder(
+                &state,
+                &axum::http::HeaderMap::new(),
+                model,
+                "hello",
+                16,
+                &OLLAMA_GENERATE,
+                &body,
+                crate::api::gate::Priority::Interactive,
+            )
+            .await
+            .is_some()
+        }
+    };
+
+    let open = node(false);
+    assert!(open.model_holders(model).is_empty());
+    assert!(!relay(open).await, "a relay without a secret");
+    assert_eq!(contacts.load(Ordering::SeqCst), 0, "the peer was contacted");
+
+    let sealed = node(true);
+    assert_eq!(sealed.model_holders(model), vec![peer_url.clone()]);
+    let _ = relay(sealed).await;
+    assert!(
+        contacts.load(Ordering::SeqCst) > 0,
+        "the peer was not asked"
+    );
+}

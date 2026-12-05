@@ -727,7 +727,7 @@ fn media_holder(
     String,
     u64,
 )> {
-    let cluster = state.cluster_handle()?.clone();
+    let cluster = state.relaying_cluster()?.clone();
     if headers.contains_key(crate::distributed::cluster::FORWARDED_HEADER)
         || (served_here && fits_here)
     {
@@ -873,7 +873,7 @@ pub(crate) async fn route_to_holder(
     body: &serde_json::Value,
     priority: crate::api::gate::Priority,
 ) -> Option<axum::response::Response> {
-    let cluster = state.cluster_handle()?;
+    let cluster = state.relaying_cluster()?;
     let already_forwarded = headers.contains_key(crate::distributed::cluster::FORWARDED_HEADER);
     let shape = crate::distributed::routing::RequestShape {
         model: model.to_string(),
@@ -949,18 +949,26 @@ pub(crate) async fn route_to_holder(
 
 /// The request headers a peer serves the request by: the credential its own
 /// authentication checks and the API version it reads.
+/// The credential travels only when the cluster secret signs and encrypts the call.
 pub(crate) fn relayed_headers(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
-    [
-        axum::http::header::AUTHORIZATION.as_str(),
-        "x-api-key",
-        "anthropic-version",
-    ]
-    .into_iter()
-    .filter_map(|name| {
-        let v = headers.get(name)?.to_str().ok()?;
-        Some((name.to_string(), v.to_string()))
-    })
-    .collect()
+    relayed_headers_with(
+        headers,
+        crate::distributed::cluster_auth::current().is_some(),
+    )
+}
+
+/// The headers [`relayed_headers`] keeps, the credential among them only when `sealed`.
+fn relayed_headers_with(headers: &axum::http::HeaderMap, sealed: bool) -> Vec<(String, String)> {
+    let credentials = [axum::http::header::AUTHORIZATION.as_str(), "x-api-key"];
+    credentials
+        .into_iter()
+        .filter(|_| sealed)
+        .chain(["anthropic-version"])
+        .filter_map(|name| {
+            let v = headers.get(name)?.to_str().ok()?;
+            Some((name.to_string(), v.to_string()))
+        })
+        .collect()
 }
 
 /// `own_url` is this node's base URL, where a resumable answer the peer stopped is continued.
@@ -1574,6 +1582,12 @@ impl APIServer {
         self.cluster.as_ref()
     }
 
+    /// The cluster this node hands requests to and copies models from.
+    /// `None` outside a cluster and in a cluster without a secret.
+    pub(crate) fn relaying_cluster(&self) -> Option<&Arc<crate::distributed::cluster::Cluster>> {
+        self.cluster.as_ref().filter(|c| c.config.authenticated)
+    }
+
     /// The monotonic origin the failure detector measures from.
     pub fn cluster_started(&self) -> std::time::Instant {
         *CLUSTER_EPOCH.get_or_init(std::time::Instant::now)
@@ -1634,9 +1648,10 @@ impl APIServer {
     }
 
     /// The endpoints of the peers that list `model_id`, the nearest first: where a pull of an
-    /// Ollama model copies it from before it asks the registry. Empty outside a cluster.
+    /// Ollama model copies it from before it asks the registry. Empty outside a cluster
+    /// and in a cluster without a secret.
     pub(crate) fn model_holders(&self, model_id: &str) -> Vec<String> {
-        let Some(cluster) = self.cluster_handle() else {
+        let Some(cluster) = self.relaying_cluster() else {
             return Vec::new();
         };
         let now = crate::distributed::cluster_runtime::now_ms(self.cluster_started());
@@ -4453,14 +4468,14 @@ mod relay_terminator_tests {
             .any(|w| w == super::TERMINAL_MARKER));
     }
 
-    /// A peer is handed the credential and the API version, nothing else.
+    /// A peer on a sealed call is handed the credential and the API version, nothing else.
     #[test]
     fn a_relay_carries_the_credential_only() {
         let mut h = axum::http::HeaderMap::new();
         h.insert("authorization", "Bearer k".parse().unwrap());
         h.insert("anthropic-version", "2023-06-01".parse().unwrap());
         h.insert("cookie", "session=1".parse().unwrap());
-        let relayed = super::relayed_headers(&h);
+        let relayed = super::relayed_headers_with(&h, true);
         let names: Vec<&str> = relayed.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["authorization", "anthropic-version"]);
     }

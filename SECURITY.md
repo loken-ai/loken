@@ -16,6 +16,7 @@ Inside it, a web page in the user's browser is kept out without a key:
 
 A cluster that crosses a network sets `secret` under `[cluster]`.
 Its nodes then refuse any node without the secret, see [Authentication](docs/CLUSTER.md#authentication).
+A node without the secret shows its peers but sends them no request and copies no model from them.
 
 Prompts leave the machine only for a peer you configured, in `[cluster]` or as `prefill_peer`.  
 The network is reached to fetch a model you asked for, and by cluster nodes announcing themselves when configured.  

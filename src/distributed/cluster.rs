@@ -37,6 +37,9 @@ pub struct ClusterConfig {
     pub min_speedup: f64,
     /// How this node is named to its peers.
     pub node_id: NodeId,
+    /// Whether the nodes hold a common secret.
+    /// Only then does this node hand requests to its peers and copy models from them.
+    pub authenticated: bool,
 }
 
 impl Default for ClusterConfig {
@@ -46,6 +49,7 @@ impl Default for ClusterConfig {
             gossip_interval_ms: 1000,
             min_speedup: 1.15,
             node_id: String::new(),
+            authenticated: false,
         }
     }
 }

@@ -417,7 +417,7 @@ pub(crate) async fn chat_completion_at(
     let model_name = state.served_model_id(&request.model).await;
     // The conversation goes where the model is. Peers are asked about the prompt this
     // node would prefill, which is the text their caches are keyed on.
-    let clustered = state.cluster_handle().is_some();
+    let clustered = state.relaying_cluster().is_some();
     if let Some(body) = clustered
         .then(|| serde_json::to_value(&request).ok())
         .flatten()

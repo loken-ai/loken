@@ -389,6 +389,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     gossip_interval_ms: cc.gossip_interval_ms,
                     min_speedup: cc.min_speedup,
                     node_id: node_id.clone(),
+                    authenticated: cc.secret.is_some(),
                 };
                 let handle = cluster::Cluster::new(cfg);
                 api_server.attach_cluster(handle.clone());
@@ -408,8 +409,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     None => {
                         warn!(
-                            "Cluster '{}' is not authenticated: any machine on the network can \
-                             join it. Set secret in [cluster].",
+                            "Cluster '{}' is not authenticated: this node shows its peers but \
+                             hands them no request and copies no model from them. Set secret \
+                             in [cluster].",
                             cc.name
                         );
                         None

@@ -61,7 +61,9 @@ The first signed message refused for its time logs the offset once.
 |---|---|
 | `secret` in a file that others can read | The node does not start and asks for `chmod 600`. |
 | An empty secret | The node does not start. |
-| No secret | The cluster works unauthenticated and in clear, and the node logs a warning at start. |
+| No secret | The node discovers its peers and shows them, in clear, and logs a warning at start. It hands no request to a peer, sends no `Authorization` or `x-api-key` header to one, and copies no model from one. |
+
+A relayed request carries the client's `Authorization` and `x-api-key` headers only on a sealed call of a cluster with a secret.
 
 ## Encryption
 

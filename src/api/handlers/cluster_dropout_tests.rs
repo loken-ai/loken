@@ -181,6 +181,7 @@ async fn cluster(root: &std::path::Path, cut: Cut) -> (String, Arc<AtomicUsize>)
         crate::distributed::cluster::Cluster::new(crate::distributed::cluster::ClusterConfig {
             join: vec![b_url.clone()],
             node_id: "a".to_string(),
+            authenticated: true,
             ..Default::default()
         });
     a.attach_cluster(cluster.clone());

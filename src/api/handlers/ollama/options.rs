@@ -85,7 +85,7 @@ pub(crate) async fn ollama_chat(
     // A conversation, or a load instruction for a model held elsewhere, goes where the
     // model is; an empty conversation for a model held here stays here. Peers are asked
     // about the prompt this node would prefill, which is the text their caches key on.
-    if state.cluster_handle().is_some() {
+    if state.relaying_cluster().is_some() {
         let prompt_text = state
             .prepare_prompt(
                 &model_name,
@@ -987,7 +987,7 @@ pub(crate) async fn ollama_generate(
     // publishes an idle node under any load. Released explicitly on hand-over: a forwarded
     // request is the peer's work, not ours.
     let inflight_guard = crate::distributed::rate_meter::InFlight::enter();
-    if let Some(cluster) = state.cluster_handle() {
+    if let Some(cluster) = state.relaying_cluster() {
         // An empty prompt is a load or unload instruction addressed to THIS node, and stays
         // here as long as this node holds the model. A model it does not hold can only be
         // loaded where it is, so that instruction travels to a holder like a generation.
