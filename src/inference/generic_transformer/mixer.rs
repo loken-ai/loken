@@ -2462,9 +2462,7 @@ impl GenericTransformerLayer {
             .ok_or_else(|| crate::tensor::Error::msg("ffn_norm missing on a serial layer"))?;
         let x_norm = norm.forward(x)?;
         let out = match self.moe.as_ref() {
-            Some(moe) => {
-                moe.forward_rows(&x_norm, x, self.embedding_length_for_moe, self.ffn_norm_eps)?
-            }
+            Some(moe) => self.forward_moe_rows(moe, &x_norm, x)?,
             None => self.forward_ffn(&x_norm)?,
         };
         match &self.geodesic {

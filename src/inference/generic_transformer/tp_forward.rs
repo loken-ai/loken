@@ -65,6 +65,40 @@ impl GenericTransformerLayer {
     }
 }
 
+impl GenericTransformerLayer {
+    /// The layer's mixture over the normed rows `x_norm`, `attn_out` the hidden its router
+    /// norms itself when it does.
+    /// A layer whose experts are divided among shares runs its own range here and each share's
+    /// range on that share's card, and the partial outputs are summed on this layer's card.
+    /// Every share routes over all the experts and keeps the pairs of its own range, so the sum
+    /// is the whole mixture.
+    pub(super) fn forward_moe_rows(
+        &self,
+        moe: &super::MoeWeights,
+        x_norm: &Tensor,
+        attn_out: &Tensor,
+    ) -> Result<Tensor> {
+        let (n_embd, eps) = (self.embedding_length_for_moe, self.ffn_norm_eps);
+        let own = moe.forward_rows(x_norm, attn_out, n_embd, eps)?;
+        if self.tp_shards.is_empty() {
+            return Ok(own);
+        }
+        let comms = self.tp_comms.clone();
+        let xs = super::tp_send_out(x_norm, &self.tp_shards, comms.as_deref())?;
+        let attn = super::tp_send_out(attn_out, &self.tp_shards, comms.as_deref())?;
+        let mut parts = Vec::with_capacity(self.tp_shards.len());
+        for ((shard, x), a) in self.tp_shards.iter().zip(&xs).zip(&attn) {
+            let shard_moe = shard
+                .moe
+                .as_ref()
+                .ok_or_else(|| crate::tensor::Error::msg("a mixture share without experts"))?;
+            let part = shard_moe.forward_rows(x, a, n_embd, eps)?;
+            parts.push(part.to_dtype(own.dtype())?);
+        }
+        super::tp_sum(own, parts, comms.as_deref())
+    }
+}
+
 /// [`GenericTransformerLayer::forward_split`] over the ranks of the group, rank 0 first.
 #[cfg(feature = "gpu")]
 fn split_layer(

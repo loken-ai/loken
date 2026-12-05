@@ -716,6 +716,7 @@ impl GenericTransformerLayer {
         // Where the last launch of the block can add the residual itself, it does.
         let folded = rs.is_none()
             && self.post_ffn_norm.is_none()
+            && self.tp_shards.is_empty()
             && self
                 .moe
                 .as_ref()
@@ -739,12 +740,7 @@ impl GenericTransformerLayer {
                 self.ffn_norm_eps,
                 residual,
             )?,
-            (None, Some(moe)) => moe.forward_rows(
-                &x_norm,
-                residual,
-                self.embedding_length_for_moe,
-                self.ffn_norm_eps,
-            )?,
+            (None, Some(moe)) => self.forward_moe_rows(moe, &x_norm, residual)?,
             (None, None) => self.forward_ffn(&x_norm)?,
         };
         if let Some(s) = rs {
@@ -1889,6 +1885,7 @@ impl GenericTransformerLayer {
                     residual_folded = rs.is_none()
                         && self.ffn_layer_scale.is_none()
                         && self.post_ffn_norm.is_none()
+                        && self.tp_shards.is_empty()
                         && moe_ref.can_fold_residual(&x_norm_ffn, residual_ffn);
                     let mut m = if residual_folded {
                         moe_ref.forward_folding(
@@ -1899,12 +1896,7 @@ impl GenericTransformerLayer {
                             residual_ffn,
                         )?
                     } else {
-                        moe_ref.forward_rows(
-                            &x_norm_ffn,
-                            residual_ffn,
-                            self.embedding_length_for_moe,
-                            self.ffn_norm_eps,
-                        )?
+                        self.forward_moe_rows(moe_ref, &x_norm_ffn, residual_ffn)?
                     };
                     // Granite scales the MoE/FFN output by residual_multiplier before
                     // the residual add (same as the dense else-branch below).
@@ -1926,12 +1918,7 @@ impl GenericTransformerLayer {
                         residual_ffn.clone()
                     };
                     let moe = self.moe.as_ref().unwrap();
-                    let mut cur_moe = moe.forward_rows(
-                        &moe_in,
-                        residual_ffn,
-                        self.embedding_length_for_moe,
-                        self.ffn_norm_eps,
-                    )?;
+                    let mut cur_moe = self.forward_moe_rows(moe, &moe_in, residual_ffn)?;
                     if cur_moe.dtype() != cur_mlp.dtype() {
                         cur_moe = cur_moe.to_dtype(cur_mlp.dtype())?;
                     }

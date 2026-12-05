@@ -224,11 +224,10 @@ fn moe_rows_per_prompt(
     let parts = spans
         .iter()
         .map(|&(start, len)| {
-            moe.forward_rows(
+            layer.forward_moe_rows(
+                moe,
                 &hn.narrow(0, start, len)?.contiguous()?.unsqueeze(0)?,
                 &residual.narrow(0, start, len)?.contiguous()?.unsqueeze(0)?,
-                layer.embedding_length_for_moe,
-                layer.ffn_norm_eps,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2954,13 +2953,8 @@ impl GenericHeteroTransformer {
                 // Under the decode order each row routes and sums its experts as the decoded
                 // token it stands for, whatever rows share the batch.
                 let _order = crate::tensor::quantized::DecodeOrder::enter();
-                let d = moe
-                    .forward_rows(
-                        &hn2.unsqueeze(0)?,
-                        &residual2.unsqueeze(0)?,
-                        layer.embedding_length_for_moe,
-                        layer.ffn_norm_eps,
-                    )?
+                let d = layer
+                    .forward_moe_rows(moe, &hn2.unsqueeze(0)?, &residual2.unsqueeze(0)?)?
                     .squeeze(0)?
                     .to_dtype(cdt)?;
                 x = residual2.broadcast_add(&d)?;
