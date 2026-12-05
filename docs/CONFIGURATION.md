@@ -330,6 +330,10 @@ flowchart TD
 
 A state whose read costs more than the prefill of its tokens is passed over for the next shorter one, with a log line.
 
+A prompt read layer by layer keeps only the state it ends in.
+The prefill copies a state's rows.
+A thread of its own encodes and writes them while the answer is generated.
+
 Every file a cache keeps on disk (the state cache, the KV disk tier, the expert routing profile) has the same format:
 
 - A 20-byte header names the kind of file and its version, then comes a binary body.

@@ -1185,11 +1185,56 @@ fn decode_manifest(bytes: &[u8], identity: &[u8; 32], layout: &Layout) -> AnyRes
     })
 }
 
+/// The rows of a range of blocks, copied from a model and not yet encoded.
+pub(crate) struct BlockRows {
+    blocks: std::ops::Range<usize>,
+    /// 1 entry per layer with rows in the blocks, in layer order.
+    layers: Vec<LayerBlockRows>,
+}
+
+/// A layer's 2 sets of rows over a range of blocks.
+/// `a_width` and `b_width` are the values each set holds for 1 block.
+struct LayerBlockRows {
+    a: Vec<f32>,
+    b: Vec<f32>,
+    a_width: usize,
+    b_width: usize,
+}
+
+impl BlockRows {
+    /// Each block of the range, encoded, in order.
+    pub(crate) fn encode(&self, layout: &Layout) -> Vec<Vec<u8>> {
+        (0..self.blocks.len())
+            .map(|i| {
+                let rows: Vec<(&[f32], &[f32])> = self
+                    .layers
+                    .iter()
+                    .map(|l| {
+                        (
+                            &l.a[i * l.a_width..(i + 1) * l.a_width],
+                            &l.b[i * l.b_width..(i + 1) * l.b_width],
+                        )
+                    })
+                    .collect();
+                encode_block(&rows, layout)
+            })
+            .collect()
+    }
+}
+
+/// The values of the units `range` of `all`, `width` values a unit; `None` when `all` holds
+/// fewer.
+fn units(all: &[f32], range: &std::ops::Range<usize>, width: usize) -> Option<Vec<f32>> {
+    // MEMORY: budget the blocks' bytes checked in `save` before the copy.
+    all.get(range.start * width..range.end * width)
+        .map(<[f32]>::to_vec)
+}
+
 /// A block of `rows`, 1 pair per layer with rows in the blocks, in layer order.
 ///
 /// A global layer's pair is its `(k, v)` rows.
 /// A band layer's pair is its compressed rows and its index keys, written on their grids.
-fn encode_block(rows: &[(Vec<f32>, Vec<f32>)], layout: &Layout) -> Vec<u8> {
+fn encode_block(rows: &[(&[f32], &[f32])], layout: &Layout) -> Vec<u8> {
     let mut w = Writer(Vec::new());
     w.0.extend(BLOCK_MAGIC);
     w.0.extend(FORMAT_VERSION.to_le_bytes());
@@ -1728,88 +1773,90 @@ impl GenericHeteroTransformer {
 
     /// The blocks `blocks` of the global layers' rows and of the band layers' compressed rows
     /// and index keys, each encoded.
-    ///
-    /// Each global layer's rows of all the blocks are read from its cache once.
+    #[cfg(test)]
     pub(crate) fn capture_blocks(
         &self,
         blocks: std::ops::Range<usize>,
         layout: &Layout,
     ) -> Result<Vec<Vec<u8>>> {
+        Ok(self.block_rows(blocks, layout)?.encode(layout))
+    }
+
+    /// The rows of the blocks `blocks`, copied from the model, to be encoded by
+    /// [`BlockRows::encode`].
+    ///
+    /// Each layer's rows of all the blocks are read from its cache once.
+    pub(crate) fn block_rows(
+        &self,
+        blocks: std::ops::Range<usize>,
+        layout: &Layout,
+    ) -> Result<BlockRows> {
         let g = layout.block_tokens;
+        let mut layers = Vec::new();
         if blocks.is_empty() {
-            return Ok(Vec::new());
+            return Ok(BlockRows { blocks, layers });
         }
-        let mut read = Vec::with_capacity(self.layers.len());
+        let missing = |what: &str| {
+            crate::tensor::Error::msg(format!(
+                "state cache: a {what} layer holds no rows for blocks {}..{}",
+                blocks.start, blocks.end
+            ))
+        };
         for (l, kind) in self.layers.iter().zip(&layout.kinds) {
-            read.push(match kind {
-                StateKind::Global => Some(live_rows(l, blocks.start * g, blocks.end * g)?),
-                _ => None,
-            });
-        }
-        let mut out = Vec::with_capacity(blocks.len());
-        for b in blocks.clone() {
-            let mut rows = Vec::new();
-            for ((l, kind), held) in self.layers.iter().zip(&layout.kinds).zip(&read) {
-                match *kind {
-                    StateKind::Global => {
-                        let r = held.as_ref().expect("read above");
-                        let width = g * r.n_kv * r.head_dim;
-                        let at = (b - blocks.start) * width;
-                        rows.push((r.k[at..at + width].to_vec(), r.v[at..at + width].to_vec()));
-                    }
-                    StateKind::Band {
-                        ratio,
-                        compressed,
-                        index,
-                        ..
-                    } => {
-                        let Mixer::CompressedBand(band) = &l.mixer else {
-                            return Err(crate::tensor::Error::msg(
-                                "state cache: a band layer without its mixer".to_string(),
-                            ));
-                        };
-                        let empty = BandState::default();
-                        let s = band.state.as_ref().unwrap_or(&empty);
-                        // The groups of block `b`.
-                        let per_block = g / ratio;
-                        let groups = b * per_block..(b + 1) * per_block;
-                        let cut = |all: &[f32], width: usize| -> Result<Vec<f32>> {
-                            all.get(groups.start * width..groups.end * width)
-                                .map(<[f32]>::to_vec)
-                                .ok_or_else(|| {
-                                    crate::tensor::Error::msg(format!(
-                                        "state cache: a band layer holds no rows for block {b}"
-                                    ))
-                                })
-                        };
-                        rows.push((cut(&s.compressed, compressed)?, cut(&s.index_keys, index)?));
-                    }
-                    StateKind::LatentCache { row, index, .. } if row + index > 0 => {
-                        let s = latent_cache_of(l).ok_or_else(|| {
-                            crate::tensor::Error::msg(
-                                "state cache: a latent layer holds no rows".to_string(),
-                            )
-                        })?;
-                        // The tokens of block `b`.
-                        let tokens = b * g..(b + 1) * g;
-                        let cut = |all: &[f32], width: usize| -> Result<Vec<f32>> {
-                            // MEMORY: budget the blocks' bytes checked in `save` before the copy.
-                            all.get(tokens.start * width..tokens.end * width)
-                                .map(<[f32]>::to_vec)
-                                .ok_or_else(|| {
-                                    crate::tensor::Error::msg(format!(
-                                        "state cache: a latent layer holds no rows for block {b}"
-                                    ))
-                                })
-                        };
-                        rows.push((cut(&s.rows, row)?, cut(&s.index_keys, index)?));
-                    }
-                    _ => {}
+            match *kind {
+                StateKind::Global => {
+                    let r = live_rows(l, blocks.start * g, blocks.end * g)?;
+                    let width = g * r.n_kv * r.head_dim;
+                    layers.push(LayerBlockRows {
+                        a: r.k,
+                        b: r.v,
+                        a_width: width,
+                        b_width: width,
+                    });
                 }
+                StateKind::Band {
+                    ratio,
+                    compressed,
+                    index,
+                    ..
+                } => {
+                    let Mixer::CompressedBand(band) = &l.mixer else {
+                        return Err(crate::tensor::Error::msg(
+                            "state cache: a band layer without its mixer".to_string(),
+                        ));
+                    };
+                    let empty = BandState::default();
+                    let s = band.state.as_ref().unwrap_or(&empty);
+                    // The groups of the blocks.
+                    let per_block = g / ratio;
+                    let groups = blocks.start * per_block..blocks.end * per_block;
+                    layers.push(LayerBlockRows {
+                        a: units(&s.compressed, &groups, compressed)
+                            .ok_or_else(|| missing("band"))?,
+                        b: units(&s.index_keys, &groups, index).ok_or_else(|| missing("band"))?,
+                        a_width: per_block * compressed,
+                        b_width: per_block * index,
+                    });
+                }
+                StateKind::LatentCache { row, index, .. } if row + index > 0 => {
+                    let s = latent_cache_of(l).ok_or_else(|| {
+                        crate::tensor::Error::msg(
+                            "state cache: a latent layer holds no rows".to_string(),
+                        )
+                    })?;
+                    // The tokens of the blocks.
+                    let tokens = blocks.start * g..blocks.end * g;
+                    layers.push(LayerBlockRows {
+                        a: units(&s.rows, &tokens, row).ok_or_else(|| missing("latent"))?,
+                        b: units(&s.index_keys, &tokens, index).ok_or_else(|| missing("latent"))?,
+                        a_width: g * row,
+                        b_width: g * index,
+                    });
+                }
+                _ => {}
             }
-            out.push(encode_block(&rows, layout));
         }
-        Ok(out)
+        Ok(BlockRows { blocks, layers })
     }
 
     /// The per-layer snapshots of `point` with the rows of `blocks` before its tail.
@@ -2070,6 +2117,9 @@ impl GenericHeteroTransformer {
     /// so the state can be kept where a prefill passes it. Returns the last logits and the states
     /// at the cuts short of the end.
     ///
+    /// A prompt that [`Self::layer_major_pays`] for goes in one layer-major pass and keeps no
+    /// state short of its end.
+    ///
     /// The probe bound to the thread hears of each chunk, the rows before `from` left out.
     ///
     /// A state is kept only while the host has room for it beside the ones kept before it: see
@@ -2205,6 +2255,22 @@ impl GenericHeteroTransformer {
         let mut last = None;
         let total = prompt.len().saturating_sub(from);
         crate::request_metrics::note_prefill(0, total)?;
+        // A prompt the layers read better layer by layer goes through them in one layer-major
+        // pass, as a prefill without states does.
+        // The pass's forwards end at the prompt's end only: it keeps no state on the way.
+        if self.layer_major_pays(total, chunk) {
+            let x = Tensor::new(&prompt[from..], &Device::Cpu)?.unsqueeze(0)?;
+            let out = self.forward_prefill_layer_major(&x, from, chunk);
+            if out
+                .as_ref()
+                .is_err_and(crate::inference::place::recover::is_work_out_of_memory)
+            {
+                self.note_prefill_shortfall(chunk, prompt.len());
+            }
+            let out = out?;
+            crate::request_metrics::note_prefill(total, total)?;
+            return Ok(out);
+        }
         while pos < prompt.len() {
             let boundary = (pos / stride + 1) * stride;
             let end = boundary.min(prompt.len());
@@ -3000,16 +3066,17 @@ impl HybridStateCache {
                 return;
             }
         }
-        let blocks = match model.capture_blocks(first..nblocks, layout) {
-            Ok(blocks) => blocks,
+        // The blocks' rows are copied here and encoded on the writer's thread.
+        let rows = match model.block_rows(first..nblocks, layout) {
+            Ok(rows) => rows,
             Err(e) => {
                 tracing::info!("state cache: not stored: {e}");
                 return;
             }
         };
         let m = self.store.tuning().get();
-        let bytes = blocks.iter().map(|b| b.len() as u64).sum::<u64>()
-            + m.manifest_bytes * (grid.len() as u64 + 1);
+        // The blocks' f32 bytes stand for their encoded bytes.
+        let bytes = block_bytes + m.manifest_bytes * (grid.len() as u64 + 1);
         let Some(ticket) = self.store.admit(bytes, prefill_secs) else {
             tracing::info!("state cache: a write is skipped, the disk is still behind");
             return;
@@ -3018,6 +3085,8 @@ impl HybridStateCache {
         let tokens = prompt.to_vec();
         std::thread::spawn(move || {
             ticket.run(|| {
+                let blocks = rows.encode(&this.layout);
+                drop(rows);
                 let keys = this.store.keys(&identity, &tokens);
                 let points = grid
                     .into_iter()
@@ -3103,7 +3172,8 @@ pub(crate) fn block_round_trip(
     rows: &[(Vec<f32>, Vec<f32>)],
     layout: &Layout,
 ) -> Vec<(Vec<f32>, Vec<f32>)> {
-    decode_block(&encode_block(rows, layout), layout).unwrap()
+    let pairs: Vec<(&[f32], &[f32])> = rows.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+    decode_block(&encode_block(&pairs, layout), layout).unwrap()
 }
 
 /// The manifest of `point`, under an identity of zeros, for the tests.

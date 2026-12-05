@@ -1106,8 +1106,11 @@ fn restored_wide_state_continues(ordinal: Option<usize>) {
     attach(&mut writer, &store, b"wide");
     let cache = writer.state_cache().unwrap();
     let (_, grid) = prefill(&mut writer, &first, 0);
+    // A prompt read layer by layer keeps no state short of its end.
+    let mut kept: Vec<usize> = grid.iter().map(|p| p.pos).collect();
+    kept.push(first.len());
     cache.save(&writer, &first, grid, None);
-    for len in [stride, first.len()] {
+    for len in kept {
         wait_for_len(&store, len);
     }
 

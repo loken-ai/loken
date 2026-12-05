@@ -578,6 +578,34 @@ mod layer_major_tests {
         tiny_model::remove(&path);
     }
 
+    /// A prefill that keeps states on the way reads a prompt routed to host experts layer by
+    /// layer, as a prefill without states does.
+    /// It keeps no state short of the prompt's end, and its logits and the state it leaves are
+    /// those of the layer-major pass.
+    #[test]
+    fn a_prefill_with_states_reads_host_experts_layer_by_layer() {
+        let path = tiny_model::write_moe("layer-major-grid", 3);
+        let prompt: Vec<u32> = (0..13u32).map(|i| (i * 7 + 3) % 11).collect();
+        let (chunk, stride) = (5usize, 5usize);
+        let mut by_layer = tiny_model::load(&path, 3);
+        let mut with_states = tiny_model::load(&path, 3);
+        assert!(with_states.layer_major_pays(prompt.len(), chunk));
+        let want = row(&by_layer
+            .forward_prefill_layer_major(&ids(&prompt), 0, chunk)
+            .unwrap());
+        let layout = with_states.state_layout(stride);
+        let (got, grid) = with_states
+            .prefill_with_grid(&prompt, 0, chunk, stride, &layout)
+            .unwrap();
+        assert_eq!(row(&got), want);
+        let kept: Vec<usize> = grid.iter().map(|p| p.pos).collect();
+        assert!(kept.is_empty(), "states kept at {kept:?}");
+        let a = row(&by_layer.forward(&ids(&[4]), 13).unwrap());
+        let b = row(&with_states.forward(&ids(&[4]), 13).unwrap());
+        assert_eq!(a, b, "decode step");
+        tiny_model::remove(&path);
+    }
+
     /// Sets the rows of residual the cards hold between layers until dropped.
     struct ResidualRoom;
 
