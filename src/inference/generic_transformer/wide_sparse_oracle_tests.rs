@@ -317,3 +317,129 @@ fn the_generic_route_reproduces_the_frozen_oracle() {
         differ.join("\n")
     );
 }
+
+/// Tokens of a prompt past the toy's window, past its indexer budget at every ratio of
+/// [`LAYOUTS`], and past several prompt chunks.
+const LONG_PROMPT: usize = 100;
+
+/// Tokens a chunked prefill of [`LONG_PROMPT`] reads at once.
+const LONG_CHUNK: usize = 7;
+
+/// A prompt of [`LONG_PROMPT`] tokens over the toy vocabulary, with no period.
+fn long_prompt() -> Vec<u32> {
+    let vocab = super::wide_sparse_toy::VOCAB as u64;
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    (0..LONG_PROMPT)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((s >> 33) % vocab) as u32
+        })
+        .collect()
+}
+
+/// The rows of `rows` farther than the oracle's row tolerance from those of `want`, with their
+/// relative L2 distance.
+fn rows_apart(want: &[Vec<f32>], rows: &[Vec<f32>]) -> Vec<(usize, f32)> {
+    want.iter()
+        .zip(rows)
+        .enumerate()
+        .filter_map(|(i, (a, b))| {
+            let num: f32 = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum();
+            let den: f32 = a.iter().map(|x| x * x).sum();
+            let rel = (num / den).sqrt();
+            (rel.is_nan() || rel > FROZEN_ROW_TOLERANCE).then_some((i, rel))
+        })
+        .collect()
+}
+
+/// The rows of `tokens` read in chunks and decoded 1 at a time that leave the rows of the whole
+/// prompt read at once: chunked rows, then decoded rows.
+fn long_prompt_apart(
+    model: &mut GenericHeteroTransformer,
+    tokens: &[u32],
+) -> (Vec<(usize, f32)>, Vec<(usize, f32)>) {
+    let vocab = flat(&model.forward(&ids(&tokens[..1]), 0).unwrap()).len();
+    let rows =
+        |t: &Tensor| -> Vec<Vec<f32>> { flat(t).chunks(vocab).map(<[f32]>::to_vec).collect() };
+    let prefill = rows(&model.forward_all(&ids(tokens), 0).unwrap());
+    let mut chunked = Vec::new();
+    for (c, part) in tokens.chunks(LONG_CHUNK).enumerate() {
+        chunked.extend(rows(
+            &model.forward_all(&ids(part), c * LONG_CHUNK).unwrap(),
+        ));
+    }
+    let decoded: Vec<Vec<f32>> = tokens
+        .iter()
+        .enumerate()
+        .map(|(pos, &t)| flat(&model.forward(&ids(&[t]), pos).unwrap()))
+        .collect();
+    (
+        rows_apart(&prefill, &chunked),
+        rows_apart(&prefill, &decoded),
+    )
+}
+
+/// A band of ratio 1 after a band of ratio 2, its first layer a kv-source and a candidate
+/// source, a later layer an index-source that reads its keys and its candidate blocks.
+const RATIO_1_BAND: (&[u32], &[u32], &[u32]) = (&[0, 2, 1, 1, 1, 0], &[1, 2], &[1, 2, 4]);
+
+/// Candidate blocks a query keeps in [`RATIO_1_BAND`], and rows in a block.
+const CANDIDATES: (u32, u32) = (2, 4);
+
+/// The generic model of [`RATIO_1_BAND`] with its candidate source, every layer on the host.
+fn ratio_1_generic() -> GenericHeteroTransformer {
+    let (ratios, kv_src, index_src) = RATIO_1_BAND;
+    let bands: Vec<bool> = (0..ratios.len())
+        .map(|l| ratios[l] != 0 || kv_src.contains(&(l as u32)) || index_src.contains(&(l as u32)))
+        .collect();
+    let mut md = real_md_layout(ratios, kv_src, index_src);
+    let u = |k: &str, v: u32| {
+        (
+            format!("deepseek4.attention.{k}"),
+            crate::tensor::quantized::gguf_file::Value::U32(v),
+        )
+    };
+    md.extend([
+        u("candidate_source_layer", kv_src[1]),
+        u("candidate_topk_blocks", CANDIDATES.0),
+        u("candidate_block_size", CANDIDATES.1),
+    ]);
+    let entries = real_entries_for(&bands);
+    let path = crate::test_dir("loken-wide-sparse-ratio-1").join("model.gguf");
+    write_gguf_with_metadata(&path, &md, &entries).unwrap();
+    let MappedGguf { content, mmap, .. } = open_mapped(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let plan = HeteroPlan::calculate_with_kv(ratios.len(), 1 << 20, &[], &[], 1.0, 0);
+    GenericHeteroTransformer::from_gguf(content, &mmap[..], &HashMap::new(), &plan).unwrap()
+}
+
+/// A prompt past the window, past the indexer budget and past a chunk boundary gives the same
+/// logits on every row when it is read at once, read in chunks and decoded 1 token at a time.
+///
+/// The models are the oracle's 2 layouts, the same with engram layers, and a band of ratio 1
+/// behind a candidate source.
+#[test]
+fn a_long_prompt_decoded_token_by_token_gives_the_prefill_rows() {
+    let tokens = long_prompt();
+    let mut models: Vec<(String, GenericHeteroTransformer)> = Vec::new();
+    for (ratios, kv_src, index_src) in LAYOUTS {
+        models.push((format!("{ratios:?}"), generic(ratios, kv_src, index_src)));
+        models.push((
+            format!("{ratios:?} with engram layers"),
+            super::wide_sparse_engram_tests::generic_engram(ratios, kv_src, index_src),
+        ));
+    }
+    models.push((format!("{:?}", RATIO_1_BAND.0), ratio_1_generic()));
+    let mut apart = Vec::new();
+    for (name, mut model) in models {
+        let (chunked, decoded) = long_prompt_apart(&mut model, &tokens);
+        if !chunked.is_empty() || !decoded.is_empty() {
+            apart.push(format!(
+                "{name}: chunked rows apart {chunked:?}, decoded rows apart {decoded:?}"
+            ));
+        }
+    }
+    assert!(apart.is_empty(), "{}", apart.join("\n"));
+}
