@@ -9,6 +9,16 @@ Each API answers a malformed body in its own error envelope.
 With `[server] require_auth` on, every route needs a key, as `Authorization: Bearer <key>` or `X-API-Key: <key>`.
 `/health` and `/ping` need none, and the rate limit skips them.
 
+With `require_auth` off, a browser reaches the API only from this machine:
+
+- A request whose `Origin` is not `localhost`, `127.0.0.1` or `::1`, on any port, answers `403`.
+- A request without `Origin` is served.
+- A request whose `Host` names neither loopback, the address the daemon listens on, the URL it advertises to its peers nor `public_url` answers `403`.
+- A daemon listening on every address answers any address literal.
+- CORS grants only the loopback origins, never `*`.
+
+With `require_auth` on, any origin is served, and CORS grants the origins of `allowed_origins`, or every origin when it is empty.
+
 ## Ollama surface
 
 | Route | What it does |

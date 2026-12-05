@@ -309,7 +309,39 @@ fn default_min_speedup() -> f64 {
     1.15
 }
 
+/// Why the API may not listen on `host`, or `None` when it may.
+///
+/// A loopback address is reachable from this machine alone and needs nothing.
+/// Any other address needs `require_auth` or a cluster secret.
+pub fn listen_refusal(host: &str, require_auth: bool, cluster_secret: bool) -> Option<String> {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let loopback = bare.is_empty()
+        || bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if loopback || require_auth || cluster_secret {
+        return None;
+    }
+    Some(format!(
+        "[server] host = \"{host}\" is reachable beyond this machine and nothing protects the \
+         API there: set require_auth = true with api_keys in [server], or secret in [cluster], \
+         or listen on 127.0.0.1"
+    ))
+}
+
 impl Config {
+    /// Refuses a listen address beyond this machine that neither a key nor a cluster secret
+    /// protects.
+    pub fn check_listen_address(&self) -> Result<()> {
+        let server = self.server();
+        let secret = self.cluster.as_ref().is_some_and(|c| c.secret.is_some());
+        match listen_refusal(&server.host, server.require_auth, secret) {
+            Some(why) => Err(anyhow!(why)),
+            None => Ok(()),
+        }
+    }
+
     /// Resolve the energy-reporting settings (defaults applied).
     pub fn energy_settings(&self) -> crate::energy_report::EnergySettings {
         let e = self.energy.clone().unwrap_or_default();
@@ -907,5 +939,54 @@ mod store_tests {
         );
         assert_eq!(super::ollama_models_dirs(), ollama);
         assert_eq!(super::hf_models_dirs(), hf);
+    }
+}
+
+#[cfg(test)]
+mod listen_tests {
+    use super::{listen_refusal, Config};
+
+    /// A loopback address needs nothing.
+    /// Any other address needs `require_auth` or a cluster secret, and the refusal names both.
+    #[test]
+    fn a_listen_address_beyond_this_machine_needs_a_key_or_a_secret() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "[::1]",
+            "localhost",
+            "LOCALHOST",
+        ] {
+            assert_eq!(listen_refusal(host, false, false), None, "{host}");
+        }
+        for host in ["0.0.0.0", "::", "203.0.113.5", "node-a"] {
+            let why = listen_refusal(host, false, false).expect(host);
+            assert!(
+                why.contains("require_auth") && why.contains("secret"),
+                "{why}"
+            );
+            assert_eq!(listen_refusal(host, true, false), None, "{host} with a key");
+            assert_eq!(
+                listen_refusal(host, false, true),
+                None,
+                "{host} with a secret"
+            );
+        }
+    }
+
+    /// The daemon's check reads the host, `require_auth` and the cluster secret of the file.
+    #[test]
+    fn the_configuration_check_reads_the_server_and_the_cluster() {
+        let check = |text: &str| {
+            toml::from_str::<Config>(text)
+                .unwrap()
+                .check_listen_address()
+        };
+        assert!(check("").is_ok());
+        assert!(check("[server]\nhost = \"0.0.0.0\"\n").is_err());
+        assert!(check("[server]\nhost = \"0.0.0.0\"\nrequire_auth = true\n").is_ok());
+        assert!(check("[server]\nhost = \"0.0.0.0\"\n[cluster]\nsecret = \"s\"\n").is_ok());
+        assert!(check("[server]\nhost = \"0.0.0.0\"\n[cluster]\n").is_err());
     }
 }

@@ -181,6 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let port = port.unwrap_or_else(|| config.server().port);
+            config.check_listen_address()?;
 
             info!(
                 "CPU kernels: {} (hardware: {}; SIMD: {})",
@@ -391,6 +392,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let handle = cluster::Cluster::new(cfg);
                 api_server.attach_cluster(handle.clone());
+                api_server.add_published_url(&advertise);
 
                 // Installed before the router is built, which reads it.
                 let auth = match cc.secret()? {
@@ -519,16 +521,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Ollama uses) sets TCP_NODELAY by default; hyper does not. tap_io
             // applies it per-connection.
             use axum::serve::ListenerExt;
-            // Loopback means only this machine can reach it; anything else is at least
-            // the local network. The API has no authentication, and it can DELETE
-            // models, so say so plainly rather than leaving it to be discovered.
-            let loopback = host == "127.0.0.1" || host == "::1" || host == "localhost";
-            if !loopback {
+            // A non-loopback address was refused above unless a key or a cluster secret
+            // protects it.
+            // With the secret alone, the client routes take no key.
+            let keyed = config.server.as_ref().is_some_and(|s| s.require_auth);
+            if !keyed && loken::config::listen_refusal(host, false, false).is_some() {
                 warn!(
-                    "The API is listening on {host} - reachable beyond this machine - and \
-                     it is NOT authenticated. Anything that can reach this port can \
-                     generate, pull models and DELETE them. Bind 127.0.0.1 in \
-                     [server] host, or put it behind something that authenticates."
+                    "The API is listening on {host}, reachable beyond this machine, and takes \
+                     no API key: the cluster secret protects the peer routes only. Set \
+                     require_auth = true in [server] to protect the others."
                 );
             }
             // The catalogue is read before the port opens, so the first listing, a peer's

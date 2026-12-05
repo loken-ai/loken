@@ -62,11 +62,11 @@ The stored voices and their consents are kept beside the first Hugging Face dire
 
 | Key | Default | What it does |
 |---|---|---|
-| `host` | `"127.0.0.1"` | Listening address. The address is the security boundary: see [SECURITY.md](../SECURITY.md). |
+| `host` | `"127.0.0.1"` | Listening address. The address is the security boundary: see [SECURITY.md](../SECURITY.md). An address other than loopback needs `require_auth` or a `[cluster]` secret, else the daemon refuses to start. |
 | `port` | `11435` | Listening port. |
-| `require_auth` | `false` | Demand an API key on every request but the health probes (`/health`, `/ping`). Turn it on before the daemon listens on anything but localhost. |
+| `require_auth` | `false` | Demand an API key on every request but the health probes (`/health`, `/ping`). Turn it on before the daemon listens on anything but localhost. Off, the API serves a browser page only from a loopback origin, and only a request addressed to loopback or to this server's own address. |
 | `api_keys` | `[]` | Accepted keys, sent as `Authorization: Bearer <key>` or `X-API-Key: <key>`. Empty with `require_auth = true` refuses every request. |
-| `allowed_origins` | `[]` | Browser origins allowed when authentication is on. Empty allows none. |
+| `allowed_origins` | `[]` | Browser origins allowed when authentication is on. Empty allows every origin, since the key protects the API. |
 | `rate_limit_per_minute` | `0` | Requests per minute per client. `0` is unlimited. |
 | `rate_limit_burst` | `10` | Requests that may arrive back to back before the per-minute rate applies. |
 

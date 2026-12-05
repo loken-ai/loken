@@ -515,6 +515,11 @@ pub struct APIServer {
     /// The base URL this node's API answers on, from the address it listens on.
     /// `None` until the binary sets it.
     own_url: Option<String>,
+    /// The host the API listens on, as configured.
+    /// `None` until the binary sets it.
+    listen_host: Option<String>,
+    /// URLs this node is published under, such as the one it advertises to peers.
+    published_urls: Vec<String>,
 }
 
 /// Relay a request to a peer and stream its answer back as it arrives.
@@ -1218,12 +1223,16 @@ impl AuthGate {
 
 /// Which origins CORS admits.
 ///
-/// Unauthenticated: anything, because the wildcard protects nothing an attacker could
-/// not do from a script anyway. Authenticated: only the configured list, because the
-/// API now carries credentials and a wildcard would let any page a user visits spend
-/// their key. An empty list under auth means no browser origin at all - use a proxy.
-fn cors_origin(auth: &AuthGate) -> tower_http::cors::AllowOrigin {
+/// Without a key: the origins `BrowserGuard` admits, never a wildcard.
+/// With a key: the configured list, or every origin when the list is empty.
+fn cors_origin(auth: &AuthGate, guard: &Arc<BrowserGuard>) -> tower_http::cors::AllowOrigin {
     if !auth.required {
+        let guard = guard.clone();
+        return tower_http::cors::AllowOrigin::predicate(move |origin, _| {
+            origin.to_str().is_ok_and(|o| guard.admits_origin(o))
+        });
+    }
+    if auth.allowed_origins.is_empty() {
         return tower_http::cors::AllowOrigin::any();
     }
     let list: Vec<axum::http::HeaderValue> = auth
@@ -1232,6 +1241,133 @@ fn cors_origin(auth: &AuthGate) -> tower_http::cors::AllowOrigin {
         .filter_map(|o| o.parse().ok())
         .collect();
     tower_http::cors::AllowOrigin::list(list)
+}
+
+/// The hosts and the browser origins a request may name when the API takes no key.
+///
+/// A page in the user's browser reaches a loopback API.
+/// The `Origin` header names that page, so only a loopback origin is served.
+/// A page whose name resolves to this machine sends its own name as `Host`, so only the
+/// names of this server are served.
+/// With a key, the key protects the API and the guard admits everything.
+#[derive(Debug, Default)]
+pub(crate) struct BrowserGuard {
+    /// Whether every request carries a key.
+    keyed: bool,
+    /// The host names this server listens and is published on, lower case, without port.
+    own_hosts: Vec<String>,
+    /// Whether the server listens on every address, so that any address literal names it.
+    any_address: bool,
+}
+
+impl BrowserGuard {
+    /// The guard of a server whose key requirement is `keyed`, listening on `listen` and
+    /// published under each of `published` (URLs or hosts).
+    fn new(keyed: bool, listen: Option<&str>, published: &[String]) -> Self {
+        let mut own_hosts = Vec::new();
+        let mut any_address = false;
+        if let Some(listen) = listen.and_then(host_of_authority) {
+            any_address = listen
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_unspecified());
+            own_hosts.push(listen);
+        }
+        for url in published {
+            let authority = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+            let authority = authority.split('/').next().unwrap_or_default();
+            if let Some(host) = host_of_authority(authority) {
+                own_hosts.push(host);
+            }
+        }
+        Self {
+            keyed,
+            own_hosts,
+            any_address,
+        }
+    }
+
+    /// Whether a request from the page of `origin` is served.
+    fn admits_origin(&self, origin: &str) -> bool {
+        if self.keyed {
+            return true;
+        }
+        origin
+            .split_once("://")
+            .and_then(|(_, authority)| host_of_authority(authority))
+            .is_some_and(|host| is_loopback_host(&host))
+    }
+
+    /// Whether a request whose `Host` is `authority` is addressed to this server.
+    fn admits_host(&self, authority: &str) -> bool {
+        if self.keyed {
+            return true;
+        }
+        let Some(host) = host_of_authority(authority) else {
+            return false;
+        };
+        is_loopback_host(&host)
+            || self.own_hosts.contains(&host)
+            || (self.any_address && host.parse::<std::net::IpAddr>().is_ok())
+    }
+}
+
+/// The host of `authority` (`host`, `host:port`, `[v6]:port`), lower case, brackets removed.
+/// `None` when it names no host.
+fn host_of_authority(authority: &str) -> Option<String> {
+    let authority = authority.trim();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split_once(']')?.0,
+        None if authority.matches(':').count() > 1 => authority,
+        None => authority.split(':').next()?,
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether `host` names this machine whatever the network: `localhost` or a loopback address.
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Refuses, when the API takes no key, a request from a page that is not on this machine
+/// and a request addressed to a host name that is not this server's.
+async fn guard_browser(
+    axum::extract::State(guard): axum::extract::State<Arc<BrowserGuard>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if guard.keyed {
+        return next.run(req).await;
+    }
+    let host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .map(|h| h.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| Some(a.as_str())));
+    let refusal = match host {
+        Some(host) if !host.is_some_and(|h| guard.admits_host(h)) => {
+            Some("this server does not answer to that host name")
+        }
+        _ => None,
+    }
+    .or_else(|| {
+        let origin = req.headers().get(axum::http::header::ORIGIN)?;
+        (!origin.to_str().is_ok_and(|o| guard.admits_origin(o)))
+            .then_some("a page from another origin may not call this server without an API key")
+    });
+    let Some(message) = refusal else {
+        return next.run(req).await;
+    };
+    let dialect = Dialect::of(&req);
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        axum::Json(dialect.error_body("permission_error", "forbidden", message)),
+    )
+        .into_response()
 }
 
 /// Endpoints an orchestrator must reach without a credential and without a quota.
@@ -1446,6 +1582,25 @@ impl APIServer {
     /// Record the address the API listens on, which this node reaches itself by.
     pub fn set_listen_address(&mut self, host: &str, port: u16) {
         self.own_url = Some(own_base_url(host, port));
+        self.listen_host = Some(host.to_string());
+    }
+
+    /// Record a URL this node is published under, such as the one it advertises to peers.
+    /// A request addressed to its host is addressed to this server.
+    pub fn add_published_url(&mut self, url: &str) {
+        self.published_urls.push(url.to_string());
+    }
+
+    /// The guard of the hosts and origins a request may name, from the key requirement, the
+    /// listen address and the published URLs.
+    fn browser_guard(&self) -> Arc<BrowserGuard> {
+        let mut published = self.published_urls.clone();
+        published.extend(self.default_inference_config.public_url.clone());
+        Arc::new(BrowserGuard::new(
+            self.auth.required,
+            self.listen_host.as_deref(),
+            &published,
+        ))
     }
 
     /// Join a cluster. Called once at startup when peers are configured or discovered.
@@ -1787,6 +1942,8 @@ impl APIServer {
             // Off until the binary joins one; `attach_cluster` is what turns it on.
             cluster: None,
             own_url: None,
+            listen_host: None,
+            published_urls: Vec::new(),
         };
         // Register every engine's idle resident with the central VRAM authority. The
         // hooks fire ONLY under the pressure protocol (a hot component that would otherwise
@@ -3158,6 +3315,7 @@ impl APIServer {
         // Capture process start the first time the router is built so
         // /health can report uptime. Lock-free after this set.
         let _ = SERVER_START.set(std::time::Instant::now());
+        let guard = self.browser_guard();
         let router = axum::Router::new()
             // Root endpoints
             .route("/", axum::routing::get(ollama_root).head(ollama_head_root))
@@ -3559,6 +3717,11 @@ impl APIServer {
                 self.auth.clone(),
                 require_api_key,
             ))
+            // Without a key, only a loopback page and this server's own host names pass.
+            .layer(axum::middleware::from_fn_with_state(
+                guard.clone(),
+                guard_browser,
+            ))
             // CORS. Wide open ONLY while the API is unauthenticated, where it protects
             // nothing anyway - the browser is not the attacker's only option and
             // same-origin would not stop a script that can simply use fetch from a
@@ -3567,7 +3730,7 @@ impl APIServer {
             // must be named.
             .layer(
                 CorsLayer::new()
-                    .allow_origin(cors_origin(&self.auth))
+                    .allow_origin(cors_origin(&self.auth, &guard))
                     .allow_methods(Any)
                     .allow_headers(Any)
                     // Without explicit expose_headers, browsers can't

@@ -7,8 +7,12 @@ It has no authentication and no rate limit, and the API can delete models from d
 That suits 1 person on 1 machine.
 
 Before the daemon listens on any other address, set `require_auth`, `api_keys` and `rate_limit_per_minute` under `[server]` in `config.toml`.  
+The daemon refuses to start on an address other than loopback without `require_auth` or a `[cluster]` secret.
 The listening address is the security boundary.
-Inside it there is none.
+Inside it, a web page in the user's browser is kept out without a key:
+
+- The API refuses a request from a page whose origin is not loopback.
+- The API refuses a request addressed to a host name that is not this server's, which stops DNS rebinding.
 
 A cluster that crosses a network sets `secret` under `[cluster]`.
 Its nodes then refuse any node without the secret, see [Authentication](docs/CLUSTER.md#authentication).

@@ -49,6 +49,7 @@ It reaches the network for 4 things, each configured or asked for:
 
 The server has no authentication and no rate limit unless you configure them, and its API can delete models.  
 Set `require_auth`, `api_keys` and `rate_limit_per_minute` under `[server]` in `config.toml` before it listens on anything but localhost.
+The daemon refuses to start on another address without `require_auth` or a `[cluster]` secret.
 
 ## Documentation
 

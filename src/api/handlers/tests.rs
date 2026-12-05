@@ -1110,3 +1110,156 @@ async fn every_route_family_asks_for_the_key() {
         axum::http::StatusCode::UNAUTHORIZED
     );
 }
+
+/// Status and `access-control-allow-origin` of a GET of `/api/version` on `app`, with
+/// each of `headers`.
+async fn browser_answer(
+    app: &axum::Router,
+    headers: &[(&str, &str)],
+) -> (axum::http::StatusCode, Option<String>) {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::builder().uri("/api/version");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let allowed = response
+        .headers()
+        .get("access-control-allow-origin")
+        .map(|v| v.to_str().unwrap().to_string());
+    (response.status(), allowed)
+}
+
+/// Without a key, a page from another origin is refused and gets no CORS grant.
+/// A loopback page on any port, and a request with no `Origin`, are served.
+/// With a key, any origin is served.
+#[tokio::test]
+async fn without_a_key_only_a_loopback_page_calls_the_api() {
+    use axum::http::StatusCode;
+    let mut state = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        "/nonexistent-hf-models".to_string(),
+    );
+    state.set_listen_address("127.0.0.1", 11435);
+    let open = state.create_router();
+    let (status, allowed) = browser_answer(&open, &[("origin", "https://example.org")]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(allowed, None);
+    for origin in [
+        "http://localhost:3000",
+        "http://127.0.0.1:8080",
+        "http://[::1]:5173",
+    ] {
+        let (status, allowed) = browser_answer(&open, &[("origin", origin)]).await;
+        assert_eq!(status, StatusCode::OK, "{origin}");
+        assert_eq!(allowed.as_deref(), Some(origin), "{origin}");
+    }
+    assert_eq!(browser_answer(&open, &[]).await.0, StatusCode::OK);
+    assert_eq!(
+        browser_answer(&open, &[("origin", "null")]).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    state.configure_auth(true, &["the-key".to_string()], &[], 0, 10);
+    let keyed = state.create_router();
+    let (status, allowed) = browser_answer(
+        &keyed,
+        &[
+            ("origin", "https://example.org"),
+            ("authorization", "Bearer the-key"),
+            ("host", "example.org"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(allowed.is_some(), "a keyed API grants any origin");
+}
+
+/// A CORS preflight from a page of another origin gets no grant without a key.
+#[tokio::test]
+async fn a_foreign_preflight_gets_no_grant_without_a_key() {
+    use tower::ServiceExt;
+    let app = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        "/nonexistent-hf-models".to_string(),
+    )
+    .create_router();
+    let preflight = |origin: &'static str| {
+        axum::http::Request::builder()
+            .method("OPTIONS")
+            .uri("/api/delete")
+            .header("origin", origin)
+            .header("access-control-request-method", "DELETE")
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    let foreign = app
+        .clone()
+        .oneshot(preflight("https://example.org"))
+        .await
+        .unwrap();
+    assert!(foreign
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+    let local = app
+        .oneshot(preflight("http://localhost:3000"))
+        .await
+        .unwrap();
+    assert_eq!(
+        local.headers().get("access-control-allow-origin").unwrap(),
+        "http://localhost:3000"
+    );
+}
+
+/// Without a key, a `Host` that names neither loopback nor this server is refused, which
+/// stops a name rebound to this machine.
+/// On a wildcard bind, any address literal names this server.
+/// The URL the node advertises names it as well.
+#[tokio::test]
+async fn without_a_key_a_foreign_host_name_is_refused() {
+    use axum::http::StatusCode;
+    let host = |app: axum::Router, value: &'static str| async move {
+        browser_answer(&app, &[("host", value)]).await.0
+    };
+    let mut state = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        "/nonexistent-hf-models".to_string(),
+    );
+    state.set_listen_address("127.0.0.1", 11435);
+    let app = state.create_router();
+    assert_eq!(
+        host(app.clone(), "example.org").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        host(app.clone(), "example.org:11435").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        host(app.clone(), "203.0.113.5:11435").await,
+        StatusCode::FORBIDDEN
+    );
+    for local in [
+        "127.0.0.1:11435",
+        "localhost:11435",
+        "[::1]:11435",
+        "localhost",
+    ] {
+        assert_eq!(host(app.clone(), local).await, StatusCode::OK, "{local}");
+    }
+
+    state.set_listen_address("0.0.0.0", 11435);
+    state.add_published_url("http://node-a:11435");
+    let app = state.create_router();
+    assert_eq!(host(app.clone(), "203.0.113.5:11435").await, StatusCode::OK);
+    assert_eq!(host(app.clone(), "node-a:11435").await, StatusCode::OK);
+    assert_eq!(
+        host(app.clone(), "rebound.example:11435").await,
+        StatusCode::FORBIDDEN
+    );
+}
