@@ -204,6 +204,27 @@ impl QTensor {
         Ok(std::borrow::Cow::Borrowed(self.inner.data()))
     }
 
+    /// The `len` block bytes from `offset`, read from the card when the card holds the only
+    /// copy.
+    pub(crate) fn block_range(
+        &self,
+        offset: usize,
+        len: usize,
+    ) -> Result<std::borrow::Cow<'_, [u8]>> {
+        #[cfg(feature = "gpu")]
+        if self.inner.is_card_only() {
+            return match &self.storage {
+                QStorage::Cuda(c) => Ok(std::borrow::Cow::Owned(c.download_range(offset, len)?)),
+                _ => Err(Error::msg("a card-only weight has no card storage")),
+            };
+        }
+        self.inner
+            .data()
+            .get(offset..offset + len)
+            .map(std::borrow::Cow::Borrowed)
+            .ok_or_else(|| Error::msg("a block range past the end of the weight"))
+    }
+
     /// legacy-shaped: build from a `QStorage::from_data` result.
     pub fn new(storage: QStorageWithHost, shape: Shape) -> Result<Self> {
         let inner = QHostTensor::from_bytes(&storage.host, storage.dtype, shape.dims().to_vec())?;

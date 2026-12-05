@@ -125,10 +125,14 @@ pub fn gguf_mmap_view(
 }
 
 /// Zero-copy facade view of expert `e` of a CPU `[E, R, C]` expert stack.
+/// A stack whose blocks live on a card only gives a host copy of the expert's blocks.
 pub fn expert_view(
     parent: &Arc<crate::tensor::quantized::QTensor>,
     e: usize,
 ) -> crate::tensor::Result<crate::tensor::quantized::QTensor> {
+    if parent.native_qtensor().is_card_only() {
+        return card_expert(parent, e);
+    }
     // Pin the FACADE parent (which owns the native QTensor) in the view.
     let nqt = native_expert_view_pinning(
         parent.native_qtensor(),
@@ -218,6 +222,33 @@ pub fn columns_copy(
         .map_err(|e| crate::tensor::Error::msg(e.0))?;
     // Every row keeps its output scale: a scale multiplies each column's share of a product.
     crate::tensor::quantized::QTensor::from_native(Arc::new(nqt), &crate::tensor::Device::Cpu)?
+        .with_out_scale(parent.out_scale().cloned())
+}
+
+/// Expert `e` of a `[E, R, C]` stack whose blocks live on a card only, as a host weight.
+/// Its blocks are read from the card.
+fn card_expert(
+    parent: &crate::tensor::quantized::QTensor,
+    e: usize,
+) -> crate::tensor::Result<crate::tensor::quantized::QTensor> {
+    let [n_e, r, c] = parent.shape().dims()[..] else {
+        return Err(crate::tensor::Error::msg(format!(
+            "expert_view: parent must be 3-D [E,R,C], got {:?}",
+            parent.shape().dims()
+        )));
+    };
+    if e >= n_e {
+        return Err(crate::tensor::Error::msg(format!(
+            "expert_view: expert {e} out of {n_e}"
+        )));
+    }
+    let dtype = parent.dtype();
+    let expert_bytes = r * (c / dtype.block_size()) * dtype.type_size();
+    // MEMORY: bounded by 1 expert.
+    let blocks = parent.block_range(e * expert_bytes, expert_bytes)?;
+    let host = nquant::QHostTensor::from_bytes(&blocks, dtype, vec![r, c])
+        .map_err(|e| crate::tensor::Error::msg(e.0))?;
+    crate::tensor::quantized::QTensor::from_native(Arc::new(host), &crate::tensor::Device::Cpu)?
         .with_out_scale(parent.out_scale().cloned())
 }
 

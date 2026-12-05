@@ -168,6 +168,22 @@ impl QCudaStorage {
             .map_err(|e| Error::msg(format!("QCudaStorage download: {e}")))
     }
 
+    /// `len` unpadded block bytes from `offset`, downloaded.
+    pub(crate) fn download_range(&self, offset: usize, len: usize) -> Result<Vec<u8>> {
+        if offset + len > self.len {
+            return Err(Error::msg(format!(
+                "QCudaStorage download: bytes {offset}..{} past {}",
+                offset + len,
+                self.len
+            )));
+        }
+        self.device
+            .0
+            .stream()
+            .clone_dtoh(&self.blob.slice(offset..offset + len))
+            .map_err(|e| Error::msg(format!("QCudaStorage download: {e}")))
+    }
+
     pub fn device(&self) -> &CudaDevice {
         &self.device
     }
