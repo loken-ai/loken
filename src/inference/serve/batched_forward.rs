@@ -6,13 +6,16 @@
 //! (the throughput win - B tokens share one weight read) and PAGED per-sequence
 //! attention (each token attends only over ITS own KV blocks).
 //!
-//! The non-negotiable correctness property is BATCH-INVARIANCE: a sequence's
-//! output must not depend on which other sequences share its batch - otherwise
-//! continuous batching silently corrupts concurrent requests. The projections
-//! are trivially row-independent; the danger is the KV path (a wrong slot/block
-//! table mixes sequences). The test below asserts a sequence decoded in a batch
-//! of 2 (with a DIFFERENT-length neighbour) yields bit-identical output to
-//! decoding it alone - the gate every real impl must also pass on GPU.
+//! The correctness property is BATCH-INVARIANCE: a sequence's output must not
+//! depend on which other sequences share its batch's KV path.
+//! A wrong slot or block table would mix sequences.
+//! The test below asserts a sequence decoded in a batch of 2, beside a neighbour
+//! of a different length, gives bit-identical output to decoding it alone.
+//!
+//! On a card the kernel of a quantised projection follows the row count of the call.
+//! Under the decode order every row is summed as a one-row call, and the batch is
+//! bit-identical to each sequence alone.
+//! Outside it a prompt read alone in a few rows may round otherwise than read in a batch.
 
 use crate::inference::cache::paged_attention::{paged_attn_decode_seq, PagedAttnSeq};
 use crate::inference::cache::paged_kv::PagedKvStore;

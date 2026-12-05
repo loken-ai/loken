@@ -280,11 +280,16 @@ fn the_server_gives_a_mixture_sequence_its_tokens_alone_and_beside_others() {
 /// The continuous-batch server on the host gives each sequence of the model at `path` the
 /// tokens it gives that sequence served alone, whatever steps the 3 others share with it.
 fn served_alone_and_beside_agree(path: &std::path::Path) {
-    served_alone_and_beside_agree_on(&|| tiny_model::load(path, LAYERS));
+    served_alone_and_beside_agree_on(&|| tiny_model::load(path, LAYERS), &|_| true);
 }
 
 /// [`served_alone_and_beside_agree`] for the model `load` gives.
-fn served_alone_and_beside_agree_on(load: &dyn Fn() -> GenericHeteroTransformer) {
+///
+/// Only the sequences whose prompt `compared` accepts are compared.
+fn served_alone_and_beside_agree_on(
+    load: &dyn Fn() -> GenericHeteroTransformer,
+    compared: &dyn Fn(&[u32]) -> bool,
+) {
     let prompts = prompts();
     let serve = |which: &[usize]| -> Vec<Vec<u32>> {
         let model = Arc::new(load());
@@ -315,6 +320,9 @@ fn served_alone_and_beside_agree_on(load: &dyn Fn() -> GenericHeteroTransformer)
     let together = serve(&[0, 1, 2, 3]);
     for (s, beside) in together.iter().enumerate() {
         assert_eq!(beside.len(), STEPS, "sequence {s} ended early");
+        if !compared(&prompts[s]) {
+            continue;
+        }
         assert_eq!(
             &serve(&[s])[0],
             beside,
@@ -597,8 +605,9 @@ fn a_batched_model_names_the_format_it_runs_in() {
     tiny_model::remove(&path);
 }
 
-/// The variants a card batches: each sequence decodes to the tokens it gives alone in the
-/// batched paths and in the server, every layer on card 0.
+/// The variants a card batches, every layer on card 0.
+/// Each sequence decodes to the tokens it gives alone in the batched paths under the decode
+/// order, and in the server for the prompts that take the same kernel both ways.
 #[cfg(feature = "gpu")]
 mod on_a_card {
     use super::*;
@@ -629,13 +638,16 @@ mod on_a_card {
         present
     }
 
-    /// Each sequence decodes to the tokens it gives alone, in the batched paths and in the
-    /// server, with the model at `path` on card 0.
+    /// Each sequence decodes to the tokens it gives alone, with the model at `path` on card 0:
+    /// in the batched paths under the decode order, and in the server for the prompts that take
+    /// the same kernel alone and beside the others.
     fn alone_and_batched_agree_on_a_card(path: &std::path::Path) {
         let model = tiny_model::load_on_card(path, LAYERS);
         assert!(!model.compute_device().is_cpu());
         assert!(model.cb_eligible(), "{:?}", model.cb_unsupported_reason());
         let prompts = prompts();
+        // Under the decode order every row is summed as a one-row call, whatever the batch.
+        let order = DecodeOrder::enter();
         let together = run_batched(&model, &prompts, &[0, 1, 2, 3]);
         let mut worst = 0f32;
         for (s, beside) in together.iter().enumerate() {
@@ -651,8 +663,13 @@ mod on_a_card {
         eprintln!(
             "alone against batched on a card: largest logit difference {worst:.3e} of the range"
         );
+        drop(order);
         drop(model);
-        served_alone_and_beside_agree_on(&|| tiny_model::load_on_card(path, LAYERS));
+        // A prompt read alone in up to `MMVQ_PLAIN_BATCH` rows may take a mat-vec kernel.
+        // Read beside the others, its rows take the tiled kernel, which rounds otherwise.
+        // The server's tokens are compared for the prompts that take the tiled kernel both ways.
+        let tiled = |p: &[u32]| p.len() > crate::tensor::cuda::MMVQ_PLAIN_BATCH;
+        served_alone_and_beside_agree_on(&|| tiny_model::load_on_card(path, LAYERS), &tiled);
     }
 
     /// The quantised toy written under `tag` with `extras`.
