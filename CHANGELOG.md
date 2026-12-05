@@ -4,6 +4,8 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-05
+
 ### Added
 
 - Speech: speak the voice files of a StyleTTS2 iSTFTNet checkpoint in 6 languages.
