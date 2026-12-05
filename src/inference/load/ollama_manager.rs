@@ -65,7 +65,7 @@ impl OllamaManager {
     fn root_of(&self, name: &str, tag: &str) -> PathBuf {
         self.read_dirs()
             .into_iter()
-            .find(|d| Self::manifest_path_in(d, name, tag).is_file())
+            .find(|d| Self::manifest_path_in(d, name, tag).is_some_and(|p| p.is_file()))
             .unwrap_or_else(|| self.write_dir().to_path_buf())
     }
 
@@ -286,6 +286,9 @@ impl OllamaManager {
     /// The manifest of `name:tag` in one directory: its own path, else, for a bare name, under
     /// any publisher.
     fn find_manifest_in(models_dir: &Path, name: &str, tag: &str) -> Option<PathBuf> {
+        if !is_model_key(name, tag) {
+            return None;
+        }
         let registry_dir = models_dir.join("manifests").join("registry.ollama.ai");
         debug!(
             "get_model_path('{}:{}') - registry: {}",
@@ -446,7 +449,8 @@ impl OllamaManager {
         let dest = self.destination(name, tag, &all_blobs)?;
         info!("   ✓ {}:{} goes to {}", name, tag, dest.display());
         let blobs_dir = dest.join("blobs");
-        let manifest_path = Self::manifest_path_in(&dest, name, tag);
+        let manifest_path = Self::manifest_path_in(&dest, name, tag)
+            .ok_or_else(|| anyhow!("{name}:{tag} is not a model name"))?;
         std::fs::create_dir_all(&blobs_dir)?;
         if let Some(dir) = manifest_path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -513,7 +517,12 @@ impl OllamaManager {
 
     /// Where the manifest of `name:tag` lives inside `models_dir`: `library/<name>/<tag>` for
     /// a bare name, the name's own path for `namespace/name`.
-    fn manifest_path_in(models_dir: &Path, name: &str, tag: &str) -> PathBuf {
+    ///
+    /// `None` when `name:tag` is not a model key, so the path never leaves `models_dir`.
+    fn manifest_path_in(models_dir: &Path, name: &str, tag: &str) -> Option<PathBuf> {
+        if !is_model_key(name, tag) {
+            return None;
+        }
         let mut path = models_dir.join("manifests").join("registry.ollama.ai");
         if name.contains('/') {
             for part in name.split('/') {
@@ -522,12 +531,12 @@ impl OllamaManager {
         } else {
             path = path.join("library").join(name);
         }
-        path.join(tag)
+        Some(path.join(tag))
     }
 
     /// Where the manifest of `name:tag` lives: in the directory holding it, else in the one
     /// models are written to.
-    pub fn manifest_path(&self, name: &str, tag: &str) -> PathBuf {
+    pub fn manifest_path(&self, name: &str, tag: &str) -> Option<PathBuf> {
         Self::manifest_path_in(&self.root_of(name, tag), name, tag)
     }
 
@@ -545,7 +554,7 @@ impl OllamaManager {
                 .filter(|&b| blobs_dir.join(file(b)).is_file())
                 .map(|b| b.size as u64)
                 .sum();
-            let holds = Self::manifest_path_in(dir, name, tag).is_file()
+            let holds = Self::manifest_path_in(dir, name, tag).is_some_and(|p| p.is_file())
                 || largest
                     .as_ref()
                     .is_some_and(|f| blobs_dir.join(f).is_file());
@@ -559,10 +568,9 @@ impl OllamaManager {
     /// written replaces it. The blobs are left to `prune_blobs`.
     fn drop_other_copies(&self, keep: &Path, name: &str, tag: &str) {
         for dir in self.dirs.iter().filter(|d| d.as_path() != keep) {
-            let stale = Self::manifest_path_in(dir, name, tag);
-            if !stale.is_file() {
+            let Some(stale) = Self::manifest_path_in(dir, name, tag).filter(|p| p.is_file()) else {
                 continue;
-            }
+            };
             match std::fs::remove_file(&stale) {
                 Ok(()) => info!(
                     "{name}:{tag}: the copy in {} replaced by the one in {}",
@@ -643,7 +651,8 @@ impl OllamaManager {
                     .all(|g| d.join("blobs").join(g.replace(':', "-")).is_file())
             })
             .unwrap_or(write_dir);
-        let path = Self::manifest_path_in(&dir, name, tag);
+        let path = Self::manifest_path_in(&dir, name, tag)
+            .ok_or_else(|| anyhow!("{name}:{tag} is not a model name"))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -654,7 +663,7 @@ impl OllamaManager {
 
     /// The manifest of `name:tag` as JSON, when there is one.
     pub fn read_manifest_json(&self, name: &str, tag: &str) -> Option<serde_json::Value> {
-        let path = self.manifest_path(name, tag);
+        let path = self.manifest_path(name, tag)?;
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
     }
 
@@ -662,11 +671,11 @@ impl OllamaManager {
     /// model, the blobs shared.
     pub fn copy_model(&self, name: &str, tag: &str, to_name: &str, to_tag: &str) -> Result<()> {
         let root = self.root_of(name, tag);
-        let from = Self::manifest_path_in(&root, name, tag);
-        if !from.exists() {
-            return Err(anyhow!("Model not found: {}:{}", name, tag));
-        }
-        let to = Self::manifest_path_in(&root, to_name, to_tag);
+        let from = Self::manifest_path_in(&root, name, tag)
+            .filter(|p| p.exists())
+            .ok_or_else(|| anyhow!("Model not found: {}:{}", name, tag))?;
+        let to = Self::manifest_path_in(&root, to_name, to_tag)
+            .ok_or_else(|| anyhow!("{to_name}:{to_tag} is not a model name"))?;
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -729,10 +738,10 @@ impl OllamaManager {
 
         let mut deleted = false;
         for dir in &self.dirs {
-            let manifest_path = Self::manifest_path_in(dir, name, tag);
-            if !manifest_path.exists() {
+            let Some(manifest_path) = Self::manifest_path_in(dir, name, tag).filter(|p| p.exists())
+            else {
                 continue;
-            }
+            };
             std::fs::remove_file(&manifest_path)?;
             deleted = true;
 
@@ -788,7 +797,7 @@ impl OllamaManager {
     pub fn weights_blob(&self, name: &str, tag: &str) -> Option<PathBuf> {
         let root = self.root_of(name, tag);
         let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(Self::manifest_path_in(&root, name, tag)).ok()?)
+            serde_json::from_slice(&std::fs::read(Self::manifest_path_in(&root, name, tag)?).ok()?)
                 .ok()?;
         let digest = manifest
             .get("layers")?
@@ -836,6 +845,14 @@ impl OllamaManager {
         }
         Ok(0)
     }
+}
+
+/// Whether `name:tag` names a manifest inside a store.
+///
+/// The name is plain segments separated by `/`.
+/// The tag is one plain segment.
+pub fn is_model_key(name: &str, tag: &str) -> bool {
+    model_dirs::is_store_relative(name) && model_dirs::is_store_relative(tag) && !tag.contains('/')
 }
 
 /// Whether `digest` is `sha256:` followed by 64 lower-case hex digits, the only form a blob
@@ -936,7 +953,7 @@ mod tests {
     fn the_weights_are_the_model_and_projector_layers() {
         let dir = crate::test_dir("loken_weights_size");
         let m = OllamaManager::new(dir.clone());
-        let path = m.manifest_path("tiny", "1b");
+        let path = m.manifest_path("tiny", "1b").unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
@@ -952,6 +969,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A hostile name or tag yields no manifest path, and every accepted one stays in the store.
+    #[test]
+    fn a_manifest_path_never_leaves_the_store() {
+        let dir = crate::test_dir("loken_manifest_inside");
+        let hostile = [
+            ("x", "/etc/passwd"),
+            ("x", "../../out"),
+            ("x", ".."),
+            ("x", "a/b"),
+            ("x", ""),
+            ("x", "a\\b"),
+            ("/abs", "1b"),
+            ("a/../../b", "1b"),
+            ("a//b", "1b"),
+            ("..", "1b"),
+            ("", "1b"),
+            ("a/.", "1b"),
+        ];
+        for (name, tag) in hostile {
+            assert!(
+                OllamaManager::manifest_path_in(&dir, name, tag).is_none(),
+                "{name}:{tag}"
+            );
+            assert!(OllamaManager::find_manifest_in(&dir, name, tag).is_none());
+        }
+        for (name, tag) in [("tiny", "1b"), ("ns/tiny", "q4_K_M"), ("x:", "latest")] {
+            let path = OllamaManager::manifest_path_in(&dir, name, tag).unwrap();
+            assert!(path.starts_with(&dir), "{}", path.display());
+        }
+        let m = OllamaManager::new(dir.clone());
+        let manifest = serde_json::json!({"layers": []});
+        let outside = dir.join("outside");
+        let tag = outside.to_string_lossy().to_string();
+        assert!(m.write_manifest("x", &tag, &manifest).is_err());
+        assert!(!outside.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Writes a manifest of `name:tag` in `dir` whose config is `config` and whose model layer
     /// is a blob of `weights` bytes, with both blobs.
     fn put_model(dir: &Path, name: &str, tag: &str, config: &str, weights: &str) {
@@ -959,7 +1014,7 @@ mod tests {
         std::fs::create_dir_all(&blobs).unwrap();
         std::fs::write(blobs.join(format!("sha256-{config}")), b"{}").unwrap();
         std::fs::write(blobs.join(format!("sha256-{weights}")), b"weights").unwrap();
-        let path = OllamaManager::manifest_path_in(dir, name, tag);
+        let path = OllamaManager::manifest_path_in(dir, name, tag).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
@@ -1059,14 +1114,20 @@ mod tests {
         put_model(&a, "made", "1b", "old", "old-w");
         let m = OllamaManager::with_dirs(vec![a.clone(), b.clone()]);
         let manifest: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(OllamaManager::manifest_path_in(&b, "src", "1b")).unwrap(),
+            &std::fs::read(OllamaManager::manifest_path_in(&b, "src", "1b").unwrap()).unwrap(),
         )
         .unwrap();
         m.write_manifest("made", "1b", &manifest).unwrap();
-        assert!(OllamaManager::manifest_path_in(&b, "made", "1b").is_file());
-        assert!(!OllamaManager::manifest_path_in(&a, "made", "1b").exists());
+        assert!(OllamaManager::manifest_path_in(&b, "made", "1b")
+            .unwrap()
+            .is_file());
+        assert!(!OllamaManager::manifest_path_in(&a, "made", "1b")
+            .unwrap()
+            .exists());
         m.copy_model("src", "1b", "copy", "1b").unwrap();
-        assert!(OllamaManager::manifest_path_in(&b, "copy", "1b").is_file());
+        assert!(OllamaManager::manifest_path_in(&b, "copy", "1b")
+            .unwrap()
+            .is_file());
         // Blobs built here go to the first directory.
         assert_eq!(m.blobs_dir(), a.join("blobs"));
         let _ = std::fs::remove_dir_all(&a);

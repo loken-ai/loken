@@ -168,6 +168,22 @@ pub fn report_copies(model: &str, holders: &[PathBuf]) {
     }
 }
 
+/// Whether `rel`, a model name or a part of one, stays inside the directory it is joined to.
+///
+/// Every `/`-separated segment is one plain path component: not empty, not `.` or `..`.
+/// No backslash, NUL or drive prefix appears, so no platform reads a separator or a root.
+pub fn is_store_relative(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.contains(['\\', '\0'])
+        && rel.split('/').all(|seg| {
+            let mut parts = Path::new(seg).components();
+            matches!(
+                (parts.next(), parts.next()),
+                (Some(std::path::Component::Normal(c)), None) if c == seg
+            )
+        })
+}
+
 /// The directories of one kind in the order a model held by several of them is read: the
 /// configured order.
 pub fn read_order(dirs: &[PathBuf]) -> Vec<PathBuf> {

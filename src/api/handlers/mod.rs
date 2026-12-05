@@ -223,6 +223,31 @@ fn validate_model_id(model_id: &str) -> Result<(), ApiError> {
             "`model` '{model_id}' contains invalid characters"
         )));
     }
+    // Every `/` segment is a plain name, and only the last one carries the `:tag`.
+    // A tag therefore never holds a separator, and no segment reads as a drive prefix.
+    let segments: Vec<&str> = model_id.split('/').collect();
+    let last = segments.len() - 1;
+    for (i, segment) in segments.iter().enumerate() {
+        let (name, tag) = match segment.rsplit_once(':') {
+            Some((name, tag)) if i == last => (name, Some(tag)),
+            Some(_) => {
+                return Err(ApiError::Validation(format!(
+                    "`model` '{model_id}': a `:` may only precede the tag"
+                )))
+            }
+            None => (*segment, None),
+        };
+        if name.is_empty() || tag.is_some_and(str::is_empty) {
+            return Err(ApiError::Validation(format!(
+                "`model` '{model_id}' has an empty name, path segment or tag"
+            )));
+        }
+        if tag.is_some_and(|t| t.starts_with('.')) || name.starts_with('.') {
+            return Err(ApiError::Validation(format!(
+                "`model` '{model_id}' contains invalid characters"
+            )));
+        }
+    }
     Ok(())
 }
 

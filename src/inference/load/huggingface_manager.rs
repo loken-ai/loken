@@ -389,7 +389,12 @@ impl HuggingFaceManager {
     }
 
     /// The files of `model_id` in one cache directory.
+    ///
+    /// `None` for an id that would leave `models_dir` once joined to it.
     fn model_path_in(models_dir: &Path, model_id: &str) -> Option<PathBuf> {
+        if !model_dirs::is_store_relative(model_id) {
+            return None;
+        }
         // Try HF cache format first: models--user--repo/snapshots/revision/
         let dir_name = format!("models--{}", model_id.replace('/', "--"));
         let model_dir = models_dir.join(&dir_name);

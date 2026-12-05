@@ -790,3 +790,70 @@ fn the_generate_prompt_places_the_image_in_front() {
     assert_eq!(generate_user_text(&placed, true), placed);
     assert_eq!(generate_user_text("describe", false), "describe");
 }
+
+/// `/api/create` refuses a name whose tag is an absolute path, and writes nothing there.
+/// The refusal holds for a model built from blobs and for a system prompt alone.
+#[tokio::test]
+async fn create_refuses_a_tag_that_leaves_the_store() {
+    let dir = crate::test_dir("loken_create_outside");
+    let store = dir.join("models");
+    std::fs::create_dir_all(store.join("blobs")).unwrap();
+    let hex = "a".repeat(64);
+    std::fs::write(store.join("blobs").join(format!("sha256-{hex}")), b"gguf").unwrap();
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let target = outside.join("out");
+    let requests = [
+        serde_json::json!({
+            "model": format!("x:{}", target.display()),
+            "files": {"model.gguf": format!("sha256:{hex}")},
+        }),
+        serde_json::json!({"model": format!("x:{}", outside.display()), "system": "hi"}),
+        serde_json::json!({"model": "x:../../out", "system": "hi"}),
+        serde_json::json!({"model": "x:/a/b", "from": "y:/c/d"}),
+    ];
+    for body in requests {
+        let state = APIServer::new(
+            store.to_string_lossy().to_string(),
+            "/nonexistent-hf-models".to_string(),
+        );
+        let request: OllamaCreateRequest = serde_json::from_value(body.clone()).unwrap();
+        let resp = ollama_create_model(axum::extract::State(state), OllamaJson(request)).await;
+        assert!(
+            matches!(resp, Err(ApiError::Validation(_))),
+            "{body} was not refused as invalid"
+        );
+    }
+    assert!(!target.exists());
+    assert!(!outside.join("loken_config.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tag never holds a separator, and a `:` stands only before the tag.
+#[test]
+fn validate_model_id_refuses_a_tag_shaped_like_a_path() {
+    for id in [
+        "x:/etc/passwd",
+        "x:/var",
+        "x:a/b",
+        "C:/models/x",
+        "a:b/c",
+        "x:",
+        ":latest",
+        "a//b",
+        "a/",
+        "a/.b",
+        "x:.hidden",
+    ] {
+        assert!(validate_model_id(id).is_err(), "{id} passed");
+    }
+    for id in [
+        "hf.co/org/repo:Q4_K_M",
+        "ns/model:1b",
+        "model:latest",
+        "C:x",
+        "ollama:qwen3:0.6b",
+    ] {
+        assert!(validate_model_id(id).is_ok(), "{id} refused");
+    }
+}
