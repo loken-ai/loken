@@ -1134,8 +1134,14 @@ mod tests {
 
     const SCOPE: [u8; 32] = [7; 32];
 
-    fn dir(tag: &str) -> PathBuf {
-        let d = crate::test_dir(&format!("loken-state-store-{tag}"));
+    /// An empty directory of the running test, named after the test: 2 tests that run at once
+    /// never share one.
+    fn dir() -> PathBuf {
+        let test = std::thread::current()
+            .name()
+            .unwrap_or("main")
+            .replace("::", "-");
+        let d = crate::test_dir(&format!("loken-state-store-{test}"));
         let _ = std::fs::remove_dir_all(&d);
         d
     }
@@ -1154,7 +1160,7 @@ mod tests {
 
     #[test]
     fn the_longest_stored_prefix_of_a_prompt_is_found() {
-        let d = dir("longest");
+        let d = dir();
         let store = StateStore::open(d.clone(), 0, 8).unwrap();
         let base = seq(40, 1);
         put(&store, &base, 13, b"short");
@@ -1229,7 +1235,7 @@ mod tests {
             "the finished state was refused"
         );
         drop(first);
-        let d = dir("admit");
+        let d = dir();
         let on_disk = StateStore::open(d.clone(), 0, 8).unwrap();
         let first = on_disk.admit(100, Some(1.0)).expect("an idle disk admits");
         assert!(on_disk.admit(100, None).is_none());
@@ -1280,7 +1286,7 @@ mod tests {
     /// as it was; a block that does not compress is written as it is.
     #[test]
     fn a_block_is_stored_compressed_when_that_saves_and_reads_back_whole() {
-        let d = dir("packed");
+        let d = dir();
         let store = StateStore::open(d.clone(), 0, 8).unwrap();
         let t = seq(16, 5);
         let keys = store.keys(&SCOPE, &t);
@@ -1327,7 +1333,7 @@ mod tests {
         let geo: HashMap<[u8; 32], usize> = [([3u8; 32], 64)].into();
         assert_eq!(decode_geometry(encode_geometry(&geo)), Some(geo));
 
-        let d = dir("reopen");
+        let d = dir();
         let t = seq(64, 5);
         {
             let store = StateStore::open(d.clone(), 0, 8).unwrap();
@@ -1345,7 +1351,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(feature = "long-tests"), ignore = "a long run on the host")]
     fn snapshots_of_one_conversation_store_their_shared_blocks_once() {
-        let d = dir("shared");
+        let d = dir();
         let store = StateStore::open(d.clone(), 0, 8).unwrap();
         let t = seq(64, 5);
         put(&store, &t, 24, b"m1");
@@ -1370,7 +1376,7 @@ mod tests {
 
     #[test]
     fn the_least_recently_used_goes_first_and_the_pinned_prefix_last() {
-        let d = dir("evict");
+        let d = dir();
         // Each snapshot is a 10-byte manifest plus the 24 bytes of file header and count; none has
         // blocks.
         let store = StateStore::open(d.clone(), 3 * 34, 8).unwrap();
@@ -1468,7 +1474,7 @@ mod tests {
 
     #[test]
     fn eviction_counts_a_block_with_its_last_reference() {
-        let d = dir("evictblocks");
+        let d = dir();
         // Blocks are 30 bytes with their header, manifests 24 + 16 per block + payload. Budget for
         // two of the three.
         let store = StateStore::open(d.clone(), 300, 8).unwrap();
@@ -1488,7 +1494,7 @@ mod tests {
 
     #[test]
     fn a_half_written_block_or_manifest_is_never_referenced() {
-        let d = dir("crash");
+        let d = dir();
         let store = StateStore::open(d.clone(), 0, 8).unwrap();
         let t = seq(32, 9);
         put(&store, &t, 16, b"ok");
@@ -1519,7 +1525,7 @@ mod tests {
 
     #[test]
     fn a_damaged_directory_opens_and_is_tidied() {
-        let d = dir("damaged");
+        let d = dir();
         let store = StateStore::open(d.clone(), 0, 8).unwrap();
         let t = seq(16, 3);
         put(&store, &t, 16, b"state");
@@ -1540,7 +1546,7 @@ mod tests {
 
     #[test]
     fn a_model_file_that_changes_gives_another_digest() {
-        let d = dir("digest");
+        let d = dir();
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("model.gguf");
         std::fs::write(&f, b"header-one and the weights").unwrap();
@@ -1558,7 +1564,7 @@ mod tests {
 
     #[test]
     fn names_and_the_index_hold_hashes_and_numbers_only() {
-        let d = dir("names");
+        let d = dir();
         let store = StateStore::open(d.clone(), 0, 8).unwrap();
         let t = seq(20, 123_456);
         put(&store, &t, 20, b"state");
@@ -1578,7 +1584,7 @@ mod tests {
 
     #[test]
     fn a_scopes_block_size_is_settled_once_and_survives_a_restart() {
-        let d = dir("settle");
+        let d = dir();
         let (a, b) = ([1u8; 32], [2u8; 32]);
         let store = StateStore::open(d.clone(), 0, 0).unwrap();
         assert_eq!(store.settle(&a, |_| 32), 32);
@@ -1593,14 +1599,14 @@ mod tests {
         assert_eq!(again.block_tokens_of(&a), 32);
         assert_eq!(again.block_tokens_of(&b), 99);
         // An operator's block size wins for every scope.
-        let fixed = StateStore::open(dir("settle-fixed"), 0, 16).unwrap();
+        let fixed = StateStore::open(dir(), 0, 16).unwrap();
         assert_eq!(fixed.settle(&a, |_| 99), 16);
         let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
     fn a_write_is_admitted_on_an_empty_queue_and_refused_behind_a_slow_one() {
-        let d = dir("admit");
+        let d = dir();
         let store = StateStore::open(d.clone(), 0, 8).unwrap();
         let first = store.admit(1 << 20, None).expect("an empty queue admits");
         assert!(
@@ -1617,12 +1623,12 @@ mod tests {
 
     #[test]
     fn the_budget_follows_the_free_space_unless_the_operator_set_one() {
-        let d = dir("limit");
+        let d = dir();
         let derived = StateStore::open(d.clone(), 0, 8).unwrap();
         let free = crate::inference::cache::state_tune::free_space(&d).unwrap();
         let room = derived.room();
         assert!(room > free / 2, "room {room} of {free} free");
-        let set = StateStore::open(dir("limit-set"), 1 << 20, 8).unwrap();
+        let set = StateStore::open(dir(), 1 << 20, 8).unwrap();
         assert_eq!(set.room(), 1 << 20);
         let _ = std::fs::remove_dir_all(d);
     }
