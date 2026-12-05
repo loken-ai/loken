@@ -10,16 +10,22 @@ use tokio::sync::mpsc::Receiver;
 /// What the stream reads from the engine besides its tokens.
 #[async_trait::async_trait]
 pub(super) trait StreamSource: Send + Sync {
-    /// The compute-only stats of the stream that just ended.
-    fn take_last_stream_stats(&self) -> Option<StreamStats>;
+    /// The compute-only stats of the stream of the request `probe`, once it ended.
+    fn take_stream_stats(
+        &self,
+        probe: &Arc<crate::request_metrics::RequestProbe>,
+    ) -> Option<StreamStats>;
     /// Tokens the loaded model makes of `text`.
     async fn count_tokens(&self, text: &str) -> Option<usize>;
 }
 
 #[async_trait::async_trait]
 impl StreamSource for LlmEngine {
-    fn take_last_stream_stats(&self) -> Option<StreamStats> {
-        LlmEngine::take_last_stream_stats(self)
+    fn take_stream_stats(
+        &self,
+        probe: &Arc<crate::request_metrics::RequestProbe>,
+    ) -> Option<StreamStats> {
+        LlmEngine::take_stream_stats(self, Some(probe))
     }
 
     async fn count_tokens(&self, text: &str) -> Option<usize> {
@@ -250,7 +256,7 @@ where
         // before the terminal chunk. finish_reason flips to
         // "tool_calls" when the model invoked functions.
         // The text held back for a stop sequence goes first, without the stop.
-        let stats = engine_for_stats.take_last_stream_stats();
+        let stats = engine_for_stats.take_stream_stats(&probe);
         let energy = crate::energy_report::end_share(energy, "text", "[/v1/chat/completions]");
         let held = format!(
             "{echo_pending}{}",

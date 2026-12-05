@@ -6,7 +6,10 @@ struct Silent;
 
 #[async_trait::async_trait]
 impl StreamSource for Silent {
-    fn take_last_stream_stats(&self) -> Option<StreamStats> {
+    fn take_stream_stats(
+        &self,
+        _probe: &Arc<crate::request_metrics::RequestProbe>,
+    ) -> Option<StreamStats> {
         None
     }
 

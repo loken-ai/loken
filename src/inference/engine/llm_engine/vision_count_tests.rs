@@ -123,7 +123,7 @@ async fn an_image_counts_its_rows_in_the_prompt_tokens() {
     while let Some(chunk) = rx.recv().await {
         chunk.unwrap();
     }
-    let stats = engine.take_last_stream_stats().unwrap();
+    let stats = engine.take_stream_stats(None).unwrap();
     assert_eq!(stats.prompt_eval_count, 6 + IMAGE_EXTRA);
 }
 
@@ -153,7 +153,7 @@ async fn a_repeated_prompt_counts_each_position_once() {
         while let Some(chunk) = rx.recv().await {
             chunk.unwrap();
         }
-        let stats = engine.take_last_stream_stats().unwrap();
+        let stats = engine.take_stream_stats(Some(&probe)).unwrap();
         let figures = probe.outcome().unwrap().figures;
         counts.push((
             (stats.prompt_eval_count, stats.cached_prompt_tokens),
@@ -185,7 +185,7 @@ async fn the_request_figures_count_the_prompt_the_answer_reports() {
             while let Some(chunk) = rx.recv().await {
                 chunk.unwrap();
             }
-            let stats = engine.take_last_stream_stats().unwrap();
+            let stats = engine.take_stream_stats(Some(&probe)).unwrap();
             (stats.prompt_eval_count, stats.cached_prompt_tokens)
         } else {
             let whole = engine.generate(PROMPT, params).await.unwrap();

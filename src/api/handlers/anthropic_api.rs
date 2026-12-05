@@ -432,7 +432,7 @@ pub(crate) async fn anthropic_messages_at(
                                 }
                                 None => {
                                     ended = true;
-                                    stats = engine_for_stats.take_last_stream_stats();
+                                    stats = engine_for_stats.take_stream_stats(Some(&probe));
                                     // The text held back for a stop sequence goes out first.
                                     // The stop sequence itself is left out.
                                     let held =

@@ -522,7 +522,7 @@ pub(crate) async fn ollama_chat(
                     // Skipped on error so SDK clients don't see two
                     // terminal markers (`error` + `done`) on one stream.
                     if !errored {
-                        let stats = engine_for_stats.take_last_stream_stats();
+                        let stats = engine_for_stats.take_stream_stats(Some(&probe));
                         // The text held back for a stop sequence goes out first.
                         // The stop sequence itself is left out.
                         let held = holdback.finish(stats.as_ref().map(|s| &s.finish_reason));
@@ -1349,7 +1349,7 @@ pub(crate) async fn ollama_generate(
                     // skipped on error to avoid emitting two terminal
                     // markers on the same stream (mirrors /api/chat).
                     if !errored {
-                        let stats = engine_for_stats.take_last_stream_stats();
+                        let stats = engine_for_stats.take_stream_stats(Some(&probe));
                         // The text held back for a stop sequence goes out first.
                         // The stop sequence itself is left out.
                         let held = holdback.finish(stats.as_ref().map(|s| &s.finish_reason));

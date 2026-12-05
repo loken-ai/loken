@@ -207,6 +207,108 @@ pub struct StreamStats {
     pub context_tokens: Vec<u32>,
 }
 
+/// The figures of the streams that ended, each kept for the request that streamed it.
+/// A request is known by its probe, and a request without a probe by its absence.
+/// The figures of a request nobody reads leave once its probe is gone.
+#[derive(Default)]
+pub struct StatsSlot(std::sync::Mutex<Vec<KeptStats>>);
+
+/// The figures of a stream, with the request that streamed it.
+type KeptStats = (
+    Option<std::sync::Weak<crate::request_metrics::RequestProbe>>,
+    StreamStats,
+);
+
+impl StatsSlot {
+    /// Whether `key` names the request `probe`.
+    fn names(
+        key: &Option<std::sync::Weak<crate::request_metrics::RequestProbe>>,
+        probe: Option<&Arc<crate::request_metrics::RequestProbe>>,
+    ) -> bool {
+        match (key, probe) {
+            (None, None) => true,
+            (Some(w), Some(p)) => std::ptr::eq(w.as_ptr(), Arc::as_ptr(p)),
+            _ => false,
+        }
+    }
+
+    /// Keeps `stats` for the request `probe`, in place of what it kept for it before.
+    pub fn publish(
+        &self,
+        probe: Option<&Arc<crate::request_metrics::RequestProbe>>,
+        stats: StreamStats,
+    ) {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|(key, _)| {
+            !Self::names(key, probe) && key.as_ref().is_none_or(|w| w.strong_count() > 0)
+        });
+        kept.push((probe.map(Arc::downgrade), stats));
+    }
+
+    /// Takes the figures kept for the request `probe`, once.
+    pub fn take(
+        &self,
+        probe: Option<&Arc<crate::request_metrics::RequestProbe>>,
+    ) -> Option<StreamStats> {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let i = kept.iter().position(|(key, _)| Self::names(key, probe))?;
+        Some(kept.swap_remove(i).1)
+    }
+}
+
+#[cfg(test)]
+mod stats_slot_tests {
+    use super::*;
+    use crate::request_metrics::RequestProbe;
+
+    fn ended(eval_count: u64, finish_reason: FinishReason) -> StreamStats {
+        StreamStats {
+            eval_count,
+            eval_duration_ns: 0,
+            prompt_eval_count: 0,
+            prompt_eval_duration_ns: 0,
+            total_duration_ns: 0,
+            cached_prompt_tokens: 0,
+            finish_reason,
+            context_tokens: Vec::new(),
+        }
+    }
+
+    /// A stream its client left keeps its figures for itself: the next stream to end reads
+    /// its own, or none, never the other request's.
+    #[test]
+    fn a_stream_reads_its_own_figures_and_never_another_requests() {
+        let slot = StatsSlot::default();
+        let (left, next) = (
+            Arc::new(RequestProbe::default()),
+            Arc::new(RequestProbe::default()),
+        );
+        slot.publish(Some(&left), ended(3, FinishReason::Disconnect));
+        assert!(
+            slot.take(Some(&next)).is_none(),
+            "the figures of the request that left"
+        );
+        slot.publish(Some(&next), ended(7, FinishReason::MaxTokens));
+        let own = slot.take(Some(&next)).expect("its own figures");
+        assert_eq!(
+            (own.eval_count, own.finish_reason),
+            (7, FinishReason::MaxTokens)
+        );
+        assert!(slot.take(Some(&next)).is_none(), "taken once");
+    }
+
+    /// The figures of a request whose probe is gone leave at the next publish.
+    #[test]
+    fn the_figures_of_a_request_nobody_reads_leave_with_its_probe() {
+        let slot = StatsSlot::default();
+        let gone = Arc::new(RequestProbe::default());
+        slot.publish(Some(&gone), ended(3, FinishReason::Disconnect));
+        drop(gone);
+        slot.publish(None, ended(1, FinishReason::Eos));
+        assert_eq!(slot.0.lock().unwrap().len(), 1);
+    }
+}
+
 /// How an image is cut into patches for a model that splices images into its text stream.
 pub(crate) const QWEN35_IMAGE_PREPROC:
     crate::inference::media::image_processor::Qwen35VisionPreproc =
@@ -247,7 +349,7 @@ pub struct LlmEngine {
     /// Slot for the most recent completed stream's pure-compute timing.
     /// Engine writes when the streaming task finishes; HTTP handler reads
     /// and includes in the stream final chunk.
-    last_stream_stats: Arc<std::sync::Mutex<Option<StreamStats>>>,
+    last_stream_stats: Arc<StatsSlot>,
     /// Lazily-built text-embedding model for `/v1/embeddings` & `/api/embed`,
     /// loaded from this engine's own GGUF on first request (cached behind `&self`).
     embedding_model: Arc<Mutex<Option<Arc<crate::inference::model::embedding::EmbeddingModel>>>>,
@@ -299,7 +401,7 @@ impl InferenceEngine for LlmEngine {
             cached_model_size: Arc::new(Mutex::new(0)),
             listing: Default::default(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            last_stream_stats: Arc::new(std::sync::Mutex::new(None)),
+            last_stream_stats: Arc::default(),
             embedding_model: Arc::new(Mutex::new(None)),
             dual_encoder: Arc::default(),
             text_to_text: Arc::default(),
@@ -365,7 +467,7 @@ impl LlmEngine {
             cached_model_size: Arc::new(Mutex::new(0)),
             listing: Default::default(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            last_stream_stats: Arc::new(std::sync::Mutex::new(None)),
+            last_stream_stats: Arc::default(),
             embedding_model: Arc::new(Mutex::new(None)),
             dual_encoder: Arc::default(),
             text_to_text: Arc::default(),
@@ -385,19 +487,16 @@ impl LlmEngine {
         }
     }
 
-    /// Take the most recently completed stream's compute-only stats.
-    /// Used by `/api/generate` stream handler to emit accurate
-    /// `eval_duration` in the NDJSON final chunk. Returns `Some(..)`
-    /// once per stream completion (atomic take); next stream overwrites
-    /// the slot.
-    pub fn take_last_stream_stats(&self) -> Option<StreamStats> {
-        self.last_stream_stats
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take())
+    /// Takes the compute-only figures of the stream of the request `probe`, once it ended.
+    /// The stream handlers read the answer's `eval_duration` and finish reason from them.
+    pub fn take_stream_stats(
+        &self,
+        probe: Option<&Arc<crate::request_metrics::RequestProbe>>,
+    ) -> Option<StreamStats> {
+        self.last_stream_stats.take(probe)
     }
 
-    fn stream_stats_slot(&self) -> Arc<std::sync::Mutex<Option<StreamStats>>> {
+    fn stream_stats_slot(&self) -> Arc<StatsSlot> {
         self.last_stream_stats.clone()
     }
 

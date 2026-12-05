@@ -3406,7 +3406,7 @@ impl LlmEngine {
             // part.
             let mut serial_part: Option<crate::request_metrics::RequestOutcome> = None;
             let mut return_stats = true;
-            if let Ok(mut slot) = stream_stats_slot.lock() {
+            {
                 // The draws past the last token streamed are not tokens written.
                 logprob_buf.truncate(token_count.saturating_sub(logprobs_handed));
                 drawn_logprobs.append(&mut logprob_buf);
@@ -3504,7 +3504,7 @@ impl LlmEngine {
                     },
                 };
                 if return_stats {
-                    *slot = Some(stats);
+                    stream_stats_slot.publish(probe.as_ref(), stats);
                 }
             }
 

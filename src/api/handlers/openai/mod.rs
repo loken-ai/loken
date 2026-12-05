@@ -1453,7 +1453,7 @@ pub(crate) async fn text_completions_at(
             // finish_reason="stop", so otherwise the stream ends with
             // two terminal markers (same fix as the chat-completion +
             // /api/chat streams).
-            let stats = engine_for_stats.take_last_stream_stats();
+            let stats = engine_for_stats.take_stream_stats(Some(&probe));
             // The text held back for a stop sequence, without the stop.
             let held = holdback.finish(stats.as_ref().map(|s| &s.finish_reason));
             if !errored && !held.is_empty() {

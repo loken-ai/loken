@@ -176,16 +176,19 @@ impl LlmEngine {
             });
             match sent {
                 Ok(r) => {
-                    *stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(StreamStats {
-                        eval_count: r.eval_count,
-                        eval_duration_ns: r.eval_duration,
-                        prompt_eval_count: r.prompt_eval_count,
-                        prompt_eval_duration_ns: r.prompt_eval_duration,
-                        total_duration_ns: start.elapsed().as_nanos() as u64,
-                        cached_prompt_tokens: 0,
-                        finish_reason: r.finish_reason,
-                        context_tokens: Vec::new(),
-                    });
+                    stats.publish(
+                        params.probe.as_ref(),
+                        StreamStats {
+                            eval_count: r.eval_count,
+                            eval_duration_ns: r.eval_duration,
+                            prompt_eval_count: r.prompt_eval_count,
+                            prompt_eval_duration_ns: r.prompt_eval_duration,
+                            total_duration_ns: start.elapsed().as_nanos() as u64,
+                            cached_prompt_tokens: 0,
+                            finish_reason: r.finish_reason,
+                            context_tokens: Vec::new(),
+                        },
+                    );
                 }
                 Err(e) => {
                     let _ = tx.blocking_send(Err(e));

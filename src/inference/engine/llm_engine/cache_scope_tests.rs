@@ -22,10 +22,7 @@ async fn cached_for(engine: &LlmEngine, key: &str) -> u64 {
             }
         })
         .await;
-    engine
-        .take_last_stream_stats()
-        .unwrap()
-        .cached_prompt_tokens
+    engine.take_stream_stats(None).unwrap().cached_prompt_tokens
 }
 
 /// Key A repeats its prompt and the cache serves it.

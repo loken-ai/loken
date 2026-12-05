@@ -338,7 +338,7 @@ impl LlmEngine {
             let ttft = first.unwrap_or_default();
             // The serial path leaves its counts for the request that streamed: taken here, no
             // later request reads them.
-            let _ = self.take_last_stream_stats();
+            let _ = self.take_stream_stats(Some(&probe));
             let outcome = probe.outcome();
             let counts = WorkerCounts::of(outcome.as_ref(), chunks);
             // The path that wrote the last token noted why the answer ended.

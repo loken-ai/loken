@@ -733,8 +733,9 @@ impl LlmEngine {
             match run {
                 Ok(r) => {
                     record_figures(&config.model_id, queue_s, &r, state, probe.as_deref());
-                    if let Ok(mut slot) = stats_slot.lock() {
-                        *slot = Some(StreamStats {
+                    stats_slot.publish(
+                        probe.as_ref(),
+                        StreamStats {
                             eval_count: r.eval_count,
                             eval_duration_ns: r.eval_duration,
                             prompt_eval_count: r.prompt_eval_count,
@@ -743,8 +744,8 @@ impl LlmEngine {
                             cached_prompt_tokens: r.cached_prompt_tokens,
                             finish_reason: r.finish_reason,
                             context_tokens: r.tokens,
-                        });
-                    }
+                        },
+                    );
                 }
                 Err(e) => {
                     let _ = tx.blocking_send(Err(e.to_string()));
