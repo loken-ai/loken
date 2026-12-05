@@ -6,6 +6,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Music: count both rows of a guided decode's cache when placing ACE-Step.
 - Cluster: compute every expert of a mixture split over cards of 2 vendors.
 
 ## [0.6.0] - 2026-12-05

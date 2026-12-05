@@ -64,12 +64,20 @@ pub struct Qwen3Lm {
     // Single-sequence KV cache (post-RoPE keys/values), ON-DEVICE per layer.
     // Pre-allocated `[1,nkv,MAX_SEQ,d]` buffers written in place at the current
     // position (no per-token realloc/copy or kernel-launch flood); attention reads
-    // a `narrow(2,0,len)` view. Lazily allocated on the first token (so a layer on
-    // a given device only allocates its buffer there). Kept on `Qwen3Lm` (not
+    // a `narrow(2,0,len)` view. Allocated when the model is built, each on its
+    // layer's device. Kept on `Qwen3Lm` (not
     // `LmLayer`) so the immutable per-layer weights and the mutable cache borrow
     // independently. `cached` = current seq length.
     k_cache: Vec<Option<Tensor>>,
     v_cache: Vec<Option<Tensor>>,
+    /// The caches of the second CFG row, per layer: the first row's are `k_cache` and
+    /// `v_cache`.
+    ///
+    /// Both rows are allocated when the model is built, on each layer's device, as the
+    /// placement counted them: a model loaded after this one reads the cards with them held.
+    /// A decode takes them and gives them back.
+    second_k: Vec<Option<Tensor>>,
+    second_v: Vec<Option<Tensor>>,
     cached: usize,
     device: Device,
     /// Whether the captured decode graph may be used; the eager path is the reference
@@ -292,7 +300,7 @@ impl LmGeometry {
         })
     }
 
-    /// F32 KV bytes one layer holds over the cache capacity.
+    /// F32 KV bytes one layer holds for one row over the cache capacity.
     fn kv_bytes_per_layer(&self) -> u64 {
         2 * self.kv_heads as u64 * self.head_dim as u64 * MAX_SEQ as u64 * 4
     }
@@ -309,13 +317,14 @@ fn layer_bytes(c: &crate::tensor::quantized::gguf_file::Content) -> u64 {
 
 /// What the language model asks of the cards: its layers with their `block_bytes` of
 /// weights, the tied embedding and head it keeps as F32 beside the last layer, the KV cache
-/// over the cache capacity, and the reserve its decode step works in.
+/// of each of the [`CFG_ROWS`] rows over the cache capacity, and the reserve its decode step
+/// works in.
 fn lm_demand(block_bytes: u64, geo: &LmGeometry) -> crate::inference::place::ladder::Demand {
     crate::inference::place::ladder::Demand {
         layers: geo.layers,
         block_bytes,
         head_bytes: geo.vocab as u64 * geo.hidden as u64 * 4,
-        kv_bytes_per_layer: geo.kv_bytes_per_layer(),
+        kv_bytes_per_layer: geo.kv_bytes_per_layer() * CFG_ROWS as u64,
         runtime_reserve: crate::inference::place::audio_demand::lm_reserve(
             geo.layers, geo.hidden, geo.ffn, CFG_ROWS,
         ),
@@ -481,13 +490,24 @@ impl Qwen3Lm {
             .narrow(0, cand_base, vocab - cand_base)?
             .contiguous()?;
         let norm_t = norm_t("model.norm.weight".to_string(), h, vec![1, 1, h], &primary)?;
+        // One row's cache per layer, on the layer's device, over the cache capacity.
+        let row_caches = || -> Result<Vec<Option<Tensor>>> {
+            (0..n_layers)
+                .map(|l| {
+                    Tensor::zeros_on(vec![1, nkv, MAX_SEQ, d], DType::F32, &layer_device(l))
+                        .map(Some)
+                })
+                .collect()
+        };
         Ok(Qwen3Lm {
             embed,
             embed_audio,
             layers,
             norm_t,
-            k_cache: (0..n_layers).map(|_| None).collect(),
-            v_cache: (0..n_layers).map(|_| None).collect(),
+            k_cache: row_caches()?,
+            v_cache: row_caches()?,
+            second_k: row_caches()?,
+            second_v: row_caches()?,
             cached: 0,
             scratch: RefCell::new(Vec::new()),
             graph_enabled: true,
@@ -504,14 +524,32 @@ impl Qwen3Lm {
         })
     }
 
+    /// Starts a new sequence: the caches stay allocated and are written again from the
+    /// first position.
     pub fn reset(&mut self) {
-        for c in &mut self.k_cache {
-            *c = None;
-        }
-        for c in &mut self.v_cache {
-            *c = None;
-        }
         self.cached = 0;
+    }
+
+    /// The caches of both CFG rows for a batched decode, taken from the model.
+    fn take_cfg_kv(&mut self) -> CfgKv {
+        let mut kv = CfgKv::new(self.layers.len());
+        for l in 0..self.layers.len() {
+            kv.k[l] = [self.k_cache[l].take(), self.second_k[l].take()];
+            kv.v[l] = [self.v_cache[l].take(), self.second_v[l].take()];
+        }
+        kv
+    }
+
+    /// Gives the caches of `kv` back to the model, for the next sequence.
+    fn keep_cfg_kv(&mut self, kv: CfgKv) {
+        for (l, [first, second]) in kv.k.into_iter().enumerate() {
+            self.k_cache[l] = first;
+            self.second_k[l] = second;
+        }
+        for (l, [first, second]) in kv.v.into_iter().enumerate() {
+            self.v_cache[l] = first;
+            self.second_v[l] = second;
+        }
     }
 
     fn eps(&self) -> f32 {
@@ -601,7 +639,7 @@ impl Qwen3Lm {
             "ace-lm KV position {pos} exceeds MAX_SEQ {MAX_SEQ}"
         );
         // write this token's K/V into the pre-allocated cache at seq offset `pos`
-        // (in-place device memcpy); allocate the buffer lazily on the first token.
+        // (in-place device memcpy); allocate the buffer when the caller holds none.
         if kc.is_none() {
             let dev = k_new.device();
             let dt = k_new.dtype();
@@ -1357,121 +1395,126 @@ impl Qwen3Lm {
         }
         let cond_prompt = build_lm_prompt_with_cot(tok, caption, lyrics, cot_yaml)?;
         let uncond_prompt = build_lm_prompt_uncond(tok, neg)?;
-        let mut kv = CfgKv::new(self.layers.len());
-        // Prefill each row into its own cache (single-row, bit-identical to serial prefill).
-        let mut hc = Vec::new();
-        for &t in &cond_prompt {
-            let row = self.embed_row(t)?;
-            hc = self.forward_into_kv(0, &row, &mut kv)?;
-        }
-        let mut hu = Vec::new();
-        for &t in &uncond_prompt {
-            let row = self.embed_row(t)?;
-            hu = self.forward_into_kv(1, &row, &mut kv)?;
-        }
-        // First logits from the prefill hidden (host). Subsequent steps keep the hidden
-        // ON-DEVICE (forward_b2_t) and compute logits straight from the tensor (logits_t),
-        // so the per-token host work is one logits download - no hidden round-trip.
-        let base = self.cand_base();
-        let mut lc = self.logits_audio(&hc)?;
-        let mut lu = self.logits_audio(&hu)?;
-        let mut codes = Vec::new();
-        let mut rng = seed.max(1);
-        // CUDA-graph capture/replay of the steady-state decode step removes the per-token
-        // kernel-launch flood that pegs a host core (36 layers x 2 CFG rows x ~15 ops).
-        // Any capture or replay error falls back to eager for the rest of the run.
-        #[cfg(feature = "gpu")]
-        let mut use_graph = self.device.is_cuda() && self.on_one_card() && self.graph_enabled;
-        let _prof = tracing::enabled!(tracing::Level::DEBUG);
-        let (mut _t_s, mut _t_f, mut _t_l) = (0f64, 0f64, 0f64);
-        loop {
-            let _ps = std::time::Instant::now();
-            let chosen = sample_audio_cfg(
-                &lc,
-                &lu,
-                base,
-                self.eos,
-                cfg_scale,
-                temperature,
-                top_p,
-                self.top_k,
-                &mut rng,
-                codes.len() < min_codes,
-            );
-            if _prof {
-                _t_s += _ps.elapsed().as_secs_f64();
+        let mut kv = self.take_cfg_kv();
+        // The caches go back to the model whatever the decode returns.
+        let out = (|| -> Result<Vec<u32>> {
+            // Prefill each row into its own cache (single-row, bit-identical to serial prefill).
+            let mut hc = Vec::new();
+            for &t in &cond_prompt {
+                let row = self.embed_row(t)?;
+                hc = self.forward_into_kv(0, &row, &mut kv)?;
             }
-            if chosen == self.eos {
-                break;
+            let mut hu = Vec::new();
+            for &t in &uncond_prompt {
+                let row = self.embed_row(t)?;
+                hu = self.forward_into_kv(1, &row, &mut kv)?;
             }
-            codes.push(chosen - AUDIO_CODE_BASE);
-            // Every code is a point where a gone listener stops the decode.
-            crate::inference::serve::progress::try_note(
-                progress,
-                crate::inference::serve::progress::phase::CODES,
-                codes.len(),
-                max_codes,
-            )?;
-            if codes.len() >= max_codes {
-                break;
-            }
-            let _pf = std::time::Instant::now();
-            // both sequences feed the SAME chosen token; the hidden state stays on-device.
-            let hidden = {
-                #[cfg(feature = "gpu")]
-                {
-                    if use_graph {
-                        match self.forward_b2_graph(chosen, &mut kv) {
-                            Ok(h) => h,
-                            Err(e) => {
-                                eprintln!(
-                                    "[ace-lm] graph decode failed ({e}); falling back to eager"
-                                );
-                                use_graph = false;
-                                kv.graph = None;
-                                let row = self.embed_row(chosen)?;
-                                // MEMORY: bounded by 1 decode step: 2 rows of `H`.
-                                let rows2 = Tensor::cat(&[&row, &row], 0)?;
-                                self.forward_b2_t(&rows2, &mut kv)?
+            // First logits from the prefill hidden (host). Subsequent steps keep the hidden
+            // ON-DEVICE (forward_b2_t) and compute logits straight from the tensor (logits_t),
+            // so the per-token host work is one logits download - no hidden round-trip.
+            let base = self.cand_base();
+            let mut lc = self.logits_audio(&hc)?;
+            let mut lu = self.logits_audio(&hu)?;
+            let mut codes = Vec::new();
+            let mut rng = seed.max(1);
+            // CUDA-graph capture/replay of the steady-state decode step removes the per-token
+            // kernel-launch flood that pegs a host core (36 layers x 2 CFG rows x ~15 ops).
+            // Any capture or replay error falls back to eager for the rest of the run.
+            #[cfg(feature = "gpu")]
+            let mut use_graph = self.device.is_cuda() && self.on_one_card() && self.graph_enabled;
+            let _prof = tracing::enabled!(tracing::Level::DEBUG);
+            let (mut _t_s, mut _t_f, mut _t_l) = (0f64, 0f64, 0f64);
+            loop {
+                let _ps = std::time::Instant::now();
+                let chosen = sample_audio_cfg(
+                    &lc,
+                    &lu,
+                    base,
+                    self.eos,
+                    cfg_scale,
+                    temperature,
+                    top_p,
+                    self.top_k,
+                    &mut rng,
+                    codes.len() < min_codes,
+                );
+                if _prof {
+                    _t_s += _ps.elapsed().as_secs_f64();
+                }
+                if chosen == self.eos {
+                    break;
+                }
+                codes.push(chosen - AUDIO_CODE_BASE);
+                // Every code is a point where a gone listener stops the decode.
+                crate::inference::serve::progress::try_note(
+                    progress,
+                    crate::inference::serve::progress::phase::CODES,
+                    codes.len(),
+                    max_codes,
+                )?;
+                if codes.len() >= max_codes {
+                    break;
+                }
+                let _pf = std::time::Instant::now();
+                // both sequences feed the SAME chosen token; the hidden state stays on-device.
+                let hidden = {
+                    #[cfg(feature = "gpu")]
+                    {
+                        if use_graph {
+                            match self.forward_b2_graph(chosen, &mut kv) {
+                                Ok(h) => h,
+                                Err(e) => {
+                                    eprintln!(
+                                        "[ace-lm] graph decode failed ({e}); falling back to eager"
+                                    );
+                                    use_graph = false;
+                                    kv.graph = None;
+                                    let row = self.embed_row(chosen)?;
+                                    // MEMORY: bounded by 1 decode step: 2 rows of `H`.
+                                    let rows2 = Tensor::cat(&[&row, &row], 0)?;
+                                    self.forward_b2_t(&rows2, &mut kv)?
+                                }
                             }
+                        } else {
+                            let row = self.embed_row(chosen)?;
+                            // MEMORY: bounded by 1 decode step: 2 rows of `H`.
+                            let rows2 = Tensor::cat(&[&row, &row], 0)?;
+                            self.forward_b2_t(&rows2, &mut kv)?
                         }
-                    } else {
+                    }
+                    #[cfg(not(feature = "gpu"))]
+                    {
                         let row = self.embed_row(chosen)?;
                         // MEMORY: bounded by 1 decode step: 2 rows of `H`.
                         let rows2 = Tensor::cat(&[&row, &row], 0)?;
                         self.forward_b2_t(&rows2, &mut kv)?
                     }
+                };
+                if _prof {
+                    _t_f += _pf.elapsed().as_secs_f64();
                 }
-                #[cfg(not(feature = "gpu"))]
-                {
-                    let row = self.embed_row(chosen)?;
-                    // MEMORY: bounded by 1 decode step: 2 rows of `H`.
-                    let rows2 = Tensor::cat(&[&row, &row], 0)?;
-                    self.forward_b2_t(&rows2, &mut kv)?
+                let _pl = std::time::Instant::now();
+                let both = self.logits_audio_t(&hidden)?; // [2.(V-cand_base)] (cond row 0, uncond row 1)
+                let v = both.len() / 2;
+                lc = both[0..v].to_vec();
+                lu = both[v..2 * v].to_vec();
+                if _prof {
+                    _t_l += _pl.elapsed().as_secs_f64();
                 }
-            };
-            if _prof {
-                _t_f += _pf.elapsed().as_secs_f64();
             }
-            let _pl = std::time::Instant::now();
-            let both = self.logits_audio_t(&hidden)?; // [2.(V-cand_base)] (cond row 0, uncond row 1)
-            let v = both.len() / 2;
-            lc = both[0..v].to_vec();
-            lu = both[v..2 * v].to_vec();
             if _prof {
-                _t_l += _pl.elapsed().as_secs_f64();
+                let n = codes.len().max(1) as f64;
+                tracing::debug!("[ace-lm-prof] {} codes | sample(host)={:.1}ms ({:.2}ms/c) | forward(launch)={:.1}ms ({:.2}ms/c) | logits+download(sync)={:.1}ms ({:.2}ms/c)",
+                    codes.len(), _t_s*1e3, _t_s*1e3/n, _t_f*1e3, _t_f*1e3/n, _t_l*1e3, _t_l*1e3/n);
             }
-        }
-        if _prof {
-            let n = codes.len().max(1) as f64;
-            tracing::debug!("[ace-lm-prof] {} codes | sample(host)={:.1}ms ({:.2}ms/c) | forward(launch)={:.1}ms ({:.2}ms/c) | logits+download(sync)={:.1}ms ({:.2}ms/c)",
-                codes.len(), _t_s*1e3, _t_s*1e3/n, _t_f*1e3, _t_f*1e3/n, _t_l*1e3, _t_l*1e3/n);
-        }
-        #[cfg(feature = "gpu")]
-        {
-            kv.graph = None;
-        }
-        Ok(codes)
+            #[cfg(feature = "gpu")]
+            {
+                kv.graph = None;
+            }
+            Ok(codes)
+        })();
+        self.keep_cfg_kv(kv);
+        out
     }
 
     /// Continuous multi-style MORPH: ONE autoregressive code stream whose conditioning caption
@@ -1908,6 +1951,26 @@ mod demand_tests {
         let demand = super::lm_demand(4096, &geo);
         let head = (geo.vocab * geo.hidden * 4) as u64;
         assert!(demand.whole() > 4096 + head + geo.layers as u64 * geo.kv_bytes_per_layer());
+    }
+
+    /// A decode step carries the conditioned and the unconditioned row, each with its own
+    /// cache: the demand counts the cache of every row.
+    #[test]
+    fn the_placement_demand_holds_the_cache_of_each_row() {
+        let geo = super::LmGeometry {
+            hidden: 64,
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 16,
+            ffn: 128,
+            layers: 3,
+            vocab: 100,
+        };
+        let demand = super::lm_demand(4096, &geo);
+        assert_eq!(
+            demand.kv_bytes_per_layer,
+            super::CFG_ROWS as u64 * geo.kv_bytes_per_layer()
+        );
     }
 }
 

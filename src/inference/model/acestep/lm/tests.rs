@@ -14,6 +14,8 @@ fn argmax(v: &[f32]) -> usize {
 // Batched CFG (one instance, 2-row decode) must produce codes BIT-IDENTICAL to the serial
 // two-instance generate_cfg for the same seed/prompt - the only difference is the GPU
 // batched-MMVQ kernel, which must give per-row results identical to the b=1 path.
+// That holds when both serial instances run whole on one card: each holds the caches of
+// both rows, so a card that cannot hold the two side by side is said and compares nothing.
 #[test]
 #[cfg_attr(
     not(all(feature = "card-tests", feature = "model-tests")),
@@ -32,6 +34,11 @@ fn cfg_batched_matches_serial() {
     let serial = {
         let mut lm = super::Qwen3Lm::from_gguf(gp).unwrap();
         let mut lu = super::Qwen3Lm::from_gguf(gp).unwrap();
+        let card = |m: &super::Qwen3Lm| m.on_one_card() && m.device.is_cuda();
+        if !(card(&lm) && card(&lu) && lm.device.same_device(&lu.device)) {
+            eprintln!("no card holds the two serial instances whole: nothing to compare");
+            return;
+        }
         lm.generate_cfg(&mut lu, &tok, cap, lyr, &cot, "", 40, 7, 0.85, 0.9, 2.0)
             .unwrap()
     };
