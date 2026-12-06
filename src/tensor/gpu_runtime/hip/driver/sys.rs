@@ -1304,7 +1304,21 @@ pub unsafe fn cuMemPoolTrimTo(pool: CUmemoryPool, keep: usize) -> CUresult {
     unsafe { hip!(hipMemPoolTrimTo(pool, keep)) }
 }
 
+/// The pools an allocation failed on for lack of card memory.
+///
+/// HIP frees part of the state of such a pool a second time when the pool is destroyed.
+/// [`cuMemPoolDestroy`] trims such a pool instead and keeps it to the end of the process.
+static STARVED: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn starved() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    STARVED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub unsafe fn cuMemPoolDestroy(pool: CUmemoryPool) -> CUresult {
+    if starved().remove(&(pool as usize)) {
+        return unsafe { hip!(hipMemPoolTrimTo(pool, 0)) };
+    }
     unsafe { hip!(hipMemPoolDestroy(pool)) }
 }
 
@@ -1331,6 +1345,8 @@ pub unsafe fn cuMemAllocFromPoolAsync(
     let r = unsafe { hip!(hipMallocFromPoolAsync(&mut out, bytes, pool, stream)) };
     if r == CUresult::CUDA_SUCCESS {
         unsafe { *d = out as usize as CUdeviceptr };
+    } else if r == CUresult::CUDA_ERROR_OUT_OF_MEMORY {
+        starved().insert(pool as usize);
     }
     r
 }

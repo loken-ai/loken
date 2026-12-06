@@ -1806,6 +1806,31 @@ mod tests {
         assert!(unit > 1, "a pool reserves more than the byte it hands out");
     }
 
+    /// A card with no memory left answers no unit for a fresh pool and the process goes on.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card it fills")]
+    fn a_full_card_measures_a_fresh_pool_and_goes_on() {
+        let Ok(dev) = CudaDevice::new(0) else {
+            return;
+        };
+        let (free, _) = dev.stream().context().mem_get_info().unwrap();
+        // Each size is taken until the card refuses it, then halved, down to a single byte.
+        let mut held = Vec::new();
+        let mut bytes = free;
+        while bytes > 0 {
+            match unsafe { dev.stream().alloc::<u8>(bytes) } {
+                Ok(b) => held.push(b),
+                Err(_) => bytes /= 2,
+            }
+        }
+        assert_eq!(
+            dev.fresh_pool_chunk_bytes(),
+            None,
+            "a full card has no unit"
+        );
+        drop(held);
+    }
+
     /// The callers of an allocation are the server's functions above the substrate, innermost
     /// first.
     #[test]
