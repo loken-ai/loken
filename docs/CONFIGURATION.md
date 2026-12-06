@@ -62,7 +62,7 @@ The stored voices and their consents are kept beside the first Hugging Face dire
 
 | Key | Default | What it does |
 |---|---|---|
-| `host` | `"127.0.0.1"` | Listening address. The address is the security boundary: see [SECURITY.md](../SECURITY.md). An address other than loopback needs `require_auth` or a `[cluster]` secret, else the daemon refuses to start. |
+| `host` | `"127.0.0.1"` | Listening address. The address is the security boundary: see [SECURITY.md](../SECURITY.md). An address other than loopback needs `require_auth` or a `[cluster]` secret, else the daemon refuses to start. With the secret alone, other machines reach only the cluster routes and the client routes answer this machine alone. |
 | `port` | `11435` | Listening port. |
 | `require_auth` | `false` | Demand an API key on every request but the health probes (`/health`, `/ping`). Turn it on before the daemon listens on anything but localhost. Off, the API serves a browser page only from a loopback origin, and only a request addressed to loopback or to this server's own address. |
 | `api_keys` | `[]` | Accepted keys, sent as `Authorization: Bearer <key>` or `X-API-Key: <key>`. Empty with `require_auth = true` refuses every request. |

@@ -122,6 +122,12 @@ It needs the cluster secret and a reachable peer in `join`.
 Routes under `/api/cluster` sit behind the same authentication as every other route.
 Peers send no key, so a node with `require_auth` on refuses their polls.
 
+A node with a secret and without `require_auth` answers another machine on the peer calls of [Authentication](#authentication) and on the health probes only.
+A peer call must then arrive on the encrypted link and carry a valid signature.
+Any other request from another machine answers `403`.
+The address of the connection, or the encrypted link it arrived on, says whether it comes from another machine.
+Clients on other machines need `require_auth` and `api_keys`.
+
 | Route | Request | Answer |
 |---|---|---|
 | `GET /api/cluster/state` | none | What this node publishes: `node_id`, `models` resident, `serves` (what it could load), `load`, `busy`, `lanes`, `devices`, `cards` (bytes each card admits whole), measured rates, `prefix_blocks`, the cost of a layer per model, the bytes its cards carry per model, the round trips it timed to its peers, the tokens of the sequence its resident cache holds per model, and how many of them a kept copy brings back. |

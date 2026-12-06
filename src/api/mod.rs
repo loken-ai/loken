@@ -77,7 +77,7 @@ pub use types::{
 
 // Handlers and client
 pub use handlers::parse_keep_alive;
-pub use handlers::APIServer;
+pub use handlers::{APIServer, PlainListener, RemoteAddr};
 // Humanized validate_request lives in api/handlers/ (field-by-field
 // errors). The earlier api::validator module had a duplicate function
 // with the same name but a less useful "Validation failed: {...}" form;

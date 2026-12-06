@@ -1371,3 +1371,105 @@ async fn a_cluster_without_a_secret_relays_nothing() {
         "the peer was not asked"
     );
 }
+
+/// Status of a GET of `path` on `app` over a connection from `from`, with each of `headers`.
+async fn answer_from(
+    app: &axum::Router,
+    from: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> axum::http::StatusCode {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::builder().uri(path);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let mut request = request.body(axum::body::Body::empty()).unwrap();
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(super::RemoteAddr(
+            from.parse().unwrap(),
+        )));
+    app.clone().oneshot(request).await.unwrap().status()
+}
+
+/// Without a key, a client on another machine is refused on a client route.
+/// Its cluster routes and the health probe still answer, as does a client on this machine.
+/// With a key, the client on another machine is served.
+#[tokio::test]
+async fn without_a_key_only_this_machine_reaches_the_client_routes() {
+    use axum::http::StatusCode;
+    let mut state = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        "/nonexistent-hf-models".to_string(),
+    );
+    state.set_listen_address("0.0.0.0", 11435);
+    let open = state.create_router();
+    let far = "203.0.113.5:40000";
+    assert_eq!(
+        answer_from(&open, far, "/api/version", &[]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_ne!(
+        answer_from(&open, far, "/api/cluster/state", &[]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_ne!(
+        answer_from(&open, far, "/health", &[]).await,
+        StatusCode::FORBIDDEN
+    );
+    for near in ["127.0.0.1:40000", "[::1]:40000", "[::ffff:127.0.0.1]:40000"] {
+        assert_eq!(
+            answer_from(&open, near, "/api/version", &[]).await,
+            StatusCode::OK,
+            "{near}"
+        );
+    }
+
+    state.configure_auth(true, &["the-key".to_string()], &[], 0, 10);
+    let keyed = state.create_router();
+    assert_eq!(
+        answer_from(
+            &keyed,
+            far,
+            "/api/version",
+            &[("authorization", "Bearer the-key")]
+        )
+        .await,
+        StatusCode::OK
+    );
+}
+
+/// Without a key, a request on an encrypted cluster link reaches a cluster route and no client
+/// route.
+#[tokio::test]
+async fn a_sealed_link_reaches_the_cluster_routes_alone_without_a_key() {
+    use tower::ServiceExt;
+    let app = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        "/nonexistent-hf-models".to_string(),
+    )
+    .create_router();
+    let sealed = |path: &'static str| {
+        let mut request = axum::http::Request::builder()
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(crate::distributed::cluster_link::SealedPeer);
+        request
+    };
+    let status = |path: &'static str| {
+        let app = app.clone();
+        async move { app.oneshot(sealed(path)).await.unwrap().status() }
+    };
+    assert_eq!(
+        status("/api/version").await,
+        axum::http::StatusCode::FORBIDDEN
+    );
+    assert_ne!(
+        status("/api/cluster/state").await,
+        axum::http::StatusCode::FORBIDDEN
+    );
+}

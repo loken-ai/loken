@@ -1340,8 +1340,72 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Refuses, when the API takes no key, a request from a page that is not on this machine
-/// and a request addressed to a host name that is not this server's.
+/// The address a connection to the API comes from, recorded on each of its requests.
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteAddr(pub std::net::SocketAddr);
+
+/// The HTTP port of a node without a cluster secret.
+/// Each connection it accepts sends without Nagle's delay, so a streamed token leaves at once.
+pub struct PlainListener(pub tokio::net::TcpListener);
+
+impl axum::serve::Listener for PlainListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, from) = axum::serve::Listener::accept(&mut self.0).await;
+        if let Err(e) = stream.set_nodelay(true) {
+            tracing::debug!("set_nodelay on incoming connection failed: {e:#}");
+        }
+        (stream, from)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        axum::serve::Listener::local_addr(&self.0)
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, PlainListener>>
+    for RemoteAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, PlainListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+impl
+    axum::extract::connect_info::Connected<
+        axum::serve::IncomingStream<'_, crate::distributed::cluster_link::ClusterListener>,
+    > for RemoteAddr
+{
+    fn connect_info(
+        stream: axum::serve::IncomingStream<'_, crate::distributed::cluster_link::ClusterListener>,
+    ) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+/// Whether `req` came from another machine: on a connection from an address other than
+/// loopback, or on an encrypted cluster link.
+/// A request with neither mark was made inside this process.
+fn from_another_machine(req: &axum::extract::Request) -> bool {
+    req.extensions()
+        .get::<crate::distributed::cluster_link::SealedPeer>()
+        .is_some()
+        || req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<RemoteAddr>>()
+            .is_some_and(|&axum::extract::ConnectInfo(RemoteAddr(addr))| {
+                !addr.ip().to_canonical().is_loopback()
+            })
+}
+
+/// Refuses, when the API takes no key:
+/// - a request from another machine, but on a cluster route or a health probe,
+/// - a request from a page that is not on this machine,
+/// - a request addressed to a host name that is not this server's.
+///
+/// A cluster route from another machine passes on to the check of its signature.
 async fn guard_browser(
     axum::extract::State(guard): axum::extract::State<Arc<BrowserGuard>>,
     req: axum::extract::Request,
@@ -1351,12 +1415,20 @@ async fn guard_browser(
     if guard.keyed {
         return next.run(req).await;
     }
+    let path = req.uri().path();
+    let remote_client = from_another_machine(&req)
+        && !is_health_path(path)
+        && !crate::distributed::cluster_auth::is_peer_call(path, req.headers());
     let host = req
         .headers()
         .get(axum::http::header::HOST)
         .map(|h| h.to_str().ok())
         .or_else(|| req.uri().authority().map(|a| Some(a.as_str())));
     let refusal = match host {
+        _ if remote_client => Some(
+            "this server takes no API key and serves the clients of this machine alone; \
+             other machines reach its cluster routes only",
+        ),
         Some(host) if !host.is_some_and(|h| guard.admits_host(h)) => {
             Some("this server does not answer to that host name")
         }

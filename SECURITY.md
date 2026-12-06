@@ -8,6 +8,9 @@ That suits 1 person on 1 machine.
 
 Before the daemon listens on any other address, set `require_auth`, `api_keys` and `rate_limit_per_minute` under `[server]` in `config.toml`.  
 The daemon refuses to start on an address other than loopback without `require_auth` or a `[cluster]` secret.
+With the secret and without `require_auth`, other machines reach only the cluster routes, signed by the secret.
+The client routes then answer connections from this machine alone.
+Serving clients over the network needs `require_auth` and `api_keys`.
 The listening address is the security boundary.
 Inside it, a web page in the user's browser is kept out without a key:
 

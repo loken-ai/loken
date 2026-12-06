@@ -516,22 +516,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Create router
             let router = api_server.create_router();
 
-            // Start server. Disable Nagle on every accepted connection: each
-            // streamed token is a small write, and with Nagle on the kernel can
-            // hold it waiting for the peer's ACK, adding ~1-2 ms/token of
-            // streaming latency for clients that ACK lazily. Go's net/http (what
-            // Ollama uses) sets TCP_NODELAY by default; hyper does not. tap_io
-            // applies it per-connection.
-            use axum::serve::ListenerExt;
+            // Start server. Every accepted connection sends without Nagle's delay, so a
+            // streamed token leaves at once.
             // A non-loopback address was refused above unless a key or a cluster secret
             // protects it.
-            // With the secret alone, the client routes take no key.
+            // With the secret alone, other machines reach the cluster routes only.
             let keyed = config.server.as_ref().is_some_and(|s| s.require_auth);
             if !keyed && loken::config::listen_refusal(host, false, false).is_some() {
                 warn!(
-                    "The API is listening on {host}, reachable beyond this machine, and takes \
-                     no API key: the cluster secret protects the peer routes only. Set \
-                     require_auth = true in [server] to protect the others."
+                    "The API is listening on {host} and takes no API key: other machines reach \
+                     only its cluster routes, signed by the cluster secret, and the client \
+                     routes answer this machine alone. Set require_auth = true with api_keys \
+                     in [server] to serve clients over the network."
                 );
             }
             // The catalogue is read before the port opens, so the first listing, a peer's
@@ -543,6 +539,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             let bound = tokio::net::TcpListener::bind(format!("{host}:{}", port)).await?;
+            // Each request carries the address of its connection, which the API guard reads.
             // A node with a cluster secret takes the encrypted links of its peers on this port.
             // Every other connection reaches the router as before.
             use std::future::IntoFuture;
@@ -559,21 +556,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cluster_link::install_server(server.clone());
                     let listener = cluster_link::ClusterListener::new(bound, server)?;
                     Box::pin(
-                        axum::serve(listener, router)
-                            .with_graceful_shutdown(shutdown_signal())
-                            .into_future(),
+                        axum::serve(
+                            listener,
+                            router.into_make_service_with_connect_info::<loken::api::RemoteAddr>(),
+                        )
+                        .with_graceful_shutdown(shutdown_signal())
+                        .into_future(),
                     )
                 }
                 None => {
-                    let listener = bound.tap_io(|stream| {
-                        if let Err(e) = stream.set_nodelay(true) {
-                            tracing::debug!("set_nodelay on incoming connection failed: {e:#}");
-                        }
-                    });
+                    let listener = loken::api::PlainListener(bound);
                     Box::pin(
-                        axum::serve(listener, router)
-                            .with_graceful_shutdown(shutdown_signal())
-                            .into_future(),
+                        axum::serve(
+                            listener,
+                            router.into_make_service_with_connect_info::<loken::api::RemoteAddr>(),
+                        )
+                        .with_graceful_shutdown(shutdown_signal())
+                        .into_future(),
                     )
                 }
             };
