@@ -993,11 +993,19 @@ mod on_a_card {
 
     /// A mixture with sinks whose first layer sits on card 1 and second layer on card 0 stays
     /// out of the batch worker.
-    /// Served serially, each prompt gives the tokens it gives with every layer on card 0.
+    /// Served serially, each prompt gives, bit for bit, what its 2 layers give loaded apart on
+    /// the same cards, the first one's boundary handed to the second as a pipeline hands it.
+    ///
+    /// Each card is compared with itself: 2 cards of 2 vendors round the same product apart.
+    /// The kernel each card picks is printed with the result.
     #[test]
     #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
     fn a_model_whose_first_layer_sits_on_the_second_card_serves_serially() {
         use crate::inference::engine::model_backend::{GenericBackend, ModelBackend};
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .try_init();
         let Some(_card) = card() else {
             return;
         };
@@ -1020,26 +1028,24 @@ mod on_a_card {
             "the batch worker took a model whose layers sit on 2 cards"
         );
         let mut split = split.0;
-        let mut whole = tiny_model::load_on_card(&path, LAYERS);
+        let mut head = tiny_model::load_share_on_card(&path, LAYERS, 1, 0, 1);
+        let mut tail = tiny_model::load_share_on_card(&path, LAYERS, 0, 1, LAYERS);
         let flat = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let mut worst = 0f32;
+        let mut apart = |tokens: &[u32], at: usize| {
+            let (boundary, ple) = head.segment_head_forward(&ids(tokens), at).unwrap();
+            flat(tail.segment_tail_forward(boundary, ple, at).unwrap())
+        };
         for prompt in prompts() {
-            let mut want = flat(whole.forward(&ids(&prompt), 0).unwrap());
+            let mut want = apart(&prompt, 0);
             let mut got = flat(split.forward(&ids(&prompt), 0).unwrap());
             for step in 0..STEPS {
-                worst = worst.max(share(&want, &got));
-                let (a, b) = (argmax(&want), argmax(&got));
-                assert_eq!(a, b, "step {step} of the split model chose another token");
+                assert_eq!(got, want, "step {step} of the split model");
                 let at = prompt.len() + step;
-                want = flat(whole.forward(&ids(&[a]), at).unwrap());
-                got = flat(split.forward(&ids(&[b]), at).unwrap());
+                let next = argmax(&want);
+                want = apart(&[next], at);
+                got = flat(split.forward(&ids(&[next]), at).unwrap());
             }
         }
-        eprintln!("split against one card: largest logit difference {worst:.3e} of the range");
-        assert!(
-            worst <= SHARE,
-            "the split logits moved by {worst} of their range"
-        );
         tiny_model::remove(&path);
     }
 

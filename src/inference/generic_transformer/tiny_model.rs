@@ -438,6 +438,45 @@ pub(crate) fn load_on_cards(
     )
 }
 
+/// The layers `[from, to)` of the `layers` of the model at `path`, alone on card `card`, as a
+/// node of a pipeline holds its share; its cache unquantised.
+#[cfg(feature = "gpu")]
+pub(crate) fn load_share_on_card(
+    path: &std::path::Path,
+    layers: usize,
+    card: usize,
+    from: usize,
+    to: usize,
+) -> super::GenericHeteroTransformer {
+    use crate::inference::place::layer_executor::{DeviceKind, HeteroPlan, HeteroSegment};
+    let plan = HeteroPlan {
+        segments: vec![HeteroSegment {
+            kind: DeviceKind::Cuda(card),
+            layer_start: from,
+            layer_end: to,
+            free_memory_bytes: 1 << 30,
+        }],
+        tp_cards: None,
+        total_layers: layers,
+        host_experts_from: None,
+        level: Default::default(),
+    };
+    let g = crate::tensor::quantized::gguf_file::open_mapped(path).unwrap();
+    let bytes = g.mmap.clone();
+    let cards = [(card, crate::tensor::Device::new_cuda(card).unwrap())]
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+    super::GenericHeteroTransformer::from_gguf_with_kv_quant(
+        g.content,
+        &bytes[..],
+        &cards,
+        &plan,
+        crate::inference::engine::llm_engine::KvQuant::Off,
+        None,
+    )
+    .unwrap()
+}
+
 /// [`load_on_cards`] with the cache format `kv_quant`.
 #[cfg(feature = "gpu")]
 pub(crate) fn load_on_cards_with_kv(
