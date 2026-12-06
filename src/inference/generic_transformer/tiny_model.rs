@@ -463,6 +463,7 @@ pub(crate) fn load_on_cards_with_kv(
         tp_cards: None,
         total_layers: layers,
         host_experts_from: None,
+        level: Default::default(),
     };
     let g = crate::tensor::quantized::gguf_file::open_mapped(path).unwrap();
     let bytes = g.mmap.clone();

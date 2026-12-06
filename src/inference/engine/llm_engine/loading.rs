@@ -435,14 +435,6 @@ impl LlmEngine {
         let layer_share = self.config.layer_share;
         let quality = self.config.quality;
         let fidelity = self.config.fidelity;
-        #[cfg(test)]
-        let level = crate::inference::generic_transformer::LEVEL_LOCK
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::inference::generic_transformer::set_float_weights(fidelity.float_weights());
-        crate::inference::generic_transformer::set_narrows(fidelity.narrows());
-        #[cfg(test)]
-        drop(level);
         // What the placement reads of the configuration, as the placement preview reads it.
         let ask = self.placement_ask();
         let state_cache = self.state_cache.clone();
@@ -573,7 +565,7 @@ impl LlmEngine {
                 awq,
                 split,
                 file_size,
-            } = placement::open(&model_file, file_size)?;
+            } = placement::open(&model_file, file_size, fidelity)?;
             // The placeholders a spliced vision projector may ask the vocabulary for.
             let vision_vocab: Vec<(&'static str, u32)> =
                 crate::inference::model_facts::vision_placeholders()
@@ -960,10 +952,12 @@ impl LlmEngine {
                                         .collect();
                                     // The plan is over the layers of the share; the model reads
                                     // them by their place in the stack.
-                                    let placed = match layer_share {
+                                    let mut placed = match layer_share {
                                         Some((from, _)) => plan.shifted(from, num_layers),
                                         None => plan.clone(),
                                     };
+                                    // The model is read at the level of this engine.
+                                    placed.level = fidelity;
                                     let mut m = generic_weights.build(
                                         &on_plan,
                                         &placed,

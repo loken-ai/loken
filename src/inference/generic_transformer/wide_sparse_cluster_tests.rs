@@ -336,6 +336,7 @@ fn a_model_with_its_mixers_on_a_card_reports_the_bytes_they_hold_there() {
         tp_cards: None,
         total_layers: layers,
         host_experts_from: None,
+        level: Default::default(),
     };
     let model = super::GenericHeteroTransformer::from_gguf(
         content,

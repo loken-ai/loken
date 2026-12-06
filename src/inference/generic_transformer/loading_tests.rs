@@ -758,6 +758,7 @@ fn gateless_experts_in_host_memory_answer_on_a_card() {
         tp_cards: None,
         total_layers: layers,
         host_experts_from: Some(0),
+        level: Default::default(),
     };
     let cards = HashMap::from([(0, card)]);
     let mut card = build_gguf_placed(&recipe, None, &BTreeMap::new(), &cards, &plan).unwrap();
@@ -894,6 +895,7 @@ fn a_rebuilt_expert_stack_is_named_and_declared() {
         tp_cards: None,
         total_layers: layers,
         host_experts_from: None,
+        level: Default::default(),
     };
     let cards = HashMap::from([(0, card)]);
     let model = build_gguf_placed(&recipe, None, &replaced, &cards, &plan).unwrap();
@@ -1355,8 +1357,9 @@ fn load_checkpoint(tag: &str, ck: Checkpoint) {
     let (native, shards) = awql::checkpoint_shards(&dir).unwrap();
     assert_eq!(native, ck.native, "{tag}: layout");
     let built = (|| {
-        let (header, _) = crate::inference::engine::llm_engine::awq_checkpoint(&dir_str)
-            .map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
+        let (header, _) =
+            crate::inference::engine::llm_engine::awq_checkpoint(&dir_str, Default::default())
+                .map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
         let tag_of = |c: &str| match c {
             "Qwen2ForCausalLM" => "qwen2",
             "Qwen3ForCausalLM" => "qwen3",
@@ -1604,6 +1607,7 @@ fn an_awq_layer_on_a_card_takes_the_configured_cache_format() {
         tp_cards: None,
         total_layers: layers,
         host_experts_from: None,
+        level: Default::default(),
     };
     let cards = HashMap::from([(0, Device::new_cuda(0).unwrap())]);
     for (kv_quant, expected) in [
@@ -1753,8 +1757,6 @@ fn write_gptq(dir: &std::path::Path, twin: &std::path::Path, case: GptqCase) {
 /// projection as the reference's dequantised weights, and gives the logits its float twin gives.
 fn gptq_matches_its_twin(tag: &str, case: GptqCase) {
     use crate::inference::load::awq_loader as awql;
-    // Both loads run at the default level: no test sets another level until they end.
-    let _level = super::LEVEL_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let (dir, twin) = (scratch(tag), scratch(&format!("{tag}_twin")));
     write_gptq(&dir, &twin, case);
     let path = dir.to_string_lossy().to_string();
@@ -1767,7 +1769,7 @@ fn gptq_matches_its_twin(tag: &str, case: GptqCase) {
         let header = awql::synth_gguf_content(&cfg, awql::AwqTensorPresence::default());
         let (_, shards) =
             awql::checkpoint_shards(&dir).map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
-        let ck = DenseCheckpoint::open(&header, &shards, &cfg)?;
+        let ck = DenseCheckpoint::open(&header, &shards, &cfg, Default::default())?;
         let st = unsafe {
             crate::tensor::safetensors::MmapedSafetensors::new(twin.join("model.safetensors"))
         }?;
@@ -3627,8 +3629,9 @@ fn publisher_model(
     assert_eq!(native, p.native, "{tag}: layout");
     let layers = p.recipe.mixers.len();
     let built = (|| {
-        let (header, _) = crate::inference::engine::llm_engine::awq_checkpoint(&dir_str)
-            .map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
+        let (header, _) =
+            crate::inference::engine::llm_engine::awq_checkpoint(&dir_str, Default::default())
+                .map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
         let arch = header
             .metadata
             .get("general.architecture")
@@ -3659,8 +3662,6 @@ fn publisher_model(
 /// The relative distance between the logits of the publisher's checkpoint, loaded as the server
 /// loads one, and of the same weights in the recipe's GGUF file.
 fn publisher_error(tag: &str, p: &Publisher) -> f32 {
-    // Both loads run at the default level: no test sets another level until they end.
-    let _level = super::LEVEL_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let (built, replaced) = publisher_model(tag, p, None);
     let mut model = built.unwrap_or_else(|e| panic!("{tag}: load failed: {e}"));
     let got = assert_runs(tag, &mut model, VOCAB);
@@ -3997,7 +3998,10 @@ fn a_checkpoint_without_tokenizer_json_reads_its_sentencepiece_model() {
     write_stored(&dir.join("model.safetensors"), &files);
     std::fs::write(dir.join("config.json"), &p.config).unwrap();
     std::fs::write(dir.join("tokenizer.model"), spm_model_bytes(&PIECES, true)).unwrap();
-    let header = crate::inference::engine::llm_engine::awq_checkpoint(&dir.to_string_lossy());
+    let header = crate::inference::engine::llm_engine::awq_checkpoint(
+        &dir.to_string_lossy(),
+        Default::default(),
+    );
     let _ = std::fs::remove_dir_all(&dir);
     let (header, _) = header.unwrap_or_else(|e| panic!("the checkpoint is refused: {e}"));
     let tokenizer = crate::inference::engine::llm_engine::build_tokenizer_from_gguf(&header)

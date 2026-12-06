@@ -143,6 +143,7 @@ fn whole_image(kind: DeviceKind, out: &str) {
         tp_cards: None,
         total_layers: cfg.n_layers,
         host_experts_from: None,
+        level: Default::default(),
     };
     let start = Instant::now();
     let pipelines = matches!(kind, DeviceKind::OpenCL(_)).then(|| {

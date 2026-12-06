@@ -380,11 +380,13 @@ fn stored_width(dtype: &str) -> Option<usize> {
 /// `read` gives the stored bytes of a listing.
 /// Only small tensors are read: the state of a 4-bit weight, the row scales and the layout of
 /// an 8-bit one.
-/// A 4-bit projection takes the format [`bnb::four_bit_held`] gives at the level of the load.
+/// A 4-bit projection takes the format [`bnb::four_bit_held`] gives at `level`, the level of the
+/// load.
 /// A checkpoint whose `quantization_config` is not a BitsAndBytes one is returned as listed.
 fn with_bnb<'a>(
     items: Vec<Listed>,
     cfg: &AwqConfigJson,
+    level: crate::inference::engine::llm_engine::Fidelity,
     read: impl Fn(&Listed) -> Option<&'a [u8]>,
 ) -> Result<(Vec<Listed>, BnbProjections)> {
     let quantised = crate::inference::load::hf_config::lookup(&cfg.root, &["quantization_config"])
@@ -397,7 +399,7 @@ fn with_bnb<'a>(
         read(l).ok_or_else(|| Error(format!("{}: its stored bytes do not read", l.name)))
     };
     // The fidelity level of the load decides the format of a 4-bit projection.
-    let narrows = super::loader::narrows();
+    let narrows = level.narrows();
     let mut found = BnbProjections::new();
     for l in &items {
         let Some(stem) = l.name.strip_suffix(".weight") else {
@@ -1351,11 +1353,13 @@ fn listing_of(mapped: &[(Arc<memmap2::Mmap>, Vec<RawTensor>, u64)]) -> Vec<Liste
 /// Bytes the text model's blocks take as stored, and bytes its head takes uploaded as F16 (the
 /// embedding table standing in for an absent head), for a checkpoint's mapped shards. Tensors
 /// of other parts of a composite model (a speech tower) count for neither.
+/// A projection counts in the format it is held in at `level`.
 pub fn text_bytes(
     st: &crate::tensor::safetensors::MmapedSafetensors,
     cfg: &AwqConfigJson,
+    level: crate::inference::engine::llm_engine::Fidelity,
 ) -> Option<(u64, u64)> {
-    text_bytes_under(st, cfg, None, false)
+    text_bytes_under(st, cfg, None, false, level)
 }
 
 /// [`text_bytes`] with the blocks under `layers` when it is given, and the blocks' 16-bit
@@ -1365,6 +1369,7 @@ pub fn text_bytes_under(
     cfg: &AwqConfigJson,
     layers: Option<&str>,
     wide_floats: bool,
+    level: crate::inference::engine::llm_engine::Fidelity,
 ) -> Option<(u64, u64)> {
     let sizes: HashMap<String, usize> = st.byte_sizes().into_iter().collect();
     let items: Vec<Listed> = st
@@ -1390,7 +1395,7 @@ pub fn text_bytes_under(
             })
         })
         .collect();
-    let (items, bnb) = with_bnb(items, cfg, |l| {
+    let (items, bnb) = with_bnb(items, cfg, level, |l| {
         st.stored_bytes(&l.name).ok().map(|(b, _, _)| b)
     })
     .ok()?;
@@ -1713,8 +1718,14 @@ impl DenseCheckpoint {
 
     /// Map `shards` and list their tensors under the loader's names. `base` carries the
     /// metadata the model is configured from; `cfg` the rope scaling the table is computed for.
-    pub fn open(base: &Content, shards: &[String], cfg: &AwqConfigJson) -> Result<Self> {
-        Self::open_under(base, shards, cfg, None)
+    /// The projections are listed in the formats they are held in at `level`.
+    pub fn open(
+        base: &Content,
+        shards: &[String],
+        cfg: &AwqConfigJson,
+        level: crate::inference::engine::llm_engine::Fidelity,
+    ) -> Result<Self> {
+        Self::open_under(base, shards, cfg, None, level)
     }
 
     /// [`Self::open`] with the blocks under `layers` when it is given, in place of the layout's
@@ -1724,6 +1735,7 @@ impl DenseCheckpoint {
         shards: &[String],
         cfg: &AwqConfigJson,
         layers: Option<&str>,
+        level: crate::inference::engine::llm_engine::Fidelity,
     ) -> Result<Self> {
         let mut mapped = Vec::new();
         for path in shards {
@@ -1733,7 +1745,7 @@ impl DenseCheckpoint {
             let (listing, data_start) = read_header(&mmap, path)?;
             mapped.push((Arc::new(mmap), listing, data_start));
         }
-        let (items, bnb) = with_bnb(listing_of(&mapped), cfg, |l| {
+        let (items, bnb) = with_bnb(listing_of(&mapped), cfg, level, |l| {
             let (mmap, _, data_start) = &mapped[l.part];
             let len = l.shape.iter().product::<usize>() * stored_width(&l.dtype)?;
             let at = (data_start + l.start) as usize;
@@ -2290,7 +2302,7 @@ mod tests {
         assert!(!cfg.quantized);
         let shards = vec![root.join("model.safetensors").to_string_lossy().to_string()];
         let header = awql::synth_gguf_content(&cfg, awql::AwqTensorPresence::default());
-        let ck = DenseCheckpoint::open(&header, &shards, &cfg).unwrap();
+        let ck = DenseCheckpoint::open(&header, &shards, &cfg, Default::default()).unwrap();
         let plan = HeteroPlan::calculate_with_kv(cfg.n_layers, 1 << 20, &[], &[], 1.0, 0);
         let mut model =
             crate::inference::generic_transformer::GenericHeteroTransformer::from_dense_checkpoint(
@@ -2414,7 +2426,7 @@ mod tests {
         let cfg = awql::parse_config_json(root.to_str().unwrap()).unwrap();
         let shards = vec![root.join("model.safetensors").to_string_lossy().to_string()];
         let header = awql::synth_gguf_content(&cfg, awql::AwqTensorPresence::default());
-        let ck = DenseCheckpoint::open(&header, &shards, &cfg).unwrap();
+        let ck = DenseCheckpoint::open(&header, &shards, &cfg, Default::default()).unwrap();
         let plan = HeteroPlan::calculate_with_kv(cfg.n_layers, 1 << 20, &[], &[], 1.0, 0);
         let model =
             crate::inference::generic_transformer::GenericHeteroTransformer::from_dense_checkpoint(

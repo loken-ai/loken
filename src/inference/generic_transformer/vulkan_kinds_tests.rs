@@ -229,6 +229,7 @@ fn load_on(path: &std::path::Path, kind: DeviceKind) -> GenericHeteroTransformer
         tp_cards: None,
         total_layers: LAYERS,
         host_experts_from: None,
+        level: Default::default(),
     };
     // A card placement runs on the card the plan names.
     let cards: HashMap<usize, Device> = match kind {

@@ -121,6 +121,7 @@ pub fn whole_on(total_layers: usize, idx: usize, free: u64) -> HeteroPlan {
         }],
         total_layers,
         host_experts_from: None,
+        level: Default::default(),
     }
 }
 
@@ -180,6 +181,7 @@ fn segments_from(counts: &[usize], cards: &[(usize, u64)], total_layers: usize) 
         segments,
         total_layers,
         host_experts_from: None,
+        level: Default::default(),
     }
 }
 

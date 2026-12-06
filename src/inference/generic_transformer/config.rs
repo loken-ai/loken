@@ -480,6 +480,8 @@ pub struct GenericTransformerConfig {
     /// Q8 -> also maintain a Q8KvCache alongside so the decode-path (seq=1)
     /// attention can run against Q8 K/V. Prefill stays on the F16 cache.
     pub kv_quant: crate::inference::engine::llm_engine::KvQuant,
+    /// The fidelity level the model is loaded at: the width its caches and float weights keep.
+    pub level: crate::inference::engine::llm_engine::Fidelity,
     /// Preallocation size for the Q8 KV cache (K+V per layer per kv-head
     /// at max_q8_seq_len x head_dim bytes). Defaults to 8192 - call
     /// `with_max_q8_seq_len` at config construction to raise for long-ctx.
@@ -973,6 +975,7 @@ impl GenericTransformerConfig {
             max_alibi_bias,
             flags,
             kv_quant: crate::inference::engine::llm_engine::KvQuant::Off,
+            level: Default::default(),
             max_q8_seq_len: 8192,
         })
     }

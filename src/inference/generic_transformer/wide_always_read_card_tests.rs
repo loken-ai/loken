@@ -88,6 +88,7 @@ pub(super) fn on_card() -> GenericHeteroTransformer {
         tp_cards: None,
         total_layers: layers,
         host_experts_from: None,
+        level: Default::default(),
     };
     GenericHeteroTransformer::from_gguf(content, &mmap[..], &HashMap::new(), &plan).unwrap()
 }
@@ -455,6 +456,7 @@ fn nothing_is_lent_or_dropped_at_the_working_window() {
         tp_cards: None,
         total_layers: layers,
         host_experts_from: None,
+        level: Default::default(),
     };
     let per_layer = |model: &GenericHeteroTransformer, tokens: usize| {
         model

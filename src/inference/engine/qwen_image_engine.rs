@@ -1074,6 +1074,7 @@ mod tests {
             }],
             total_layers: n,
             host_experts_from: None,
+            level: Default::default(),
         };
         let enc_layers = crate::inference::load::shapes::Shapes::read(&[&enc])
             .and_then(|s| s.meta_usize("block_count"))

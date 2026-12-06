@@ -215,6 +215,7 @@ mod tests {
             tp_cards: None,
             total_layers,
             host_experts_from,
+            level: Default::default(),
         }
     }
 

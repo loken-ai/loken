@@ -452,6 +452,7 @@ fn codec_layers(
     let holding = Holding {
         blocks: Some(&blocks),
         wide_floats: true,
+        ..Default::default()
     };
     let held = class_load::class_demand_held(&root, &shards, class, 0, holding)?
         .held_rows
@@ -659,6 +660,7 @@ fn flow_layers(
         Holding {
             blocks: None,
             wide_floats: true,
+            ..Default::default()
         },
     )?;
     Ok((loaded.model, loaded.context))
@@ -1821,6 +1823,7 @@ mod flow_tests {
         let holding = Holding {
             blocks: None,
             wide_floats: true,
+            ..Default::default()
         };
         let demand = class_load::class_demand_held(&root, &shards, FLOW_CLASS, 0, holding).unwrap();
         let held = demand.rows_on(Rows::UpTo(rows), cards, |_| None);

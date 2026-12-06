@@ -101,10 +101,10 @@ impl GenericWeights<'_> {
                 // tensors are mapped under the names the loader asks for.
                 let cfg = awql::parse_config_json(dir)
                     .map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
-                let (header, _) =
-                    awq_checkpoint(dir).map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
+                let (header, _) = awq_checkpoint(dir, plan.level)
+                    .map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
                 let ck = crate::inference::generic_transformer::DenseCheckpoint::open(
-                    &header, shards, &cfg,
+                    &header, shards, &cfg, plan.level,
                 )?;
                 GenericHeteroTransformer::from_dense_checkpoint(
                     &ck,
@@ -163,11 +163,13 @@ impl GenericWeights<'_> {
     ///
     /// With `share`, the layers `[from, to)` of a stack of `layers`: the blocks of those layers
     /// alone, and the head only when the share ends the stack.
+    /// The projections count in the formats they are held in at `level`.
     pub(super) fn block_and_head_bytes(
         &self,
         content: &gguf_file::Content,
         share: Option<(usize, usize)>,
         layers: usize,
+        level: crate::inference::engine::llm_engine::Fidelity,
     ) -> Option<(u64, u64)> {
         let in_share = |name: &str| -> bool {
             let Some((from, to)) = share else {
@@ -207,7 +209,7 @@ impl GenericWeights<'_> {
                     unsafe { crate::tensor::safetensors::MmapedSafetensors::multi(shards) }.ok()?;
                 let cfg = crate::inference::load::awq_loader::parse_config_json(dir).ok()?;
                 let (block_bytes, head_bytes) =
-                    crate::inference::generic_transformer::text_bytes(&st, &cfg)?;
+                    crate::inference::generic_transformer::text_bytes(&st, &cfg, level)?;
                 // The dense reader counts the norms and the like; the packed projections of a
                 // quantised block (weights, zero points, scales) are stored under their own
                 // names and are most of what the block holds.
@@ -262,7 +264,11 @@ pub(crate) fn spm_vocabulary(model: &[u8]) -> Vec<(String, gguf_file::Value)> {
 /// An AWQ checkpoint described as the header the loading route reads: its config, its
 /// tokenizer, its end-of-sequence ids and its declared context, beside the shards that
 /// carry the layers.
-pub(crate) fn awq_checkpoint(dir: &str) -> AnyResult<(gguf_file::Content, Vec<String>)> {
+/// Its projections are listed in the formats they are held in at `level`.
+pub(crate) fn awq_checkpoint(
+    dir: &str,
+    level: crate::inference::engine::llm_engine::Fidelity,
+) -> AnyResult<(gguf_file::Content, Vec<String>)> {
     use crate::inference::load::awq_loader as awql;
     let cfg = awql::parse_config_json(dir)?;
     let (_, shards) = awql::checkpoint_shards(std::path::Path::new(dir))?;
@@ -340,9 +346,10 @@ pub(crate) fn awq_checkpoint(dir: &str) -> AnyResult<(gguf_file::Content, Vec<St
     // A dense checkpoint's header lists the tensors the loader will read, so what placement and
     // the cache decide from them (the experts, the sinks, which blocks attend) is the model's.
     if !cfg.quantized {
-        let ck =
-            crate::inference::generic_transformer::DenseCheckpoint::open(&content, &shards, &cfg)
-                .map_err(|e| anyhow!(e.to_string()))?;
+        let ck = crate::inference::generic_transformer::DenseCheckpoint::open(
+            &content, &shards, &cfg, level,
+        )
+        .map_err(|e| anyhow!(e.to_string()))?;
         content = ck.content;
     }
     Ok((content, shards))
@@ -2327,9 +2334,13 @@ mod tower_tests {
         let cfg = awql::parse_config_json(root.to_str().unwrap()).unwrap();
         let shards = vec![root.join("model.safetensors").to_string_lossy().to_string()];
         let header = awql::synth_gguf_content(&cfg, awql::AwqTensorPresence::default());
-        let ck =
-            crate::inference::generic_transformer::DenseCheckpoint::open(&header, &shards, &cfg)
-                .unwrap();
+        let ck = crate::inference::generic_transformer::DenseCheckpoint::open(
+            &header,
+            &shards,
+            &cfg,
+            Default::default(),
+        )
+        .unwrap();
         let plan = crate::inference::place::layer_executor::HeteroPlan::calculate_with_kv(
             cfg.n_layers,
             1 << 20,

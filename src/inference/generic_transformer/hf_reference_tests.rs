@@ -104,6 +104,16 @@ fn load_files_on(
     files: &[&str],
     cards: &HashMap<usize, Device>,
 ) -> GenericHeteroTransformer {
+    load_files_at(name, files, cards, Default::default())
+}
+
+/// [`load_files_on`] at the fidelity level `level`.
+fn load_files_at(
+    name: &str,
+    files: &[&str],
+    cards: &HashMap<usize, Device>,
+    level: crate::inference::engine::llm_engine::Fidelity,
+) -> GenericHeteroTransformer {
     use crate::inference::load::awq_loader as awql;
     let src = vectors_root().join(name);
     let dir = scratch(name);
@@ -120,9 +130,12 @@ fn load_files_on(
         let layers = awql::parse_config_json(&dir_str)
             .map_err(|e| crate::tensor::Error::msg(e.to_string()))?
             .n_layers;
-        let plan = match cards.is_empty() {
-            true => host_plan(layers),
-            false => HeteroPlan::forced_gpu(layers, layers, 0),
+        let plan = HeteroPlan {
+            level,
+            ..match cards.is_empty() {
+                true => host_plan(layers),
+                false => HeteroPlan::forced_gpu(layers, layers, 0),
+            }
         };
         GenericWeights::Awq {
             dir: &dir_str,
@@ -649,19 +662,12 @@ fn load_at_level(
     cards: &HashMap<usize, Device>,
     narrows: bool,
 ) -> GenericHeteroTransformer {
-    use crate::inference::engine::llm_engine::FloatWeights;
-    use crate::inference::generic_transformer::{set_float_weights, set_narrows};
-    let _level = crate::inference::generic_transformer::LEVEL_LOCK
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
-    set_float_weights(FloatWeights::AsStored);
-    set_narrows(narrows);
-    let model = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        load_files_on(name, COMPOSITE, cards)
-    }));
-    set_narrows(true);
-    set_float_weights(FloatWeights::ByPlan);
-    model.unwrap_or_else(|e| std::panic::resume_unwind(e))
+    use crate::inference::engine::llm_engine::Fidelity;
+    let level = match narrows {
+        true => Fidelity::Balanced,
+        false => Fidelity::Reference,
+    };
+    load_files_at(name, COMPOSITE, cards, level)
 }
 
 /// The dtypes of the caches the card layers of the folder's model hold after its prompt and 1

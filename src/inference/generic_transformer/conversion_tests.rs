@@ -757,6 +757,7 @@ fn a_float_checkpoint_on_vulkan_runs_as_stored() {
             tp_cards: None,
             total_layers: BLOCKS,
             host_experts_from: None,
+            level: Default::default(),
         };
         for dtype in FLOAT_FORMATS {
             let what = format!("vulkan {} {}", d.name, dtype.gguf_name());

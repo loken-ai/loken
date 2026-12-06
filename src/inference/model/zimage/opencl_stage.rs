@@ -47,6 +47,7 @@ fn plan(kind: DeviceKind, layers: usize) -> HeteroPlan {
         tp_cards: None,
         total_layers: layers,
         host_experts_from: None,
+        level: Default::default(),
     }
 }
 

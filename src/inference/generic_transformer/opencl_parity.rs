@@ -33,6 +33,7 @@ impl Fixture {
             tp_cards: None,
             total_layers: self.n_layers,
             host_experts_from: None,
+            level: Default::default(),
         }
     }
 }

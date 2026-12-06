@@ -217,6 +217,7 @@ impl Toy {
             Holding {
                 blocks: self.sp.under,
                 wide_floats: false,
+                ..Default::default()
             },
         )
         .unwrap()

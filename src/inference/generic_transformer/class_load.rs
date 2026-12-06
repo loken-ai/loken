@@ -98,6 +98,8 @@ pub struct Holding<'a> {
     pub blocks: Option<&'a str>,
     /// A card holds the stored 16-bit float weights at F32, as the host does.
     pub wide_floats: bool,
+    /// The fidelity level the transformer is held at.
+    pub level: crate::inference::engine::llm_engine::Fidelity,
 }
 
 /// The transformer of `class` in the checkpoint at `dir`, its cache holding `rows`, placed on
@@ -170,14 +172,14 @@ fn demand_of(
     holding: Holding<'_>,
 ) -> Result<ClassDemand> {
     let (block_bytes, head_bytes) =
-        super::dense::text_bytes_under(st, cfg, holding.blocks, holding.wide_floats)
+        super::dense::text_bytes_under(st, cfg, holding.blocks, holding.wide_floats, holding.level)
             .ok_or_else(|| Error::msg(format!("{class}: no tensor layout reads the checkpoint")))?;
     let head_dim = cfg.head_dim.unwrap_or(cfg.hidden_size / cfg.n_head.max(1));
     // An unquantised cache holds F16 keys and values on a card for an architecture that
     // keeps its cache unquantised where the level narrows it, and F32 otherwise.
     let width = match crate::inference::model_facts::facts_or_default(&cfg.gguf_arch)
         .quantized_kv_degrades
-        && super::loader::narrows()
+        && holding.level.narrows()
     {
         true => std::mem::size_of::<half::f16>(),
         false => std::mem::size_of::<f32>(),
@@ -244,7 +246,8 @@ pub fn load_class_held(
         format!("{arch}.vocab_size"),
         Value::U32(cfg.vocab_size as u32),
     );
-    let mut ck = super::DenseCheckpoint::open_under(&header, shards, &cfg, holding.blocks)?;
+    let mut ck =
+        super::DenseCheckpoint::open_under(&header, shards, &cfg, holding.blocks, holding.level)?;
     ck.wide_floats = holding.wide_floats;
     let layers = cfg.n_layers;
     ladder::load_on(

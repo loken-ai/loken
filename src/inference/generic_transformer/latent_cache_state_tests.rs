@@ -283,7 +283,6 @@ fn a_latent_layer_is_stored_with_its_rows_or_its_source() {
 #[test]
 fn a_restored_latent_cache_reads_on_like_a_cold_read() {
     // Every model loads at the default level: no test sets another level until this one ends.
-    let _level = LEVEL_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tokens = prompt(40);
     for v in VARIANTS {
         // The whole prompt in 1 forward.
@@ -355,7 +354,6 @@ fn a_restored_latent_cache_reads_on_like_a_cold_read() {
 #[test]
 fn a_stored_latent_cache_restores_through_the_store() {
     // Every model loads at the default level: no test sets another level until this one ends.
-    let _level = LEVEL_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tokens = prompt(60);
     let (first, second) = (&tokens[..37], &tokens[..]);
     for v in VARIANTS {

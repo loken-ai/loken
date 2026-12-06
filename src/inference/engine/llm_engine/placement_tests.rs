@@ -367,7 +367,7 @@ fn a_layer_accelerator_is_refused_from_the_header() {
     use crate::inference::place::layer_executor::DeviceKind;
     let path = tiny_model::write("header-refusal", 2);
     let len = std::fs::metadata(&path).unwrap().len();
-    let opened = super::placement::open(&path, len).unwrap();
+    let opened = super::placement::open(&path, len, Default::default()).unwrap();
     let refused = |kind| accelerator_refusal(kind, &opened.content, "llama");
     assert_eq!(refused(DeviceKind::Cuda(0)), None);
     assert_eq!(refused(DeviceKind::Cpu), None);

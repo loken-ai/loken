@@ -2276,42 +2276,6 @@ const REQUANT_LADDER: [crate::tensor::quantized::GgmlDType; 2] = [
 
 use crate::inference::engine::llm_engine::FloatWeights;
 
-/// The format float projections are held in at the next loads, set from the configuration's
-/// fidelity level before each load; by the plan until set.
-static FLOAT_WEIGHTS: std::sync::Mutex<FloatWeights> = std::sync::Mutex::new(FloatWeights::ByPlan);
-
-/// Name the format float projections are held in at the next loads.
-pub fn set_float_weights(choice: FloatWeights) {
-    *FLOAT_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()) = choice;
-}
-
-fn float_weights() -> FloatWeights {
-    *FLOAT_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Whether the next loads may hold values narrower than the model computes them.
-/// It is set from the configuration's fidelity level before each load.
-/// It allows them until set.
-static NARROWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Say whether the next loads may hold values narrower than the model computes them.
-/// A half matrix over several rows on a card reads the rows in its own format where it does.
-pub fn set_narrows(allowed: bool) {
-    NARROWS.store(allowed, std::sync::atomic::Ordering::Relaxed);
-    crate::tensor::quantized::set_half_rows(allowed);
-}
-
-/// Serialises the tests that set the level of the next loads.
-/// A test that loads at a level of its own holds it for writing until its load ends.
-/// An engine load holds it for reading while it sets the configured level.
-#[cfg(test)]
-pub(crate) static LEVEL_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-/// Whether the next loads may hold values narrower than the model computes them.
-pub(crate) fn narrows() -> bool {
-    NARROWS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// The float head `qt` held on `dev` in its stored format: F32, F16 or BF16.
 fn stored_float_head(
     qt: &crate::tensor::quantized::QTensor,
@@ -3921,7 +3885,7 @@ fn build_generic_layer(
             crate::inference::engine::llm_engine::KvQuant::Off
         ),
         // A load that keeps values at the model's width keeps no F16 store on the host.
-        host_f16_kv: narrows(),
+        host_f16_kv: config.level.narrows(),
         cpu_f16_kv: None,
         cpu_decode_arena: None,
         cpu_norm_cache: None,
@@ -3958,7 +3922,7 @@ fn build_generic_layer(
                 || has_sinks)
                 && matches!(config.kv_quant, KvQuant::Off)
                 && device.is_cuda()
-                && narrows()
+                && config.level.narrows()
         },
         padded_mask: None,
         graph_q_buffer: None,
@@ -4652,7 +4616,7 @@ fn build_awq_layer(
             crate::inference::engine::llm_engine::KvQuant::Off
         ),
         // A load that keeps values at the model's width keeps no F16 store on the host.
-        host_f16_kv: narrows(),
+        host_f16_kv: config.level.narrows(),
         cpu_f16_kv: None,
         cpu_decode_arena: None,
         cpu_norm_cache: None,
@@ -5026,6 +4990,7 @@ impl GenericHeteroTransformer {
 
         let mut cfg = GenericTransformerConfig::from_gguf(content, &arch)?;
         cfg.kv_quant = kv_quant;
+        cfg.level = plan.level;
         // The rows of a dense checkpoint pair each rotary lane with the one half a head away;
         // adjacent pairing belongs to GGUF files, whose converter reorders the rows of the
         // architectures that use it.
@@ -5055,7 +5020,7 @@ impl GenericHeteroTransformer {
         }
         let weights = CheckpointWeights::of(content);
         cfg.flags.float_format = float_projection_format(
-            float_weights(),
+            plan.level.float_weights(),
             plan,
             &weights,
             crate::inference::place::layer_executor::host_spill_budget_bytes(),
@@ -5063,7 +5028,7 @@ impl GenericHeteroTransformer {
         // A float checkpoint kept as stored names the format its built layers run in, once built.
         let kept_float = weights.float.filter(|_| cfg.flags.float_format.is_none());
         if let Some(stored) = weights.float {
-            match (cfg.flags.float_format, float_weights()) {
+            match (cfg.flags.float_format, plan.level.float_weights()) {
                 (None, _) => {}
                 (Some(run), choice) => info!(
                     "float projections run as {} (feed-forward output {}): stored {} {}",
@@ -6726,7 +6691,7 @@ impl GenericHeteroTransformer {
                 // An output mixer's float head is held on the card as stored.
                 // The eager decode and the recorded step take the same product from it, no
                 // farther from the exact one than the host copy.
-                let head = if dense && (!narrows() || config.hyper.is_some()) {
+                let head = if dense && (!plan.level.narrows() || config.hyper.is_some()) {
                     let qt = source.read(output_weight_name, &Device::Cpu)?;
                     info!(
                         "  Output projection runs as stored on the card: {}",
@@ -7295,6 +7260,7 @@ impl GenericHeteroTransformer {
         let arch = cfgj.gguf_arch.clone();
         let mut config = GenericTransformerConfig::from_gguf(&content, &arch)?;
         config.kv_quant = kv_quant;
+        config.level = plan.level;
         if let Some(m) = max_kv_seq_len {
             config.max_q8_seq_len = m;
         }
@@ -7503,7 +7469,7 @@ impl GenericHeteroTransformer {
         };
         // A load that keeps values at the model's width holds the head as stored on the card.
         let (output_proj_cuda, output_proj_cuda_qmm, output_proj_dev) = match card_head {
-            true if !narrows() => (
+            true if !plan.level.narrows() => (
                 None,
                 Some(stored_float_head_tensor(&head_stored, &device)?),
                 Some(device.clone()),
@@ -7938,6 +7904,7 @@ mod split_tests {
             tp_cards: None,
             total_layers: 4,
             host_experts_from: None,
+            level: Default::default(),
         };
         let cards = plan(vec![seg(DeviceKind::Cuda(0), 0, 4)]);
         let split = plan(vec![
@@ -8000,6 +7967,7 @@ mod split_tests {
             tp_cards: None,
             total_layers: 4,
             host_experts_from: None,
+            level: Default::default(),
         };
         let bf16 = CheckpointWeights {
             float: Some(GgmlDType::BF16),
@@ -8051,6 +8019,7 @@ mod split_tests {
             tp_cards: None,
             total_layers: 4,
             host_experts_from: None,
+            level: Default::default(),
         };
         let cards = plan(vec![seg(DeviceKind::Cuda(0), 0, 4)]);
         let split = plan(vec![

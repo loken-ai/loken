@@ -129,9 +129,10 @@ impl DenseSource {
                 "{path}: a quantised checkpoint is converted from its dense weights only"
             )));
         }
-        let (header, shards) = crate::inference::engine::llm_engine::awq_checkpoint(&path)
-            .map_err(|e| Error::msg(e.to_string()))?;
-        let ck = DenseCheckpoint::open(&header, &shards, &cfg)?;
+        let (header, shards) =
+            crate::inference::engine::llm_engine::awq_checkpoint(&path, Default::default())
+                .map_err(|e| Error::msg(e.to_string()))?;
+        let ck = DenseCheckpoint::open(&header, &shards, &cfg, Default::default())?;
         let refusal = if !ck.has_head {
             Some("its class has no output head")
         } else if !ck.has_token_table {

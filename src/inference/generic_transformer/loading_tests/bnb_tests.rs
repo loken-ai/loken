@@ -8,9 +8,7 @@ use super::{
     assert_runs, host_plan, scratch, stored, values, write_stored, Checkpoint, Stored, VOCAB,
 };
 use crate::inference::engine::llm_engine::{Fidelity, GenericWeights, KvQuant};
-use crate::inference::generic_transformer::{
-    set_float_weights, set_narrows, DenseCheckpoint, LEVEL_LOCK,
-};
+use crate::inference::generic_transformer::DenseCheckpoint;
 use crate::inference::load::bnb;
 use crate::tensor::quantized::GgmlDType;
 use crate::tensor::Device;
@@ -76,21 +74,6 @@ impl BnbCase {
             Self::FourBit { dtype, .. } => dtype,
             Self::EightBit => GgmlDType::Q8_0,
         }
-    }
-}
-
-/// Sets the level of the next loads, as the engine sets it from the configuration.
-fn set_level(level: Fidelity) {
-    set_float_weights(level.float_weights());
-    set_narrows(level.narrows());
-}
-
-/// Gives the next loads the default level back when a test ends, its panics included.
-struct DefaultLevel;
-
-impl Drop for DefaultLevel {
-    fn drop(&mut self) {
-        set_level(Fidelity::default());
     }
 }
 
@@ -307,17 +290,18 @@ fn write_bnb(dir: &std::path::Path, twin: &std::path::Path, case: BnbCase) {
     }
 }
 
-/// The blocks a checkpoint weighs for placement, and the bytes its blocks take as the loader
-/// lists them, read at the level set.
+/// The blocks a checkpoint weighs for placement at `level`, and the bytes its blocks take as
+/// the loader lists them.
 fn weighed_blocks(
     dir: &std::path::Path,
     cfg: &crate::inference::load::awq_loader::AwqConfigJson,
     ck: &DenseCheckpoint,
+    level: Fidelity,
 ) -> crate::tensor::Result<(u64, u64)> {
     let st = unsafe {
         crate::tensor::safetensors::MmapedSafetensors::new(dir.join("model.safetensors"))
     }?;
-    let (weighed, _) = crate::inference::generic_transformer::text_bytes(&st, cfg)
+    let (weighed, _) = crate::inference::generic_transformer::text_bytes(&st, cfg, level)
         .expect("the blocks are weighed");
     let listed = ck
         .content
@@ -338,8 +322,6 @@ fn weighed_blocks(
 /// The logits stay near those of the float twin loaded at `reference`.
 fn bnb_matches_its_twin(tag: &str, case: BnbCase, level: Fidelity) {
     use crate::inference::load::awq_loader as awql;
-    let _level = LEVEL_LOCK.write().unwrap_or_else(|e| e.into_inner());
-    let _restore = DefaultLevel;
     let (dir, twin) = (scratch(tag), scratch(&format!("{tag}_twin")));
     write_bnb(&dir, &twin, case);
     let path = dir.to_string_lossy().to_string();
@@ -352,13 +334,11 @@ fn bnb_matches_its_twin(tag: &str, case: BnbCase, level: Fidelity) {
         let header = awql::synth_gguf_content(&cfg, awql::AwqTensorPresence::default());
         let (_, shards) =
             awql::checkpoint_shards(&dir).map_err(|e| crate::tensor::Error::msg(e.to_string()))?;
-        set_level(Fidelity::Reference);
-        let exact = DenseCheckpoint::open(&header, &shards, &cfg)?;
-        let (exact_blocks, _) = weighed_blocks(&dir, &cfg, &exact)?;
-        set_level(level);
-        let ck = DenseCheckpoint::open(&header, &shards, &cfg)?;
+        let exact = DenseCheckpoint::open(&header, &shards, &cfg, Fidelity::Reference)?;
+        let (exact_blocks, _) = weighed_blocks(&dir, &cfg, &exact, Fidelity::Reference)?;
+        let ck = DenseCheckpoint::open(&header, &shards, &cfg, level)?;
         // What placement weighs is the projections as held at the level of the load.
-        let (blocks, listed) = weighed_blocks(&dir, &cfg, &ck)?;
+        let (blocks, listed) = weighed_blocks(&dir, &cfg, &ck, level)?;
         assert_eq!(blocks, listed, "{tag}: placement weighs the blocks as held");
         if narrowed {
             assert!(
@@ -425,7 +405,6 @@ fn bnb_matches_its_twin(tag: &str, case: BnbCase, level: Fidelity) {
     let built: Vec<_> = [(&path, level), (&twin_path, Fidelity::Reference)]
         .into_iter()
         .map(|(p, at)| {
-            set_level(at);
             let (_, shards) = awql::checkpoint_shards(std::path::Path::new(p)).unwrap();
             GenericWeights::Awq {
                 dir: p.as_str(),
@@ -433,7 +412,10 @@ fn bnb_matches_its_twin(tag: &str, case: BnbCase, level: Fidelity) {
             }
             .build(
                 &HashMap::new(),
-                &host_plan(2),
+                &crate::inference::place::layer_executor::HeteroPlan {
+                    level: at,
+                    ..host_plan(2)
+                },
                 KvQuant::Off,
                 None,
                 false,
@@ -490,4 +472,74 @@ bnb_loads! {
     bnb_fp4_f16_balanced_loads_in_4_bits: BnbCase::FourBit { nf4: false, dtype: GgmlDType::F16, nested: false }, Fidelity::Balanced;
     bnb_fp4_f16_fast_loads_in_4_bits: BnbCase::FourBit { nf4: false, dtype: GgmlDType::F16, nested: false }, Fidelity::Fast;
     bnb_int8_balanced_loads_as_its_reference: BnbCase::EightBit, Fidelity::Balanced;
+}
+
+/// 2 loads of one checkpoint at 2 levels in one process each give the logits the same load gives
+/// alone, whether they load at once or one after the other: a load reads the weights at its own
+/// level.
+#[test]
+fn two_loads_at_two_levels_each_keep_their_own() {
+    use crate::inference::load::awq_loader as awql;
+    use crate::inference::place::layer_executor::HeteroPlan;
+    let case = BnbCase::FourBit {
+        nf4: true,
+        dtype: GgmlDType::BF16,
+        nested: false,
+    };
+    let (dir, twin) = (scratch("two_levels"), scratch("two_levels_twin"));
+    write_bnb(&dir, &twin, case);
+    let path = dir.to_string_lossy().to_string();
+    let (_, shards) = awql::checkpoint_shards(&dir).unwrap();
+    let load = |level: Fidelity| {
+        GenericWeights::Awq {
+            dir: path.as_str(),
+            shards: &shards,
+        }
+        .build(
+            &HashMap::new(),
+            &HeteroPlan {
+                level,
+                ..host_plan(2)
+            },
+            KvQuant::Off,
+            None,
+            false,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("a load at {level:?}: {e}"))
+    };
+    let levels = [Fidelity::Balanced, Fidelity::Reference];
+    let alone: Vec<Vec<f32>> = levels
+        .iter()
+        .map(|&level| assert_runs("alone", &mut load(level), VOCAB))
+        .collect();
+    assert_ne!(
+        alone[0], alone[1],
+        "the 2 levels hold the 4-bit projections in 2 formats"
+    );
+    // Both loads start together on threads of their own, and run once both are loaded.
+    let barrier = std::sync::Barrier::new(levels.len());
+    let at_once: Vec<Vec<f32>> = std::thread::scope(|s| {
+        let (load, barrier) = (&load, &barrier);
+        let runs: Vec<_> = levels
+            .iter()
+            .map(|&level| {
+                s.spawn(move || {
+                    barrier.wait();
+                    let mut model = load(level);
+                    barrier.wait();
+                    assert_runs("at once", &mut model, VOCAB)
+                })
+            })
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    assert_eq!(at_once, alone, "loads made at once");
+    // One load after the other, the first run after the second load.
+    let mut first = load(levels[0]);
+    let mut second = load(levels[1]);
+    assert_eq!(assert_runs("second", &mut second, VOCAB), alone[1]);
+    assert_eq!(assert_runs("first", &mut first, VOCAB), alone[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&twin);
 }

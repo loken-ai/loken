@@ -1104,6 +1104,7 @@ fn a_card_outside_the_plan_gets_a_room_and_lends_nothing() {
         tp_cards: None,
         total_layers: layers,
         host_experts_from: None,
+        level: Default::default(),
     };
     let cache = model
         .wide_sparse

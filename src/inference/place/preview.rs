@@ -496,6 +496,7 @@ mod tests {
             tp_cards: None,
             total_layers: 4,
             host_experts_from: None,
+            level: Default::default(),
         };
         let d = demand();
         let p = build(facts(&plan, &d), |k| match k {
@@ -522,6 +523,7 @@ mod tests {
             tp_cards: None,
             total_layers: 4,
             host_experts_from: Some(2),
+            level: Default::default(),
         };
         let d = demand();
         let per_layer = [(40, 60), (40, 60), (40, 60), (40, 60)];
@@ -544,6 +546,7 @@ mod tests {
             tp_cards: None,
             total_layers: 4,
             host_experts_from: Some(0),
+            level: Default::default(),
         };
         let d = demand();
         let per_layer = [(40, 60), (40, 60), (40, 60), (40, 60)];
@@ -568,6 +571,7 @@ mod tests {
             tp_cards: None,
             total_layers: 4,
             host_experts_from: Some(0),
+            level: Default::default(),
         };
         let d = demand();
         let p = build(
@@ -587,6 +591,7 @@ mod tests {
             tp_cards: None,
             total_layers: 4,
             host_experts_from: None,
+            level: Default::default(),
         };
         // The block bytes are the token mixers the plan puts on the card.
         let d = Demand {
@@ -614,6 +619,7 @@ mod tests {
             tp_cards: None,
             total_layers: 4,
             host_experts_from: None,
+            level: Default::default(),
         };
         let d = demand();
         let p = build(facts(&plan, &d), |_| Some(100));
@@ -642,6 +648,7 @@ mod tests {
             ]),
             total_layers: 4,
             host_experts_from: None,
+            level: Default::default(),
         };
         let d = demand();
         let p = build(facts(&plan, &d), |_| None);
@@ -661,6 +668,7 @@ mod tests {
             tp_cards: None,
             total_layers: 4,
             host_experts_from: None,
+            level: Default::default(),
         };
         let d = demand();
         let table = build(facts(&plan, &d), |_| None).table();
@@ -677,6 +685,7 @@ mod tests {
             tp_cards: None,
             total_layers: 4,
             host_experts_from: None,
+            level: Default::default(),
         };
         let d = demand();
         let p = build(facts(&plan, &d), |_| None);

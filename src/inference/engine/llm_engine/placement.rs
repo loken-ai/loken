@@ -457,7 +457,7 @@ fn with_placement<T>(
         awq,
         split,
         file_size,
-    } = open(model_file, file_len)?;
+    } = open(model_file, file_len, ask.fidelity)?;
     let weights = generic_weights(&mmap, &awq, &split);
     let arch = get_gguf_string(&content, "general.architecture").unwrap_or_default();
     let dims = ModelDims::read(&content, &arch);
@@ -698,12 +698,17 @@ pub(crate) struct Opened {
 
 /// Opens `model_file`, `file_len` bytes on disk, and reads its header.
 /// Only the header's pages are read.
-pub(crate) fn open(model_file: &std::path::Path, file_len: u64) -> AnyResult<Opened> {
+/// A checkpoint's projections are listed in the formats they are held in at `level`.
+pub(crate) fn open(
+    model_file: &std::path::Path,
+    file_len: u64,
+    level: crate::inference::engine::llm_engine::Fidelity,
+) -> AnyResult<Opened> {
     // --- 0. AWQ (HF safetensors) ---
     // Its layers come from the shards; its header is synthesised from the checkpoint's
     // config, and from there it takes the same route as a GGUF file.
     let awq = resolve_awq_dir(&model_file.to_string_lossy())
-        .map(|dir| awq_checkpoint(&dir).map(|(content, shards)| (dir, content, shards)))
+        .map(|dir| awq_checkpoint(&dir, level).map(|(content, shards)| (dir, content, shards)))
         .transpose()?;
 
     // --- 1. Parse GGUF header via mmap ---
@@ -1237,7 +1242,7 @@ pub(crate) fn plan(
     let (block_bytes, head_bytes) = match &card_mixers {
         Some(mixers) => (mixers.total(), 0),
         None => generic_weights
-            .block_and_head_bytes(content, layer_share, num_layers)
+            .block_and_head_bytes(content, layer_share, num_layers, ask.fidelity)
             .unwrap_or((file_size, 0)),
     };
     // The adapters a request may select sit beside the layers they correct.

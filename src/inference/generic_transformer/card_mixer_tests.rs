@@ -75,6 +75,7 @@ fn on_card(g: MappedGguf, layers: usize) -> GenericHeteroTransformer {
         tp_cards: None,
         total_layers: layers,
         host_experts_from: None,
+        level: Default::default(),
     };
     GenericHeteroTransformer::from_gguf(content, &mmap[..], &HashMap::new(), &plan).unwrap()
 }

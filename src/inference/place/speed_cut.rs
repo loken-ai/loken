@@ -502,6 +502,7 @@ mod tests {
             segments,
             total_layers: from,
             host_experts_from: Some(0),
+            level: Default::default(),
         }
     }
 

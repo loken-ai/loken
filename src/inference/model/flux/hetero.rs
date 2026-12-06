@@ -1547,6 +1547,7 @@ impl HeteroFlux {
                 }],
                 total_layers: total_blocks,
                 host_experts_from: None,
+                level: Default::default(),
             },
             primary_device: device,
             cfg: cfg.clone(),

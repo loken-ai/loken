@@ -1033,7 +1033,8 @@ fn a_checkpoint_decodes_alike_on_the_card_and_the_host() {
     };
     let cards: HashMap<usize, Device> = [(0usize, card)].into_iter().collect();
     let (header, shards) =
-        crate::inference::engine::llm_engine::awq_checkpoint(&dir).expect("a checkpoint folder");
+        crate::inference::engine::llm_engine::awq_checkpoint(&dir, Default::default())
+            .expect("a checkpoint folder");
     let arch = header.metadata["general.architecture"]
         .to_string()
         .unwrap()
@@ -1120,7 +1121,8 @@ fn a_graph_step_decodes_like_the_plain_step() {
     };
     let cards: HashMap<usize, Device> = [(0usize, card.clone())].into_iter().collect();
     let (header, shards) =
-        crate::inference::engine::llm_engine::awq_checkpoint(&dir).expect("a checkpoint folder");
+        crate::inference::engine::llm_engine::awq_checkpoint(&dir, Default::default())
+            .expect("a checkpoint folder");
     let arch = header.metadata["general.architecture"]
         .to_string()
         .unwrap()
@@ -1363,7 +1365,8 @@ fn a_checkpoint_answers_in_each_precision() {
     };
     let cards: HashMap<usize, Device> = [(0usize, card)].into_iter().collect();
     let (header, shards) =
-        crate::inference::engine::llm_engine::awq_checkpoint(&dir).expect("a checkpoint folder");
+        crate::inference::engine::llm_engine::awq_checkpoint(&dir, Default::default())
+            .expect("a checkpoint folder");
     let arch = header.metadata["general.architecture"]
         .to_string()
         .unwrap()

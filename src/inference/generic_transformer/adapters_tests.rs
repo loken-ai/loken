@@ -201,16 +201,17 @@ fn load_from(
     tensors: &Floats,
     plan: &HeteroPlan,
 ) -> GenericHeteroTransformer {
-    use crate::inference::engine::llm_engine::FloatWeights;
-    use crate::inference::generic_transformer::set_float_weights;
     use crate::inference::load::awq_loader as awql;
     let dir = scratch("model");
     std::fs::copy(vectors.join("config.json"), dir.join("config.json")).unwrap();
     std::fs::write(dir.join("tokenizer.json"), "{}").unwrap();
     write_floats(&dir.join("model.safetensors"), tensors);
     let dir_str = dir.to_string_lossy().to_string();
-    let _level = super::LEVEL_LOCK.write().unwrap_or_else(|e| e.into_inner());
-    set_float_weights(FloatWeights::AsStored);
+    // The weights are held as stored: the reference level.
+    let plan = HeteroPlan {
+        level: crate::inference::engine::llm_engine::Fidelity::Reference,
+        ..plan.clone()
+    };
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (_, shards) = awql::checkpoint_shards(&dir).unwrap();
         GenericWeights::Awq {
@@ -219,14 +220,13 @@ fn load_from(
         }
         .build(
             &HashMap::new(),
-            plan,
+            &plan,
             crate::inference::engine::llm_engine::KvQuant::Off,
             None,
             false,
             false,
         )
     }));
-    set_float_weights(FloatWeights::ByPlan);
     let _ = std::fs::remove_dir_all(&dir);
     built
         .unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -603,6 +603,7 @@ fn on_device(kind: crate::inference::place::layer_executor::DeviceKind) -> Heter
         tp_cards: None,
         total_layers: layer_count(),
         host_experts_from: None,
+        level: Default::default(),
     }
 }
 

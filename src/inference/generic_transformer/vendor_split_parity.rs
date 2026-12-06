@@ -123,6 +123,7 @@ fn split_over_two_vendors() {
         tp_cards: None,
         total_layers: n_layers,
         host_experts_from: None,
+        level: Default::default(),
     };
     let prompt: Vec<u32> = (0..24u32).map(|i| 1000 + (i * 37) % 20000).collect();
     let both = greedy(&mmap, &cards, &split, &prompt);

@@ -29,6 +29,7 @@ fn plan(cuts: usize) -> HeteroPlan {
         tp_cards: None,
         total_layers: LAYERS,
         host_experts_from: None,
+        level: Default::default(),
     }
 }
 

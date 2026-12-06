@@ -81,8 +81,9 @@ fn load_checkpoint(dir: &Path) -> GenericHeteroTransformer {
     use crate::inference::load::awq_loader as awql;
     let path = dir.to_string_lossy();
     let cfg = awql::parse_config_json(&path).unwrap();
-    let (header, shards) = crate::inference::engine::llm_engine::awq_checkpoint(&path).unwrap();
-    let ck = super::DenseCheckpoint::open(&header, &shards, &cfg).unwrap();
+    let (header, shards) =
+        crate::inference::engine::llm_engine::awq_checkpoint(&path, Default::default()).unwrap();
+    let ck = super::DenseCheckpoint::open(&header, &shards, &cfg, Default::default()).unwrap();
     GenericHeteroTransformer::from_dense_checkpoint(
         &ck,
         &HashMap::new(),

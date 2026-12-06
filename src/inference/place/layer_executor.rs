@@ -409,6 +409,9 @@ pub struct HeteroPlan {
     /// each layer runs on the device its segment names. `None` when every expert sits with
     /// its layer.
     pub host_experts_from: Option<usize>,
+    /// The fidelity level the loads of this plan read the weights at.
+    /// Each load reads its own: 2 models loaded at 2 levels keep theirs.
+    pub level: crate::inference::engine::llm_engine::Fidelity,
 }
 
 impl HeteroPlan {
@@ -441,6 +444,7 @@ impl HeteroPlan {
                 .collect(),
             total_layers: total,
             host_experts_from: self.host_experts_from.map(|l| l + from),
+            level: self.level,
         }
     }
 
@@ -793,6 +797,7 @@ impl HeteroPlan {
                 segments,
                 total_layers,
                 host_experts_from: (from < total_layers).then_some(from),
+                level: Default::default(),
             })
         })
     }
@@ -900,6 +905,7 @@ impl HeteroPlan {
                     segments,
                     total_layers,
                     host_experts_from: None,
+                    level: Default::default(),
                 };
             }
         }
@@ -1191,6 +1197,7 @@ impl HeteroPlan {
             segments,
             total_layers,
             host_experts_from: None,
+            level: Default::default(),
         }
     }
 
@@ -1233,6 +1240,7 @@ impl HeteroPlan {
             segments,
             total_layers,
             host_experts_from: None,
+            level: Default::default(),
         }
     }
 
@@ -1294,6 +1302,7 @@ impl HeteroPlan {
                 segments: Vec::new(),
                 total_layers,
                 host_experts_from: None,
+                level: Default::default(),
             };
         }
         let mut devs: Vec<(usize, u64, u64)> = cuda_devices
@@ -1365,6 +1374,7 @@ impl HeteroPlan {
             segments,
             total_layers,
             host_experts_from: None,
+            level: Default::default(),
         }
     }
 }

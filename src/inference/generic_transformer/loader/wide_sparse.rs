@@ -422,6 +422,7 @@ fn generic_config(
             fused_qkv_norm_eligible: false,
         },
         kv_quant,
+        level: Default::default(),
         // The layers keep their own windows: no KV cache of the forward reads this.
         max_q8_seq_len: max_kv_seq_len.unwrap_or(meta.window),
     }
@@ -668,7 +669,10 @@ impl GenericHeteroTransformer {
         let eps = meta.rms_eps as f32;
         let carry = Arc::new(PreMixCarry::default());
         let cell = Arc::new(BandCell::default());
-        let config = Arc::new(generic_config(meta, arch, kv_quant, max_kv_seq_len));
+        let config = Arc::new(GenericTransformerConfig {
+            level: plan.level,
+            ..generic_config(meta, arch, kv_quant, max_kv_seq_len)
+        });
         let flags = Arc::new(config.flags.clone());
         let m = &meta.mixture;
 

@@ -341,6 +341,7 @@ impl Demand {
             ],
             total_layers: plan.total_layers,
             host_experts_from: None,
+            level: plan.level,
         }
     }
 
@@ -936,6 +937,7 @@ fn beside_host(
         segments,
         total_layers: plan.total_layers,
         host_experts_from: plan.host_experts_from,
+        level: plan.level,
     }
 }
 
@@ -1530,6 +1532,7 @@ mod tests {
             tp_cards: None,
             total_layers: kinds.len(),
             host_experts_from,
+            level: Default::default(),
         }
     }
 
@@ -1640,6 +1643,7 @@ mod tests {
             ],
             total_layers: 64,
             host_experts_from: None,
+            level: Default::default(),
         };
         let bandwidth = |idx: usize| Some(if idx == 0 { 896.0 } else { 448.0 });
         let plan = demand.for_one_stream_by(even.clone(), &cards, bandwidth);
