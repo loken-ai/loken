@@ -360,7 +360,13 @@ mod tests {
         assert!(on_card(CARD, "reclaim-test-other")
             .iter()
             .any(|h| same(h, &mine)));
+        // A refresh on another thread holds a strong reference to each holder while it runs.
+        // The holder is gone once the last of those ends.
+        let gone = Arc::downgrade(&other);
         drop(other);
+        while gone.strong_count() > 0 {
+            std::thread::yield_now();
+        }
         assert!(on_card(CARD, "reclaim-test-mine").is_empty());
     }
 
