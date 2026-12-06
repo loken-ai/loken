@@ -39,6 +39,7 @@ crate::tensor::gpu_runtime::hip::dynamic_api! {
         fn hipHostRegister(p: *mut c_void, n: usize, flags: c_uint) -> c_int;
         fn hipHostUnregister(p: *mut c_void) -> c_int;
         fn hipHostGetDevicePointer(d: *mut *mut c_void, h: *mut c_void, flags: c_uint) -> c_int;
+        fn hipPointerGetAttribute(data: *mut c_void, attribute: c_int, p: *mut c_void) -> c_int;
         fn hipMemcpyHtoD(dst: *mut c_void, src: *const c_void, n: usize) -> c_int;
         fn hipMemcpyDtoH(dst: *mut c_void, src: *mut c_void, n: usize) -> c_int;
         fn hipMemcpyHtoDAsync(dst: *mut c_void, src: *const c_void, n: usize, s: CUstream) -> c_int;
@@ -1015,6 +1016,24 @@ fn in_pieces(
         at += len;
     }
     CUresult::CUDA_SUCCESS
+}
+
+/// Whether the HIP runtime made the memory at `p`, a card's or page-locked host memory.
+pub fn owns_pointer(p: CUdeviceptr) -> bool {
+    /// `HIP_POINTER_ATTRIBUTE_MEMORY_TYPE`, CUDA's number for the same attribute.
+    const MEMORY_TYPE: c_int = 2;
+    /// `hipMemoryTypeUnregistered`: memory the runtime does not know.
+    const UNREGISTERED: c_int = 0;
+    let mut ty: c_int = UNREGISTERED;
+    // SAFETY: the runtime looks the address up and writes one `int`.
+    let r = unsafe {
+        hip!(hipPointerGetAttribute(
+            &mut ty as *mut c_int as *mut c_void,
+            MEMORY_TYPE,
+            ptr(p)
+        ))
+    };
+    r == CUresult::CUDA_SUCCESS && ty != UNREGISTERED
 }
 
 pub unsafe fn cuMemcpyHtoD_v2(dst: CUdeviceptr, src: *const c_void, bytes: usize) -> CUresult {

@@ -604,4 +604,43 @@ mod tests {
         dev.stream().clone_htod(&[1u32; 4]).unwrap();
         dev.stream().synchronize().unwrap();
     }
+
+    /// A graph dropped on a thread that last bound a card of the other runtime is destroyed by
+    /// the runtime of its own card.
+    /// Its card then answers its next call without an error.
+    #[test]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "cuda", feature = "rocm")),
+        ignore = "needs an NVIDIA card and an AMD card"
+    )]
+    fn a_graph_dropped_under_the_other_runtime_leaves_its_card_without_error() {
+        use crate::tensor::gpu_runtime::is_nvidia_ordinal;
+        let cards = CudaContext::device_count().map_or(0, |n| n as usize);
+        let nvidia = (0..cards).find(|&o| is_nvidia_ordinal(o));
+        let amd = (0..cards).find(|&o| !is_nvidia_ordinal(o));
+        let (Some(nvidia), Some(amd)) = (nvidia, amd) else {
+            return;
+        };
+        for (card, other) in [(amd, nvidia), (nvidia, amd)] {
+            let ctx = CudaContext::new(card).unwrap();
+            unsafe { ctx.disable_event_tracking() };
+            let stream = ctx.new_stream().unwrap();
+            let mut data = stream.clone_htod(&[1u32; 4]).unwrap();
+            stream.synchronize().unwrap();
+            begin_capture(&stream, CAPTURE).unwrap();
+            stream.memset_zeros(&mut data).unwrap();
+            let graph = end_capture(&stream, default_flags()).unwrap().unwrap();
+            graph.launch().unwrap();
+            stream.synchronize().unwrap();
+
+            CudaContext::new(other).unwrap().bind_to_thread().unwrap();
+            drop(graph);
+
+            ctx.bind_to_thread()
+                .unwrap_or_else(|e| panic!("card {card} after its graph was dropped: {e:?}"));
+            ctx.check_err()
+                .unwrap_or_else(|e| panic!("card {card} recorded an error: {e:?}"));
+            assert_eq!(stream.clone_dtoh(&data).unwrap(), [0; 4]);
+        }
+    }
 }

@@ -105,20 +105,25 @@ pub unsafe fn malloc_async(
     stream: sys::CUstream,
     num_bytes: usize,
 ) -> Result<sys::CUdeviceptr, DriverError> {
-    match super::super::stream_runtime(stream) {
-        Runtime::Cuda => unsafe { cr::malloc_async(sys::cuh(stream), num_bytes) }.map_err(err),
-        Runtime::Hip => unsafe { hr::malloc_async(stream, num_bytes) },
+    match super::super::stream_owner(stream) {
+        Some(Runtime::Cuda) => {
+            unsafe { cr::malloc_async(sys::cuh(stream), num_bytes) }.map_err(err)
+        }
+        Some(Runtime::Hip) => unsafe { hr::malloc_async(stream, num_bytes) },
+        None => Err(DriverError(CUresult::CUDA_ERROR_INVALID_HANDLE)),
     }
 }
 
-/// Frees device memory outside any stream, through the bound runtime.
+/// Frees device memory outside any stream, through the runtime that allocated it; refused for
+/// memory neither runtime knows.
 ///
 /// # Safety
 /// `dptr` must come from an allocation and not be freed twice.
 pub unsafe fn free_sync(dptr: sys::CUdeviceptr) -> Result<(), DriverError> {
-    match bound() {
-        Runtime::Cuda => unsafe { cr::free_sync(dptr) }.map_err(err),
-        Runtime::Hip => unsafe { hr::free_sync(dptr) },
+    match sys::pointer_owner(dptr) {
+        Some(Runtime::Cuda) => unsafe { cr::free_sync(dptr) }.map_err(err),
+        Some(Runtime::Hip) => unsafe { hr::free_sync(dptr) },
+        None => Err(DriverError(CUresult::CUDA_ERROR_INVALID_VALUE)),
     }
 }
 
@@ -127,9 +132,10 @@ pub unsafe fn free_sync(dptr: sys::CUdeviceptr) -> Result<(), DriverError> {
 /// # Safety
 /// `dptr` must come from an allocation and not be freed twice.
 pub unsafe fn free_async(dptr: sys::CUdeviceptr, stream: sys::CUstream) -> Result<(), DriverError> {
-    match super::super::stream_runtime(stream) {
-        Runtime::Cuda => unsafe { cr::free_async(dptr, sys::cuh(stream)) }.map_err(err),
-        Runtime::Hip => unsafe { hr::free_async(dptr, stream) },
+    match super::super::stream_owner(stream) {
+        Some(Runtime::Cuda) => unsafe { cr::free_async(dptr, sys::cuh(stream)) }.map_err(err),
+        Some(Runtime::Hip) => unsafe { hr::free_async(dptr, stream) },
+        None => Err(DriverError(CUresult::CUDA_ERROR_INVALID_HANDLE)),
     }
 }
 

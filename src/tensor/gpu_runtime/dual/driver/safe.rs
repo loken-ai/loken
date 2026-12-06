@@ -2,7 +2,10 @@
 //! events, device buffers and their views, loaded modules and kernel launches.
 //!
 //! A context, a stream, an event and a module wrap the object of the runtime that opened the
-//! card; every operation on one binds that runtime on the calling thread. Buffers hold their
+//! card; every operation on one binds that runtime on the calling thread.
+//! The raw handles of contexts, streams, events and functions are entered with their runtime
+//! when they are made here, and streams and events are removed when they drop: a raw call that
+//! names one goes to that runtime. Buffers hold their
 //! address and the runtime's owner that frees it; views, copies, launches and graphs are made
 //! here from addresses, on the stream's runtime.
 
@@ -11,7 +14,7 @@ use std::marker::PhantomData;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
-use super::super::{bind, topology, Runtime, HIP_STREAMS};
+use super::super::{add_stream, bind, remove_stream, topology, Runtime};
 use super::result::{self, err, DriverError};
 use super::sys::{self, cuh, res, same, CUresult};
 use crate::tensor::gpu_runtime::hip::driver as hd;
@@ -61,6 +64,10 @@ impl CudaContext {
             None => return Err(DriverError(CUresult::CUDA_ERROR_INVALID_DEVICE)),
         };
         let ctx = Arc::new(Self { inner, ordinal });
+        let raw = ctx.cu_ctx();
+        if !raw.is_null() {
+            sys::CONTEXTS.insert(raw, ctx.runtime());
+        }
         ctx.mark();
         Ok(ctx)
     }
@@ -268,10 +275,18 @@ impl CudaContext {
             Ctx::Cuda(c) => Ev::Cuda(cuda(c.new_event(flags.map(|f| unsafe { same(f) })))?),
             Ctx::Hip(c) => Ev::Hip(c.new_event(flags)?),
         };
-        Ok(CudaEvent {
+        let event = CudaEvent {
             inner,
             ctx: self.clone(),
-        })
+        };
+        sys::EVENTS.insert(event.cu_event(), self.runtime());
+        Ok(event)
+    }
+}
+
+impl Drop for CudaEvent {
+    fn drop(&mut self) {
+        sys::EVENTS.remove(self.cu_event());
     }
 }
 
@@ -355,25 +370,24 @@ impl Eq for CudaStream {}
 
 impl Drop for CudaStream {
     fn drop(&mut self) {
-        if let St::Hip(s) = &self.inner {
-            if !s.cu_stream().is_null() {
-                HIP_STREAMS.remove(s.cu_stream());
-            }
+        let raw = self.cu_stream();
+        if !raw.is_null() {
+            remove_stream(raw);
         }
     }
 }
 
 impl CudaContext {
     fn wrap_stream(self: &Arc<Self>, inner: St) -> Arc<CudaStream> {
-        if let St::Hip(s) = &inner {
-            if !s.cu_stream().is_null() {
-                HIP_STREAMS.insert(s.cu_stream());
-            }
-        }
-        Arc::new(CudaStream {
+        let stream = Arc::new(CudaStream {
             inner,
             ctx: self.clone(),
-        })
+        });
+        let raw = stream.cu_stream();
+        if !raw.is_null() {
+            add_stream(raw, self.runtime());
+        }
+        stream
     }
 
     /// The card's default stream.
@@ -1581,7 +1595,9 @@ impl CudaModule {
             Md::Cuda(m) => Func::Cuda(cuda(m.load_function(fn_name))?),
             Md::Hip(m) => Func::Hip(m.load_function(fn_name)?),
         };
-        Ok(CudaFunction { inner })
+        let function = CudaFunction { inner };
+        sys::FUNCTIONS.insert(function.cu_function(), self.ctx.runtime());
+        Ok(function)
     }
 }
 

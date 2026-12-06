@@ -59,7 +59,12 @@ pub fn bound_is_hip() -> bool {
 /// Declares the launchers of the statically linked kernel libraries, one `extern "C"` block at
 /// a time. With one runtime it is that block. With both, each entry becomes a function of the
 /// same name and signature that calls the NVIDIA library's symbol, or the AMD library's
-/// `loken_hip_`-prefixed one when the HIP runtime is bound on the calling thread.
+/// `loken_hip_`-prefixed one.
+///
+/// A launcher with an argument named `stream` runs in the library of the runtime that made
+/// that stream, whatever the calling thread has bound.
+/// A stream no runtime made is refused: the launcher returns [`Refused::refused`].
+/// A launcher without a stream names no card object and runs in the bound runtime's library.
 macro_rules! aot_kernels {
     (
         $(#[$outer:meta])*
@@ -100,7 +105,13 @@ macro_rules! aot_kernels {
                 #[link_name = concat!("loken_hip_", stringify!($name))]
                 fn hip( $( $arg: $ty ),* ) $( -> $ret )?;
             }
-            if $crate::tensor::gpu_runtime::bound_is_hip() {
+            let stream = $crate::tensor::gpu_runtime::launch_stream(&[
+                $( $crate::tensor::gpu_runtime::stream_arg(stringify!($arg), &$arg) ),*
+            ]);
+            let Some(is_hip) = $crate::tensor::gpu_runtime::launch_library(stream) else {
+                return $crate::tensor::gpu_runtime::refused(stringify!($name));
+            };
+            if is_hip {
                 unsafe { hip( $( $arg ),* ) }
             } else {
                 unsafe { cuda( $( $arg ),* ) }
@@ -109,3 +120,75 @@ macro_rules! aot_kernels {
     };
 }
 pub(crate) use aot_kernels;
+
+/// The value of a launcher argument named `stream`, as the stream's address; `None` for any
+/// other argument.
+#[cfg(all(feature = "cuda", feature = "rocm"))]
+#[doc(hidden)]
+#[inline(always)]
+pub fn stream_arg<T>(name: &str, value: &T) -> Option<usize> {
+    if name == "stream" && std::mem::size_of::<T>() == std::mem::size_of::<usize>() {
+        // SAFETY: `T` has the size of `usize`; a stream argument is an address.
+        Some(unsafe { std::mem::transmute_copy::<T, usize>(value) })
+    } else {
+        None
+    }
+}
+
+/// The stream among a launcher's arguments, if it takes one.
+#[cfg(all(feature = "cuda", feature = "rocm"))]
+#[doc(hidden)]
+#[inline(always)]
+pub fn launch_stream(args: &[Option<usize>]) -> Option<usize> {
+    args.iter().find_map(|a| *a)
+}
+
+/// Whether a launch runs in the AMD library: the one of the runtime that made `stream`, or the
+/// bound runtime's for a launcher without a stream.
+/// `None` for a stream no runtime made.
+#[cfg(all(feature = "cuda", feature = "rocm"))]
+#[doc(hidden)]
+#[inline(always)]
+pub fn launch_library(stream: Option<usize>) -> Option<bool> {
+    match stream {
+        Some(s) => dual::launch_is_hip(s),
+        None => Some(dual::bound_is_hip()),
+    }
+}
+
+/// What a launcher returns when its launch is refused.
+#[cfg(all(feature = "cuda", feature = "rocm"))]
+pub trait Refused {
+    fn refused() -> Self;
+}
+
+#[cfg(all(feature = "cuda", feature = "rocm"))]
+impl Refused for () {
+    fn refused() {}
+}
+
+/// The status of a launch the card refused.
+#[cfg(all(feature = "cuda", feature = "rocm"))]
+impl Refused for i32 {
+    fn refused() -> i32 {
+        3
+    }
+}
+
+/// A count no launcher returns: launchers that return a count take no stream and are never
+/// refused.
+#[cfg(all(feature = "cuda", feature = "rocm"))]
+impl Refused for i64 {
+    fn refused() -> i64 {
+        -1
+    }
+}
+
+/// Refuses a launch on a stream no runtime made, and logs it: no library is called.
+#[cfg(all(feature = "cuda", feature = "rocm"))]
+#[doc(hidden)]
+#[cold]
+pub fn refused<R: Refused>(launcher: &str) -> R {
+    tracing::error!("{launcher}: refused a launch on a stream no runtime of the process made");
+    R::refused()
+}

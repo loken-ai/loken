@@ -7,11 +7,13 @@
 //!
 //! The types are the HIP implementation's, which carry CUDA's names and numbers; an NVIDIA call
 //! converts them to `cudarc`'s at the call. A raw call is routed by what it names: a device by
-//! its ordinal, a stream by the runtime that created it, anything else by the runtime bound on
-//! the calling thread, which every context operation sets.
+//! its ordinal, a handle or a pointer by the runtime that made it. A handle no runtime of the
+//! process made is refused, never forwarded. Only a call that names no object goes to the
+//! runtime bound on the calling thread, which every context operation sets.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 pub mod cublas;
@@ -157,60 +159,116 @@ pub(crate) fn bound_is_hip() -> bool {
     bound() == Runtime::Hip
 }
 
-/// A set of raw handles one runtime created, for the calls that name a handle and nothing else.
-pub(crate) struct Handles(OnceLock<RwLock<HashSet<usize>>>);
+/// The runtime that made each raw handle of one kind, for the calls that name a handle.
+///
+/// A handle is entered when its runtime makes it and removed when that runtime destroys it.
+/// A handle no entry names has no known owner: the call that names it is refused.
+pub(crate) struct Owners<V: Copy = Runtime>(OnceLock<RwLock<HashMap<usize, V>>>);
 
-impl Handles {
+impl<V: Copy> Owners<V> {
     pub const fn new() -> Self {
         Self(OnceLock::new())
     }
 
-    fn set(&self) -> &RwLock<HashSet<usize>> {
-        self.0.get_or_init(|| RwLock::new(HashSet::new()))
+    fn map(&self) -> &RwLock<HashMap<usize, V>> {
+        self.0.get_or_init(|| RwLock::new(HashMap::new()))
     }
 
-    pub fn insert<T>(&self, h: *mut T) {
-        self.set()
+    pub fn insert<T>(&self, h: *const T, owner: V) {
+        self.map()
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(h as usize);
+            .insert(h as usize, owner);
     }
 
-    pub fn remove<T>(&self, h: *mut T) -> bool {
-        self.set()
+    pub fn remove<T>(&self, h: *const T) -> Option<V> {
+        self.map()
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(h as usize))
     }
 
-    pub fn contains<T>(&self, h: *const T) -> bool {
-        self.set()
+    pub fn get<T>(&self, h: *const T) -> Option<V> {
+        self.map()
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&(h as usize))
+            .get(&(h as usize))
+            .copied()
+    }
+
+    /// Removes every entry `drop` selects.
+    pub fn remove_where(&self, mut drop: impl FnMut(&V) -> bool) {
+        self.map()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| !drop(v));
     }
 }
 
-/// The streams the HIP runtime created.
-pub(crate) static HIP_STREAMS: Handles = Handles::new();
-
-/// The runtime a stream belongs to: the default stream is the bound runtime's.
+/// The runtime every handle belongs to when only one runtime lists cards: the other one opens
+/// no context and makes no handle.
+/// `None` when both list cards.
 #[inline]
-pub(crate) fn stream_runtime<T>(stream: *mut T) -> Runtime {
+pub(crate) fn sole_runtime() -> Option<Runtime> {
     let t = topology();
-    if t.hip == 0 {
-        return if t.cuda == 0 { bound() } else { Runtime::Cuda };
+    match (t.cuda, t.hip) {
+        (0, 0) => Some(bound()),
+        (_, 0) => Some(Runtime::Cuda),
+        (0, _) => Some(Runtime::Hip),
+        _ => None,
     }
-    if t.cuda == 0 {
-        return Runtime::Hip;
+}
+
+/// The streams each runtime made.
+pub(crate) static STREAMS: Owners = Owners::new();
+
+/// Bumped each time a stream leaves [`STREAMS`]: a thread's remembered lookup is stale once it
+/// moves.
+static STREAMS_REMOVED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The calling thread's last stream lookup: the count of removals it was made at, the
+    /// stream and its runtime.
+    static LAST_STREAM: Cell<(u64, usize, Option<Runtime>)> = const { Cell::new((u64::MAX, 0, None)) };
+}
+
+/// Enters `stream` as made by `owner`.
+pub(crate) fn add_stream<T>(stream: *mut T, owner: Runtime) {
+    STREAMS.insert(stream, owner);
+}
+
+/// Removes `stream`, which its runtime destroys.
+pub(crate) fn remove_stream<T>(stream: *mut T) {
+    STREAMS.remove(stream);
+    STREAMS_REMOVED.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The runtime that made `stream`.
+///
+/// The null stream is the default stream of the thread's bound runtime.
+/// `None` for a stream no runtime of this process made.
+#[inline]
+pub(crate) fn stream_owner<T>(stream: *mut T) -> Option<Runtime> {
+    if let Some(rt) = sole_runtime() {
+        return Some(rt);
     }
     if stream.is_null() {
-        bound()
-    } else if HIP_STREAMS.contains(stream) {
-        Runtime::Hip
-    } else {
-        Runtime::Cuda
+        return Some(bound());
     }
+    let removed = STREAMS_REMOVED.load(Ordering::Acquire);
+    let (at, last, rt) = LAST_STREAM.with(Cell::get);
+    if at == removed && last == stream as usize && rt.is_some() {
+        return rt;
+    }
+    let rt = STREAMS.get(stream);
+    LAST_STREAM.with(|l| l.set((removed, stream as usize, rt)));
+    rt
+}
+
+/// Whether the AMD library of a kernel launcher runs a launch on `stream`; `None` for a stream
+/// no runtime of this process made.
+pub(crate) fn launch_is_hip(stream: usize) -> Option<bool> {
+    stream_owner(stream as *mut std::ffi::c_void).map(|rt| rt == Runtime::Hip)
 }
 
 /// CUDA's description of a status, for an error raised on a thread bound to CUDA.

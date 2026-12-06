@@ -1,18 +1,20 @@
 //! Dense linear algebra over both runtimes: cuBLAS for an NVIDIA card's handle, hipBLAS for an
-//! AMD card's. A raw call goes to the library that created the handle it names.
+//! AMD card's. A raw call goes to the library that created the handle it names; a handle
+//! neither library made is refused.
 
-use super::Handles;
+use super::{Owners, Runtime};
 
-/// The handles hipBLAS created.
-static HIP_HANDLES: Handles = Handles::new();
+/// The handles each library created, entered when made and removed when dropped.
+static HANDLES: Owners = Owners::new();
 
 pub mod sys {
     #![allow(non_camel_case_types, non_snake_case, clippy::missing_safety_doc)]
 
     use std::ffi::{c_int, c_longlong, c_void};
 
-    use super::HIP_HANDLES;
+    use super::HANDLES;
     use crate::tensor::gpu_runtime::dual::driver::sys::same;
+    use crate::tensor::gpu_runtime::dual::{sole_runtime, Runtime};
     use crate::tensor::gpu_runtime::hip::cublas::sys as hs;
     use cudarc::cublas::sys as cs;
 
@@ -46,8 +48,11 @@ pub mod sys {
         }
     }
 
-    fn is_hip(handle: cublasHandle_t) -> bool {
-        HIP_HANDLES.contains(handle)
+    /// Whether hipBLAS made `handle`; `None` when neither library made it.
+    fn is_hip(handle: cublasHandle_t) -> Option<bool> {
+        sole_runtime()
+            .or_else(|| HANDLES.get(handle))
+            .map(|rt| rt == Runtime::Hip)
     }
 
     fn ch(handle: cublasHandle_t) -> cs::cublasHandle_t {
@@ -59,7 +64,10 @@ pub mod sys {
         workspace: *mut c_void,
         bytes: usize,
     ) -> cublasStatus_t {
-        if is_hip(handle) {
+        let Some(hip) = is_hip(handle) else {
+            return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+        };
+        if hip {
             unsafe { hs::cublasSetWorkspace_v2(handle, workspace, bytes) }
         } else {
             status(unsafe { cs::cublasSetWorkspace_v2(ch(handle), workspace, bytes) })
@@ -83,7 +91,10 @@ pub mod sys {
         c: *mut f32,
         ldc: c_int,
     ) -> cublasStatus_t {
-        if is_hip(handle) {
+        let Some(hip) = is_hip(handle) else {
+            return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+        };
+        if hip {
             unsafe {
                 hs::cublasSgemm_v2(
                     handle, transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
@@ -119,7 +130,10 @@ pub mod sys {
         x: *mut f32,
         incx: c_int,
     ) -> cublasStatus_t {
-        if is_hip(handle) {
+        let Some(hip) = is_hip(handle) else {
+            return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+        };
+        if hip {
             unsafe { hs::cublasSscal_v2(handle, n, alpha, x, incx) }
         } else {
             status(unsafe { cs::cublasSscal_v2(ch(handle), n, alpha, x, incx) })
@@ -134,7 +148,10 @@ pub mod sys {
         y: *mut f32,
         incy: c_int,
     ) -> cublasStatus_t {
-        if is_hip(handle) {
+        let Some(hip) = is_hip(handle) else {
+            return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+        };
+        if hip {
             unsafe { hs::cublasScopy_v2(handle, n, x, incx, y, incy) }
         } else {
             status(unsafe { cs::cublasScopy_v2(ch(handle), n, x, incx, y, incy) })
@@ -150,7 +167,10 @@ pub mod sys {
         y: *mut f32,
         incy: c_int,
     ) -> cublasStatus_t {
-        if is_hip(handle) {
+        let Some(hip) = is_hip(handle) else {
+            return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+        };
+        if hip {
             unsafe { hs::cublasSaxpy_v2(handle, n, alpha, x, incx, y, incy) }
         } else {
             status(unsafe { cs::cublasSaxpy_v2(ch(handle), n, alpha, x, incx, y, incy) })
@@ -183,7 +203,10 @@ pub mod sys {
         compute_type: cublasComputeType_t,
         algo: cublasGemmAlgo_t,
     ) -> cublasStatus_t {
-        if is_hip(handle) {
+        let Some(hip) = is_hip(handle) else {
+            return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+        };
+        if hip {
             unsafe {
                 hs::cublasGemmStridedBatchedEx(
                     handle,
@@ -354,10 +377,14 @@ impl CudaBlas {
             )?),
         };
         let handle = match &inner {
-            Blas::Cuda(b) => *b.handle() as sys::cublasHandle_t,
+            Blas::Cuda(b) => {
+                let h = *b.handle() as sys::cublasHandle_t;
+                HANDLES.insert(h, Runtime::Cuda);
+                h
+            }
             Blas::Hip(b) => {
                 let h = *b.handle();
-                HIP_HANDLES.insert(h);
+                HANDLES.insert(h, Runtime::Hip);
                 h
             }
         };
@@ -388,8 +415,6 @@ impl CudaBlas {
 
 impl Drop for CudaBlas {
     fn drop(&mut self) {
-        if matches!(self.inner, Blas::Hip(_)) {
-            HIP_HANDLES.remove(self.handle);
-        }
+        HANDLES.remove(self.handle);
     }
 }
