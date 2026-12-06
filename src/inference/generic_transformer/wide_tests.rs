@@ -32,7 +32,13 @@ pub(crate) fn toy_vocab() -> usize {
 
 /// The toy placed on card `ordinal`, or on the host, with its caches in `kv`.
 fn toy_with(ordinal: Option<usize>, kv: KvQuant) -> GenericHeteroTransformer {
-    let file = std::fs::File::open(dir().join("toy.gguf")).unwrap();
+    toy_at(&dir().join("toy.gguf"), ordinal, kv)
+}
+
+/// The toy of the file at `path` placed on card `ordinal`, or on the host, with its caches in
+/// `kv`.
+fn toy_at(path: &Path, ordinal: Option<usize>, kv: KvQuant) -> GenericHeteroTransformer {
+    let file = std::fs::File::open(path).unwrap();
     let mmap = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file) }.unwrap());
     let mut content =
         gguf_file::Content::read_mapped(&mut std::io::Cursor::new(&mmap[..]), mmap.clone())
@@ -56,6 +62,68 @@ fn toy_with(ordinal: Option<usize>, kv: KvQuant) -> GenericHeteroTransformer {
         None,
     )
     .unwrap()
+}
+
+/// The toy with its experts repeated up to the smallest count the routing kernels of a card
+/// serve, written once per process.
+/// Each expert and its router row appear the same number of times.
+/// Its mixtures choose their experts on the card, so its decode step records every layer.
+#[cfg(feature = "gpu")]
+fn toy_routed_on_card() -> PathBuf {
+    use crate::tensor::gguf_write::{write_gguf_with_metadata, GgufEntry};
+    static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let bytes = std::fs::read(dir().join("toy.gguf")).unwrap();
+        let content = gguf_file::Content::read(&mut std::io::Cursor::new(&bytes[..])).unwrap();
+        let field = "qwen4exp.expert_count";
+        let experts = content.metadata[field].to_u32().unwrap() as usize;
+        let served = (1..)
+            .map(|times| experts * times)
+            .find(|&n| {
+                crate::inference::moe_cuda::topk_softmax_serves(n)
+                    && crate::inference::moe_cuda::topk_sigmoid_serves(n)
+            })
+            .unwrap();
+        let mut metadata: Vec<(String, gguf_file::Value)> = content
+            .metadata
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in metadata.iter_mut() {
+            if k == field {
+                *v = gguf_file::Value::U32(served as u32);
+            }
+        }
+        let entries: Vec<GgufEntry> = content
+            .tensor_infos
+            .iter()
+            .map(|(name, info)| {
+                let mut dims = info.shape.dims().to_vec();
+                let len =
+                    info.elem_count() / info.ggml_dtype.block_size() * info.ggml_dtype.type_size();
+                let start = (content.tensor_data_offset + info.offset) as usize;
+                let mut data = bytes[start..start + len].to_vec();
+                // The experts are the outermost dimension of the router and of the expert stacks.
+                if name.ends_with("_exps.weight") || name.ends_with("ffn_gate_inp.weight") {
+                    assert_eq!(dims[0], experts, "{name}");
+                    dims[0] = served;
+                    data = data.repeat(served / experts);
+                }
+                GgufEntry {
+                    name: name.clone(),
+                    dims,
+                    dtype: info.ggml_dtype,
+                    data,
+                }
+            })
+            .collect();
+        let out = crate::test_dir("qwen4exp-routed-on-card");
+        std::fs::create_dir_all(&out).unwrap();
+        let path = out.join("toy.gguf");
+        write_gguf_with_metadata(&path, &metadata, &entries).unwrap();
+        path
+    })
+    .clone()
 }
 
 fn vectors() -> Vec<u8> {
@@ -1553,8 +1621,10 @@ fn a_recorded_indexed_attention_replays_at_every_position() {
     let mixed = f32s(&v, "b.layer3_attn_hc_mixed");
     let width = mixed.len() / tokens.len();
     let split = tokens.len() - 6;
-    let mut eager = toy_with(Some(0), KvQuant::Q8);
-    let mut stepped = toy_with(Some(0), KvQuant::Q8);
+    // A layer records only where its router chooses on the card.
+    let toy = toy_routed_on_card();
+    let mut eager = toy_at(&toy, Some(0), KvQuant::Q8);
+    let mut stepped = toy_at(&toy, Some(0), KvQuant::Q8);
     assert!(
         stepped.layer_captured(3),
         "{:?}",
