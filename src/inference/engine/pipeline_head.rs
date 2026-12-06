@@ -1751,17 +1751,21 @@ mod tests {
     /// With every stage paced, 2 sequences served together finish sooner than one after the
     /// other: the first stage runs a step of the second sequence while the last stage runs the
     /// first sequence's.
+    ///
+    /// The time saved is read from the paces the stages record, not from the totals of 2 runs.
+    /// An unpaced run first gives the time a step takes beside the paces, under the same load.
+    /// The pace is twice that time at least, so a step's own work cannot hide the overlap.
+    /// In every round the 2 paces overlap, and over the rounds they overlap by half the paces
+    /// at least.
     #[test]
     fn two_sequences_together_finish_sooner_than_one_after_the_other() {
         let path = tiny_model::write("multiseq-time", LAYERS);
-        let pace = std::time::Duration::from_millis(20);
         let decodes = 3u32;
-        let spans: Spans = Default::default();
-        let (mut apart, apart_threads) = chain(&path, sleeping(pace), sleeping(pace));
-        let (mut together, together_threads) =
-            chain(&path, noted(1, pace, &spans), noted(2, pace, &spans));
         let prompts: [&[u32]; 2] = [&[1, 4], &[9, 3]];
+        let rounds = decodes + 1;
 
+        // One sequence after the other, unpaced: the logits to serve and the time of a step.
+        let (mut apart, apart_threads) = chain(&path, unpaced(), unpaced());
         let t = std::time::Instant::now();
         let mut want = Vec::new();
         for p in prompts {
@@ -1773,9 +1777,17 @@ mod tests {
             }
             want.push(got);
         }
-        let apart_time = t.elapsed();
+        let unpaced_time = t.elapsed();
+        drop(apart);
+        for t in apart_threads {
+            t.join().unwrap();
+        }
+        let steps = prompts.len() as u32 * rounds;
+        let pace = (unpaced_time * 2 / steps).max(std::time::Duration::from_millis(20));
 
-        let t = std::time::Instant::now();
+        let spans: Spans = Default::default();
+        let (mut together, together_threads) =
+            chain(&path, noted(1, pace, &spans), noted(2, pace, &spans));
         let seqs = [together.open_sequence(), together.open_sequence()];
         let mut got = vec![Vec::new(), Vec::new()];
         let first: Vec<SequenceStep> = seqs
@@ -1796,14 +1808,9 @@ mod tests {
                 g.push(logits(a));
             }
         }
-        let together_time = t.elapsed();
         assert_eq!(got, want, "the logits served together and apart");
-        assert!(
-            together_time < apart_time,
-            "together {together_time:?}, one after the other {apart_time:?}"
-        );
-        // In every round the first stage starts the second sequence before the last stage
-        // ends the first one's step.
+        // In every round the first stage paces the second sequence while the last stage paces
+        // the first one's step.
         let spans = spans.lock().unwrap().clone();
         let of = |stage: usize, seq: u32| -> Vec<_> {
             spans
@@ -1813,13 +1820,24 @@ mod tests {
                 .collect()
         };
         let (second_on_first, first_on_last) = (of(1, seqs[1]), of(2, seqs[0]));
-        assert_eq!(second_on_first.len(), decodes as usize + 1);
+        assert_eq!(second_on_first.len(), rounds as usize);
+        assert_eq!(first_on_last.len(), rounds as usize);
+        let mut saved = std::time::Duration::ZERO;
         for (round, (b, a)) in second_on_first.iter().zip(&first_on_last).enumerate() {
-            assert!(b.0 < a.1, "round {round}: the stages did not overlap");
+            let overlap = a.1.min(b.1).saturating_duration_since(a.0.max(b.0));
+            assert!(
+                !overlap.is_zero(),
+                "round {round}: the stages did not overlap"
+            );
+            saved += overlap;
         }
-        drop(apart);
+        assert!(
+            saved >= pace * rounds / 2,
+            "the paces overlapped {saved:?} over {rounds} rounds of {pace:?}, \
+             unpaced run {unpaced_time:?}"
+        );
         drop(together);
-        for t in apart_threads.into_iter().chain(together_threads) {
+        for t in together_threads {
             t.join().unwrap();
         }
         tiny_model::remove(&path);
