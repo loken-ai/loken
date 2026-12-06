@@ -452,7 +452,7 @@ where
 {
     walk_after(
         super::reclaim::give_back_all,
-        super::vram_manager::take_oom_card,
+        || super::vram_manager::take_oom_card_for(owner),
         owner,
         what,
         message,
@@ -467,7 +467,7 @@ where
 
 /// The walk of [`retry_on_oom_after`], with `give_back` asking the other holders for what
 /// they keep: true when anything was given back.
-/// `take_oom_card` takes the card that ran out of memory since it was last read.
+/// `take_oom_card` takes the card `owner` ran out of memory on since it was last read.
 #[allow(clippy::too_many_arguments)]
 async fn walk_after<T, G, C, A, AF, O, R, E, EF, P, PF>(
     give_back: G,

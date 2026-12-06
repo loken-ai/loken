@@ -637,6 +637,7 @@ impl LlmEngine {
         let probe = params.probe.clone();
         let arrived = std::time::Instant::now();
         let inner = tokio::task::spawn_blocking(move || -> AnyResult<GenerationResult> {
+            let _notes = crate::inference::place::vram_manager::notes_of(&config.model_id);
             let _prefill =
                 crate::request_metrics::bind_prefill(probe.clone(), Some(cancel.clone()));
             let mut guard = model_state.blocking_lock();
@@ -703,6 +704,7 @@ impl LlmEngine {
         let on_panic = super::stream::EndsOnPanic::new(tx.clone(), Some(model_state.clone()));
         std::thread::spawn(move || {
             let _on_panic = on_panic;
+            let _notes = crate::inference::place::vram_manager::notes_of(&config.model_id);
             let _prefill =
                 crate::request_metrics::bind_prefill(probe.clone(), Some(cancel.clone()));
             let mut guard = model_state.blocking_lock();

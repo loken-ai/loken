@@ -813,7 +813,7 @@ impl RoutedFfn {
         };
         let (shared_out, card_outs, moved_outs, host_outs) = std::thread::scope(|scope| {
             let card = (!on_card.is_empty() || shared_on_card || !moving.is_empty()).then(|| {
-                scope.spawn(|| {
+                scope.spawn(crate::inference::place::vram_manager::carry_notes(|| {
                     self.card.run_cards_moving(
                         &on_card,
                         &card_rows,
@@ -827,7 +827,7 @@ impl RoutedFfn {
                         &through_cache,
                         &self.experts,
                     )
-                })
+                }))
             });
             let started = std::time::Instant::now();
             let host = host_run(&host_now);

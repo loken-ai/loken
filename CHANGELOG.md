@@ -13,6 +13,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Placement: keep the out of memory notes of each model to that model.
 - Serving: serve a serial request while batched requests keep arriving.
 - Cluster: end a call to a peer once the cluster marks the peer dead.
 - API: keep batched prompt reuse and answer drafts within each API key.

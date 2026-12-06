@@ -1044,6 +1044,8 @@ pub(super) fn try_spawn_continuous(
 > {
     use crate::inference::place::{paged, runtime_demand};
     use crate::inference::serve::continuous_serve::ContinuousServer;
+    // The worker notes its out-of-memory errors under the model's owner.
+    let _notes = crate::inference::place::vram_manager::notes_of(owner);
     if model.sequence_mixers().is_ok() {
         let Some(max_sequences) = sequence_cap(
             &model,

@@ -537,6 +537,8 @@ impl LlmEngine {
         // Load model in blocking thread since GGUF parsing and weight loading are CPU-intensive
         let load_report = self.load_report();
         let result = tokio::task::spawn_blocking(move || -> AnyResult<()> {
+            // The load notes its out-of-memory errors under the model's owner.
+            let _notes = crate::inference::place::vram_manager::notes_of(&model_id_clone);
             // The reporter belongs to this thread, the one that reads the weights, and is
             // withdrawn when the closure returns, on an error as on success.
             let _published = load_report.map(crate::inference::serve::progress::scoped::publish);

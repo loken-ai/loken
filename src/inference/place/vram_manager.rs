@@ -1196,6 +1196,94 @@ mod concurrent_admission_tests {
 }
 
 #[cfg(test)]
+mod oom_notes_tests {
+    use super::*;
+
+    const GB: u64 = 1 << 30;
+
+    /// Runs `f` on a thread of its own in the scope of `owner`, as a model's pass runs.
+    fn in_pass<T: Send>(owner: &str, f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _notes = notes_of(owner);
+                f()
+            })
+            .join()
+            .unwrap()
+        })
+    }
+
+    /// A pass of one model forgets its own notes before it runs, and the card another model ran
+    /// out on stays for that model's recovery.
+    #[test]
+    fn a_pass_of_one_model_keeps_the_notes_of_another() {
+        let (a, b) = ("test/notes-a", "test/notes-b");
+        const CARD: usize = 7_700;
+        in_pass(a, || {
+            note_card_oom(CARD);
+            note_card_shortfall(CARD, 3 * GB);
+        });
+        in_pass(b, forget_oom_notes);
+        assert_eq!(last_oom_card_for(a), Some(CARD));
+        assert_eq!(card_shortfall_for(a, CARD), Some(3 * GB));
+        // The recovery of the other model never takes the card.
+        assert_ne!(take_oom_card_for(b), Some(CARD));
+        assert_eq!(take_oom_card_for(a), Some(CARD));
+        forget_oom_notes_for(a);
+    }
+
+    /// The first notch of each model is what its own card lacked and its own block: another
+    /// model's shortfall does not move its placement.
+    #[test]
+    fn one_model_out_of_memory_does_not_move_another() {
+        let (a, b) = ("test/notch-a", "test/notch-b");
+        const CARD_A: usize = 7_800;
+        const CARD_B: usize = 7_801;
+        in_pass(a, || {
+            note_card_block(CARD_A, GB);
+            note_card_oom(CARD_A);
+            note_card_shortfall(CARD_A, 6 * GB);
+        });
+        in_pass(b, || {
+            note_card_block(CARD_B, GB / 4);
+            note_card_oom(CARD_B);
+            note_card_shortfall(CARD_B, GB / 4);
+        });
+        degrade_for(b);
+        degrade_for(a);
+        assert_eq!(reserve_boost_for(b), GB / 2);
+        assert_eq!(reserve_boost_for(a), 7 * GB);
+        degrade_reset_for(a);
+        degrade_reset_for(b);
+        for (owner, card) in [(a, CARD_A), (b, CARD_B)] {
+            assert_eq!(
+                card_pressure_step_for(owner, card, None),
+                card_block_for(owner, card).unwrap()
+            );
+            forget_oom_notes_for(owner);
+        }
+    }
+
+    /// A thread a pass fans out to notes under the pass's owner, and a scope that ends gives the
+    /// thread its previous owner back.
+    #[test]
+    fn fanned_out_work_notes_under_the_pass_owner() {
+        let owner = "test/notes-fan-out";
+        const CARD: usize = 7_900;
+        in_pass(owner, || {
+            let work = carry_notes(|| note_card_oom(CARD));
+            std::thread::spawn(work).join().unwrap();
+            {
+                let _inner = notes_of("test/notes-inner");
+                assert_eq!(notes_owner(), "test/notes-inner");
+            }
+            assert_eq!(notes_owner(), owner);
+        });
+        assert_eq!(take_oom_card_for(owner), Some(CARD));
+    }
+}
+
+#[cfg(test)]
 mod kept_pressure_tests {
     /// The bytes a card keeps back for a model after an out-of-memory error go back when the
     /// model's pressure is reset, as a fresh load resets it.
@@ -1592,25 +1680,27 @@ fn pressure_of(owner: &str) -> OwnerPressure {
 /// the per-card reserve so the owner's next placement spills layers across GPU0->GPU1->CPU;
 /// only once the GPUs are exhausted (see [`force_cpu_for`]) does it fall back to all-CPU.
 pub fn degrade_for(owner: &str) -> u64 {
-    let first = (pressure_of(owner).level == 0).then(first_notch);
+    let first = (pressure_of(owner).level == 0).then(|| first_notch(owner));
     with_pressure(owner, |p| {
         // A raise from level 0 fixes the first notch.
         // The notch is read under the lock when the level fell to 0 after the read above.
         if p.level == 0 {
-            p.first = first.unwrap_or_else(first_notch);
+            p.first = first.unwrap_or_else(|| first_notch(owner));
         }
         p.level += 1;
         p.level
     })
 }
 
-/// The bytes of the first notch: what the card that last ran out lacked, one block of the
-/// largest component placed on a card more.
+/// The bytes of the first notch of `owner`: what the card it last ran out on lacked, one block
+/// of its largest component placed on a card more.
 /// Without a block noted, it is the largest card's capacity, so the next placement leaves the
 /// cards.
-fn first_notch() -> u64 {
-    let lacked = last_oom_card().and_then(card_shortfall).unwrap_or(0);
-    let step = match largest_block() {
+fn first_notch(owner: &str) -> u64 {
+    let lacked = last_oom_card_for(owner)
+        .and_then(|card| card_shortfall_for(owner, card))
+        .unwrap_or(0);
+    let step = match largest_block_for(owner) {
         0 => largest_card(),
         b => b,
     };
@@ -1641,26 +1731,130 @@ fn largest_card() -> u64 {
         .unwrap_or(0)
 }
 
-/// The bytes of one block of the component last placed on each card.
-static CARD_BLOCK: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+/// What the work of one owner noted about the cards it ran out of memory on.
+#[derive(Default)]
+struct OomNotes {
+    /// The card that last ran out of memory, until a recovery takes it.
+    last_card: Option<usize>,
+    /// What the work that last ran out on each card lacked there, in bytes.
+    shortfall: Vec<(usize, u64)>,
+    /// What the work that last ran out on each card needed there, in bytes.
+    need: Vec<(usize, u64)>,
+    /// The bytes of one block of the component last placed on each card.
+    block: Vec<(usize, u64)>,
+}
+
+impl OomNotes {
+    fn is_empty(&self) -> bool {
+        self.last_card.is_none()
+            && self.shortfall.is_empty()
+            && self.need.is_empty()
+            && self.block.is_empty()
+    }
+}
+
+/// The out-of-memory notes of each owner.
+/// Work on a thread outside any owner's scope notes under [`SHARED`].
+static OOM_NOTES: Mutex<Vec<(String, OomNotes)>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// The owner the work on this thread notes its out-of-memory errors under.
+    static NOTES_OWNER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The scope of [`notes_of`]: the thread's previous owner comes back when it drops.
+pub struct NotesScope {
+    previous: Option<String>,
+}
+
+impl Drop for NotesScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        NOTES_OWNER.with(|o| *o.borrow_mut() = previous);
+    }
+}
+
+/// Makes the work on this thread note its out-of-memory errors under `owner` until the scope
+/// drops.
+#[must_use = "the scope ends when it drops"]
+pub fn notes_of(owner: &str) -> NotesScope {
+    let previous = NOTES_OWNER.with(|o| o.borrow_mut().replace(owner.to_string()));
+    NotesScope { previous }
+}
+
+/// The owner the work on this thread notes under, [`SHARED`] outside any scope.
+/// A thread a pass fans out to enters this owner with [`notes_of`].
+pub fn notes_owner() -> String {
+    NOTES_OWNER.with(|o| o.borrow().clone().unwrap_or_else(|| SHARED.to_string()))
+}
+
+/// `f`, made to note under the owner of the thread that wraps it, on whatever thread it runs.
+/// A pass wraps the work it fans out to other threads.
+pub fn carry_notes<R>(f: impl FnOnce() -> R) -> impl FnOnce() -> R {
+    let owner = NOTES_OWNER.with(|o| o.borrow().clone());
+    move || {
+        let _scope = owner.as_deref().map(notes_of);
+        f()
+    }
+}
+
+/// Runs `f` on the notes of `owner`, made when absent; owners left with none are dropped.
+fn with_notes<T>(owner: &str, f: impl FnOnce(&mut OomNotes) -> T) -> T {
+    let mut table = OOM_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let i = match table.iter().position(|(o, _)| o == owner) {
+        Some(i) => i,
+        None => {
+            table.push((owner.to_string(), OomNotes::default()));
+            table.len() - 1
+        }
+    };
+    let out = f(&mut table[i].1);
+    table.retain(|(_, n)| !n.is_empty());
+    out
+}
+
+/// What `read` finds in the notes of `owner`, else in the notes made outside any scope.
+/// The notes of another owner are never read.
+fn read_notes<T>(owner: &str, read: impl Fn(&mut OomNotes) -> Option<T>) -> Option<T> {
+    with_notes(owner, &read).or_else(|| match owner {
+        SHARED => None,
+        _ => with_notes(SHARED, &read),
+    })
+}
+
+/// The bytes of the entry of `card` in `notes`.
+fn on_card(notes: &[(usize, u64)], card: usize) -> Option<u64> {
+    notes
+        .iter()
+        .find(|(c, _)| *c == card)
+        .map(|(_, bytes)| *bytes)
+}
+
+/// Sets the entry of `card` in `notes` to `bytes`.
+fn set_on_card(notes: &mut Vec<(usize, u64)>, card: usize, bytes: u64) {
+    notes.retain(|(c, _)| *c != card);
+    notes.push((card, bytes));
+}
 
 /// Notes that the component placed on card `card` moves off it `bytes` at a time.
 pub fn note_card_block(card: usize, bytes: u64) {
-    let mut s = CARD_BLOCK.lock().unwrap_or_else(|e| e.into_inner());
-    s.retain(|(c, _)| *c != card);
-    s.push((card, bytes));
+    with_notes(&notes_owner(), |n| set_on_card(&mut n.block, card, bytes));
 }
 
-/// The bytes one block of the component last placed on card `card` takes there.
+/// The bytes one block of the component the thread's owner last placed on card `card` takes
+/// there.
 pub fn card_block(card: usize) -> Option<u64> {
-    let s = CARD_BLOCK.lock().unwrap_or_else(|e| e.into_inner());
-    s.iter().find(|(c, _)| *c == card).map(|(_, bytes)| *bytes)
+    card_block_for(&notes_owner(), card)
 }
 
-/// The largest block noted on any card, 0 for none.
-fn largest_block() -> u64 {
-    let s = CARD_BLOCK.lock().unwrap_or_else(|e| e.into_inner());
-    s.iter().map(|(_, bytes)| *bytes).max().unwrap_or(0)
+/// The bytes one block of the component `owner` last placed on card `card` takes there.
+pub fn card_block_for(owner: &str, card: usize) -> Option<u64> {
+    read_notes(owner, |n| on_card(&n.block, card))
+}
+
+/// The largest block `owner` noted on any card, 0 for none.
+fn largest_block_for(owner: &str) -> u64 {
+    read_notes(owner, |n| n.block.iter().map(|(_, bytes)| *bytes).max()).unwrap_or(0)
 }
 
 /// The degradation level of `owner` (0 = none).
@@ -1736,7 +1930,7 @@ pub fn raise_card_pressure_for(owner: &str, card: usize) -> u64 {
         .find(|g| g.index == card)
         .map_or(0, |g| g.total);
     let held_there = total.saturating_sub(free_on(card).unwrap_or(total));
-    let lacked = take_card_shortfall(card);
+    let lacked = take_card_shortfall_for(owner, card);
     with_pressure(owner, |p| {
         let entry = match p.cards.iter_mut().position(|(idx, _)| *idx == card) {
             Some(i) => &mut p.cards[i],
@@ -1745,7 +1939,7 @@ pub fn raise_card_pressure_for(owner: &str, card: usize) -> u64 {
                 p.cards.last_mut().expect("pushed above")
             }
         };
-        let added = card_pressure_step(card, lacked);
+        let added = card_pressure_step_for(owner, card, lacked);
         // A card the probe does not see has no measure to refuse by.
         if total > 0 && !raise_leaves_the_card_used(entry.1, added, held_there) {
             return 0;
@@ -1760,8 +1954,14 @@ pub fn raise_card_pressure_for(owner: &str, card: usize) -> u64 {
 /// the next placement moves at least one block off the card.
 /// Without a block noted, it is the card's capacity: the next placement leaves the card.
 /// Each raise adds its own step: raises add up, they do not compound.
+/// The block is the one the thread's owner noted.
 pub fn card_pressure_step(card: usize, lacked: Option<u64>) -> u64 {
-    let block = card_block(card).unwrap_or_else(|| card_total(card));
+    card_pressure_step_for(&notes_owner(), card, lacked)
+}
+
+/// [`card_pressure_step`] with the block `owner` noted on card `card`.
+pub fn card_pressure_step_for(owner: &str, card: usize, lacked: Option<u64>) -> u64 {
+    let block = card_block_for(owner, card).unwrap_or_else(|| card_total(card));
     let step = lacked.unwrap_or(0).saturating_add(block).max(1);
     tracing::info!(
         "derived: card {card} pressure step = {} MB (from {} MB lacked and a block of {} MB)",
@@ -1778,36 +1978,33 @@ pub fn raise_leaves_the_card_used(kept: u64, added: u64, held_there: u64) -> boo
     kept.saturating_add(added) < held_there
 }
 
-/// What the prefill that last ran out of memory on each card lacked there, in bytes.
-static CARD_SHORTFALL: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
-
-/// Notes that a prefill on card `card` lacked `bytes` there.
+/// Notes that a prefill of the thread's owner on card `card` lacked `bytes` there.
 pub fn note_card_shortfall(card: usize, bytes: u64) {
-    let mut s = CARD_SHORTFALL.lock().unwrap_or_else(|e| e.into_inner());
-    s.retain(|(c, _)| *c != card);
-    s.push((card, bytes));
+    with_notes(&notes_owner(), |n| {
+        set_on_card(&mut n.shortfall, card, bytes)
+    });
 }
 
-/// What the last prefill that ran out on card `card` lacked there, left for the re-plan to take.
+/// What the last prefill of the thread's owner that ran out on card `card` lacked there, left
+/// for the re-plan to take.
 pub fn card_shortfall(card: usize) -> Option<u64> {
-    let s = CARD_SHORTFALL.lock().unwrap_or_else(|e| e.into_inner());
-    s.iter().find(|(c, _)| *c == card).map(|(_, bytes)| *bytes)
+    card_shortfall_for(&notes_owner(), card)
 }
 
-/// What the work that last ran out of memory on each card needed there, in bytes.
-static CARD_NEED: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+/// What the last prefill of `owner` that ran out on card `card` lacked there.
+pub fn card_shortfall_for(owner: &str, card: usize) -> Option<u64> {
+    read_notes(owner, |n| on_card(&n.shortfall, card))
+}
 
-/// Notes that work that ran out of memory on card `card` needed `bytes` there.
+/// Notes that work of the thread's owner that ran out of memory on card `card` needed `bytes`
+/// there.
 pub fn note_card_need(card: usize, bytes: u64) {
-    let mut s = CARD_NEED.lock().unwrap_or_else(|e| e.into_inner());
-    s.retain(|(c, _)| *c != card);
-    s.push((card, bytes));
+    with_notes(&notes_owner(), |n| set_on_card(&mut n.need, card, bytes));
 }
 
-/// What the work that last ran out of memory on card `card` needed there.
+/// What the work of the thread's owner that last ran out of memory on card `card` needed there.
 pub fn card_need(card: usize) -> Option<u64> {
-    let s = CARD_NEED.lock().unwrap_or_else(|e| e.into_inner());
-    s.iter().find(|(c, _)| *c == card).map(|(_, bytes)| *bytes)
+    read_notes(&notes_owner(), |n| on_card(&n.need, card))
 }
 
 /// Hands card `card`'s memory back to the driver: the scratch kept on the card goes, its
@@ -1825,29 +2022,47 @@ pub fn reclaim_card(card: usize) {
     let _ = card;
 }
 
-/// Forgets the card that last ran out of memory, what each card lacked and what its work
-/// needed.
+/// Forgets the card the thread's owner last ran out of memory on, what each card lacked and
+/// what its work needed.
+/// The notes made outside any scope go too.
+/// The notes of the other owners stay.
 /// A pass calls it before it runs, so a failure reads only the notes of its own run.
 pub fn forget_oom_notes() {
-    LAST_OOM_CARD.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
-    CARD_SHORTFALL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    CARD_NEED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    forget_oom_notes_for(&notes_owner());
 }
 
-/// What the last prefill that ran out on card `card` lacked there, once.
+/// [`forget_oom_notes`] for `owner`.
+pub fn forget_oom_notes_for(owner: &str) {
+    let forget = |n: &mut OomNotes| {
+        n.last_card = None;
+        n.shortfall.clear();
+        n.need.clear();
+    };
+    with_notes(owner, forget);
+    with_notes(SHARED, forget);
+}
+
+/// What the last prefill of the thread's owner that ran out on card `card` lacked there, once.
 pub fn take_card_shortfall(card: usize) -> Option<u64> {
-    let mut s = CARD_SHORTFALL.lock().unwrap_or_else(|e| e.into_inner());
-    let i = s.iter().position(|(c, _)| *c == card)?;
-    Some(s.swap_remove(i).1)
+    take_card_shortfall_for(&notes_owner(), card)
 }
 
-/// The card that last ran out of memory, left for the recovery to take.
+/// What the last prefill of `owner` that ran out on card `card` lacked there, once.
+pub fn take_card_shortfall_for(owner: &str, card: usize) -> Option<u64> {
+    read_notes(owner, |n| {
+        let i = n.shortfall.iter().position(|(c, _)| *c == card)?;
+        Some(n.shortfall.swap_remove(i).1)
+    })
+}
+
+/// The card the thread's owner last ran out of memory on, left for the recovery to take.
 pub fn last_oom_card() -> Option<usize> {
-    let card = LAST_OOM_CARD.load(std::sync::atomic::Ordering::Relaxed);
-    (card != usize::MAX).then_some(card)
+    last_oom_card_for(&notes_owner())
+}
+
+/// The card `owner` last ran out of memory on, left for the recovery to take.
+pub fn last_oom_card_for(owner: &str) -> Option<usize> {
+    read_notes(owner, |n| n.last_card)
 }
 
 /// Takes back `bytes` card `card` was made to keep back for `owner`.
@@ -1880,19 +2095,19 @@ pub fn vram_force_cpu() -> bool {
     force_cpu_for(SHARED)
 }
 
-/// The card that last ran out of memory, `usize::MAX` for none since it was read.
-static LAST_OOM_CARD: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(usize::MAX);
-
-/// Notes that card `card` ran out of memory.
+/// Notes that card `card` ran out of memory for the thread's owner.
 pub fn note_card_oom(card: usize) {
-    LAST_OOM_CARD.store(card, std::sync::atomic::Ordering::Relaxed);
+    with_notes(&notes_owner(), |n| n.last_card = Some(card));
 }
 
-/// The card that ran out of memory since the last call, if one did.
+/// The card the thread's owner ran out of memory on since the last call, if it did.
 pub fn take_oom_card() -> Option<usize> {
-    let card = LAST_OOM_CARD.swap(usize::MAX, std::sync::atomic::Ordering::Relaxed);
-    (card != usize::MAX).then_some(card)
+    take_oom_card_for(&notes_owner())
+}
+
+/// The card `owner` ran out of memory on since the last call, if it did.
+pub fn take_oom_card_for(owner: &str) -> Option<usize> {
+    read_notes(owner, |n| n.last_card.take())
 }
 
 /// [`card_pressure_for`] the media engines' shared pressure.

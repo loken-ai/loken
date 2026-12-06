@@ -826,7 +826,11 @@ impl CardExperts {
                 let others: Vec<_> = work
                     .iter()
                     .skip(1)
-                    .map(|w| scope.spawn(move || one(w)))
+                    .map(|w| {
+                        scope.spawn(crate::inference::place::vram_manager::carry_notes(
+                            move || one(w),
+                        ))
+                    })
                     .collect();
                 let first = work.first().map(one);
                 first

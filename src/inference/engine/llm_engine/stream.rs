@@ -956,6 +956,7 @@ impl LlmEngine {
         let on_panic = EndsOnPanic::new(tx.clone(), Some(model_state.clone()));
         std::thread::spawn(move || {
             let _on_panic = on_panic;
+            let _notes = crate::inference::place::vram_manager::notes_of(&config.model_id);
             let _prefill = crate::request_metrics::bind_prefill(probe.clone(), cancel);
             let stream_start = std::time::Instant::now();
             let locked;

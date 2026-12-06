@@ -1193,9 +1193,12 @@ fn launch<M: Served + 'static>(
 ) -> std::result::Result<(Sender<Submission>, Worker), (M, crate::tensor::Error)> {
     let (submit_tx, submit_rx) = mpsc::channel::<Submission>();
     let (hand_tx, hand_rx) = mpsc::channel::<SendWrap<M>>();
+    // The worker notes its out-of-memory errors under the owner of the thread that starts it.
+    let notes = crate::inference::place::vram_manager::notes_owner();
     let worker = std::thread::Builder::new()
         .name("cb-worker".into())
         .spawn(move || {
+            let _notes = crate::inference::place::vram_manager::notes_of(&notes);
             let Ok(SendWrap(adapter)) = hand_rx.recv() else {
                 return SendWrap((None, None));
             };
