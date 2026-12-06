@@ -997,59 +997,103 @@ pub(crate) async fn ollama_head_blob(
 }
 
 /// Upload blob (POST /api/blobs/:digest) - Ollama-compatible
+///
+/// A blob already in the store is left as it is: a loaded model may map it.
+/// A new blob is streamed to a partial file while it is hashed, then renamed into place.
+/// The body is never held whole in memory.
 pub(crate) async fn ollama_create_blob(
     State(state): State<APIServer>,
     Path(digest): Path<String>,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Result<StatusCode, ApiError> {
-    info!("Creating blob: {} ({} bytes)", digest, body.len());
+    info!("Creating blob: {}", digest);
     validate_blob_digest(&digest)?;
-    if body.is_empty() {
-        return Err(ApiError::Validation("blob body must not be empty".into()));
-    }
-    // Verify the body's sha256 matches the URL-supplied digest. Real
-    // Ollama enforces this - without it a client could write arbitrary
-    // bytes under any sha256-named blob, leaving the model manifest
-    // pointing at content that contradicts its own digest. Compute is
-    // ~200 MB/s on commodity CPU which is acceptable for the rare
-    // create-blob path (model layers are 100MB-10GB, computed once).
-    let expected_hex = digest
-        .strip_prefix("sha256-")
-        .or_else(|| digest.strip_prefix("sha256:"))
-        .ok_or_else(|| ApiError::Validation("digest prefix".into()))?
-        .to_lowercase();
-    let body_clone = body.clone();
-    let actual_hex = tokio::task::spawn_blocking(move || {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(&body_clone);
-        let bytes = hasher.finalize();
-        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    })
-    .await
-    .map_err(|e| ApiError::Internal(format!("hash join: {e}")))?;
-    if actual_hex != expected_hex {
-        return Err(ApiError::Validation(format!(
-            "body sha256 ({actual_hex}) does not match URL digest ({expected_hex})"
-        )));
-    }
-
     let blobs_dir = std::path::PathBuf::from(&state.ollama_models_dir).join("blobs");
+    // The canonical `sha256-lowerhex` name, which every reader of the store looks for.
+    let name = normalize_blob_digest(&digest);
+    let blob_path = blobs_dir.join(&name);
+    if tokio::fs::try_exists(&blob_path).await.unwrap_or(false) {
+        return Ok(StatusCode::CREATED);
+    }
     tokio::fs::create_dir_all(&blobs_dir)
         .await
         .map_err(|e| ApiError::Internal(format!("Failed to create blobs directory: {}", e)))?;
+    static UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let partial = blobs_dir.join(format!(
+        "{name}.partial-{}-{}",
+        std::process::id(),
+        UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = stream_blob(body, &partial).await;
+    let outcome = match written {
+        Ok((0, _)) => Err(ApiError::Validation("blob body must not be empty".into())),
+        Ok((_, actual_hex)) if actual_hex != name["sha256-".len()..] => {
+            Err(ApiError::Validation(format!(
+                "body sha256 ({actual_hex}) does not match URL digest ({})",
+                &name["sha256-".len()..]
+            )))
+        }
+        Ok(_) if tokio::fs::try_exists(&blob_path).await.unwrap_or(false) => Ok(false),
+        Ok(_) => Ok(true),
+        Err(e) => Err(e),
+    };
+    match outcome {
+        Ok(true) => tokio::fs::rename(&partial, &blob_path)
+            .await
+            .map(|()| StatusCode::CREATED)
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&partial);
+                ApiError::Internal(format!("Failed to write blob: {e}"))
+            }),
+        Ok(false) => {
+            let _ = tokio::fs::remove_file(&partial).await;
+            Ok(StatusCode::CREATED)
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&partial).await;
+            Err(e)
+        }
+    }
+}
 
-    // Write under the canonical `sha256-lowerhex` filename so a later
-    // HEAD/read by either input form (or by the model_manager) finds
-    // the same file. Without normalization, a `sha256:HEX` POST would
-    // create a parallel `sha256:HEX` file the rest of the manager
-    // can't see.
-    let blob_path = blobs_dir.join(normalize_blob_digest(&digest));
-    tokio::fs::write(&blob_path, &body)
+/// Writes `body` to `path`, and returns its length and the lowercase hex of its sha256.
+/// A body past the upload limit is refused.
+async fn stream_blob(
+    body: axum::body::Body,
+    path: &std::path::Path,
+) -> Result<(u64, String), ApiError> {
+    use futures::StreamExt;
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(path)
         .await
-        .map_err(|e| ApiError::Internal(format!("Failed to write blob: {}", e)))?;
-
-    Ok(StatusCode::CREATED)
+        .map_err(|e| ApiError::Internal(format!("Failed to write blob: {e}")))?;
+    let mut hasher = Sha256::new();
+    let mut len: u64 = 0;
+    let mut chunks = body.into_data_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|e| ApiError::Validation(format!("blob body: {e}")))?;
+        len += chunk.len() as u64;
+        if len > crate::api::handlers::UPLOAD_BODY_LIMIT as u64 {
+            return Err(ApiError::Validation(format!(
+                "blob body is past the upload limit of {} bytes",
+                crate::api::handlers::UPLOAD_BODY_LIMIT
+            )));
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| ApiError::Internal(format!("Failed to write blob: {e}")))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| ApiError::Internal(format!("Failed to write blob: {e}")))?;
+    let hex = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    Ok((len, hex))
 }
 
 /// The request shape of `POST /api/embeddings`, the endpoint that preceded `/api/embed`

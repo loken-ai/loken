@@ -15,6 +15,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- API: write an uploaded blob beside the store and never over a blob in use.
 - API: count each batch line against the rate limit, and keyless callers by address.
 - Cluster: refuse a prompt hand-over larger than the prompt's cache or of another depth.
 - Models: refuse a GGUF header whose sizes, nesting or alignment the file cannot hold.

@@ -857,3 +857,52 @@ fn validate_model_id_refuses_a_tag_shaped_like_a_path() {
         assert!(validate_model_id(id).is_ok(), "{id} refused");
     }
 }
+
+/// A blob uploaded twice keeps its first file, whose mapping a loaded model may hold.
+/// A body whose hash differs from its name leaves neither the blob nor a partial file.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_uploaded_blob_is_never_rewritten_in_place() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    let dir = crate::test_dir("loken_blob_upload");
+    let state = APIServer::new(
+        dir.to_string_lossy().to_string(),
+        "/nonexistent-hf-models".to_string(),
+    );
+    let content = b"the weights".to_vec();
+    let hex: String = Sha256::digest(&content)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let digest = format!("sha256:{hex}");
+    let upload = |body: Vec<u8>, digest: String| {
+        let state = state.clone();
+        async move {
+            ollama_create_blob(
+                axum::extract::State(state),
+                axum::extract::Path(digest),
+                axum::body::Body::from(body),
+            )
+            .await
+        }
+    };
+    let blob = dir.join("blobs").join(format!("sha256-{hex}"));
+    assert!(upload(content.clone(), digest.clone()).await.is_ok());
+    let first = std::fs::metadata(&blob).unwrap().ino();
+    assert!(upload(content.clone(), digest.clone()).await.is_ok());
+    assert_eq!(std::fs::metadata(&blob).unwrap().ino(), first);
+    assert_eq!(std::fs::read(&blob).unwrap(), content);
+
+    let other = format!("sha256:{}", "b".repeat(64));
+    assert!(matches!(
+        upload(content.clone(), other).await,
+        Err(ApiError::Validation(_))
+    ));
+    let left: Vec<String> = std::fs::read_dir(dir.join("blobs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(left, [format!("sha256-{hex}")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
