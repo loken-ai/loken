@@ -375,19 +375,36 @@ macro_rules! trace {
     };
 }
 
+/// The all-ones weights of [`layernorm_noaffine`], by card and width.
+#[allow(clippy::type_complexity)]
+static ONES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(crate::tensor::DeviceLocation, usize), NT>>,
+> = std::sync::OnceLock::new();
+
+/// Drops the weights of [`ONES`] on card `ordinal`.
+#[cfg(feature = "gpu")]
+fn purge_ones(ordinal: usize) {
+    if let Some(m) = ONES.get() {
+        let card = crate::tensor::DeviceLocation::Cuda { gpu_id: ordinal };
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|(at, _), _| *at != card);
+    }
+}
+
 /// LayerNorm over the last dim, `elementwise_affine=False` (fused GPU kernel). The all-ones
 /// weight is CACHED per (device, dim): rebuilding + uploading it on every call put a host
 /// alloc + H2D copy on the hot path ~hundreds of times per denoise step.
 fn layernorm_noaffine(x: &NT, eps: f64) -> Result<NT> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static ONES: OnceLock<Mutex<HashMap<(crate::tensor::DeviceLocation, usize), NT>>> =
-        OnceLock::new();
     let dn = *x.shape().dims().last().unwrap();
     let key = (x.device().location(), dn);
     let ones = {
         let mut map = ONES
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| {
+                // No entry keeps a card open once its model is gone.
+                #[cfg(feature = "gpu")]
+                crate::tensor::cuda::register_card_cache(purge_ones);
+                std::sync::Mutex::new(std::collections::HashMap::new())
+            })
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(t) = map.get(&key) {

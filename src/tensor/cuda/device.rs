@@ -796,9 +796,33 @@ pub fn card_context_active(ordinal: usize) -> bool {
     ok == sys::cudaError_enum::CUDA_SUCCESS && active != 0
 }
 
+/// What a process-wide cache of card tensors registers: it drops what it holds on card
+/// `ordinal`.
+///
+/// A dropped entry is built again by its next user.
+pub type CardCachePurge = fn(usize);
+
+fn card_cache_purges() -> std::sync::MutexGuard<'static, Vec<CardCachePurge>> {
+    static PURGES: std::sync::Mutex<Vec<CardCachePurge>> = std::sync::Mutex::new(Vec::new());
+    PURGES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Registers `purge`, the drop of what a process-wide cache holds on a card.
+///
+/// A tensor the cache holds holds its card open.
+/// [`release_idle_cards`] runs every registered purge first, so the cache keeps no card open
+/// once the models that used it are gone.
+pub fn register_card_cache(purge: CardCachePurge) {
+    let mut purges = card_cache_purges();
+    if !purges.iter().any(|p| std::ptr::fn_addr_eq(*p, purge)) {
+        purges.push(purge);
+    }
+}
+
 /// Releases every card nothing in the process uses any more, and answers the cards released.
 ///
-/// A card with no device left first loses the per-card caches that hold its memory: constant
+/// The process-wide caches of card tensors drop what they hold first ([`register_card_cache`]).
+/// A card with no device left then loses the per-card caches that hold its memory: constant
 /// tables, matmul workspaces, its copy stream. Once no context of it is alive either, its
 /// page-locked staging buffers and lent pool are freed and its primary context is reset, which
 /// also drops the hold cuBLAS's runtime keeps on it. A card any of these is still busy on is
@@ -809,6 +833,13 @@ pub fn release_idle_cards() -> Vec<usize> {
         return Vec::new();
     }
     let count = result::device::get_count().unwrap_or(0).max(0) as usize;
+    // The purges run outside the lock of the cards: a dropped tensor may drop its device.
+    let purges = card_cache_purges().clone();
+    for ordinal in 0..count {
+        for purge in &purges {
+            purge(ordinal);
+        }
+    }
     let mut g = cards();
     g.shared.retain(|_, d| d.strong_count() > 0);
     g.opened

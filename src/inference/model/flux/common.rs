@@ -1,7 +1,8 @@
 use crate::tensor::layer::qlinear::QLinear;
 use crate::tensor::layer::{LayerNorm, QkNorm, RmsNorm};
 use crate::tensor::quantized::QVarBuilder;
-use crate::tensor::{DType, Device, Error, Result, Tensor, D};
+use crate::tensor::{DType, Device, DeviceLocation, Error, Result, Tensor, D};
+use std::collections::HashMap;
 
 /// What the transformer is shaped by.
 #[derive(Debug, Clone)]
@@ -142,6 +143,57 @@ pub(crate) fn layer_norm(dim: usize, device: &Device) -> Result<LayerNorm> {
     crate::tensor::layer::layer_norm_no_affine(dim, 1e-6, device)
 }
 
+/// A cache this module keeps for the process.
+type Cache<T> = std::sync::OnceLock<std::sync::Mutex<T>>;
+
+/// The splits of a rotation, by the identity of the rotation they were taken from.
+#[allow(clippy::type_complexity)]
+static ROPE_SPLITS: Cache<HashMap<crate::tensor::TensorId, (Tensor, Tensor, Tensor)>> =
+    Cache::new();
+
+/// The inverse frequencies of a rotation, by card, width, base and type.
+#[allow(clippy::type_complexity)]
+static ROPE_INV_FREQS: Cache<HashMap<(DeviceLocation, usize, usize, DType), Tensor>> = Cache::new();
+
+/// The frequencies of a timestep embedding, by card and half width.
+static TIMESTEP_FREQS: Cache<HashMap<(DeviceLocation, usize), Tensor>> = Cache::new();
+
+/// The last conditioning vector and its SiLU.
+static VEC_SILU: Cache<Option<(Tensor, Tensor)>> = Cache::new();
+
+/// An empty cache of this module.
+/// Its first use registers [`purge_card`], so no entry keeps a card open once its model is gone.
+fn cache_init<T: Default>() -> std::sync::Mutex<T> {
+    #[cfg(feature = "gpu")]
+    crate::tensor::cuda::register_card_cache(purge_card);
+    std::sync::Mutex::new(T::default())
+}
+
+/// Drops the entries of this module's caches that hold a tensor on card `ordinal`.
+#[cfg(feature = "gpu")]
+fn purge_card(ordinal: usize) {
+    let card = DeviceLocation::Cuda { gpu_id: ordinal };
+    let on_card = |t: &Tensor| t.device().location() == card;
+    if let Some(m) = ROPE_SPLITS.get() {
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|_, (key, _, _)| !on_card(key));
+    }
+    if let Some(m) = ROPE_INV_FREQS.get() {
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|(at, ..), _| *at != card);
+    }
+    if let Some(m) = TIMESTEP_FREQS.get() {
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|(at, _), _| *at != card);
+    }
+    if let Some(m) = VEC_SILU.get() {
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|(key, _)| on_card(key)) {
+            *g = None;
+        }
+    }
+}
+
 fn rope(pos: &Tensor, dim: usize, theta: usize) -> Result<Tensor> {
     if dim % 2 == 1 {
         crate::tensor::bail!("dim {dim} is odd")
@@ -186,12 +238,7 @@ pub(crate) fn apply_rope(x: &Tensor, freq_cis: &Tensor) -> Result<Tensor> {
 /// call across every block. With ~57 blocks x ~4 slice ops on pe per
 /// step in Flux schnell, this saves ~228 per-step Tensor_ allocations.
 pub(crate) fn rope_split_cached(freq_cis: &Tensor) -> Result<(Tensor, Tensor)> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    #[allow(clippy::type_complexity)]
-    static CACHE: OnceLock<Mutex<HashMap<crate::tensor::TensorId, (Tensor, Tensor, Tensor)>>> =
-        OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = ROPE_SPLITS.get_or_init(cache_init);
     let id = freq_cis.id();
     if let Ok(g) = cache.lock() {
         if let Some((key, fr0, fr1)) = g.get(&id) {
@@ -243,12 +290,7 @@ fn rope_inv_freq_cached(
     theta: usize,
     dtype: DType,
 ) -> Result<Tensor> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<
-        Mutex<HashMap<(crate::tensor::DeviceLocation, usize, usize, DType), Tensor>>,
-    > = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = ROPE_INV_FREQS.get_or_init(cache_init);
     let key = (dev.location(), dim, theta, dtype);
     if let Ok(g) = cache.lock() {
         if let Some(t) = g.get(&key) {
@@ -265,11 +307,7 @@ fn rope_inv_freq_cached(
 }
 
 pub(crate) fn timestep_freqs_cached(dev: &crate::tensor::Device, half: usize) -> Result<Tensor> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<(crate::tensor::DeviceLocation, usize), Tensor>>> =
-        OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = TIMESTEP_FREQS.get_or_init(cache_init);
     let key = (dev.location(), half);
     if let Ok(g) = cache.lock() {
         if let Some(t) = g.get(&key) {
@@ -398,9 +436,7 @@ fn modulate<const N: usize>(lin: &QLinear, vec_: &Tensor) -> Result<[ModulationO
 /// a clone of its key so the storage it is identified by cannot be freed and
 /// its address handed to a different tensor while the entry lives.
 pub(crate) fn vec_silu_cached(vec_: &Tensor) -> Result<Tensor> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<Option<(Tensor, Tensor)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let cache = VEC_SILU.get_or_init(cache_init);
     let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((ref key, ref t)) = *g {
         if key.storage_ptr_id() == vec_.storage_ptr_id() && key.dims() == vec_.dims() {

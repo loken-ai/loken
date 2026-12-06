@@ -96,12 +96,16 @@ pub fn awq_gemv_dp4a_storage(
     // (100% util @150W). Reuse is race-free: the dp4a kernel reads `yq` on the
     // device stream, and the next call's quantize writes it on the SAME stream ->
     // strictly ordered. Buffer goes back to the pool after the launch enqueues.
-    let mut yq = YQ_POOL
-        .with(|p| p.borrow_mut().remove(&q8_bytes))
-        .map(Ok)
-        .unwrap_or_else(|| {
-            unsafe { dev.alloc::<u8>(q8_bytes) }.map_err(|e| anyhow!("yq alloc: {e}"))
-        })?;
+    let key = (
+        dev.ordinal(),
+        dev.cuda_stream().cu_stream() as usize,
+        q8_bytes,
+    );
+    // The pool's lock is let go before an allocation, which may release the cards.
+    let taken = yq_pool().remove(&key);
+    let mut yq = taken.map(Ok).unwrap_or_else(|| {
+        unsafe { dev.alloc::<u8>(q8_bytes) }.map_err(|e| anyhow!("yq alloc: {e}"))
+    })?;
     quantize_q8_1(&x_view, &mut yq, k, 1, &dev)?;
     // u4 = read-ahead-unrolled variant: +6-7% on short-row shapes (q/o, qkv) that
     // drag the in-forward aggregate; gate_up flat (already DRAM-maxed).
@@ -141,17 +145,34 @@ pub fn awq_gemv_dp4a_storage(
     unsafe { b.launch(cfg) }.map_err(|e| anyhow!("launch dp4a: {e}"))?;
     // Return the scratch to the pool for the next projection (launch above has
     // enqueued the read; same-stream ordering keeps reuse safe).
-    YQ_POOL.with(|p| {
-        p.borrow_mut().insert(q8_bytes, yq);
-    });
+    yq_pool().insert(key, yq);
     Ok(CudaStorage::wrap_cuda_slice(dst, dev.clone()))
 }
 
-thread_local! {
-    /// Per-thread q8_1 activation scratch buffers, keyed by byte size, reused
-    /// across dp4a decode projections to avoid a per-call device allocation.
-    static YQ_POOL: std::cell::RefCell<std::collections::HashMap<usize, crate::tensor::gpu_runtime::driver::CudaSlice<u8>>>
-        = std::cell::RefCell::new(std::collections::HashMap::new());
+/// The q8_1 activation scratch buffers of the dp4a decode projections, by card, stream and
+/// byte size.
+///
+/// A projection takes its buffer out and puts it back once its kernel is queued.
+/// The next user of the buffer queues its work on the same stream, after that kernel.
+/// A card's buffers are dropped when the cards are released ([`purge_yq_pool`]).
+type YqPool = std::collections::HashMap<
+    (usize, usize, usize),
+    crate::tensor::gpu_runtime::driver::CudaSlice<u8>,
+>;
+
+fn yq_pool() -> std::sync::MutexGuard<'static, YqPool> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<YqPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        crate::tensor::cuda::register_card_cache(purge_yq_pool);
+        std::sync::Mutex::new(YqPool::new())
+    })
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Drops the scratch buffers of card `ordinal`.
+fn purge_yq_pool(ordinal: usize) {
+    yq_pool().retain(|(card, _, _), _| *card != ordinal);
 }
 
 /// AWQ prefill path: dequantize to a dense f16 `[K, N]` weight (`W^T`), returned
