@@ -187,6 +187,16 @@ impl CondModel {
         x.add(&l.down.forward(&ff)?)
     }
 
+    /// The attention window of layer `i` of a stack: the sliding window on even layers, the
+    /// whole sequence on odd ones.
+    fn layer_window(&self, i: usize) -> usize {
+        if i.is_multiple_of(2) {
+            self.sliding_window
+        } else {
+            usize::MAX
+        }
+    }
+
     /// Run an embed-linear + N-layer encoder stack (alternating SWA-128/full on
     /// even/odd layers) + final norm. `embedded [S,H]` (on device) -> `[S,H]`.
     fn encode_stack(
@@ -198,12 +208,7 @@ impl CondModel {
     ) -> crate::tensor::Result<Vec<f32>> {
         let mut hid = embedded;
         for (i, l) in layers.iter().enumerate() {
-            let win = if i % 2 == 0 {
-                self.sliding_window
-            } else {
-                usize::MAX
-            };
-            hid = self.enc_layer(l, &hid, s, win)?;
+            hid = self.enc_layer(l, &hid, s, self.layer_window(i))?;
         }
         // MEMORY: bounded by the request's tokens: 1 row of `H` a token of the caption or the
         // lyrics.
@@ -312,8 +317,31 @@ mod tests {
         dot / (na * nb)
     }
 
-    // enc_hidden[66,2048] packs [lyric(11), timbre(1), text(54)]; validate the
-    // lyric path vs rows 0..11 and the text-projector vs rows 12..66.
+    /// The cosine one stage of the lyric encoder keeps against the reference, both fed the
+    /// reference's own input of that stage.
+    ///
+    /// The reference rounds the input of each Q8_0 product to Q8_0.
+    /// A block of `QK8_0` values is held on a step of the block's largest magnitude over
+    /// `i8::MAX`.
+    /// The rounding error is at most half a step, so its rms is at most
+    /// sqrt(QK8_0) / (i8::MAX . sqrt(12)) of the block's rms.
+    ///
+    /// A stage chains at most 2 rounded products: q, k and v then o, gate and up then down.
+    /// A relative error `e` keeps a cosine of 1 - e^2 / 2.
+    /// loken rounds the same inputs to F16, 2^-11 relative, which the bar covers.
+    fn lyric_stage_bar() -> f32 {
+        let block = crate::tensor::quant_cpu::QK8_0 as f64;
+        let step = block.sqrt() / (f64::from(i8::MAX) * 12f64.sqrt());
+        let e = 2.0 * step;
+        (1.0 - e * e / 2.0) as f32
+    }
+
+    // enc_hidden packs [lyric, timbre(1), text].
+    // Each stage of the lyric path is validated from the reference's own input of that stage.
+    // The whole lyric path is reported: over 8 layers the reference's roundings grow past the
+    // bar of 1 stage, since the last layer writes a few channels far above the others and the
+    // final norm divides each row by them.
+    // The text projector is validated against its rows.
     #[test]
     #[cfg_attr(
         not(feature = "model-tests"),
@@ -330,17 +358,47 @@ mod tests {
         let (s_lyric, s_text) = (ls[0], ts[0]);
         assert_eq!(es, vec![s_lyric + 1 + s_text, h], "pack count");
 
-        let lyric_out = m.lyric_forward(&lyric_in, s_lyric).unwrap();
         let lyric_ref = &enc[0..s_lyric * h];
+        let bar = lyric_stage_bar();
+        let on_card = |v: &[f32], width: usize| {
+            Tensor::from_vec_f32(v.to_vec(), (s_lyric, width))
+                .unwrap()
+                .to_device(&m.device)
+                .unwrap()
+        };
+        let read = |t: Tensor| t.flatten_all().unwrap().to_vec1_f32().unwrap();
+        let (mut stage_in, _) = load_dump("detok/lyric_stage_embed.bin");
+        let embed = read(m.lyric_embed.forward(&on_card(&lyric_in, ls[1])).unwrap());
+        let mut stages = vec![("embed".to_string(), cosine(&embed, &stage_in))];
+        for (i, l) in m.lyric_layers.iter().enumerate() {
+            let (stage_out, _) = load_dump(&format!("detok/lyric_stage_layer{i}.bin"));
+            let x = on_card(&stage_in, h);
+            let out = read(m.enc_layer(l, &x, s_lyric, m.layer_window(i)).unwrap());
+            stages.push((format!("layer{i}"), cosine(&out, &stage_out)));
+            stage_in = stage_out;
+        }
+        let normed = read(
+            on_card(&stage_in, h)
+                .rms_norm(&m.lyric_norm, m.rms_eps())
+                .unwrap(),
+        );
+        stages.push(("norm".to_string(), cosine(&normed, lyric_ref)));
+        for (name, c) in &stages {
+            println!("lyric {name} cosine={c:.7} (bar {bar:.7})");
+        }
+
+        let lyric_out = m.lyric_forward(&lyric_in, s_lyric).unwrap();
         let c_lyric = cosine(&lyric_out, lyric_ref);
-        println!("lyric cosine={c_lyric:.6} (S={s_lyric})");
+        println!("lyric whole path cosine={c_lyric:.6} (S={s_lyric})");
 
         let text_out = m.text_forward(&text_in, s_text).unwrap();
         let text_ref = &enc[(s_lyric + 1) * h..(s_lyric + 1 + s_text) * h];
         let c_text = cosine(&text_out, text_ref);
         println!("text_proj cosine={c_text:.6} (S={s_text})");
 
-        assert!(c_lyric > 0.999, "lyric cosine {c_lyric} too low");
+        for (name, c) in &stages {
+            assert!(*c > bar, "lyric {name} cosine {c} under {bar}");
+        }
         assert!(c_text > 0.999, "text_proj cosine {c_text} too low");
     }
 

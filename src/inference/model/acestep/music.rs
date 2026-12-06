@@ -274,7 +274,7 @@ fn d_zero_steps() -> usize {
 fn d_one() -> f32 {
     1.0
 }
-fn d_peak_clip() -> i32 {
+pub(super) fn d_peak_clip() -> i32 {
     -1
 }
 fn d_solver() -> String {
@@ -297,7 +297,7 @@ fn d_dcw_mode() -> String {
 /// music ends) and apply a short cosine fade-out so the track ends at exactly zero. Input
 /// and output are planar `[c.t]` (channel-major, the decoder/encoder layout). Returns the
 /// possibly-shortened buffer + its new frame count.
-fn finalize_audio(
+pub(super) fn finalize_audio(
     planar: &[f32],
     c: usize,
     t: usize,

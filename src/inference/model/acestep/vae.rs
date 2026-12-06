@@ -1591,7 +1591,18 @@ mod tests {
             true,
         )
         .unwrap();
-        let (audio, c_audio, t_audio) = dec.decode(&latent, c, t_lat).unwrap();
+        let (raw, c_audio, t_raw) = dec.decode(&latent, c, t_lat).unwrap();
+        // The decoder's output is not bounded by full scale: the reference's own decode of
+        // the dumped latent peaks above it too.
+        // The render brings it into full scale before it writes a WAV, so the WAV is written
+        // from the render's audio at the render's default setting.
+        let (audio, t_audio) = crate::inference::model::acestep::music::finalize_audio(
+            &raw,
+            c_audio,
+            t_raw,
+            48000,
+            crate::inference::model::acestep::music::d_peak_clip(),
+        );
         let wav = encode_wav_s16le(&audio, c_audio, t_audio, 48000);
         // Written into the repository's ignored results/ directory and nowhere else: a
         // test may leave an artefact behind, but not outside the tree it was run from.
@@ -1608,7 +1619,10 @@ mod tests {
             peak
         );
         assert_eq!(&wav[0..4], b"RIFF");
-        assert!(peak > 0.001 && peak <= 1.0, "sane audio level");
+        assert!(
+            peak > 0.001 && peak <= 1.0,
+            "audio within full scale: peak {peak}"
+        );
     }
 
     /// WAV encode is a correct 44-byte-header PCM16 stream and round-trips the

@@ -17,8 +17,9 @@
 # - lm/lm_tokens.csv: the ids of the LM prompt built from it
 # - lm/lm_logits.bin: the logits of the last prompt position, raw float32 over the vocabulary
 # - detok/detok_codes.csv: the audio codes the detokenizer reads
-# - detok/*.bin: text ids, text encoder output, lyric embedding, timbre input, packed
-#   condition, detokenizer output, DiT context, condition embedding, noise and DiT output
+# - detok/*.bin: text ids, text encoder output, lyric embedding, lyric encoder stages, timbre
+#   input, packed condition, detokenizer output, DiT context, condition embedding, noise and
+#   DiT output
 # - dit/*.bin: the DiT tensors of step 0, the DiT output and the VAE audio.
 #
 # A .bin holds int32 ndims, int32 shape[ndims], then float32 data, as acestep.cpp dumps it.
@@ -29,7 +30,8 @@
 # - text_ids: the caption's token ids, as float32
 # - timbre_feats: the timbre encoder's input
 # - detok_codes.csv: the codes of the first request
-# - dit_step0_xt_in: the latent of step 0 before the update.
+# - dit_step0_xt_in: the latent of step 0 before the update
+# - lyric_stage_*: the lyric encoder's embedding and the output of each of its layers.
 #
 # Usage: acestep_reference.sh CLONE MODELS_DIR WORK_DIR [OUT_DIR]
 #
@@ -131,6 +133,10 @@ install_files detok "$run/dump" \
     lyric_embed.bin=lyric_embed.bin timbre_feats.bin=timbre_feats.bin enc_hidden.bin=enc_hidden.bin \
     detok_output.bin=detok_output.bin context.bin=context.bin noise.bin=noise.bin \
     enc_after_cond_emb.bin=enc_after_cond_emb.bin dit_output.bin=dit_output.bin
+lyric_stages=$(find "$run/dump" -name "lyric_stage_*.bin" -printf "%f=%f\n" | sort)
+[ -n "$lyric_stages" ] || { echo "the lyric encoder stages were not written" >&2; exit 1; }
+# shellcheck disable=SC2086
+install_files detok "$run/dump" $lyric_stages
 n_layers=$(find "$run/dump" -name "hidden_after_layer*.bin" -printf "%f\n" | sed -n 's/^hidden_after_layer\([0-9]*\)\.bin$/\1/p' | sort -n | tail -1)
 install_files dit "$run/dump" \
     context.bin=context.bin dit_step0_xt_in.bin=dit_step0_xt.bin dit_step0_vt.bin=dit_step0_vt.bin \

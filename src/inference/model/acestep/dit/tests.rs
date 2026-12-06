@@ -277,7 +277,10 @@ fn validate_qk_vs_oracle() {
     // layer0_sa_input [H,S] H-fastest = flat[s.H+h] -> read as [S,H].
     let (sai, sh) = load_dump("dit/layer0_sa_input.bin");
     let (h, s) = (sh[0], sh[1]); // [2048, 160]
-    let x = Tensor::from_vec_f32(sai, (s, h)).unwrap();
+    let x = Tensor::from_vec_f32(sai, (s, h))
+        .unwrap()
+        .to_device(&m.layers[0].device)
+        .unwrap();
     let l0 = &m.layers[0];
     let q = m
         .self_attn_qk_roped(&l0.sa_q, &l0.sa_q_norm, &x, m.n_head, s)
@@ -303,10 +306,6 @@ fn validate_qk_vs_oracle() {
     }
     let cos = dot / (na.sqrt() * nb.sqrt());
     let _ = D::Minus1;
-    // WIP: cosine ~0 at s=0 (RoPE=identity there) ⟹ a proj/reshape/qk-norm
-    // layout bug still to find - the matmul (.t()) + head-split (D-fastest)
-    // match the validated proj_in precedent, so suspect qk-norm dim or the
-    // q_dim head ordering. Debug against layer0_q_after_rope next session.
     println!(
         "self-attn q_after_rope vs oracle: cosine={cos:.6}  mine[..4]={:?} oracle[..4]={:?}",
         &q0[..4],

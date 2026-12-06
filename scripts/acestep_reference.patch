@@ -1,3 +1,64 @@
+diff --git a/src/cond-enc.h b/src/cond-enc.h
+index 8fd28f7..c89a2a6 100644
+--- a/src/cond-enc.h
++++ b/src/cond-enc.h
+@@ -12,6 +12,7 @@
+ //   Pack: cat(lyric, timbre[0:1], text_proj) -> [2048, S_total]
+ 
+ #pragma once
++#include "debug.h"
+ #include "qwen3-enc.h"
+ 
+ // Lyric/Timbre encoder configs
+@@ -78,6 +79,8 @@ struct CondGGML {
+     bool                 use_flash_attn;
+     bool                 clamp_fp16;  // clamp encoder output on sub-Ampere CUDA (FP16 accumulation overflow)
+     WeightCtx            wctx;
++    // Dumper of the lyric encoder's stages, set for 1 forward and cleared after it.
++    const DebugDumper *  dbg = nullptr;
+ };
+ 
+ // Load from ACEStep DiT GGUF
+@@ -199,6 +202,13 @@ static void cond_ggml_forward(CondGGML *           m,
+ 
+     // Linear embed: [1024, S_lyric] -> [2048, S_lyric]
+     struct ggml_tensor * lyric_h = qwen3_linear_bias(ctx, m->lyric_embed_w, m->lyric_embed_b, t_lyric_in);
++    bool                 dump_lyric = m->dbg && m->dbg->enabled;
++    std::vector<struct ggml_tensor *> lyric_stages;
++    if (dump_lyric) {
++        ggml_set_name(lyric_h, "lyric_stage_embed");
++        ggml_set_output(lyric_h);
++        lyric_stages.push_back(lyric_h);
++    }
+ 
+     // Bidirectional sliding window mask for even layers (|i-j| <= 128)
+     // Python: layer_types = [sliding, full, sliding, full, ...]
+@@ -212,6 +222,13 @@ static void cond_ggml_forward(CondGGML *           m,
+         struct ggml_tensor * layer_mask = (i % 2 == 0) ? lyric_slide_mask : NULL;
+         lyric_h = qwen3_build_layer(ctx, m->lyric_cfg, &m->lyric_layers[i], lyric_h, lyric_pos, layer_mask, S_lyric,
+                                     m->use_flash_attn);
++        if (dump_lyric) {
++            char stage_name[64];
++            snprintf(stage_name, sizeof(stage_name), "lyric_stage_layer%d", i);
++            ggml_set_name(lyric_h, stage_name);
++            ggml_set_output(lyric_h);
++            lyric_stages.push_back(lyric_h);
++        }
+     }
+     if (m->clamp_fp16) {
+         lyric_h = ggml_clamp(ctx, lyric_h, -65504.0f, 65504.0f);
+@@ -348,6 +365,11 @@ static void cond_ggml_forward(CondGGML *           m,
+ 
+     // Compute
+     ggml_backend_sched_graph_compute(m->sched, gf);
++    for (struct ggml_tensor * t : lyric_stages) {
++        std::vector<float> buf((size_t) H * S_lyric);
++        ggml_backend_tensor_get(t, buf.data(), 0, buf.size() * sizeof(float));
++        debug_dump_2d(m->dbg, ggml_get_name(t), buf.data(), S_lyric, H);
++    }
+ 
+     // Read outputs and pack on CPU
+     // Pack order: lyric, timbre[0:1], text_proj
 diff --git a/src/dit-sampler.h b/src/dit-sampler.h
 index 15f32a2..b63840a 100644
 --- a/src/dit-sampler.h
@@ -13,7 +74,7 @@ index 15f32a2..b63840a 100644
          for (int b = 0; b < N; b++) {
              for (int t = 0; t < T; t++) {
 diff --git a/src/pipeline-synth-ops.cpp b/src/pipeline-synth-ops.cpp
-index 58bcd10..c7938fd 100644
+index 58bcd10..cd8fa2e 100644
 --- a/src/pipeline-synth-ops.cpp
 +++ b/src/pipeline-synth-ops.cpp
 @@ -474,6 +474,10 @@ int ops_encode_text(const AceSynth * ctx, const AceRequest * reqs, int batch_n,
@@ -27,7 +88,16 @@ index 58bcd10..c7938fd 100644
              main_fwd[b].S_text  = S_text;
              main_fwd[b].S_lyric = S_lyric;
              main_fwd[b].text_hidden.resize((size_t) H_text * S_text);
-@@ -542,6 +546,7 @@ int ops_encode_text(const AceSynth * ctx, const AceRequest * reqs, int batch_n,
+@@ -535,13 +539,16 @@ int ops_encode_text(const AceSynth * ctx, const AceRequest * reqs, int batch_n,
+ 
+         for (int b = 0; b < batch_n; b++) {
+             s.timer.reset();
++            ce->dbg = b == 0 ? &s.dbg : nullptr;
+             cond_ggml_forward(ce, main_fwd[b].text_hidden.data(), main_fwd[b].S_text, main_fwd[b].lyric_embed.data(),
+                               main_fwd[b].S_lyric, s.timbre_feats.data(), s.S_ref_timbre, s.per_enc[b],
+                               &s.per_enc_S[b]);
++            ce->dbg = nullptr;
+             fprintf(stderr, "[Encode-Text Batch%d] %d+%d tokens -> enc_S=%d, %.1f ms\n", b, main_fwd[b].S_text,
                      main_fwd[b].S_lyric, s.per_enc_S[b], s.timer.ms());
          }
          debug_dump_2d(&s.dbg, "enc_hidden", s.per_enc[0].data(), s.per_enc_S[0], H_cond);
@@ -35,7 +105,7 @@ index 58bcd10..c7938fd 100644
  
          if (s.need_enc_switch) {
              for (int b = 0; b < batch_n; b++) {
-@@ -699,6 +704,18 @@ int ops_build_context(const AceSynth * ctx, const AceRequest * reqs, int batch_n
+@@ -699,6 +706,18 @@ int ops_build_context(const AceSynth * ctx, const AceRequest * reqs, int batch_n
                  decoded_T_per_b[b] = T_25Hz_codes < s.T ? T_25Hz_codes : s.T;
                  if (b == 0) {
                      debug_dump_2d(&s.dbg, "detok_output", decoded_per_b[b].data(), T_25Hz_codes, s.Oc);
