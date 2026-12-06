@@ -494,6 +494,8 @@ impl Qwen3Lm {
         let row_caches = || -> Result<Vec<Option<Tensor>>> {
             (0..n_layers)
                 .map(|l| {
+                    // MEMORY: budget the placement: `lm_demand` counted this cache at `MAX_SEQ`
+                    // for each of the `CFG_ROWS` rows before the load.
                     Tensor::zeros_on(vec![1, nkv, MAX_SEQ, d], DType::F32, &layer_device(l))
                         .map(Some)
                 })
