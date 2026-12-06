@@ -13,6 +13,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Experts: free the room of a prompt's work on a card that routed experts fill.
 - Placement: keep the out of memory notes of each model to that model.
 - Serving: serve a serial request while batched requests keep arriving.
 - Cluster: end a call to a peer once the cluster marks the peer dead.

@@ -23,6 +23,11 @@
 //! The host runs each of them from then on, as it runs what the load leaves on the host.
 //! The next load places them again.
 //!
+//! Before a prompt, each card gives back the room the request's work and the cache the prompt
+//! adds lack, whatever it holds in it (`give_back_for_prompt`).
+//! An upload that finds a card full stops the tier, and the card gives back the room of a
+//! request's work (`give_back_work_room`).
+//!
 //! A card whose run of routed experts fails leaves them to the host for that step.
 //! Before the next forward the card drops its coldest experts until the bytes the run asked
 //! for are free (`release_after_card_failures`).
@@ -491,44 +496,29 @@ impl GenericHeteroTransformer {
     ///
     /// The token mixers drop their card copies of a decode's state first: the next decode
     /// rebuilds them from the host state.
-    /// Then each card gives back the lent room it lacks to hold the request's work and the
-    /// cache those tokens add.
-    /// The card's free bytes are read now: the driver's free bytes and the bytes its memory pool
-    /// reserves without using.
+    /// Then each card gives back the room it lacks to hold the request's work and the cache
+    /// those tokens add.
+    /// The card's free bytes are read now (`card_free`).
     /// They count whatever the card holds beside the tokens of this sequence.
     /// Each card short of free bytes drops what saves the least per byte (`release_card_room`)
-    /// until the freed bytes cover the shortfall or nothing is lent.
+    /// until the freed bytes cover the shortfall or the card keeps nothing it can drop.
+    /// The lent room shrinks first by what is given back.
     pub fn give_back_for_prompt(&mut self, from: usize, to: usize) {
         let Some(ws) = self.wide_sparse.as_ref() else {
             return;
         };
         self.layers.iter().for_each(|l| l.mixer.drop_card_copies());
-        if ws.lent.iter().all(|l| l.lent == 0) {
-            return;
-        }
         let (start, end) = (
             ws.meta.kv_bytes_per_layer(from),
             ws.meta.kv_bytes_per_layer(to),
         );
         let mut lent = ws.lent.clone();
         for l in &mut lent {
-            if l.lent == 0 {
-                continue;
-            }
-            let Ok(dev) = crate::tensor::Device::new_cuda(l.ordinal) else {
+            let Some((free, driver, reserved, used)) = card_free(l.ordinal) else {
                 continue;
             };
-            let Some(driver) = crate::inference::place::vram_manager::free_now(&dev) else {
-                continue;
-            };
-            let (reserved, used) = card_pool_use(l.ordinal);
-            let free = driver.saturating_add(reserved.saturating_sub(used));
             let grows = l.need(end).saturating_sub(l.need(start));
-            let short = l
-                .work
-                .saturating_add(grows)
-                .saturating_sub(free)
-                .min(l.lent);
+            let short = l.work.saturating_add(grows).saturating_sub(free);
             let (freed, dropped, weights) = match short {
                 0 => (0, 0, Vec::new()),
                 _ => self.release_card_room(l.ordinal, short),
@@ -554,6 +544,39 @@ impl GenericHeteroTransformer {
         if let Some(ws) = self.wide_sparse.as_mut() {
             ws.lent = lent;
         }
+    }
+
+    /// Gives back, on card `ordinal` after an upload that found it full, the room a request's
+    /// work takes there.
+    ///
+    /// The card drops what saves the least per byte (`release_card_room`) until its free bytes
+    /// (`card_free`) hold the work, or it keeps nothing it can drop.
+    /// A card the plan gives no layer takes no request's work and gives back nothing.
+    #[cfg(feature = "gpu")]
+    fn give_back_work_room(&mut self, ordinal: usize) {
+        let Some(work) = self
+            .wide_sparse
+            .as_ref()
+            .and_then(|ws| ws.lent.iter().find(|l| l.ordinal == ordinal))
+            .map(|l| l.work)
+        else {
+            return;
+        };
+        let Some((free, ..)) = card_free(ordinal) else {
+            return;
+        };
+        let short = work.saturating_sub(free);
+        if short == 0 {
+            return;
+        }
+        let (freed, dropped, weights) = self.release_card_room(ordinal, short);
+        tracing::warn!(
+            "card {ordinal}: full after the upload, {} MB free for {} MB of work: {} MB given back, {dropped} experts and {} always-read weights dropped",
+            free / 1_000_000,
+            work / 1_000_000,
+            freed / 1_000_000,
+            weights.len()
+        );
     }
 
     /// Gives back every byte of lent room: the cards drop what they hold in it.
@@ -711,6 +734,7 @@ impl GenericHeteroTransformer {
                 .filter(|&i| self.layers[i].sinkhorn.is_some())
                 .collect();
             let started = std::time::Instant::now();
+            let mut failed = None;
             'layers: for (l, cards) in per_layer.into_iter().enumerate() {
                 let Some(block) = self.layers[held[l]].sinkhorn.as_mut() else {
                     continue;
@@ -724,9 +748,13 @@ impl GenericHeteroTransformer {
                             "card {ordinal}: routed experts of layer {} not kept, the rest run on the host: {e}",
                             self.first_layer + held[l]
                         );
+                        failed = Some(ordinal);
                         break 'layers;
                     }
                 }
+            }
+            if let Some(ordinal) = failed {
+                self.give_back_work_room(ordinal);
             }
             let kept = self.wide_card_expert_count();
             if kept > 0 {
@@ -853,6 +881,23 @@ impl GenericHeteroTransformer {
 /// for a request's work.
 pub fn card_room(free: u64, cache: u64, runtime_reserve: u64) -> u64 {
     free.saturating_sub(cache).saturating_sub(runtime_reserve)
+}
+
+/// The free bytes of card `ordinal` now, as `(free, driver, reserved, used)`.
+///
+/// `free` is the driver's free bytes plus the bytes the card's memory pool reserves without
+/// using.
+/// `None` when the card cannot be opened or read.
+fn card_free(ordinal: usize) -> Option<(u64, u64, u64, u64)> {
+    let dev = crate::tensor::Device::new_cuda(ordinal).ok()?;
+    let driver = crate::inference::place::vram_manager::free_now(&dev)?;
+    let (reserved, used) = card_pool_use(ordinal);
+    Some((
+        driver.saturating_add(reserved.saturating_sub(used)),
+        driver,
+        reserved,
+        used,
+    ))
 }
 
 /// What the default memory pool of card `ordinal` reserves and what of it is in use.

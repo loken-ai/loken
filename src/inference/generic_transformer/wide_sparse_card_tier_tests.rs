@@ -928,13 +928,14 @@ fn a_take_back_drops_weights_and_experts_by_their_saving_per_byte() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A prompt that finds the card short of free memory for the request's work gives back the
-/// lent room first: the card drops its coldest experts, at most what it borrows, and the model
-/// keeps the host's bits.
+/// A prompt that finds the card short of free memory for the request's work gives back the room
+/// the work lacks, beyond what the card borrows.
+/// The card lends nothing and its work is larger than any card: it drops every expert it keeps.
+/// The model keeps the host's bits.
 #[cfg(feature = "gpu")]
 #[test]
 #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
-fn a_prompt_short_of_card_memory_gives_the_lent_room_back_first() {
+fn a_prompt_short_of_card_memory_gives_back_what_the_work_lacks() {
     use super::wide_sparse_card_tier::LentRoom;
     use std::collections::BTreeMap;
     if crate::tensor::Device::new_cuda(0).is_err() {
@@ -953,27 +954,17 @@ fn a_prompt_short_of_card_memory_gives_the_lent_room_back_first() {
         &mut want,
     );
     let mut model = with_card_experts(&path, 64);
-    let held = model.wide_card_expert_count();
-    let routed_bytes: u64 = model
-        .layers
-        .iter()
-        .filter_map(|l| l.sinkhorn.as_ref())
-        .flat_map(|b| b.ffn.card.bytes_by_card())
-        .map(|(_, b)| b)
-        .sum();
-    let each = routed_bytes / held as u64;
-    // A work larger than any card leaves every lent byte to give back: 3 experts' worth.
-    let lent = 3 * each - each / 2;
+    assert!(model.wide_card_expert_count() > 0, "the card keeps experts");
     model.wide_sparse.as_mut().unwrap().lent = vec![LentRoom {
         ordinal: 0,
         layers: model.layers.len() as u64,
         reserved: u64::MAX / 4,
-        lent,
+        lent: 0,
         work: u64::MAX / 8,
     }];
     let mut got = BTreeMap::new();
     record_generic(&mut model, &tokens, 0, &mut got);
-    assert_eq!(model.wide_card_expert_count(), held - 3);
+    assert_eq!(model.wide_card_expert_count(), 0);
     assert_eq!(model.wide_sparse.as_ref().unwrap().lent[0].lent, 0);
     for record in RECORDS {
         let name = format!("l0_{record}");
