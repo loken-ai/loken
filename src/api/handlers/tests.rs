@@ -1473,3 +1473,65 @@ async fn a_sealed_link_reaches_the_cluster_routes_alone_without_a_key() {
         axum::http::StatusCode::FORBIDDEN
     );
 }
+
+/// A node in no cluster has no pipeline tail route.
+/// A node in a cluster without a secret takes no next segment that is not a known peer.
+#[tokio::test]
+async fn a_pipeline_tail_is_asked_for_only_inside_a_cluster() {
+    let request = || {
+        serde_json::from_value::<super::system::PipelineTailRequest>(serde_json::json!({
+            "model": "tiny:1b", "from": 0, "to": 1, "next": "203.0.113.9:4000"
+        }))
+        .unwrap()
+    };
+    let mut state = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        "/nonexistent-hf-models".to_string(),
+    );
+    let alone = super::system::pipeline_tail_start(
+        axum::extract::State(state.clone()),
+        axum::Json(request()),
+    )
+    .await;
+    assert!(matches!(alone, Err(ApiError::NotFound(_))));
+    state.attach_cluster(crate::distributed::cluster::Cluster::new(
+        crate::distributed::cluster::ClusterConfig {
+            join: vec!["http://127.0.0.1:1".to_string()],
+            node_id: "a".to_string(),
+            ..Default::default()
+        },
+    ));
+    let stranger =
+        super::system::pipeline_tail_start(axum::extract::State(state), axum::Json(request()))
+            .await;
+    assert!(matches!(stranger, Err(ApiError::Validation(_))));
+}
+
+/// The wire port of a pipeline share listens on the address the API listens on.
+/// A share no head connects to stops waiting after its window.
+#[test]
+fn a_pipeline_tail_listens_where_the_api_does_and_waits_one_window() {
+    let mut state = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        "/nonexistent-hf-models".to_string(),
+    );
+    assert!(state
+        .tail_listener()
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .ip()
+        .is_loopback());
+    state.set_listen_address("127.0.0.1", 11435);
+    let listener = state.tail_listener().unwrap();
+    assert!(listener.local_addr().unwrap().ip().is_loopback());
+    let waited = crate::distributed::cluster_auth::accept_peer_within(
+        &listener,
+        None,
+        Some(std::time::Duration::from_millis(50)),
+    );
+    assert_eq!(
+        waited.err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::TimedOut)
+    );
+}

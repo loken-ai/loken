@@ -2812,8 +2812,16 @@ impl APIServer {
         engine
             .resolve_model_file(model_id)
             .ok_or_else(|| format!("pipeline tail: model {model_id} not found on this node"))?;
-        let listener = std::net::TcpListener::bind(("0.0.0.0", 0))
+        let listener = self
+            .tail_listener()
             .map_err(|e| format!("pipeline tail: bind: {e}"))?;
+        // A head that does not connect within one handshake window leaves the share to end.
+        let wait = crate::distributed::cluster_auth::current()
+            .map(|auth| auth.window())
+            .or_else(|| {
+                self.cluster_handle()
+                    .map(|c| std::time::Duration::from_millis(c.config.gossip_interval_ms))
+            });
         let port = listener
             .local_addr()
             .map_err(|e| format!("pipeline tail: addr: {e}"))?
@@ -2838,8 +2846,8 @@ impl APIServer {
             std::thread::Builder::new()
                 .name(format!("pipeline-tail-{model_id}"))
                 .spawn(move || {
-                    let ended = crate::inference::serve::pipeline_segment::serve_segment(
-                        model, next, listener,
+                    let ended = crate::inference::serve::pipeline_segment::serve_segment_within(
+                        model, next, listener, wait,
                     );
                     if let Err(e) = ended {
                         tracing::warn!("pipeline tail of {name} exited: {e}");
@@ -2850,6 +2858,44 @@ impl APIServer {
         }
         info!("pipeline tail: serving {model_id} layers [{from}, {to}) on port {port}");
         Ok(port)
+    }
+
+    /// The wire port of a pipeline share: an ephemeral port on the address the API listens on,
+    /// loopback when none was set.
+    pub(crate) fn tail_listener(&self) -> std::io::Result<std::net::TcpListener> {
+        let host = self.listen_host.as_deref().unwrap_or("127.0.0.1");
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        std::net::TcpListener::bind((bare, 0))
+    }
+
+    /// Whether `ip` is the address of a peer this node knows, from the endpoint it announced.
+    pub(crate) async fn is_peer_address(&self, ip: std::net::IpAddr) -> bool {
+        let Some(cluster) = self.cluster_handle() else {
+            return false;
+        };
+        let now = crate::distributed::cluster_runtime::now_ms(self.cluster_started());
+        for peer in cluster.peer_view(now).into_iter().filter(|p| !p.is_self) {
+            let Some(endpoint) = peer.endpoint else {
+                continue;
+            };
+            let authority = endpoint
+                .split_once("://")
+                .map_or(endpoint.as_str(), |(_, rest)| rest)
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let Ok(found) = tokio::net::lookup_host(authority).await else {
+                continue;
+            };
+            if found
+                .into_iter()
+                .any(|a| a.ip().to_canonical() == ip.to_canonical())
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Ask every live peer that has published no cost for `model_id` to measure it, together, and

@@ -119,6 +119,9 @@ pub(crate) async fn pipeline_tail_start(
     State(state): State<APIServer>,
     Json(req): Json<PipelineTailRequest>,
 ) -> Result<Json<PipelineTailResponse>, ApiError> {
+    if state.cluster_handle().is_none() {
+        return Err(ApiError::NotFound("this node is in no cluster".into()));
+    }
     validate_model_id(&req.model)?;
     let name = normalize_model_id(&req.model);
     let next = match req.next.as_deref() {
@@ -128,6 +131,16 @@ pub(crate) async fn pipeline_tail_start(
         ),
         None => None,
     };
+    // Without a secret no handshake proves the next segment, so it must be a known peer.
+    if let Some(next) = next {
+        if crate::distributed::cluster_auth::current().is_none()
+            && !state.is_peer_address(next.ip()).await
+        {
+            return Err(ApiError::Validation(format!(
+                "next address {next} is no peer of this cluster"
+            )));
+        }
+    }
     let port = state
         .become_pipeline_tail(&name, req.from, req.to, next, req.context)
         .await

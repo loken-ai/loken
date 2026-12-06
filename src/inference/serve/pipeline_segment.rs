@@ -1589,11 +1589,22 @@ fn relay_answers(from: WireStream, to: WireStream) {
 /// logits. Blocking: run it on its own thread.
 /// With a cluster secret, a connection that does not prove it is closed and the next is awaited.
 pub fn serve_segment(
-    mut model: GenericHeteroTransformer,
+    model: GenericHeteroTransformer,
     next: Option<SocketAddr>,
     listener: TcpListener,
 ) -> std::io::Result<()> {
-    serve_paced(&mut model, next, listener, &mut |_| Ok(())).map(|_| ())
+    serve_segment_within(model, next, listener, None)
+}
+
+/// [`serve_segment`], ending with `TimedOut` when no head connects within `wait`.
+/// `None` waits without end.
+pub fn serve_segment_within(
+    mut model: GenericHeteroTransformer,
+    next: Option<SocketAddr>,
+    listener: TcpListener,
+    wait: Option<std::time::Duration>,
+) -> std::io::Result<()> {
+    serve_waiting(&mut model, next, listener, &mut |_| Ok(()), wait).map(|_| ())
 }
 
 /// [`serve_segment`] over a borrowed model, with `pace` run before each boundary.
@@ -1605,11 +1616,23 @@ pub(crate) fn serve_paced(
     listener: TcpListener,
     pace: &mut dyn FnMut(&FrameHeader) -> crate::tensor::Result<()>,
 ) -> std::io::Result<usize> {
+    serve_waiting(model, next, listener, pace, None)
+}
+
+/// [`serve_paced`], ending with `TimedOut` when no head connects within `wait`.
+fn serve_waiting(
+    model: &mut GenericHeteroTransformer,
+    next: Option<SocketAddr>,
+    listener: TcpListener,
+    pace: &mut dyn FnMut(&FrameHeader) -> crate::tensor::Result<()>,
+    wait: Option<std::time::Duration>,
+) -> std::io::Result<usize> {
     let down_stream = next
         .map(crate::distributed::cluster_auth::connect_wire)
         .transpose()?;
     let auth = crate::distributed::cluster_auth::current();
-    let up = crate::distributed::cluster_auth::accept_peer(&listener, auth.as_deref())?;
+    let up =
+        crate::distributed::cluster_auth::accept_peer_within(&listener, auth.as_deref(), wait)?;
     up.set_nodelay(true)?;
     let mut reader = BufReader::new(up.try_clone()?);
     let mut answers = None;

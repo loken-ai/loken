@@ -480,8 +480,20 @@ pub fn connect_wire_with(
 /// Without a secret, the next connection, in clear.
 /// A connection that fails the handshake is closed and the next one is awaited.
 pub fn accept_peer(listener: &TcpListener, auth: Option<&ClusterAuth>) -> io::Result<WireStream> {
+    accept_peer_within(listener, auth, None)
+}
+
+/// [`accept_peer`], ending with `TimedOut` once `wait` passes without a peer.
+/// `None` waits without end.
+pub fn accept_peer_within(
+    listener: &TcpListener,
+    auth: Option<&ClusterAuth>,
+    wait: Option<Duration>,
+) -> io::Result<WireStream> {
+    let deadline = wait.map(|w| std::time::Instant::now() + w);
     loop {
-        let (mut stream, from) = listener.accept()?;
+        let left = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        let (mut stream, from) = accept_within(listener, left)?;
         let Some(auth) = auth else {
             return Ok(WireStream::plain(stream));
         };
@@ -497,6 +509,46 @@ pub fn accept_peer(listener: &TcpListener, auth: Option<&ClusterAuth>) -> io::Re
             Err(e) => tracing::warn!("cluster wire: {from} refused: {e}"),
         }
     }
+}
+
+/// The next connection on `listener`, or `TimedOut` once `wait` passes without one.
+/// `None` waits without end.
+///
+/// A thread waits in `accept`.
+/// When the time is up, a connection of this function to the listener ends that wait.
+fn accept_within(
+    listener: &TcpListener,
+    wait: Option<Duration>,
+) -> io::Result<(TcpStream, std::net::SocketAddr)> {
+    let Some(wait) = wait else {
+        return listener.accept();
+    };
+    let own = listener.local_addr()?;
+    let waker = match own.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, own.port()))
+        }
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, own.port()))
+        }
+        _ => own,
+    };
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = tx.send(listener.accept());
+        });
+        match rx.recv_timeout(wait) {
+            Ok(accepted) => accepted,
+            Err(_) => {
+                let _ = TcpStream::connect(waker);
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no peer connected within the window",
+                ))
+            }
+        }
+    })
 }
 
 /// Whether a request on `path` with `headers` is traffic between nodes.
