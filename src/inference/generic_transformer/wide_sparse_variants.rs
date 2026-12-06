@@ -87,6 +87,65 @@ impl GenericHeteroTransformer {
             .collect()
     }
 
+    /// What a projection of `b` stored bytes takes on the cards that keep routed experts.
+    ///
+    /// Each distinct size of a projection of the experts of `held` is measured on each card of the
+    /// rooms (`measured_costs`).
+    /// A size takes the largest of its costs over the cards: the plan's rooms share 1 cost.
+    /// A card that cannot be measured counts the stored bytes.
+    pub(super) fn card_costs(
+        &self,
+        held: &[usize],
+        experts: usize,
+        variants: usize,
+    ) -> impl Fn(u64) -> u64 {
+        let mut sizes: Vec<u64> = held
+            .iter()
+            .filter_map(|&i| self.layers[i].sinkhorn.as_ref().map(|b| &b.ffn))
+            .flat_map(|f| {
+                (0..experts)
+                    .flat_map(move |e| {
+                        (0..variants).filter_map(move |v| f.variant_projection_bytes(e, v))
+                    })
+                    .flatten()
+            })
+            .collect();
+        sizes.sort_unstable();
+        sizes.dedup();
+        #[cfg(feature = "gpu")]
+        let costs =
+            self.wide_card_rooms()
+                .iter()
+                .fold(sizes.clone(), |mut costs, &(ordinal, _)| {
+                    match super::wide_expert_card::gpu::measured_costs(ordinal, &sizes) {
+                        Ok(measured) => {
+                            for (c, m) in costs.iter_mut().zip(measured) {
+                                *c = (*c).max(m);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("card {ordinal}: projection costs not measured: {e}")
+                        }
+                    }
+                    costs
+                });
+        #[cfg(not(feature = "gpu"))]
+        let costs = sizes.clone();
+        tracing::info!(
+            "routed expert projections on the cards: {}",
+            sizes
+                .iter()
+                .zip(&costs)
+                .map(|(s, c)| format!("{s} bytes take {c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        move |b: u64| match sizes.binary_search(&b) {
+            Ok(at) => costs[at],
+            Err(_) => b,
+        }
+    }
+
     /// The plan of the routed experts over the tiers that keep them, by `choice` and the heat.
     ///
     /// A variant a layer lacks counts as too large for any tier.
@@ -106,6 +165,8 @@ impl GenericHeteroTransformer {
             .map(|f| f.experts.len())
             .max()
             .unwrap_or(0);
+        // What each projection takes on the cards, by its stored bytes.
+        let cost = self.card_costs(&held, experts, variants);
         let sizes: Vec<Vec<Vec<u64>>> = held
             .iter()
             .map(|&i| {
@@ -114,8 +175,8 @@ impl GenericHeteroTransformer {
                         (0..variants)
                             .map(|v| {
                                 ffn(i)
-                                    .and_then(|f| f.variant_bytes(e, v))
-                                    .unwrap_or(u64::MAX)
+                                    .and_then(|f| f.variant_projection_bytes(e, v))
+                                    .map_or(u64::MAX, |p| p.iter().map(|b| cost(*b)).sum())
                             })
                             .collect()
                     })

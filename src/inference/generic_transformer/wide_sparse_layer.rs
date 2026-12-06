@@ -399,6 +399,20 @@ impl RoutedFfn {
         Some((expert.gate.bytes() + expert.up.bytes() + expert.down.bytes()) as u64)
     }
 
+    /// Bytes of each of the gate, up and down projections of variant `v` of expert `e`, `None`
+    /// when the layer has no such variant.
+    pub fn variant_projection_bytes(&self, e: usize, v: usize) -> Option<[u64; 3]> {
+        let expert = match self.variants.stored.is_empty() {
+            true => self.experts.get(e).filter(|_| v == 0),
+            false => self.variants.stored.get(v).and_then(|s| s.get(e)),
+        }?;
+        Some([
+            expert.gate.bytes() as u64,
+            expert.up.bytes() as u64,
+            expert.down.bytes() as u64,
+        ])
+    }
+
     /// Bytes of expert `e` as the layer reads it now.
     fn expert_bytes(&self, e: usize) -> u64 {
         let x = &self.experts[e];

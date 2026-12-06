@@ -725,7 +725,11 @@ impl GenericHeteroTransformer {
 
     /// Uploads the experts `plan` gives the cards, each in the variant the layer reads.
     ///
-    /// An upload that fails stops the tier there: the experts not uploaded run on the host.
+    /// Before each layer's experts go to a card, the card's free bytes (`card_free`) must hold
+    /// what they take there (`card_costs`) and a request's work.
+    /// A card that cannot stops the tier there, before any upload fails: the experts not
+    /// uploaded run on the host.
+    /// An upload that fails stops the tier there too.
     pub fn keep_wide_card_experts(&mut self, plan: &VariantPlan) {
         #[cfg(feature = "gpu")]
         {
@@ -735,6 +739,18 @@ impl GenericHeteroTransformer {
                 .collect();
             let started = std::time::Instant::now();
             let mut failed = None;
+            let experts_n = held
+                .iter()
+                .filter_map(|&i| self.layers[i].sinkhorn.as_ref())
+                .map(|b| b.ffn.experts.len())
+                .max()
+                .unwrap_or(0);
+            let cost = self.card_costs(&held, experts_n, self.expert_variants());
+            let work = self
+                .wide_sparse
+                .as_ref()
+                .and_then(|ws| ws.lent.iter().map(|l| l.work).max())
+                .unwrap_or(0);
             'layers: for (l, cards) in per_layer.into_iter().enumerate() {
                 let Some(block) = self.layers[held[l]].sinkhorn.as_mut() else {
                     continue;
@@ -743,6 +759,22 @@ impl GenericHeteroTransformer {
                 for (ordinal, ids) in cards {
                     let experts: Vec<(usize, &super::block_scaled_experts::BlockScaledExpert)> =
                         ids.iter().map(|&e| (e, &ffn.experts[e])).collect();
+                    let need: u64 = experts
+                        .iter()
+                        .flat_map(|(_, x)| [x.gate.bytes(), x.up.bytes(), x.down.bytes()])
+                        .map(|b| cost(b as u64))
+                        .sum();
+                    let free = card_free(ordinal).map_or(0, |f| f.0);
+                    if free < need.saturating_add(work) {
+                        tracing::info!(
+                            "card {ordinal}: routed experts of layer {} take {} MB, {} MB free beside {} MB of work: the rest run on the host",
+                            self.first_layer + held[l],
+                            need / 1_000_000,
+                            free / 1_000_000,
+                            work / 1_000_000
+                        );
+                        break 'layers;
+                    }
                     if let Err(e) = ffn.card.keep(ordinal, &experts) {
                         tracing::warn!(
                             "card {ordinal}: routed experts of layer {} not kept, the rest run on the host: {e}",

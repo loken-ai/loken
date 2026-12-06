@@ -962,6 +962,100 @@ pub(super) mod gpu {
         (dim % QK_K == 0 && inter % QK_K == 0).then_some(format)
     }
 
+    /// What an allocation of each size of `sizes` takes from card `ordinal`, measured.
+    ///
+    /// The card's runtime hands out memory in units of its own, which no attribute reports for
+    /// every runtime.
+    /// A unit can hold several small allocations, and a large allocation can span several units.
+    /// The card gives back the memory its pool and cache hold free, then takes allocations of
+    /// the size, through the stream an upload takes them from.
+    /// The smallest drop of its free bytes is the unit its runtime hands memory out in.
+    /// The allocations go on until the free bytes have dropped, since the first drop, by 2 of
+    /// those units, or until an allocation is refused.
+    /// The cost of the size is the drop between the first and the last drop over the allocations
+    /// made between them, and never less than the size.
+    /// Without 2 drops, it is the whole drop over every allocation.
+    /// The allocations are released and the card trimmed again before the next size.
+    /// A size is measured once per card: the process keeps its cost.
+    pub(crate) fn measured_costs(ordinal: usize, sizes: &[u64]) -> Result<Vec<u64>> {
+        type Known = std::sync::Mutex<std::collections::HashMap<(usize, u64), u64>>;
+        static KNOWN: std::sync::OnceLock<Known> = std::sync::OnceLock::new();
+        let known = KNOWN.get_or_init(Default::default);
+        let missing: Vec<u64> = {
+            let k = known.lock().unwrap_or_else(|e| e.into_inner());
+            sizes
+                .iter()
+                .copied()
+                .filter(|s| !k.contains_key(&(ordinal, *s)))
+                .collect()
+        };
+        if !missing.is_empty() {
+            let costs = measure_costs(ordinal, &missing)?;
+            let mut k = known.lock().unwrap_or_else(|e| e.into_inner());
+            for (s, c) in missing.into_iter().zip(costs) {
+                k.insert((ordinal, s), c);
+            }
+        }
+        let k = known.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(sizes.iter().map(|s| k[&(ordinal, *s)]).collect())
+    }
+
+    /// What an allocation of `bytes` takes from card `ordinal` ([`measured_costs`]), the bytes
+    /// themselves when the card cannot be measured.
+    pub(crate) fn card_cost(ordinal: usize, bytes: u64) -> u64 {
+        measured_costs(ordinal, &[bytes]).map_or(bytes, |c| c[0])
+    }
+
+    /// [`measured_costs`] measured now, for sizes the process has not measured on the card.
+    fn measure_costs(ordinal: usize, sizes: &[u64]) -> Result<Vec<u64>> {
+        let Device::Cuda(dev) = Device::new_cuda(ordinal)? else {
+            return Err(Error::msg("a card cost needs a CUDA device"));
+        };
+        let free = || -> Result<u64> {
+            Ok(dev
+                .stream()
+                .context()
+                .mem_get_info()
+                .map_err(|e| Error::msg(format!("card {ordinal} free memory: {e}")))?
+                .0 as u64)
+        };
+        let mut out = Vec::with_capacity(sizes.len());
+        for &size in sizes {
+            crate::tensor::cuda::trim_pool(ordinal);
+            let before = free()?;
+            let (mut held, mut last) = (Vec::new(), before);
+            // The allocations made and the free bytes at the first and at the last drop.
+            let (mut first, mut latest): (Option<(usize, u64)>, Option<(usize, u64)>) =
+                (None, None);
+            let mut unit = u64::MAX;
+            loop {
+                match unsafe { dev.stream().alloc::<u8>(size as usize) } {
+                    Ok(b) => held.push(b),
+                    Err(_) => break,
+                }
+                let now = free()?;
+                if now < last {
+                    unit = unit.min(last - now);
+                    last = now;
+                    let at = (held.len(), now);
+                    first.get_or_insert(at);
+                    latest = Some(at);
+                    if first.is_some_and(|(_, f)| f - now >= 2 * unit) {
+                        break;
+                    }
+                }
+            }
+            let taken = match (first, latest) {
+                (Some((n0, f0)), Some((n1, f1))) if n1 > n0 => (f0 - f1) / (n1 - n0) as u64,
+                _ => before.saturating_sub(last) / held.len().max(1) as u64,
+            };
+            drop(held);
+            crate::tensor::cuda::trim_pool(ordinal);
+            out.push(taken.max(size));
+        }
+        Ok(out)
+    }
+
     /// The stored blocks of a projection in a GGUF format.
     fn blocks(p: &Projection) -> Result<std::borrow::Cow<'_, [u8]>> {
         match p {
@@ -1624,9 +1718,14 @@ pub(super) mod gpu {
             (inter * f32s + inter / QK_K * block + dim * f32s + std::mem::size_of::<i32>()) as u64
         }
 
-        /// Bytes expert `e` takes on the card in a run over `rows` rows: its blocks and its pairs.
+        /// Bytes expert `e` takes on the card in a run over `rows` rows: what its blocks take
+        /// there (`card_cost`) and its pairs.
         pub(crate) fn need(&self, e: &BlockScaledExpert, rows: usize) -> u64 {
-            expert_bytes(e) + rows as u64 * self.pair_bytes()
+            [e.gate.bytes(), e.up.bytes(), e.down.bytes()]
+                .iter()
+                .map(|b| card_cost(self.ordinal, *b as u64))
+                .sum::<u64>()
+                + rows as u64 * self.pair_bytes()
         }
 
         /// The outputs of each of `experts` over its rows of `x` `[n, dim]`, `[rows, dim]`

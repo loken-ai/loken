@@ -541,6 +541,8 @@ impl GenericHeteroTransformer {
             }
             let mut kept_bytes = 0u64;
             let mut kept: Vec<(AlwaysRead, usize)> = Vec::new();
+            // What the weights take from the card is read from the driver around their uploads.
+            let free_before = card_free_now(ordinal);
             for ((kind, il, _), take) in measured.iter().zip(&taken) {
                 if !*take {
                     continue;
@@ -567,6 +569,12 @@ impl GenericHeteroTransformer {
                 .map(|(k, n)| format!("{} {n}", k.name()))
                 .collect::<Vec<_>>()
                 .join(", ");
+            // The weights take the larger of their bytes and the card's free bytes they used.
+            let used = match (free_before, card_free_now(ordinal)) {
+                (Some(b), Some(a)) => b.saturating_sub(a),
+                _ => 0,
+            };
+            let kept_bytes = kept_bytes.max(used);
             let left = room.saturating_sub(kept_bytes);
             tracing::info!(
                 "card {ordinal}: always-read weights keep {} MB of its {} MB ({}); the routed experts save at most {:.2} us a token per MB: {} MB left to them",
@@ -768,4 +776,12 @@ impl GenericHeteroTransformer {
 #[cfg(feature = "gpu")]
 fn shared_bytes(e: &super::block_scaled_experts::BlockScaledExpert) -> u64 {
     (e.gate.bytes() + e.up.bytes() + e.down.bytes()) as u64
+}
+
+/// The free bytes of card `ordinal` now, after its pool and cache give back what they hold free.
+#[cfg(feature = "gpu")]
+fn card_free_now(ordinal: usize) -> Option<u64> {
+    crate::tensor::cuda::trim_pool(ordinal);
+    let dev = crate::tensor::Device::new_cuda(ordinal).ok()?;
+    crate::inference::place::vram_manager::free_now(&dev)
 }

@@ -63,6 +63,23 @@ fn expert_facts(model: &GenericHeteroTransformer, v: usize) -> (usize, u64) {
     (ffn.experts.len(), ffn.variant_bytes(0, v).unwrap())
 }
 
+/// The bytes variant 0 of expert 0 of layer 0 of `model` takes on each card of `ordinals`, as the
+/// plan counts them (`card_costs`).
+fn card_expert_bytes(model: &mut GenericHeteroTransformer, ordinals: &[usize]) -> u64 {
+    model.set_wide_card_rooms(ordinals.iter().map(|&o| (o, 1)).collect());
+    let held: Vec<usize> = (0..model.layers.len())
+        .filter(|&i| model.layers[i].sinkhorn.is_some())
+        .collect();
+    let (experts, _) = expert_facts(model, 0);
+    let cost = model.card_costs(&held, experts, model.expert_variants());
+    let ffn = &model.layers[0].sinkhorn.as_ref().unwrap().ffn;
+    ffn.variant_projection_bytes(0, 0)
+        .unwrap()
+        .iter()
+        .map(|b| cost(*b))
+        .sum()
+}
+
 /// The generic model of the 2 files, its heat from `profile`.
 fn generic_ranked(
     model: &Path,
@@ -120,10 +137,11 @@ fn the_cards_keep_the_hottest_experts_rank_by_rank() {
     let file = super::wide_sparse_oracle_tests::toy_file(LAYOUT.0, LAYOUT.1, LAYOUT.2);
     let mut generic = generic_of(file);
     let layers = LAYOUT.0.len();
-    let (experts, bytes) = expert_facts(&generic, 0);
+    let (experts, _) = expert_facts(&generic, 0);
     generic
         .prime_routing_heat(&counts(layers, experts))
         .unwrap();
+    let bytes = card_expert_bytes(&mut generic, &[0, 1]);
     let caps = [4usize, 3];
     generic.set_wide_card_rooms(vec![
         (0, caps[0] as u64 * bytes),
