@@ -198,3 +198,45 @@ fn on_a_card_a_step_whose_states_were_not_copied_runs_once() {
     };
     a_step_whose_states_were_not_copied_runs_once(Some(card), "card");
 }
+
+/// Tokens a second a decode of the synthetic model reaches on card 0, the median of rounds of
+/// [`NEW`] tokens after the same prompt.
+/// Its kernels are small: what the runtime's dispatch costs each launch shows in the rate.
+#[test]
+#[ignore = "measurement"]
+fn what_a_small_decode_reaches_on_the_first_card() {
+    let Ok(card) = Device::new_cuda(0) else {
+        eprintln!("skipping: no card");
+        return;
+    };
+    let file = File::new("rate");
+    let mut b = file.load(Some(card));
+    let tokens = prompt(PROMPT);
+    let x = Tensor::new(&tokens[..], &Device::Cpu)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap();
+    let first = floats(&b.0.forward(&x, 0).unwrap());
+    let mut rates = Vec::new();
+    for _ in 0..41 {
+        b.0.trim_kv(PROMPT);
+        let mut logits = first.clone();
+        let started = std::time::Instant::now();
+        for i in 0..NEW {
+            let next = argmax(&logits) as u32;
+            let x = Tensor::new(&[next], &Device::Cpu)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap();
+            logits = floats(&b.0.forward(&x, PROMPT + i).unwrap());
+        }
+        rates.push(NEW as f64 / started.elapsed().as_secs_f64());
+    }
+    rates.sort_by(|a, b| a.total_cmp(b));
+    eprintln!(
+        "decode on card 0: median {:.1} tok/s, low {:.1}, high {:.1}",
+        rates[rates.len() / 2],
+        rates[0],
+        rates[rates.len() - 1]
+    );
+}
