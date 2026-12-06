@@ -3,6 +3,9 @@
 
 The reference engine is an Ollama server reading the same model store.
 It decodes the prompt the tests use greedily, in raw mode, on the host.
+Every penalty on past tokens is turned off, the model's own parameters and the server's
+defaults included, so each token is the argmax of the model's logits.
+Each generated token must be the top token of the logprobs the reference reports.
 Its answer gives each generated token's bytes, not its id, so each token is found by its
 bytes in the vocabulary of the model's GGUF file.
 The prompt's ids come from loken's `/tokenize` route, and their count must equal the count
@@ -125,8 +128,9 @@ def ids_by_bytes(model, tokens):
     return out
 
 
-def record(reference, loken, store, tag, cards):
-    reply = post(
+def generate(reference, tag, cards, steps):
+    """The reference's raw greedy run of `steps` tokens after the prompt, no penalty applied."""
+    return post(
         f"{reference}/api/generate",
         {
             "model": tag,
@@ -134,26 +138,48 @@ def record(reference, loken, store, tag, cards):
             "raw": True,
             "stream": False,
             "logprobs": True,
+            "top_logprobs": 1,
             "options": dict(
-                {"temperature": 0, "top_k": 1, "num_predict": STEPS},
+                {
+                    "temperature": 0,
+                    "top_k": 1,
+                    "num_predict": steps,
+                    "repeat_penalty": 1.0,
+                    "presence_penalty": 0.0,
+                    "frequency_penalty": 0.0,
+                },
                 **({} if cards else {"num_gpu": 0}),
             ),
         },
     )
+
+
+def record(reference, loken, store, tag, cards):
+    reply = generate(reference, tag, cards, STEPS)
+    n_prompt = reply.get("prompt_eval_count")
+    if not reply.get("done"):
+        # The reference ends a run whose last tokens repeat one token, without its counts.
+        # The tokens it gave are kept, and a run of 1 token gives the prompt's count.
+        if not reply.get("logprobs"):
+            sys.exit(f"{tag}: the reference gave no token")
+        n_prompt = generate(reference, tag, cards, 1)["prompt_eval_count"]
     model, tokens = gguf_vocab(model_file(store, tag))
     by_bytes = ids_by_bytes(model, tokens)
     greedy = []
-    for entry in reply["logprobs"]:
+    for step, entry in enumerate(reply["logprobs"]):
+        top = entry["top_logprobs"][0]
+        if top["logprob"] > entry["logprob"]:
+            sys.exit(
+                f"{tag}: step {step} sampled {entry['token']!r}, "
+                f"not the top token {top['token']!r}"
+            )
         raw = bytes(entry["bytes"])
         if raw not in by_bytes:
             sys.exit(f"{tag}: no token of the vocabulary is {raw!r}")
         greedy.append(by_bytes[raw])
     prompt = post(f"{loken}/tokenize", {"model": tag, "prompt": PROMPT})["tokens"]
-    if len(prompt) != reply["prompt_eval_count"]:
-        sys.exit(
-            f"{tag}: loken reads {len(prompt)} prompt tokens, "
-            f"the reference {reply['prompt_eval_count']}"
-        )
+    if len(prompt) != n_prompt:
+        sys.exit(f"{tag}: loken reads {len(prompt)} prompt tokens, the reference {n_prompt}")
     return prompt, greedy, reply["response"]
 
 
