@@ -36,26 +36,43 @@ pub fn line(record: &Record) -> Vec<u8> {
 /// Reads a stream from `reader`, calling `progress` with each progress record's `(done, total)`
 /// as it arrives.
 /// Returns the handover's bytes, or the error the peer or the stream gave.
-pub fn read(
+pub fn read(reader: impl BufRead, progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+    read_within(reader, u64::MAX, progress)
+}
+
+/// [`read`], refusing a record or a handover longer than `max` bytes before it is held.
+pub fn read_within(
     mut reader: impl BufRead,
+    max: u64,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
     let mut text = Vec::new();
     loop {
         text.clear();
         let n = reader
+            .by_ref()
+            .take(max.saturating_add(1))
             .read_until(b'\n', &mut text)
             .map_err(|e| format!("prefill stream: {e}"))?;
         if n == 0 {
             return Err("prefill stream: it ended before the handover".to_string());
+        }
+        if n as u64 > max {
+            return Err(format!("prefill stream: a record is past {max} bytes"));
         }
         let record: Record = serde_json::from_slice(&text)
             .map_err(|e| format!("prefill stream: a record does not parse: {e}"))?;
         match record {
             Record::Progress { done, total } => progress(done, total),
             Record::Error { error } => return Err(error),
+            Record::Handover { handover } if handover > max => {
+                return Err(format!(
+                    "prefill stream: a handover of {handover} bytes is past the {max} this prompt fills"
+                ));
+            }
             Record::Handover { handover } => {
-                let mut bytes = Vec::with_capacity(handover as usize);
+                // The buffer grows with the bytes the peer sends, never with the length it states.
+                let mut bytes = Vec::new();
                 let got = reader
                     .by_ref()
                     .take(handover)
@@ -103,6 +120,22 @@ mod tests {
         let got = read(stream.as_slice(), |d, t| seen.push((d, t))).unwrap();
         assert_eq!(seen, vec![(0, 9), (4, 9)]);
         assert_eq!(got, handover);
+    }
+
+    /// A handover or a record longer than the bound is refused before it is held.
+    #[test]
+    fn a_stream_past_its_bound_is_refused() {
+        let handover = vec![7u8; 64];
+        let stream = payload(handover.clone());
+        assert_eq!(
+            read_within(stream.as_slice(), 64, |_, _| {}).unwrap(),
+            handover
+        );
+        assert!(read_within(stream.as_slice(), 63, |_, _| {}).is_err());
+        let stated = line(&Record::Handover { handover: u64::MAX });
+        assert!(read_within(stated.as_slice(), 64, |_, _| {}).is_err());
+        let long_line = vec![b' '; 100];
+        assert!(read_within(long_line.as_slice(), 64, |_, _| {}).is_err());
     }
 
     #[test]

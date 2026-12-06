@@ -176,7 +176,7 @@ pub(super) fn pull_prompt_from_peer(
     prompt_tokens: &[u32],
     peer: &str,
 ) -> Option<Landed> {
-    use crate::distributed::kv_handover::decode;
+    use crate::distributed::kv_handover::decode_for;
     use crate::distributed::prefill_stream;
     let carries_state = model.handover_carries_state();
     if !carries_state && (model.kv_layout().is_none() || !model.capabilities().trim_kv) {
@@ -208,6 +208,20 @@ pub(super) fn pull_prompt_from_peer(
     // An abandoned request reads nothing more, here or on the local path.
     crate::request_metrics::note_prefill(0, total).ok()?;
     let started = std::time::Instant::now();
+    // The answer may be no longer than the rows of this prompt in this model's cache.
+    // A state hand-over has no geometry to bound it here.
+    let (layers, max) = match model.kv_layout() {
+        Some((layers, kv_heads, head_dim)) if !carries_state => (
+            layers,
+            crate::distributed::kv_handover::max_rows_bytes(
+                prompt_tokens.len(),
+                layers,
+                kv_heads,
+                head_dim,
+            ),
+        ),
+        _ => (0, u64::MAX),
+    };
     // A long prompt takes the peer as long as it takes: the request has no deadline of its own.
     // The call ends once the membership detector marks the peer dead.
     let reply = crate::distributed::cluster_auth::send_blocking(
@@ -232,10 +246,21 @@ pub(super) fn pull_prompt_from_peer(
             .is_some_and(prefill_stream::accepted);
         if !streamed {
             // A peer without the streamed answer sends the handover alone.
-            return r.bytes().map(|b| b.to_vec()).map_err(|e| e.to_string());
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(r, max.saturating_add(1)),
+                &mut bytes,
+            )
+            .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > max {
+                return Err(format!(
+                    "its handover is past the {max} bytes this prompt fills"
+                ));
+            }
+            return Ok(bytes);
         }
         // The tokens the peer has left to read are the ones this request has left.
-        prefill_stream::read(std::io::BufReader::new(r), |done, of| {
+        prefill_stream::read_within(std::io::BufReader::new(r), max, |done, of| {
             let left = of.saturating_sub(done) as usize;
             crate::request_metrics::relay_prefill(total.saturating_sub(left), total);
         })
@@ -247,7 +272,7 @@ pub(super) fn pull_prompt_from_peer(
             return None;
         }
     };
-    let handover = match decode(&bytes) {
+    let handover = match decode_for(&bytes, layers) {
         Ok(h) => h,
         Err(e) => {
             warn!("prefill peer {peer}: {e}; the prompt is read here");
