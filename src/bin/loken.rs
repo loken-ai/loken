@@ -32,9 +32,10 @@ struct Cli {
 enum Commands {
     /// Download a model into the daemon's store, from HuggingFace or the Ollama registry
     Pull {
-        /// Model ID (e.g., TinyLlama/TinyLlama-1.1B-Chat-v1.0 or llama3)
+        /// Model to download, as name:tag or a Hugging Face repository id
         model: String,
-        /// Model source: "ollama" or "huggingface" (required)
+        /// Where to get it from: "ollama" or "huggingface"; inferred from the model name when not
+        /// given
         #[arg(long, value_parser = ["ollama", "huggingface"])]
         source: Option<String>,
     },
@@ -86,7 +87,7 @@ enum Commands {
 
     /// Chat with a model
     Chat {
-        /// Model ID
+        /// Model to chat with; the model the server has loaded when this is not given
         #[arg(short, long)]
         model: Option<String>,
 
@@ -100,7 +101,7 @@ enum Commands {
 
     /// Generate from a prompt, without a chat template
     Generate {
-        /// Model ID
+        /// Model to generate from; the model the server has loaded when this is not given
         #[arg(short, long)]
         model: Option<String>,
 
@@ -183,7 +184,7 @@ enum Commands {
         #[arg(value_parser = ["claude", "cline"])]
         tool: String,
 
-        /// Model the agent talks to; the one loaded model when there is exactly one
+        /// Model the agent talks to; the model the server has loaded when this is not given
         #[arg(short, long)]
         model: Option<String>,
 
@@ -197,37 +198,51 @@ enum Commands {
     },
 }
 
-/// The model a launched agent talks to: the one asked for, else the one loaded model, else
-/// the one model held.
-async fn launch_model(client: &Client, asked: Option<String>) -> Result<String, String> {
-    if let Some(model) = asked {
-        return Ok(model);
+/// The model a command runs on, from what the server reports: the one model it has loaded, else
+/// the one model it holds, which is its own default.
+/// `None` when the server has nothing loaded and holds no single model: the command needs `-m`.
+fn resolve_model(loaded: &[String], held: &[String]) -> Option<String> {
+    if let [one] = loaded {
+        return Some(one.clone());
     }
+    if let [one] = held {
+        return Some(one.clone());
+    }
+    None
+}
+
+/// What the server reports about its models: the names it has loaded, and the names it holds.
+async fn reported_models(client: &Client) -> Result<(Vec<String>, Vec<String>), String> {
     let loaded = client
         .list_loaded_models()
         .await
         .map_err(|e| format!("cannot ask the daemon what is loaded: {e}"))?;
-    if let [one] = loaded.models.as_slice() {
-        return Ok(one.model.clone());
-    }
     let held = client
         .list_models()
         .await
         .map_err(|e| format!("cannot list the daemon's models: {e}"))?;
-    if let [one] = held.models.as_slice() {
-        return Ok(one.name.clone());
+    Ok((
+        loaded.models.iter().map(|m| m.model.clone()).collect(),
+        held.models.iter().map(|m| m.name.clone()).collect(),
+    ))
+}
+
+/// The model a command runs on, or the one line that says `-m` is needed.
+async fn model_for(client: &Client, asked: Option<String>) -> Result<String, String> {
+    if let Some(model) = asked {
+        return Ok(model);
     }
-    let names: Vec<&str> = if loaded.models.is_empty() {
-        held.models.iter().map(|m| m.name.as_str()).collect()
-    } else {
-        loaded.models.iter().map(|m| m.model.as_str()).collect()
-    };
+    let (loaded, held) = reported_models(client).await?;
+    if let Some(model) = resolve_model(&loaded, &held) {
+        return Ok(model);
+    }
+    let names = if loaded.is_empty() { held } else { loaded };
     let has = match names.len() {
         0 => "no model".to_string(),
         n if n > NAMES_SHOWN => format!("{n} models; loken list shows them"),
         _ => names.join(", "),
     };
-    Err(format!("pass --model; the daemon has {has}"))
+    Err(format!("pass -m; the server has {has}"))
 }
 
 /// How many candidate models an error names before pointing at the list.
@@ -255,7 +270,7 @@ async fn launch(
 ) -> Result<i32, String> {
     use loken::api::launch::{self as setup, Tool};
     let tool = Tool::parse(tool).ok_or_else(|| format!("unknown agent {tool}"))?;
-    let model = launch_model(client, model).await?;
+    let model = model_for(client, model).await?;
     let window = declared_window(client, &model).await;
     let api_key = std::env::var("LOKEN_API_KEY")
         .ok()
@@ -505,7 +520,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Pull { model, source } => {
             let source = source.unwrap_or_else(|| {
-                // Auto-detect based on format: contains "/" = huggingface, else = ollama
+                // The source a name implies: a repository id has a /, an Ollama tag does not.
                 if model.contains('/') {
                     "huggingface".to_string()
                 } else {
@@ -647,8 +662,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             prompt,
             message,
         } => {
-            let model_name =
-                model.unwrap_or_else(|| "TinyLlama/TinyLlama-1.1B-Chat-v1.0".to_string());
+            let model_name = match model_for(&client, model).await {
+                Ok(name) => name,
+                Err(why) => {
+                    error!("{why}");
+                    std::process::exit(1);
+                }
+            };
             let message_text = if !message.is_empty() {
                 message.join(" ")
             } else if let Some(p) = prompt {
@@ -689,8 +709,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             prompt,
             message,
         } => {
-            let model_name =
-                model.unwrap_or_else(|| "TinyLlama/TinyLlama-1.1B-Chat-v1.0".to_string());
+            let model_name = match model_for(&client, model).await {
+                Ok(name) => name,
+                Err(why) => {
+                    error!("{why}");
+                    std::process::exit(1);
+                }
+            };
             let prompt_text = if !message.is_empty() {
                 message.join(" ")
             } else if let Some(p) = prompt {
@@ -900,20 +925,21 @@ mod tests {
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
+    /// The source is optional: a name that holds a / already says Hugging Face.
     #[test]
-    fn test_pull_command() {
-        let args = vec![
-            "loken",
-            "pull",
-            "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
-            "--source",
-            "huggingface",
-        ];
-        let cli = Cli::parse_from(args);
-
+    fn pull_takes_its_source_only_when_the_name_leaves_it_open() {
+        let cli = Cli::parse_from(["loken", "pull", "a/repo"]);
         match cli.command {
             Commands::Pull { model, source, .. } => {
-                assert_eq!(model, "TinyLlama/TinyLlama-1.1B-Chat-v1.0");
+                assert_eq!(model, "a/repo");
+                assert_eq!(source, None);
+            }
+            _ => panic!("Expected Pull command"),
+        }
+        let cli = Cli::parse_from(["loken", "pull", "name:tag", "--source", "huggingface"]);
+        match cli.command {
+            Commands::Pull { model, source, .. } => {
+                assert_eq!(model, "name:tag");
                 assert_eq!(source, Some("huggingface".to_string()));
             }
             _ => panic!("Expected Pull command"),
@@ -921,24 +947,55 @@ mod tests {
     }
 
     #[test]
-    fn test_chat_command() {
-        let args = vec![
+    fn chat_takes_the_model_it_was_asked_for() {
+        let cli = Cli::parse_from([
             "loken",
             "chat",
-            "--model",
-            "TinyLlama-1.1B",
+            "-m",
+            "asked:tag",
             "--prompt",
             "Hello world",
-        ];
-        let cli = Cli::parse_from(args);
-
+        ]);
         match cli.command {
             Commands::Chat { model, prompt, .. } => {
-                assert_eq!(model, Some("TinyLlama-1.1B".to_string()));
+                assert_eq!(model, Some("asked:tag".to_string()));
                 assert_eq!(prompt, Some("Hello world".to_string()));
             }
             _ => panic!("Expected Chat command"),
         }
+    }
+
+    /// A server with one model loaded answers with it, whatever else its store holds.
+    #[test]
+    fn the_one_loaded_model_answers_a_command_that_names_none() {
+        let loaded = ["loaded:one".to_string()];
+        let held = ["held:one".to_string(), "held:two".to_string()];
+        assert_eq!(
+            resolve_model(&loaded, &held),
+            Some("loaded:one".to_string()),
+        );
+    }
+
+    /// With nothing loaded, the one model the server holds is the one it serves.
+    #[test]
+    fn a_server_with_nothing_loaded_answers_with_the_one_model_it_holds() {
+        let loaded = Vec::<String>::new();
+        let held = ["held:one".to_string()];
+        assert_eq!(resolve_model(&loaded, &held), Some("held:one".to_string()),);
+    }
+
+    /// Several loaded models leave the choice to the one model the store holds.
+    #[test]
+    fn many_loaded_models_answer_with_the_one_model_the_store_holds() {
+        let loaded = ["loaded:one".to_string(), "loaded:two".to_string()];
+        let held = ["held:one".to_string()];
+        assert_eq!(resolve_model(&loaded, &held), Some("held:one".to_string()));
+    }
+
+    #[test]
+    fn a_server_holding_nothing_leaves_the_command_to_ask_for_m() {
+        let none = Vec::<String>::new();
+        assert_eq!(resolve_model(&none, &none), None);
     }
 
     #[test]
