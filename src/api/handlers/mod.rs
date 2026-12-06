@@ -1455,12 +1455,32 @@ fn is_health_path(path: &str) -> bool {
     matches!(path, "/health" | "/healthz" | "/api/health" | "/ping")
 }
 
+tokio::task_local! {
+    /// The client a request is counted against by the rate limit.
+    static RATE_CLIENT: String;
+}
+
+/// The client the request being served is counted against, `None` outside a request or
+/// without a rate limit.
+pub(crate) fn rate_client() -> Option<String> {
+    RATE_CLIENT.try_with(Clone::clone).ok()
+}
+
+/// The client an anonymous request is counted against: the address of its connection.
+/// A request made inside this process has none and counts as `anonymous`.
+fn anonymous_client(req: &axum::extract::Request) -> String {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<RemoteAddr>>()
+        .map_or_else(
+            || "anonymous".to_string(),
+            |&axum::extract::ConnectInfo(RemoteAddr(addr))| addr.ip().to_canonical().to_string(),
+        )
+}
+
 /// Apply the per-client rate limit, if one is configured.
 ///
-/// The client is the API KEY when there is one, not the address: several people behind
-/// one NAT are separate clients, and one key used from several addresses is one client.
-/// Falling back to the address for anonymous traffic keeps an open install from being
-/// throttled globally by a single caller.
+/// The client is the API key when there is one, else the address of the connection.
+/// The request runs with its client recorded, so work it hands on is counted against it.
 async fn throttled(
     auth: &AuthGate,
     client: &str,
@@ -1480,7 +1500,7 @@ async fn throttled(
         return next.run(req).await;
     }
     let wait = match limiter.admit(client).await {
-        Ok(()) => return next.run(req).await,
+        Ok(()) => return RATE_CLIENT.scope(client.to_string(), next.run(req)).await,
         Err(wait) => wait,
     };
     // The refusal carries Retry-After.
@@ -1520,7 +1540,8 @@ async fn require_api_key(
         // Still throttled when a rate is configured: an open API is exactly the one
         // that needs a ceiling, and tying the limit to authentication would leave the
         // more exposed case unprotected.
-        return throttled(&auth, "anonymous", req, next).await;
+        let client = anonymous_client(&req);
+        return throttled(&auth, &client, req, next).await;
     }
     if is_health_path(req.uri().path()) {
         return next.run(req).await;
@@ -1663,6 +1684,22 @@ impl APIServer {
     /// The monotonic origin the failure detector measures from.
     pub fn cluster_started(&self) -> std::time::Instant {
         *CLUSTER_EPOCH.get_or_init(std::time::Instant::now)
+    }
+
+    /// Takes a token of the rate limit of `client` for one line of its batch, waiting for it.
+    /// `false` when its bucket never refills, so the line is not run.
+    /// Without a rate limit or a client, `true` at once.
+    pub(crate) async fn admit_batch_line(&self, client: Option<&str>) -> bool {
+        let (Some(limiter), Some(client)) = (self.auth.limiter.as_ref(), client) else {
+            return true;
+        };
+        loop {
+            match limiter.admit(client).await {
+                Ok(()) => return true,
+                Err(Some(wait)) => tokio::time::sleep(wait).await,
+                Err(None) => return false,
+            }
+        }
     }
 
     /// Record the address the API listens on, which this node reaches itself by.

@@ -388,13 +388,17 @@ pub(crate) async fn batches_create(
     }
     let runner_state = state.clone();
     let runner_id = id.clone();
+    // Each line is counted against the caller's rate limit, as its own request would be.
+    let client = crate::api::handlers::rate_client();
     tokio::spawn(CacheScope::current().serve(async move {
         let mut out = String::new();
         let mut errs = String::new();
         let mut completed = 0usize;
         let mut failed = 0usize;
         for line in lines {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed)
+                || !runner_state.admit_batch_line(client.as_deref()).await
+            {
                 break;
             }
             let custom_id = line.get("custom_id").cloned().unwrap_or(Value::Null);
@@ -542,13 +546,17 @@ pub(crate) async fn anthropic_batches_create(
     }
     let runner_state = state.clone();
     let runner_id = id.clone();
+    // Each request is counted against the caller's rate limit, as its own request would be.
+    let client = crate::api::handlers::rate_client();
     tokio::spawn(CacheScope::current().serve(async move {
         let mut out = String::new();
         let (mut succeeded, mut errored, mut canceled) = (0usize, 0usize, 0usize);
         let total = requests.len();
         for r in requests {
             let custom_id = r.get("custom_id").cloned().unwrap_or(Value::Null);
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed)
+                || !runner_state.admit_batch_line(client.as_deref()).await
+            {
                 canceled += 1;
                 out.push_str(
                     &json!({"custom_id": custom_id, "result": {"type": "canceled"}}).to_string(),

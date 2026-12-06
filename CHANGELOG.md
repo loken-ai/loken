@@ -15,6 +15,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- API: count each batch line against the rate limit, and keyless callers by address.
 - Cluster: refuse a prompt hand-over larger than the prompt's cache or of another depth.
 - Models: refuse a GGUF header whose sizes, nesting or alignment the file cannot hold.
 - Cluster: open a pipeline wire port only in a cluster and on the API's address.

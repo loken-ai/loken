@@ -1535,3 +1535,56 @@ fn a_pipeline_tail_listens_where_the_api_does_and_waits_one_window() {
         Some(std::io::ErrorKind::TimedOut)
     );
 }
+
+/// Without a key, each connection address has a bucket of its own.
+#[tokio::test]
+async fn anonymous_callers_are_counted_by_their_address() {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+    let mut state = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        "/nonexistent-hf-models".to_string(),
+    );
+    state.configure_auth(false, &[], &[], 1, 1);
+    let app = state.create_router();
+    let from = |addr: &str| {
+        let mut request = axum::http::Request::builder()
+            .uri("/api/version")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(super::RemoteAddr(
+                addr.parse().unwrap(),
+            )));
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    assert_eq!(from("127.0.0.1:40000").await, StatusCode::OK);
+    assert_eq!(
+        from("127.0.0.1:40001").await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "1 address, 1 bucket, whatever the port"
+    );
+    assert_eq!(from("127.0.0.2:40000").await, StatusCode::OK);
+}
+
+/// Each batch line takes a token of its caller's bucket and waits for one when it is empty.
+#[tokio::test]
+async fn a_batch_line_takes_a_rate_token() {
+    let mut state = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        "/nonexistent-hf-models".to_string(),
+    );
+    assert!(state.admit_batch_line(Some("c")).await, "no limit");
+    state.configure_auth(false, &[], &[], 1, 2);
+    assert!(state.admit_batch_line(Some("c")).await);
+    assert!(state.admit_batch_line(Some("c")).await);
+    let third = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        state.admit_batch_line(Some("c")),
+    )
+    .await;
+    assert!(third.is_err(), "a third line ran past an empty bucket");
+    assert!(state.admit_batch_line(Some("d")).await, "another caller");
+}

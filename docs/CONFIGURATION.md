@@ -67,7 +67,7 @@ The stored voices and their consents are kept beside the first Hugging Face dire
 | `require_auth` | `false` | Demand an API key on every request but the health probes (`/health`, `/ping`). Turn it on before the daemon listens on anything but localhost. Off, the API serves a browser page only from a loopback origin, and only a request addressed to loopback or to this server's own address. |
 | `api_keys` | `[]` | Accepted keys, sent as `Authorization: Bearer <key>` or `X-API-Key: <key>`. Empty with `require_auth = true` refuses every request. |
 | `allowed_origins` | `[]` | Browser origins allowed when authentication is on. Empty allows every origin, since the key protects the API. |
-| `rate_limit_per_minute` | `0` | Requests per minute per client. `0` is unlimited. |
+| `rate_limit_per_minute` | `0` | Requests per minute per client. `0` is unlimited. A client is its API key, or the address of its connection without a key. Each line of a batch counts as a request. |
 | `rate_limit_burst` | `10` | Requests that may arrive back to back before the per-minute rate applies. |
 
 ## `[inference]`
