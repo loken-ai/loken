@@ -835,19 +835,28 @@ fn pcie_generation_of_gts(gts: f64) -> u32 {
 /// Returns empty (-> CPU) when CUDA is unavailable; never panics.
 #[cfg(feature = "gpu")]
 pub fn probe_cuda_devices(reserve: u64) -> Vec<(usize, u64, crate::tensor::Device)> {
-    use crate::tensor::Device;
-    let mut out = Vec::new();
-    for g in probe_cuda_gpus() {
-        let usable = g.stable_free.saturating_sub(reserve);
-        if usable == 0 {
-            continue;
-        }
-        // Materialize a context on the card so the planner has a Device handle.
-        if let Ok(cd) = crate::tensor::cuda::CudaDevice::get(g.index) {
-            out.push((g.index, usable, Device::Cuda(cd)));
-        }
+    probe_cuda_gpus()
+        .iter()
+        .filter_map(|g| opened_card(g, reserve))
+        .collect()
+}
+
+/// The card of `g` opened for placement, with its usable free memory and its device.
+///
+/// The management library counts the driver's reserved memory as free.
+/// It was also read before this process held a context on the card.
+/// The driver's own reading, taken with the context open, bounds both.
+/// `None` when nothing is left once `reserve` is kept, or when the card does not open.
+#[cfg(feature = "gpu")]
+fn opened_card(g: &CudaGpuInfo, reserve: u64) -> Option<(usize, u64, crate::tensor::Device)> {
+    if g.stable_free.saturating_sub(reserve) == 0 {
+        return None;
     }
-    out
+    let cd = crate::tensor::cuda::CudaDevice::get(g.index).ok()?;
+    let free = crate::tensor::cuda::driver_free(g.index)
+        .map_or(g.stable_free, |driver| g.stable_free.min(driver));
+    let usable = free.saturating_sub(reserve);
+    (usable > 0).then_some((g.index, usable, crate::tensor::Device::Cuda(cd)))
 }
 
 /// No-CUDA build: no GPUs -> CPU placement.
@@ -903,18 +912,10 @@ pub fn probe_cuda_devices_for(
     owner: &str,
     reserve: u64,
 ) -> Vec<(usize, u64, crate::tensor::Device)> {
-    use crate::tensor::Device;
-    let mut out = Vec::new();
-    for g in probe_cuda_gpus_for(owner) {
-        let usable = g.stable_free.saturating_sub(reserve);
-        if usable == 0 {
-            continue;
-        }
-        if let Ok(cd) = crate::tensor::cuda::CudaDevice::get(g.index) {
-            out.push((g.index, usable, Device::Cuda(cd)));
-        }
-    }
-    out
+    probe_cuda_gpus_for(owner)
+        .iter()
+        .filter_map(|g| opened_card(g, reserve))
+        .collect()
 }
 
 /// No-CUDA build: no GPUs, so CPU placement.

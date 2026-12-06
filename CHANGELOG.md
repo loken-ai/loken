@@ -15,6 +15,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Placement: count the memory a card's driver keeps and this process's context as used.
 - Calibration: resume a calibration that gave way to a request already gone.
 - Images: free the card once the image models that used it are unloaded.
 - AWQ: keep the decode scratch of each card on that card.
