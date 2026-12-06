@@ -164,7 +164,13 @@ const ROWS: usize = 192;
 /// The number of late pairs: routed pairs whose expert the host copied into the transit room
 /// for this request, which the card computes from there once the host has answered.
 const LIVE: usize = 256;
-const BODY: usize = 320;
+/// The worker's heartbeat, advanced at every step it takes.
+const HEART: usize = 320;
+/// Nanoseconds a card waits on a heartbeat that does not move before it gives up: a `u64`.
+const PATIENCE: usize = 384;
+/// The number of the request whose wait gave up, written by the card; zero when none did.
+const GAVE_UP: usize = 448;
+const BODY: usize = 512;
 
 fn line(bytes: usize) -> usize {
     bytes.div_ceil(64) * 64
@@ -342,6 +348,23 @@ impl Mailbox {
         unsafe { std::ptr::write_volatile(self.word(REPLY), seq) };
     }
 
+    /// One more beat of the worker.
+    fn beat(&self) {
+        let heart = self.word(HEART);
+        unsafe { std::ptr::write_volatile(heart, std::ptr::read_volatile(heart).wrapping_add(1)) };
+    }
+
+    /// Lets a card wait `ns` on a heartbeat that does not move.
+    fn set_patience(&self, ns: u64) {
+        unsafe { std::ptr::write_volatile(self.host.add(PATIENCE) as *mut u64, ns) };
+    }
+
+    /// The number of the request whose wait gave up on the worker, if one did.
+    fn gave_up(&self) -> Option<u32> {
+        let seq = unsafe { std::ptr::read_volatile(self.word(GAVE_UP)) };
+        (seq != 0).then_some(seq)
+    }
+
     /// Release a card waiting for an answer that is not coming.
     pub(super) fn abort(&self) {
         unsafe { std::ptr::write_volatile(self.word(ABORT), 1) };
@@ -349,6 +372,7 @@ impl Mailbox {
 
     /// Let the card wait for its answers again.
     fn clear_abort(&self) {
+        unsafe { std::ptr::write_volatile(self.word(GAVE_UP), 0) };
         unsafe { std::ptr::write_volatile(self.word(ABORT), 0) };
     }
 }
@@ -539,6 +563,20 @@ impl Health {
         self.beat.store(self.now(), Ordering::Release);
     }
 
+    /// The worker runs: every mailbox's heartbeat moves.
+    fn pulse(&self) {
+        for (_, m, _) in &self.mails {
+            m.beat();
+        }
+    }
+
+    /// Lets every waiting card wait `ns` on a heartbeat that does not move.
+    fn set_patience(&self, ns: u64) {
+        for (_, m, _) in &self.mails {
+            m.set_patience(ns);
+        }
+    }
+
     /// A request of `ns` was answered.
     fn answered(&self, ns: u64) {
         self.longest.fetch_max(ns, Ordering::Relaxed);
@@ -565,7 +603,26 @@ impl Health {
     }
 
     /// Why the card's mailboxes stand released, if they do.
+    /// A wait that gave up on the worker's heartbeat releases them.
     pub(super) fn failure(&self) -> Option<String> {
+        let stands = self
+            .failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(why, _)| why.clone());
+        if stands.is_some() {
+            return stands;
+        }
+        let (at, seq) = self
+            .mails
+            .iter()
+            .find_map(|(i, m, _)| m.gave_up().map(|seq| (*i, seq)))?;
+        let why = format!(
+            "a card gave up on request {seq} of layer {at}: the tier worker's heartbeat stopped"
+        );
+        tracing::error!("expert tier: {why}; the card's mailboxes are released");
+        self.fail(why);
         self.failure
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1181,8 +1238,11 @@ impl LayerTier {
                 address_of::<u32>(&g.counter)? as *const u32,
                 g.mail.dptr(REPLY) as *mut u32,
                 g.mail.dptr(ABORT) as *mut u32,
+                g.mail.dptr(HEART) as *const u32,
+                g.mail.dptr(PATIENCE) as *const u64,
+                g.mail.dptr(GAVE_UP) as *mut u32,
                 stream,
-            );
+            )?;
         }
         let card = match (card, &self.exact, &g.exact) {
             (None, Some(exact), Some(rooms)) => {
@@ -1965,6 +2025,7 @@ impl TierWorker {
             0
         };
         let health = Arc::new(Health::new(mails, probed, CopyThread::start(dev)?));
+        health.set_patience(health.bound(&tiers));
         for (_, t) in &tiers {
             if let Some(g) = t.graph.get() {
                 let _ = g.health.set(health.clone());
@@ -2006,6 +2067,28 @@ impl TierWorker {
         self.health.failure()
     }
 
+    /// Ends the worker and its watchdog as a process that is gone would: no mailbox is
+    /// released and no heartbeat moves again.
+    #[cfg(test)]
+    pub(super) fn vanish_for_test(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.watchdog.take() {
+            h.thread().unpark();
+            let _ = h.join();
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+
+    /// Releases every card waiting on this worker's mailboxes.
+    #[cfg(test)]
+    pub(super) fn release_for_test(&self) {
+        for (_, m, _) in &self.health.mails {
+            m.abort();
+        }
+    }
+
     /// The stall bound as it stands.
     #[cfg(test)]
     pub(super) fn stall_bound(&self, tiers: &[(String, Arc<LayerTier>)]) -> u64 {
@@ -2022,10 +2105,14 @@ fn serve_loop(tiers: &[Arc<LayerTier>], stop: &AtomicBool, health: &Health) {
     let mut gap = 0.0f64;
     while !stop.load(Ordering::Relaxed) {
         let mut served = false;
+        health.pulse();
         for (i, t) in tiers.iter().enumerate() {
             health.beat(i, IDLE);
             let started = std::time::Instant::now();
-            match t.serve_graph_request(&|step| health.beat(i, step)) {
+            match t.serve_graph_request(&|step| {
+                health.beat(i, step);
+                health.pulse();
+            }) {
                 Ok(s) => {
                     if s {
                         health.answered(started.elapsed().as_nanos() as u64);
@@ -2093,6 +2180,8 @@ fn scheduling_slowdown(cpu: std::time::Duration) -> f64 {
 fn watch(tiers: &[(String, Arc<LayerTier>)], stop: &AtomicBool, health: &Health) {
     while !stop.load(Ordering::Acquire) {
         let bound = health.bound(tiers);
+        // A card waits on a heartbeat that stopped for as long as the watchdog would.
+        health.set_patience(bound);
         std::thread::park_timeout(std::time::Duration::from_nanos(
             bound / u64::from(LOOKS_A_BOUND),
         ));

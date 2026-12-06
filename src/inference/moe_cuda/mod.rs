@@ -271,12 +271,15 @@ cuda_launchers! {
         size_n: i32, size_k: i32, quant_type: i32, limit: f32) -> i32;
 }
 cuda_launchers! {
+    /// Status 3: the card's clock rate is unknown and the wait was not launched.
+    loken_tier_wait(
+        counter: *const u32, reply: *mut u32, abort_word: *mut u32, heart: *const u32,
+        patience_ns: *const u64, gave_up: *mut u32) -> i32;
     loken_tier_plan(
         ids: *const u32, weights: *const f32, x: *const f32, table: *const i32,
         counter: *mut u32, slot_out: *mut u32, weight_out: *mut f32, exact_out: *mut u32, mail_ids: *mut u32,
         mail_weights: *mut f32, mail_slots: *mut u32, mail_x: *mut f32, mail_rows: *mut u32,
         mail_request: *mut u32, mail_live: *mut u32, rows: i32, k: i32, hidden: i32);
-    loken_tier_wait(counter: *const u32, reply: *mut u32, abort_word: *mut u32);
     loken_tier_merge(card: *const f32, late: *const f32, product: *const f32, counter: *const u32, out: *mut f32, n: i32, k: i32, hidden: i32);
     loken_tier_merge_pairs(card: *const f32, late: *const f32, card_slots: *const u32, product: *const f32, counter: *const u32, out: *mut f32, n: i32, k: i32, hidden: i32);
 }
@@ -332,8 +335,30 @@ pub(crate) mod tier_graph {
     }
     /// Most routed pairs one plan launch serves.
     pub const PLAN_PAIRS: usize = 256;
-    pub unsafe fn wait(counter: *const u32, reply: *mut u32, abort_word: *mut u32, stream: i64) {
-        super::loken_tier_wait(counter, reply, abort_word, stream);
+    /// Stops the stream until the reply, the abort word, or a heartbeat that stops for longer
+    /// than the patience word; an error when the wait could not be launched.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn wait(
+        counter: *const u32,
+        reply: *mut u32,
+        abort_word: *mut u32,
+        heart: *const u32,
+        patience_ns: *const u64,
+        gave_up: *mut u32,
+        stream: i64,
+    ) -> crate::tensor::Result<()> {
+        crate::inference::kernel::launch_status(
+            super::loken_tier_wait(
+                counter,
+                reply,
+                abort_word,
+                heart,
+                patience_ns,
+                gave_up,
+                stream,
+            ),
+            "loken_tier_wait",
+        )
     }
     /// The card's counter advanced and told to the host at the mapping `told`.
     pub unsafe fn tell(counter: *mut u32, told: *mut u32, stream: i64) {

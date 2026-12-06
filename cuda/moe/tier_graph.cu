@@ -97,25 +97,58 @@ extern "C" __global__ void loken_tier_plan_kernel(
 #define LOKEN_TIER_WAIT_FLOOR_NS 32u
 #define LOKEN_TIER_WAIT_CEIL_NS 2048u
 
+// The card's clock in its own ticks: nanoseconds on an NVIDIA card, the constant-rate wall clock
+// on an AMD card.
+static __device__ inline unsigned long long loken_tier_clock() {
+#if defined(GGML_USE_HIP)
+    return wall_clock64();
+#else
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#endif
+}
+
+// Waits until the host has raised the reply word to the request's number, or the abort word.
+//
+// The worker advances the heartbeat word while it runs. The wait gives up once the heartbeat has
+// not moved for longer than the patience word, in nanoseconds, which the host derives from its
+// measured paces. A host that is gone then leaves no wait on the card.
+// A wait that gives up writes the request's number to the gave-up word, which fails the request.
+// `ticks_per_ms` is the rate of `loken_tier_clock`.
 extern "C" __global__ void loken_tier_wait_kernel(
         const unsigned int * __restrict__ counter,
         volatile unsigned int * reply,
-        volatile unsigned int * abort_word) {
+        volatile unsigned int * abort_word,
+        volatile const unsigned int * heart,
+        volatile const unsigned long long * patience_ns,
+        volatile unsigned int * gave_up,
+        unsigned long long ticks_per_ms) {
     if (threadIdx.x == 0) {
         const unsigned int seq = counter[0];
         unsigned long long slept = 0ull;
+        unsigned int beat = *heart;
+        unsigned long long since = loken_tier_clock();
         while (counter[1] != 0u && (int) (*reply - seq) < 0 && *abort_word == 0u) {
             unsigned long long pause = slept >> LOKEN_TIER_WAIT_SHIFT;
             if (pause < LOKEN_TIER_WAIT_FLOOR_NS) pause = LOKEN_TIER_WAIT_FLOOR_NS;
             if (pause > LOKEN_TIER_WAIT_CEIL_NS) pause = LOKEN_TIER_WAIT_CEIL_NS;
             __nanosleep((unsigned int) pause);
             slept += pause;
+            const unsigned int now_beat = *heart;
+            const unsigned long long now = loken_tier_clock();
+            if (now_beat != beat) {
+                beat = now_beat;
+                since = now;
+            } else if ((now - since) * 1000000ull / ticks_per_ms > *patience_ns) {
+                *gave_up = seq;
+                break;
+            }
         }
     }
     __syncthreads();
     __threadfence_system();
 }
-
 // `card` and `late` hold a weighted row per routed pair, `k` pairs a row of `hidden`: a row's
 // value is the sum of its pairs' rows on the card, those run late from the transit room, and
 // the host's product when one is due.
@@ -191,10 +224,32 @@ extern "C" void loken_tier_plan(
         mail_slots, mail_x, mail_rows, mail_request, mail_live, rows, k, hidden);
 }
 
-extern "C" void loken_tier_wait(
+// The rate of `loken_tier_clock` on the current card, in ticks per millisecond.
+static unsigned long long loken_tier_ticks_per_ms() {
+#if defined(GGML_USE_HIP)
+    int dev = 0;
+    int khz = 0;
+    if (hipGetDevice(&dev) != hipSuccess
+        || hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev) != hipSuccess
+        || khz <= 0) {
+        return 0ull;
+    }
+    return (unsigned long long) khz;
+#else
+    return 1000000ull;
+#endif
+}
+
+// Status 3: the card's clock rate is unknown and the wait was not launched.
+extern "C" int loken_tier_wait(
         const unsigned int * counter, unsigned int * reply, unsigned int * abort_word,
+        const unsigned int * heart, const unsigned long long * patience_ns, unsigned int * gave_up,
         cudaStream_t stream) {
-    loken_tier_wait_kernel<<<1, 32, 0, stream>>>(counter, reply, abort_word);
+    const unsigned long long ticks_per_ms = loken_tier_ticks_per_ms();
+    if (ticks_per_ms == 0ull) return 3;
+    loken_tier_wait_kernel<<<1, 32, 0, stream>>>(
+        counter, reply, abort_word, heart, patience_ns, gave_up, ticks_per_ms);
+    return 0;
 }
 
 extern "C" void loken_tier_merge(

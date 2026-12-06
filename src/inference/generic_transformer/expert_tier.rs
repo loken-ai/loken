@@ -5853,6 +5853,67 @@ mod tests {
         assert!(again.iter().all(|v| v.is_finite()));
     }
 
+    /// A card whose worker is gone, its watchdog with it and no mailbox released, stops
+    /// waiting once the heartbeat has not moved for the patience the host derived, and the
+    /// token fails on it: no wait outlives the host side, on any card.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+    fn a_wait_whose_worker_is_gone_gives_up_on_every_card() {
+        let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let cards = crate::tensor::gpu_runtime::driver::CudaContext::device_count()
+            .map_or(0, |n| n as usize);
+        for ordinal in 0..cards {
+            let Ok(card) = Device::new_cuda(ordinal) else {
+                continue;
+            };
+            let (experts, used, hidden, ffn) = (32usize, 4usize, 64usize, 64usize);
+            let mut tiered = layer(&card, experts, used, hidden, ffn);
+            tiered.tier = Some(Arc::new(LayerTier::new(&tiered, &card, 2).unwrap()));
+            let tier = tiered.tier.clone().unwrap();
+            tier.enable_graph(&tiered, 1).unwrap();
+            let named = vec![("layer 0".to_string(), tier.clone())];
+            let mut worker = TierWorker::start(&card, named.clone()).unwrap();
+            GRAPH_WITHOUT_CAPTURE.store(true, Ordering::Relaxed);
+            let x = Tensor::from_vec(values(hidden, 7, 1.0), (1, 1, hidden), &card).unwrap();
+            let run = || {
+                tiered
+                    .forward(&x, &x, hidden, 1e-5, false)
+                    .and_then(|t| t.flatten_all())
+                    .and_then(|t| t.to_vec1::<f32>())
+            };
+            run().unwrap();
+            let bound = std::time::Duration::from_nanos(worker.stall_bound(&named));
+            worker.vanish_for_test();
+            let started = std::time::Instant::now();
+            let deadline = 4 * bound + std::time::Duration::from_secs(1);
+            let (gone, released) = std::thread::scope(|s| {
+                let token = s.spawn(run);
+                // A wait that does not give up is released here, so the test never leaves one.
+                while !token.is_finished() && started.elapsed() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let released = !token.is_finished();
+                if released {
+                    worker.release_for_test();
+                }
+                (token.join().unwrap(), released)
+            });
+            let took = started.elapsed();
+            let failure = worker.failure();
+            GRAPH_WITHOUT_CAPTURE.store(false, Ordering::Relaxed);
+            drop(worker);
+            assert!(
+                !released,
+                "card {ordinal}: the wait did not give up within {deadline:?}"
+            );
+            assert!(gone.is_ok(), "card {ordinal}: the token's own launches ran");
+            assert!(
+                failure.as_deref().is_some_and(|f| f.contains("gave up")),
+                "card {ordinal}: the token fails on the stopped heartbeat: {failure:?} after {took:?}"
+            );
+        }
+    }
+
     /// A kernel another thread loads for the first time while the card waits on the worker
     /// holds every call and copy to the card until the card is idle. The worker still answers
     /// a request whose experts go through the transit room: the host computes them past the
