@@ -502,8 +502,15 @@ impl PipelineHeadBackend {
             return None;
         }
         let started = Instant::now();
+        // Once a request arrives, the step has given way, even when the request is gone by the
+        // time the run's failure is read.
+        let gave_way = std::cell::Cell::new(false);
+        let latched = || {
+            gave_way.set(gave_way.get() || yielded());
+            gave_way.get()
+        };
         let serving = self.link.as_computed();
-        let ran = self.run_next(&mut c, yielded);
+        let ran = self.run_next(&mut c, &latched);
         self.link.narrow_as(serving);
         self.cut(0);
         c.spent += started.elapsed();
@@ -516,7 +523,7 @@ impl PipelineHeadBackend {
                 self.finish(c);
                 Some(CalibrationStep::Done)
             }
-            Err(_) if yielded() => {
+            Err(_) if gave_way.get() => {
                 self.calibration = Some(c);
                 Some(CalibrationStep::Yielded)
             }

@@ -101,6 +101,14 @@ fn run_step(state: &mut LoadedModelState, id: u64, yielded: &dyn Fn() -> bool) -
     // A prefill of the text stores no state under the boundary of the last request.
     state.model.set_prefix_boundary(None);
     let model = state.model.generic_mut()?;
+    // Once a request arrives, the step has given way, even when the request is gone by the time
+    // the run's failure is read.
+    let gave_way = std::cell::Cell::new(false);
+    let latched = || {
+        gave_way.set(gave_way.get() || yielded());
+        gave_way.get()
+    };
+    let yielded = &latched;
     let mut other = |m: &mut GenericHeteroTransformer, ids: &[u32]| {
         calibration::decode_run_yielding(m, ids, yielded)
     };

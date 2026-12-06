@@ -167,4 +167,45 @@ mod tests {
         server.join().unwrap();
         tiny_model::remove(&path);
     }
+
+    /// A calibration step that gave way to a request stays pending, though the request is gone
+    /// by the time the step reads its run's failure.
+    #[test]
+    fn a_step_that_gave_way_stays_pending_once_the_request_is_gone() {
+        let path = tiny_model::write("calibrate-gone", LAYERS);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut tail = share(&path, 2, LAYERS);
+        let server = std::thread::spawn(move || {
+            let mut pace = |_: &crate::distributed::wire::FrameHeader| Ok(());
+            crate::inference::serve::pipeline_segment::serve_paced(
+                &mut tail, None, listener, &mut pace,
+            )
+            .unwrap();
+        });
+        let mut head = match PipelineHeadBackend::connect(share(&path, 0, 2), addr, 2) {
+            Ok(head) => head,
+            Err((_, e)) => panic!("{e}"),
+        };
+        let vocab = tiny_model::VOCAB as u32;
+        let text: Vec<u32> = (0..48u32).map(|i| (i * 7 + 3) % vocab).collect();
+        head.size_boundaries(Fidelity::Fast, Some(text), "calibrate-gone".into());
+        let id = head
+            .calibration_pending()
+            .expect("the lossy forms wait for a calibration");
+        // A request is there at the run's first check, and gone at every later one.
+        let asked = std::cell::Cell::new(0);
+        let once = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 1
+        };
+        assert_eq!(
+            head.calibration_step(id, &once),
+            Some(CalibrationStep::Yielded)
+        );
+        assert_eq!(head.calibration_pending(), Some(id));
+        drop(head);
+        server.join().unwrap();
+        tiny_model::remove(&path);
+    }
 }
