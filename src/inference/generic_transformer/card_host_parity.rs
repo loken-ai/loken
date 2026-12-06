@@ -831,8 +831,8 @@ fn reference_run(path: &std::path::Path) -> (Vec<u32>, Vec<u32>) {
     (context[..n_prompt].to_vec(), context[n_prompt..].to_vec())
 }
 
-/// The model stored under `default_tag`, loaded through the generic route across every idle
-/// card, decodes greedily what a reference run decoded. The reference is read from
+/// The model stored under `default_tag`, placed by the generic route's own plan over the cards
+/// and the host, decodes greedily what a reference run decoded. The reference is read from
 /// `tests/vectors/<vector>`; the file's architecture must be one of `arches`.
 fn generic_route_matches_the_reference(default_tag: &str, arches: &[&str], vector: &str) {
     let tag = default_tag.to_string();
@@ -856,27 +856,17 @@ fn generic_route_matches_the_reference(default_tag: &str, arches: &[&str], vecto
         arches.contains(&arch.as_str()),
         "{tag} is a {arch} file, not one of {arches:?}"
     );
-    let n_layers = GenericTransformerConfig::from_gguf(&content, &arch)
-        .unwrap()
-        .n_layers;
-
-    // Every card present, each layer placed by its free memory.
+    // The route places the layers by what each card and the host hold.
+    let plan = crate::inference::engine::llm_engine::planned_now(&path)
+        .expect("the route plans the model")
+        .expect("the route plans the model by layers");
     let mut cards: HashMap<usize, Device> = HashMap::new();
-    let mut free: Vec<(usize, u64)> = Vec::new();
     for idx in 0.. {
         let Ok(card) = Device::new_cuda(idx) else {
             break;
         };
-        let bytes = card
-            .as_cuda_device()
-            .ok()
-            .and_then(|cd| cd.cuda_stream().context().mem_get_info().ok())
-            .map_or(0, |(f, _)| f as u64);
-        free.push((idx, bytes));
         cards.insert(idx, card);
     }
-    assert!(!cards.is_empty(), "no CUDA device");
-    let plan = HeteroPlan::split_across_cuda(n_layers, &free);
     let mut m = GenericHeteroTransformer::from_gguf(content, &mmap[..], &cards, &plan).unwrap();
 
     let mut input = Tensor::new(prompt.as_slice(), &Device::Cpu)
