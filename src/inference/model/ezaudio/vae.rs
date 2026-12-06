@@ -24,11 +24,11 @@ fn get<'a>(m: &'a HashMap<String, NT>, name: &str) -> Result<&'a NT> {
 
 /// Build a `ConvW` from a weight-norm pair (`weight_v`/`weight_g`) + bias, mirroring
 /// `vae_load_conv`'s kernel layout (conv `[c_out,c_in,k]`; convT raw `[c_in,c_out,k]`),
-/// held in half precision on a card.
+/// held in half precision on a card when `narrows` is set.
 fn conv_from_pt(
     m: &HashMap<String, NT>,
     prefix: &str,
-    is_convt: bool,
+    (is_convt, narrows): (bool, bool),
     eps: f32,
     dev: &ND,
 ) -> Result<ConvW> {
@@ -48,7 +48,7 @@ fn conv_from_pt(
         Some(t) => t.to_vec_f32(),
         None => vec![0.0; c_out],
     };
-    ConvW::from_fused(w, (c_out, c_in, k), b, is_convt, true, dev)
+    ConvW::from_fused(w, (c_out, c_in, k), b, is_convt, narrows, dev)
 }
 
 /// Build a `SnakeW` from `alpha`/`beta` (pre-exp'd: `alpha=exp(α)`, `inv_beta=1/exp(β)`),
@@ -68,12 +68,14 @@ fn snake_from_pt(m: &HashMap<String, NT>, prefix: &str, dev: &ND) -> Result<Snak
 
 /// What the decoder puts on the card, from the checkpoint already in memory.
 ///
-/// The weight-norm pair is fused into one kernel held in half precision on a card, so the
-/// resident set is the half-width direction of each pair; the file also holds the encoder,
+/// The weight-norm pair is fused into one kernel held in half precision on a card when
+/// `narrows` is set, so the resident set is the direction of each pair at that width; the
+/// file also holds the encoder,
 /// which this loader does not read. Neither is visible in the file size, which is why this
 /// counts tensors.
-fn decoder_resident_bytes(m: &HashMap<String, NT>, prefix: &str) -> u64 {
-    let bytes = |(k, t): (&String, &NT)| crate::inference::model::half::card_bytes(k, t.dims());
+fn decoder_resident_bytes(m: &HashMap<String, NT>, prefix: &str, narrows: bool) -> u64 {
+    let bytes =
+        |(k, t): (&String, &NT)| crate::inference::model::half::card_bytes(k, t.dims(), narrows);
     let matched: u64 = m
         .iter()
         .filter(|(k, _)| k.starts_with(prefix))
@@ -107,7 +109,8 @@ fn decoder_levels(m: &HashMap<String, NT>, prefix: &str, strides: &[usize]) -> V
 /// prefix `autoencoder.decoder.layers.`): 0 = conv_in; 1..=4 = blocks (`.layers.0` Snake,
 /// `.layers.1` convT, `.layers.{2,3,4}` ResUnits, each `.layers.{0,1,2,3}` = Snake,conv,Snake,conv);
 /// 5 = final Snake; 6 = conv_out. strides [10,6,4,2], dilations [1,3,9].
-pub fn load_ezaudio_decoder(pt_path: &str, eps: f32) -> Result<OobleckDecoder> {
+/// A card holds the kernels in half precision when `narrows` is set.
+pub fn load_ezaudio_decoder(pt_path: &str, eps: f32, narrows: bool) -> Result<OobleckDecoder> {
     let m = crate::tensor::pth::read_pt(pt_path)?;
     let p = "autoencoder.decoder.layers";
     let strides = [10usize, 6, 4, 2];
@@ -115,7 +118,7 @@ pub fn load_ezaudio_decoder(pt_path: &str, eps: f32) -> Result<OobleckDecoder> {
     // the checkpoint in hand. It was gated on the file's size - with a typed 200 MB when
     // that could not be read - against the 48 kHz decoder's reserve, which upsamples by
     // four times as much as this one does and so was never this decoder's figure.
-    let model_size = decoder_resident_bytes(&m, p);
+    let model_size = decoder_resident_bytes(&m, p, narrows);
     let levels = decoder_levels(&m, p, &strides);
     let dev = crate::inference::model::acestep::vae::vae_best_device_with_reserve(
         model_size,
@@ -126,21 +129,21 @@ pub fn load_ezaudio_decoder(pt_path: &str, eps: f32) -> Result<OobleckDecoder> {
         ),
     );
 
-    let conv1 = conv_from_pt(&m, &format!("{p}.0"), false, eps, &dev)?;
+    let conv1 = conv_from_pt(&m, &format!("{p}.0"), (false, narrows), eps, &dev)?;
     let dils = [1usize, 3, 9];
     let mut blocks = Vec::with_capacity(4);
     for (bi, &stride) in strides.iter().enumerate() {
         let bp = format!("{p}.{}", bi + 1);
         let snake1 = snake_from_pt(&m, &format!("{bp}.layers.0"), &dev)?;
-        let conv_t = conv_from_pt(&m, &format!("{bp}.layers.1"), true, eps, &dev)?;
+        let conv_t = conv_from_pt(&m, &format!("{bp}.layers.1"), (true, narrows), eps, &dev)?;
         let mut res = Vec::with_capacity(3);
         for (r, &dilation) in dils.iter().enumerate() {
             let rp = format!("{bp}.layers.{}.layers", r + 2);
             res.push(ResUnitW {
                 snake1: snake_from_pt(&m, &format!("{rp}.0"), &dev)?,
-                conv1: conv_from_pt(&m, &format!("{rp}.1"), false, eps, &dev)?,
+                conv1: conv_from_pt(&m, &format!("{rp}.1"), (false, narrows), eps, &dev)?,
                 snake2: snake_from_pt(&m, &format!("{rp}.2"), &dev)?,
-                conv2: conv_from_pt(&m, &format!("{rp}.3"), false, eps, &dev)?,
+                conv2: conv_from_pt(&m, &format!("{rp}.3"), (false, narrows), eps, &dev)?,
                 dilation,
             });
         }
@@ -153,7 +156,7 @@ pub fn load_ezaudio_decoder(pt_path: &str, eps: f32) -> Result<OobleckDecoder> {
         });
     }
     let snake_final = snake_from_pt(&m, &format!("{p}.5"), &dev)?;
-    let conv2 = conv_from_pt(&m, &format!("{p}.6"), false, eps, &dev)?;
+    let conv2 = conv_from_pt(&m, &format!("{p}.6"), (false, narrows), eps, &dev)?;
     Ok(OobleckDecoder {
         conv1,
         blocks,
@@ -195,7 +198,8 @@ mod tests {
     fn sanity_decode() {
         use crate::inference::model::acestep::vae::encode_wav_s16le;
         let p = ezaudio_pt("ckpts/vae/1m.pt");
-        let dec = load_ezaudio_decoder(p.to_str().unwrap(), 1e-12).unwrap();
+        let narrows = crate::inference::engine::llm_engine::Fidelity::default().narrows();
+        let dec = load_ezaudio_decoder(p.to_str().unwrap(), 1e-12, narrows).unwrap();
         let (t, c) = (32usize, 128usize);
         let latent = vec![0.05f32; c * t]; // channel-major [c,t]
                                            // NOTE: `decode()` (untiled) derives t_audio from the actual output. `decode_chunked`

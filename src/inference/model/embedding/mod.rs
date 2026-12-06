@@ -41,7 +41,8 @@ impl EmbeddingModel {
     /// Load a Qwen3-Embedding GGUF: the tokenizer is read from the embedded
     /// `tokenizer.ggml.*` metadata, the weights via the shared `TextEncoder` loader.
     /// `pooling` selects last-token (Qwen3-Embedding) or mean (BGE-style).
-    pub fn from_gguf(path: &str, pooling: Pooling) -> crate::tensor::Result<Self> {
+    /// The matrices are held in half precision when `narrows` is set, in F32 otherwise.
+    pub fn from_gguf(path: &str, pooling: Pooling, narrows: bool) -> crate::tensor::Result<Self> {
         // Build the tokenizer from the same GGUF's embedded vocab (Ollama-style GGUFs
         // never ship a separate tokenizer.json - vocab+merges live in the file).
         let tokenizer = {
@@ -51,7 +52,7 @@ impl EmbeddingModel {
             crate::inference::engine::llm_engine::build_tokenizer_from_gguf(&content)
                 .map_err(|e| crate::tensor::Error::msg(format!("embedding tokenizer: {e}")))?
         };
-        let encoder = TextEncoder::from_gguf(path)?;
+        let encoder = TextEncoder::from_gguf(path, narrows)?;
         let hidden = encoder.hidden;
         Ok(Self {
             encoder,
@@ -244,7 +245,12 @@ mod tests {
             "models--Serveurperso--ACE-Step-1.5-GGUF",
             "Qwen3-Embedding-0.6B-Q8_0.gguf",
         );
-        let m = EmbeddingModel::from_gguf(gguf.to_str().unwrap(), Pooling::LastToken).unwrap();
+        let m = EmbeddingModel::from_gguf(
+            gguf.to_str().unwrap(),
+            Pooling::LastToken,
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
+        )
+        .unwrap();
         let cat = m.embed("a cat").unwrap();
         let dog = m.embed("a dog").unwrap();
         let car = m.embed("a car").unwrap();
@@ -269,7 +275,12 @@ mod tests {
             "models--Serveurperso--ACE-Step-1.5-GGUF",
             "Qwen3-Embedding-0.6B-Q8_0.gguf",
         );
-        let m = EmbeddingModel::from_gguf(gguf.to_str().unwrap(), Pooling::LastToken).unwrap();
+        let m = EmbeddingModel::from_gguf(
+            gguf.to_str().unwrap(),
+            Pooling::LastToken,
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
+        )
+        .unwrap();
         let texts = ["a cat", "a cat sat on the mat", "stock prices fell"];
         let tokens = texts
             .iter()

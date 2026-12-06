@@ -25,16 +25,17 @@ pub struct TextEncoder {
 
 impl TextEncoder {
     /// Load Qwen3-Embedding-0.6B-Q8_0.gguf (`embed_tokens` / `layers.{i}` / `norm`).
-    pub fn from_gguf(path: &str) -> crate::tensor::Result<Self> {
+    /// The matrices are held in half precision when `narrows` is set, in F32 otherwise.
+    pub fn from_gguf(path: &str, narrows: bool) -> crate::tensor::Result<Self> {
         use crate::tensor::quantized::gguf_file;
         let mut f = std::fs::File::open(path)?;
         let c = gguf_file::read_mapped_file(&f)?;
         // The checkpoint holds nothing but the encoder, so every tensor counts.
-        load_component("text encoder", &c, &[], |device| {
+        load_component("text encoder", &c, &[], narrows, |device| {
             let g = StackGeometry::read(&c, "")?;
             Ok(TextEncoder {
-                layers: load_stack(&c, &mut f, "", g.layers, device)?,
-                embed_tokens: load_matrix(&c, &mut f, "embed_tokens.weight", device)?,
+                layers: load_stack(&c, &mut f, "", g.layers, device, narrows)?,
+                embed_tokens: load_matrix(&c, &mut f, "embed_tokens.weight", device, narrows)?,
                 norm: detok_load_t(&c, &mut f, "norm.weight", device)?,
                 hidden: g.hidden,
                 n_head: g.n_head,
@@ -181,7 +182,11 @@ mod tests {
             "models--Serveurperso--ACE-Step-1.5-GGUF",
             "Qwen3-Embedding-0.6B-Q8_0.gguf",
         );
-        let m = TextEncoder::from_gguf(gguf.to_str().unwrap()).unwrap();
+        let m = TextEncoder::from_gguf(
+            gguf.to_str().unwrap(),
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
+        )
+        .unwrap();
         let (ids_f, _) = load_dump("detok/text_ids.bin");
         let ids: Vec<u32> = ids_f.iter().map(|&x| x as u32).collect();
         let (th, ths) = load_dump("detok/text_hidden.bin"); // [S,1024]

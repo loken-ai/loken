@@ -2,6 +2,7 @@
 //! this machine; nothing about them is automatic. Run one by name with
 //!   cargo test --release -p loken --lib NAME -- --ignored --nocapture
 use super::*;
+use crate::inference::engine::llm_engine::Fidelity;
 
 /// One dump, read as the f32 values torch wrote: little-endian, no header, no shape.
 ///
@@ -83,7 +84,7 @@ fn resident_pipeline_is_planned_within_two_and_a_half_gigabytes() {
     if !std::path::Path::new(&ckpt).is_file() {
         return;
     }
-    let half = component_bytes(&ckpt, &RESIDENT_PREFIXES).unwrap();
+    let half = component_bytes(&ckpt, &RESIDENT_PREFIXES, true).unwrap();
     let loader = unsafe { SafeTensorsLoader::multi(&[&ckpt]) }.unwrap();
     let file: u64 = loader
         .byte_sizes()
@@ -148,7 +149,8 @@ fn dit_matches_torch() {
         ("seconds_start", "dit_sec_start.f32", 0.0f32),
         ("seconds_total", "dit_sec_total.f32", 30.0f32),
     ] {
-        let nc = SaoNumberConditioner::load(&ckpt, which, &dev).unwrap();
+        let nc =
+            SaoNumberConditioner::load(&ckpt, which, &dev, Fidelity::Reference.narrows()).unwrap();
         let ours = nc.forward(val).unwrap().to_vec_f32();
         let d = Divergence::of(&ours, &read_dump(file), 1e-3);
         eprintln!("{which} embed max_abs = {:.3e}", d.max_abs);
@@ -159,7 +161,7 @@ fn dit_matches_torch() {
         );
     }
 
-    let dit = load_dit(&ckpt, &dev).expect("load dit");
+    let dit = load_dit(&ckpt, &dev, Fidelity::Reference.narrows()).expect("load dit");
     let t_len = 64usize;
     let x = to_tc(read_dump("dit_in_64x64.f32"), 64, t_len);
     let cross_v = read_dump("dit_cross.f32");
@@ -184,7 +186,7 @@ fn dit_matches_torch() {
     ignore = "needs the stable_audio reference dumps"
 )]
 fn sampler_matches_torch() {
-    let dit = load_dit(&ckpt(), &Device::Cpu).expect("load dit");
+    let dit = load_dit(&ckpt(), &Device::Cpu, Fidelity::Reference.narrows()).expect("load dit");
     let t_len = 64usize;
     let noise = to_tc(read_dump("smp_noise_64x64.f32"), 64, t_len);
     let cross_v = read_dump("dit_cross.f32");
@@ -234,6 +236,7 @@ fn render_smoke() {
         25,
         7.0,
         42,
+        Fidelity::default().narrows(),
         |_ph, i, n| {
             eprintln!("  step {i}/{n}");
             Ok(())
@@ -260,6 +263,7 @@ fn render_smoke() {
         10,
         7.0,
         7,
+        Fidelity::default().narrows(),
         |_, _, _| Ok(()),
     )
     .expect("warm render");
@@ -307,7 +311,7 @@ fn dit_perf_probe() {
     let device = crate::inference::model::acestep::vae::vae_best_device(sz);
     eprintln!("device: {device:?}");
     let t0 = std::time::Instant::now();
-    let dit = load_dit(&ckpt, &device).unwrap();
+    let dit = load_dit(&ckpt, &device, Fidelity::default().narrows()).unwrap();
     eprintln!("load: {:?}", t0.elapsed());
     let t_len = 216usize;
     let x = Tensor::from_vec_f32(vec![0.1f32; t_len * 64], (t_len, 64usize))
@@ -348,7 +352,8 @@ fn decoder_perf_probe() {
     let device = crate::inference::model::acestep::vae::vae_best_device(sz);
     eprintln!("device: {device:?}");
     let t0 = std::time::Instant::now();
-    let dec = load_decoder_on(&ckpt, "pretransform.model.decoder", &device).unwrap();
+    let narrows = Fidelity::default().narrows();
+    let dec = load_decoder_on(&ckpt, "pretransform.model.decoder", &device, narrows).unwrap();
     eprintln!("load: {:?}", t0.elapsed());
     let t_len = 216usize;
     let lat = Tensor::from_vec_f32(vec![0.1f32; 64 * t_len], (64usize, t_len))
@@ -380,7 +385,8 @@ fn oobleck_encoder_matches_torch() {
         "{}/stable-audio/model.safetensors",
         crate::inference::cache::hf::models_dir()
     );
-    let enc = load_encoder_on(&ckpt, "pretransform.model.encoder", &Device::Cpu).unwrap();
+    let at = Fidelity::Reference.narrows();
+    let enc = load_encoder_on(&ckpt, "pretransform.model.encoder", &Device::Cpu, at).unwrap();
     let n = 32 * 2048;
     let audio = Tensor::from_vec_f32(read(&format!("enc_in_2x{n}.f32")), (2usize, n)).unwrap();
     let out = enc.encode_raw(&audio).unwrap().to_vec_f32();
@@ -424,6 +430,7 @@ fn render_variation_smoke() {
         10,
         7.0,
         42,
+        Fidelity::default().narrows(),
         |_, _, _| Ok(()),
     )
     .expect("base render");
@@ -460,6 +467,7 @@ fn render_variation_smoke() {
             7.0,
             seed,
             Some((base.as_slice(), level)),
+            Fidelity::default().narrows(),
             |_, _, _| Ok(()),
         )
         .expect("variation");
@@ -497,6 +505,7 @@ fn render_long_clip_no_oom() {
         12,
         7.0,
         42,
+        Fidelity::default().narrows(),
         |_, _, _| Ok(()),
     )
     .expect("30 s render");
@@ -521,7 +530,17 @@ fn render_long_clip_no_oom() {
 fn render_under_vram_pressure_no_oom() {
     let _unload = UnloadResident;
     // Warm load (residency picks its device with normal free VRAM).
-    let (_, _) = render("short noise burst", "", 2.0, 4, 1.0, 1, |_, _, _| Ok(())).expect("warm");
+    let (_, _) = render(
+        "short noise burst",
+        "",
+        2.0,
+        4,
+        1.0,
+        1,
+        Fidelity::default().narrows(),
+        |_, _, _| Ok(()),
+    )
+    .expect("warm");
     let dev = {
         let slot = resident_slot().lock().unwrap_or_else(|e| e.into_inner());
         slot.as_ref().expect("resident").device.clone()
@@ -549,6 +568,7 @@ fn render_under_vram_pressure_no_oom() {
         6,
         4.0,
         9,
+        Fidelity::default().narrows(),
         |_, _, _| Ok(()),
     )
     .expect("render under pressure must not OOM");
@@ -710,10 +730,41 @@ fn oobleck_decoder_matches_torch() {
     assert!(snr_db > 70.0, "decoder SNR too low: {snr_db:.1} dB");
 }
 
-/// The half-precision DiT and decoder against their F32 originals on one input: the DiT
-/// rebuilt with the checkpoint's F32 projections on the host, the decoder loaded on the
-/// host, where its kernels stay F32. F16 rounds each operand to one part in 2^11, about
-/// 66 dB; 40 dB, an error of one percent of the signal, bounds what a stage may lose.
+/// The projections of one DiT block a card holds in half precision: the self-attention's
+/// `to_qkv` and `to_out`, the cross-attention's `to_q`, `to_kv` and `to_out`, the 2 of the
+/// feed-forward.
+const DIT_BLOCK_PROJECTIONS: usize = 7;
+
+/// The projections outside the DiT's blocks: 2 for the timestep, 2 for the cross tokens,
+/// 2 for the global token, `project_in` and `project_out`.
+const DIT_OUTER_PROJECTIONS: usize = 8;
+
+/// The kernels of one decoder block a card holds in half precision: the transposed upsample
+/// and the 2 convolutions of each of its 3 residual units.
+const DECODER_BLOCK_KERNELS: usize = 7;
+
+/// The decoder's kernels outside its blocks: the input and the output convolutions.
+const DECODER_OUTER_KERNELS: usize = 2;
+
+/// The SNR, in dB, a value keeps once rounded to F16.
+///
+/// F16 keeps 11 significant bits, so rounding moves a value by at most `2^-11` of it.
+/// An error uniform over that interval has `2^-22 / 3` of the value's power.
+fn f16_rounding_snr_db() -> f64 {
+    10.0 * (3.0 * 2f64.powi(22)).log10()
+}
+
+/// The SNR, in dB, a stage keeps when it chains `products` products whose 2 operands are
+/// each rounded to F16 once.
+///
+/// The roundings are independent, so their error powers add: `2 * products` of them.
+fn half_products_snr_db(products: usize) -> f64 {
+    f16_rounding_snr_db() - 10.0 * ((2 * products) as f64).log10()
+}
+
+/// The half-precision DiT and decoder against their F32 originals on one input: both loaded
+/// at the `reference` level on the host, where every weight stays F32.
+/// Each stage keeps at least the SNR its count of half-precision products allows.
 #[cfg(feature = "gpu")]
 #[test]
 #[cfg_attr(
@@ -721,19 +772,12 @@ fn oobleck_decoder_matches_torch() {
     ignore = "needs the stable-audio checkpoint and a CUDA card"
 )]
 fn half_stages_match_their_f32_originals() {
-    const MIN_SNR_DB: f64 = 40.0;
     let ckpt = ckpt();
     if !std::path::Path::new(&ckpt).is_file() {
         return;
     }
     let Ok(card) = Device::new_cuda(0) else {
         return;
-    };
-    let loader = unsafe { SafeTensorsLoader::multi(&[&ckpt]) }.unwrap();
-    let f32_lin = |name: &str, bias: bool| -> Linear {
-        let w = loader.load(&format!("{name}.weight")).unwrap();
-        let b = bias.then(|| loader.load(&format!("{name}.bias")).unwrap());
-        Linear::new(w.to_dtype(DType::F32).unwrap(), b).unwrap()
     };
     let mut st = 0x2545F4914F6CDD1Du64;
     let mut xs = || {
@@ -745,7 +789,8 @@ fn half_stages_match_their_f32_originals() {
     let (t, s) = (130usize, 130usize);
     let x: Vec<f32> = (0..t * 64).map(|_| xs()).collect();
 
-    let half = load_dit(&ckpt, &card).unwrap();
+    let half = load_dit(&ckpt, &card, true).unwrap();
+    let dit_products = DIT_BLOCK_PROJECTIONS * half.blocks.len() + DIT_OUTER_PROJECTIONS;
     let cond = half.cond_dim();
     let cross: Vec<f32> = (0..s * cond).map(|_| xs() * 0.2).collect();
     let glob: Vec<f32> = (0..2 * cond).map(|_| xs() * 0.2).collect();
@@ -768,26 +813,7 @@ fn half_stages_match_their_f32_originals() {
     let ours = run(&half, &card);
     drop(half);
 
-    let mut full = load_dit(&ckpt, &Device::Cpu).unwrap();
-    let (pfx, tr) = ("model.model", "model.model.transformer");
-    full.to_timestep_a = f32_lin(&format!("{pfx}.to_timestep_embed.0"), true);
-    full.to_timestep_b = f32_lin(&format!("{pfx}.to_timestep_embed.2"), true);
-    full.to_cond_a = f32_lin(&format!("{pfx}.to_cond_embed.0"), false);
-    full.to_cond_b = f32_lin(&format!("{pfx}.to_cond_embed.2"), false);
-    full.to_global_a = f32_lin(&format!("{pfx}.to_global_embed.0"), false);
-    full.to_global_b = f32_lin(&format!("{pfx}.to_global_embed.2"), false);
-    full.project_in = f32_lin(&format!("{tr}.project_in"), false);
-    full.project_out = f32_lin(&format!("{tr}.project_out"), false);
-    for (i, blk) in full.blocks.iter_mut().enumerate() {
-        let b = format!("{tr}.layers.{i}");
-        blk.to_qkv = f32_lin(&format!("{b}.self_attn.to_qkv"), false);
-        blk.self_out = f32_lin(&format!("{b}.self_attn.to_out"), false);
-        blk.cross_q = f32_lin(&format!("{b}.cross_attn.to_q"), false);
-        blk.cross_kv = f32_lin(&format!("{b}.cross_attn.to_kv"), false);
-        blk.cross_out = f32_lin(&format!("{b}.cross_attn.to_out"), false);
-        blk.ff_proj = f32_lin(&format!("{b}.ff.ff.0.proj"), true);
-        blk.ff_out = f32_lin(&format!("{b}.ff.ff.2"), true);
-    }
+    let full = load_dit(&ckpt, &Device::Cpu, Fidelity::Reference.narrows()).unwrap();
     let reference = run(&full, &Device::Cpu);
     drop(full);
     let d = Divergence::of(&ours, &reference, 1e-3);
@@ -795,10 +821,16 @@ fn half_stages_match_their_f32_originals() {
         "dit forward: snr {:.1} dB, max_abs {:.3e}",
         d.snr_db, d.max_abs
     );
-    assert!(d.snr_db > MIN_SNR_DB, "dit forward snr {:.1} dB", d.snr_db);
+    let floor = half_products_snr_db(dit_products);
+    assert!(
+        d.snr_db > floor,
+        "dit forward snr {:.1} dB under {floor:.1} dB",
+        d.snr_db
+    );
 
     let lat: Vec<f32> = (0..64 * t).map(|_| xs()).collect();
-    let dec_half = load_decoder_on(&ckpt, DECODER_PREFIX, &card).unwrap();
+    let dec_half = load_decoder_on(&ckpt, DECODER_PREFIX, &card, true).unwrap();
+    let dec_products = DECODER_BLOCK_KERNELS * dec_half.blocks.len() + DECODER_OUTER_KERNELS;
     let ours = dec_half
         .decode(&on(&lat, (64, t), &card))
         .unwrap()
@@ -811,5 +843,10 @@ fn half_stages_match_their_f32_originals() {
         .to_vec_f32();
     let d = Divergence::of(&ours, &reference, 1e-3);
     eprintln!("decoder: snr {:.1} dB, max_abs {:.3e}", d.snr_db, d.max_abs);
-    assert!(d.snr_db > MIN_SNR_DB, "decoder snr {:.1} dB", d.snr_db);
+    let floor = half_products_snr_db(dec_products);
+    assert!(
+        d.snr_db > floor,
+        "decoder snr {:.1} dB under {floor:.1} dB",
+        d.snr_db
+    );
 }

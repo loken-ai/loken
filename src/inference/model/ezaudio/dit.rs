@@ -113,20 +113,22 @@ pub struct EzAudioDiT {
 impl EzAudioDiT {
     /// Resolve + load the EzAudio S3 large DiT from the configured HF hub dir
     /// (`ckpts/s3/ezaudio_s3_l.pt`), placed for a render of `frames` latent frames.
-    pub fn load_s3_large(frames: usize) -> Result<Self> {
+    /// The projections are held in half precision when `narrows` is set, in F32 otherwise.
+    pub fn load_s3_large(frames: usize, narrows: bool) -> Result<Self> {
         let p = ezaudio_pt("ckpts/s3/ezaudio_s3_l.pt");
         Self::from_pt(
             p.to_str()
                 .ok_or_else(|| Error("ezaudio-dit: bad path".into()))?,
             frames,
+            narrows,
         )
     }
 
     /// Load the DiT from a torch `.pt` (full-Rust [`crate::tensor::pth`] reader), placed
     /// through the ladder in `place` for a render of `frames` latent frames. The projection
-    /// matrices are held in half precision on the device the plan gives them, every other
-    /// tensor in F32.
-    pub fn from_pt(path: &str, frames: usize) -> Result<Self> {
+    /// matrices are held in half precision on the device the plan gives them when `narrows`
+    /// is set, every other tensor in F32.
+    pub fn from_pt(path: &str, frames: usize, narrows: bool) -> Result<Self> {
         let m = crate::tensor::pth::read_pt(path)?;
         eprintln!("[ezaudio-dit] loading {} tensors from {path}", m.len());
         let dims = |name: &str| -> Result<Vec<usize>> {
@@ -147,7 +149,7 @@ impl EzAudioDiT {
         };
         let (mut block_bytes, mut head_bytes) = (0u64, 0u64);
         for (name, t) in &m {
-            let b = crate::inference::model::half::card_bytes(name, t.dims());
+            let b = crate::inference::model::half::card_bytes(name, t.dims(), narrows);
             if is_block(name) {
                 block_bytes += b;
             } else {
@@ -174,7 +176,9 @@ impl EzAudioDiT {
                 ffn,
             ),
         };
-        crate::inference::place::ladder::load("EzAudio DiT", &demand, |plan| Self::build(&m, plan))
+        crate::inference::place::ladder::load("EzAudio DiT", &demand, |plan| {
+            Self::build(&m, plan, narrows)
+        })
     }
 
     /// The DiT built on `plan`: each block on its device, the stem and head on the first card
@@ -182,6 +186,7 @@ impl EzAudioDiT {
     fn build(
         m: &std::collections::HashMap<String, Tensor>,
         plan: &crate::inference::place::layer_executor::HeteroPlan,
+        narrows: bool,
     ) -> Result<Self> {
         let dev = crate::inference::place::ladder::primary_device(plan);
 
@@ -206,6 +211,7 @@ impl EzAudioDiT {
                 host(&format!("{name}.weight"))?,
                 Some(host(&format!("{name}.bias"))?),
                 &cur_dev.borrow(),
+                narrows,
             )
         };
         let lin_nb = |name: &str| -> Result<Linear> {
@@ -213,6 +219,7 @@ impl EzAudioDiT {
                 host(&format!("{name}.weight"))?,
                 None,
                 &cur_dev.borrow(),
+                narrows,
             )
         };
         let ln = |name: &str| -> Result<LayerNorm> {
@@ -306,7 +313,7 @@ impl EzAudioDiT {
             .map(|p| {
                 m.iter()
                     .filter(|(n, _)| n.starts_with(p.as_str()))
-                    .map(|(n, t)| crate::inference::model::half::card_bytes(n, t.dims()))
+                    .map(|(n, t)| crate::inference::model::half::card_bytes(n, t.dims(), narrows))
                     .sum()
             })
             .collect();
@@ -715,7 +722,8 @@ mod tests {
     )]
     fn sanity_forward() {
         let t = 64usize;
-        let dit = EzAudioDiT::load_s3_large(t).unwrap();
+        let narrows = crate::inference::engine::llm_engine::Fidelity::default().narrows();
+        let dit = EzAudioDiT::load_s3_large(t, narrows).unwrap();
         let (ic, oc) = (dit.in_chans, dit.out_chans);
         // random noisy DiT input [in_chans, T] (deterministic pseudo-random).
         let xv: Vec<f32> = (0..ic * t)

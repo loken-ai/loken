@@ -155,6 +155,7 @@ fn load_real_dit() {
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
             .to_str()
             .unwrap(),
+        crate::inference::engine::llm_engine::Fidelity::default().narrows(),
     )
     .expect("load dit gguf");
     assert_eq!(m.layers.len(), 24);
@@ -244,6 +245,7 @@ fn validate_proj_in_vs_oracle() {
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
             .to_str()
             .unwrap(),
+        crate::inference::engine::llm_engine::Fidelity::default().narrows(),
     )
     .unwrap();
     let (hid, s) = m.proj_in_forward(&input, t_lat).unwrap();
@@ -272,6 +274,7 @@ fn validate_qk_vs_oracle() {
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
             .to_str()
             .unwrap(),
+        crate::inference::engine::llm_engine::Fidelity::default().narrows(),
     )
     .unwrap();
     // layer0_sa_input [H,S] H-fastest = flat[s.H+h] -> read as [S,H].
@@ -322,6 +325,7 @@ fn validate_self_attn_vs_oracle() {
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
             .to_str()
             .unwrap(),
+        crate::inference::engine::llm_engine::Fidelity::default().narrows(),
     )
     .unwrap();
     use crate::tensor::Tensor;
@@ -364,6 +368,7 @@ fn validate_time_embed_vs_oracle() {
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
             .to_str()
             .unwrap(),
+        crate::inference::engine::llm_engine::Fidelity::default().narrows(),
     )
     .unwrap();
     let t = turbo_schedule(8, 3.0)[0]; // 1.0
@@ -395,6 +400,7 @@ fn validate_velocity_vs_oracle() {
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
             .to_str()
             .unwrap(),
+        crate::inference::engine::llm_engine::Fidelity::default().narrows(),
     )
     .unwrap();
     let (ctx, cs) = load_dump("dit/context.bin"); // [T,128]
@@ -482,6 +488,7 @@ fn validate_layer0_vs_oracle() {
         crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
             .to_str()
             .unwrap(),
+        crate::inference::engine::llm_engine::Fidelity::default().narrows(),
     )
     .unwrap();
     let (hid, hsh) = load_dump("dit/hidden_after_proj_in.bin"); // [H,S] flat[s.H+h]

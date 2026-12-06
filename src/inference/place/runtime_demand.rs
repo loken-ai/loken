@@ -1040,7 +1040,7 @@ pub fn safetensors_card_split(
         let (_, meta) = safetensors::SafeTensors::read_metadata(&map)
             .map_err(|e| format!("{}: {e}", p.display()))?;
         for (name, info) in meta.tensors() {
-            let bytes = crate::inference::model::half::card_bytes(&name, &info.shape);
+            let bytes = crate::inference::model::half::card_bytes(&name, &info.shape, true);
             if is_block(&name) {
                 blocks += bytes;
             } else {

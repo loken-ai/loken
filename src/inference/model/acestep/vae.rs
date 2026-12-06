@@ -250,9 +250,7 @@ pub fn vae_best_device_with_reserve(model_size: u64, reserve: u64) -> ND {
 /// The file also holds the encoder, which this loader does not read.
 fn decoder_resident_bytes(c: &crate::tensor::quantized::gguf_file::Content, half: bool) -> u64 {
     let bytes = |(n, i): (&String, &crate::tensor::quantized::gguf_file::TensorInfo)| {
-        let held = crate::inference::model::half::card_bytes(n, i.shape.dims());
-        let widened = !half && n.ends_with(".weight_v");
-        held * if widened { 2 } else { 1 }
+        crate::inference::model::half::card_bytes(n, i.shape.dims(), half)
     };
     let matched: u64 = c
         .tensor_infos

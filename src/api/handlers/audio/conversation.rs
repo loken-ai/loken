@@ -768,6 +768,7 @@ pub(crate) async fn conversation_handler(
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(1);
             let subj = subject.clone();
+            let narrows = state.default_inference_config.fidelity.narrows();
             let media_guard = state.media_lock_for("stable-audio", "sound").await;
             let place_fn = media_guard.reporter().placement_fn();
             // A dropped request must stop the sampler: it runs in spawn_blocking,
@@ -783,12 +784,13 @@ pub(crate) async fn conversation_handler(
                     25,
                     7.0,
                     seed,
+                    narrows,
                     |_, _, _| cancel.bail(),
                 ) {
                     Ok((pcm, rate)) => Ok((pcm, rate, 2u16, "stable-audio")),
                     Err(e) if e.to_string().contains("weights not found") => {
                         crate::inference::model::ezaudio::pipeline::render(
-                            &subj, 10.0, 50, 3.0, seed, 1.0, "",
+                            &subj, 10.0, 50, 3.0, seed, 1.0, "", narrows,
                         )
                         .map(|(pcm, _)| (pcm, 24_000u32, 1u16, "ezaudio"))
                         .map_err(|e| e.to_string())

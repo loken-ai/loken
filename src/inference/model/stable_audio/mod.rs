@@ -217,10 +217,9 @@ fn load_wn_conv(
     loader: &SafeTensorsLoader,
     dev: &Device,
     prefix: &str,
-    stride: usize,
-    padding: usize,
-    dilation: usize,
+    (stride, padding, dilation): (usize, usize, usize),
     transposed: bool,
+    narrows: bool,
 ) -> Result<Conv> {
     let (g_name, v_name) = if loader.contains(&format!("{prefix}.weight_g")) {
         (format!("{prefix}.weight_g"), format!("{prefix}.weight_v"))
@@ -268,7 +267,7 @@ fn load_wn_conv(
         vec![0.0; c_out]
     };
     // The strided downsample runs the generic convolution, which reads an F32 kernel.
-    let half = transposed || stride == 1;
+    let half = narrows && (transposed || stride == 1);
     Ok(Conv {
         w: ConvW::from_fused(w, (c_out, c_in, k), bias, transposed, half, dev)?,
         stride,
@@ -285,6 +284,7 @@ fn load_resampling_conv(
     dev: &Device,
     prefix: &str,
     transposed: bool,
+    narrows: bool,
 ) -> Result<Conv> {
     let kernel = [
         format!("{prefix}.weight_v"),
@@ -299,10 +299,9 @@ fn load_resampling_conv(
         loader,
         dev,
         prefix,
-        stride,
-        stride.div_ceil(2),
-        1,
+        (stride, stride.div_ceil(2), 1),
         transposed,
+        narrows,
     )
 }
 
@@ -323,6 +322,7 @@ fn load_residual_unit(
     dev: &Device,
     prefix: &str,
     dilation: usize,
+    narrows: bool,
 ) -> Result<ResidualUnit> {
     let pad = (dilation * 6) / 2;
     Ok(ResidualUnit {
@@ -331,40 +331,59 @@ fn load_residual_unit(
             loader,
             dev,
             &format!("{prefix}.layers.1"),
-            1,
-            pad,
-            dilation,
+            (1, pad, dilation),
             false,
+            narrows,
         )?,
         snake2: load_snake(loader, dev, &format!("{prefix}.layers.2"))?,
-        conv2: load_wn_conv(loader, dev, &format!("{prefix}.layers.3"), 1, 0, 1, false)?,
+        conv2: load_wn_conv(
+            loader,
+            dev,
+            &format!("{prefix}.layers.3"),
+            (1, 0, 1),
+            false,
+            narrows,
+        )?,
     })
 }
 
 /// Load the decoder from the bundled Stable Audio checkpoint. `prefix` is the
 /// checkpoint's decoder root (`pretransform.model.decoder` in the release file).
 pub fn load_decoder(path: &str, prefix: &str) -> Result<OobleckDecoder> {
-    load_decoder_on(path, prefix, &Device::Cpu)
+    load_decoder_on(path, prefix, &Device::Cpu, false)
 }
 
 /// Load the decoder onto a specific device (GPU decode is ~2 orders of
 /// magnitude faster than CPU for the long upsampled stages).
-pub fn load_decoder_on(path: &str, prefix: &str, dev: &Device) -> Result<OobleckDecoder> {
+/// A card holds the kernels in half precision when `narrows` is set.
+pub fn load_decoder_on(
+    path: &str,
+    prefix: &str,
+    dev: &Device,
+    narrows: bool,
+) -> Result<OobleckDecoder> {
     // SAFETY: read-only mmap of the checkpoint; tensors are copied out below.
     let loader = unsafe { SafeTensorsLoader::multi(&[path]) }?;
     let stages = oobleck_blocks(&loader, prefix);
-    let head = load_wn_conv(&loader, dev, &format!("{prefix}.layers.0"), 1, 3, 1, false)?;
+    let head = load_wn_conv(
+        &loader,
+        dev,
+        &format!("{prefix}.layers.0"),
+        (1, 3, 1),
+        false,
+        narrows,
+    )?;
     let latent_dim = head.w.c_in;
     let mut blocks = Vec::with_capacity(stages);
     for li in 1..=stages {
         let bp = format!("{prefix}.layers.{li}");
         blocks.push(DecoderBlock {
             snake: load_snake(&loader, dev, &format!("{bp}.layers.0"))?,
-            upsample: load_resampling_conv(&loader, dev, &format!("{bp}.layers.1"), true)?,
+            upsample: load_resampling_conv(&loader, dev, &format!("{bp}.layers.1"), true, narrows)?,
             res: [
-                load_residual_unit(&loader, dev, &format!("{bp}.layers.2"), 1)?,
-                load_residual_unit(&loader, dev, &format!("{bp}.layers.3"), 3)?,
-                load_residual_unit(&loader, dev, &format!("{bp}.layers.4"), 9)?,
+                load_residual_unit(&loader, dev, &format!("{bp}.layers.2"), 1, narrows)?,
+                load_residual_unit(&loader, dev, &format!("{bp}.layers.3"), 3, narrows)?,
+                load_residual_unit(&loader, dev, &format!("{bp}.layers.4"), 9, narrows)?,
             ],
         });
     }
@@ -374,10 +393,9 @@ pub fn load_decoder_on(path: &str, prefix: &str, dev: &Device) -> Result<Oobleck
         &loader,
         dev,
         &format!("{prefix}.layers.{}", li + 1),
-        1,
-        3,
-        1,
+        (1, 3, 1),
         false,
+        narrows,
     )?;
     Ok(OobleckDecoder {
         latent_dim,
@@ -440,23 +458,42 @@ impl OobleckEncoder {
 }
 
 /// Load the encoder (`pretransform.model.encoder`) onto a device.
-pub fn load_encoder_on(path: &str, prefix: &str, dev: &Device) -> Result<OobleckEncoder> {
+/// A card holds the kernels in half precision when `narrows` is set.
+pub fn load_encoder_on(
+    path: &str,
+    prefix: &str,
+    dev: &Device,
+    narrows: bool,
+) -> Result<OobleckEncoder> {
     // SAFETY: read-only mmap of the checkpoint; tensors are copied out below.
     let loader = unsafe { SafeTensorsLoader::multi(&[path]) }?;
     let stages = oobleck_blocks(&loader, prefix);
     let depth = stages + 1;
-    let head = load_wn_conv(&loader, dev, &format!("{prefix}.layers.0"), 1, 3, 1, false)?;
+    let head = load_wn_conv(
+        &loader,
+        dev,
+        &format!("{prefix}.layers.0"),
+        (1, 3, 1),
+        false,
+        narrows,
+    )?;
     let mut blocks = Vec::with_capacity(stages);
     for i in 0..stages {
         let bp = format!("{prefix}.layers.{}", i + 1);
         blocks.push(EncoderBlock {
             res: [
-                load_residual_unit(&loader, dev, &format!("{bp}.layers.0"), 1)?,
-                load_residual_unit(&loader, dev, &format!("{bp}.layers.1"), 3)?,
-                load_residual_unit(&loader, dev, &format!("{bp}.layers.2"), 9)?,
+                load_residual_unit(&loader, dev, &format!("{bp}.layers.0"), 1, narrows)?,
+                load_residual_unit(&loader, dev, &format!("{bp}.layers.1"), 3, narrows)?,
+                load_residual_unit(&loader, dev, &format!("{bp}.layers.2"), 9, narrows)?,
             ],
             snake: load_snake(&loader, dev, &format!("{bp}.layers.3"))?,
-            downsample: load_resampling_conv(&loader, dev, &format!("{bp}.layers.4"), false)?,
+            downsample: load_resampling_conv(
+                &loader,
+                dev,
+                &format!("{bp}.layers.4"),
+                false,
+                narrows,
+            )?,
         });
     }
     let tail_snake = load_snake(&loader, dev, &format!("{prefix}.layers.{depth}"))?;
@@ -464,10 +501,9 @@ pub fn load_encoder_on(path: &str, prefix: &str, dev: &Device) -> Result<Oobleck
         &loader,
         dev,
         &format!("{prefix}.layers.{}", depth + 1),
-        1,
-        1,
-        1,
+        (1, 1, 1),
         false,
+        narrows,
     )?;
     Ok(OobleckEncoder {
         head,
@@ -699,8 +735,14 @@ fn attn(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
 }
 
 /// Load the DiT from the checkpoint (`model.model.*`).
-pub fn load_dit(path: &str, device: &Device) -> Result<SaoDit> {
-    load_dit_planned(path, &vec![device.clone(); dit_depth(path)?], device)
+/// Its projections are held in half precision when `narrows` is set, in F32 otherwise.
+pub fn load_dit(path: &str, device: &Device, narrows: bool) -> Result<SaoDit> {
+    load_dit_planned(
+        path,
+        &vec![device.clone(); dit_depth(path)?],
+        device,
+        narrows,
+    )
 }
 
 /// Transformer blocks the checkpoint stores.
@@ -716,7 +758,12 @@ pub fn dit_depth(path: &str) -> Result<usize> {
 /// forward starts and ends. Passing the same device for every block reproduces the
 /// single-device load exactly, so the plan with one segment is the old path and not a
 /// second one.
-pub fn load_dit_planned(path: &str, block_devices: &[Device], primary: &Device) -> Result<SaoDit> {
+pub fn load_dit_planned(
+    path: &str,
+    block_devices: &[Device],
+    primary: &Device,
+    narrows: bool,
+) -> Result<SaoDit> {
     let loader = unsafe { SafeTensorsLoader::multi(&[path]) }?;
     let depth = count_children(&loader, "model.model.transformer.layers");
     if block_devices.len() != depth {
@@ -730,7 +777,7 @@ pub fn load_dit_planned(path: &str, block_devices: &[Device], primary: &Device) 
     let get_on = |name: String, d: &Device| -> Result<Tensor> {
         loader.load(&name)?.to_dtype(DType::F32)?.to_device(d)
     };
-    // A projection holds its matrix in half precision and its bias in F32.
+    // A projection holds its matrix as the load narrows it and its bias in F32.
     let half_lin = |name: String, bias: bool, d: &Device| -> Result<Linear> {
         let b = if bias {
             Some(loader.load(&format!("{name}.bias"))?)
@@ -741,6 +788,7 @@ pub fn load_dit_planned(path: &str, block_devices: &[Device], primary: &Device) 
             &loader.load(&format!("{name}.weight"))?,
             b.as_ref(),
             d,
+            narrows,
         )
     };
     let lin_on = |name: String, d: &Device| half_lin(name, false, d);
@@ -810,7 +858,7 @@ pub fn load_dit_planned(path: &str, block_devices: &[Device], primary: &Device) 
         project_out: lin(format!("{tr}.project_out"))?,
         blocks,
         block_devices: block_devices.to_vec(),
-        block_bytes: component_bytes(path, &[&format!("{tr}.layers.0.")])?,
+        block_bytes: component_bytes(path, &[&format!("{tr}.layers.0.")], narrows)?,
         inv_freq,
         postprocess: conv1(format!("{pfx}.postprocess_conv"))?,
         device: device.clone(),
@@ -828,7 +876,8 @@ pub struct SaoNumberConditioner {
 }
 
 impl SaoNumberConditioner {
-    pub fn load(path: &str, which: &str, device: &Device) -> Result<Self> {
+    /// The conditioner `which`, its projection held in half precision when `narrows` is set.
+    pub fn load(path: &str, which: &str, device: &Device, narrows: bool) -> Result<Self> {
         let loader = unsafe { SafeTensorsLoader::multi(&[path]) }?;
         let p = format!("conditioner.conditioners.{which}.embedder.embedding");
         let get = |name: String| -> Result<Tensor> {
@@ -839,6 +888,7 @@ impl SaoNumberConditioner {
             &loader.load(&format!("{p}.1.weight"))?,
             Some(&loader.load(&format!("{p}.1.bias"))?),
             device,
+            narrows,
         )?;
         Ok(Self {
             weights,
@@ -970,6 +1020,8 @@ struct SaoResident {
     nc_start: SaoNumberConditioner,
     nc_total: SaoNumberConditioner,
     ckpt_mtime: Option<std::time::SystemTime>,
+    /// Whether the load holds the projections and the card kernels in half precision.
+    narrows: bool,
     device: Device,
 }
 
@@ -989,6 +1041,7 @@ impl SaoResident {
             ckpt,
             "pretransform.model.encoder",
             &self.device,
+            self.narrows,
         )?);
         *slot = Some(enc.clone());
         Ok(enc)
@@ -1058,13 +1111,14 @@ pub fn unload_resident() -> usize {
 /// Bytes of everything the resident keeps loaded - the DiT, the decoder and the number
 /// conditioners as they sit on a card, and the t5-base file - the figure the pressure
 /// protocol should demand before a stable-audio request places its pipeline.
-pub fn resident_bytes() -> u64 {
+/// `narrows` is the precision the load holds its projections and kernels at.
+pub fn resident_bytes(narrows: bool) -> u64 {
     let Some(dir) = model_dir() else { return 0 };
     let sz = |p: std::path::PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let pipeline = dir
         .join("model.safetensors")
         .to_str()
-        .and_then(|ckpt| component_bytes(ckpt, &RESIDENT_PREFIXES).ok())
+        .and_then(|ckpt| component_bytes(ckpt, &RESIDENT_PREFIXES, narrows).ok())
         .unwrap_or(0);
     pipeline + sz(dir.join("t5-base/model.safetensors"))
 }
@@ -1077,8 +1131,8 @@ const DECODER_PREFIX: &str = "pretransform.model.decoder";
 const RESIDENT_PREFIXES: [&str; 3] = ["model.model.", DECODER_PREFIX, "conditioner."];
 
 /// Bytes the tensors under `prefixes` in the checkpoint at `path` take on a card, read from
-/// its header.
-fn component_bytes(path: &str, prefixes: &[&str]) -> Result<u64> {
+/// its header, for a load that narrows when `narrows` is set.
+fn component_bytes(path: &str, prefixes: &[&str], narrows: bool) -> Result<u64> {
     let loader = unsafe { SafeTensorsLoader::multi(&[path]) }?;
     Ok(loader
         .names()
@@ -1088,6 +1142,7 @@ fn component_bytes(path: &str, prefixes: &[&str]) -> Result<u64> {
             Some(crate::inference::model::half::card_bytes(
                 n,
                 &loader.shape_of(n)?,
+                narrows,
             ))
         })
         .sum())
@@ -1103,7 +1158,7 @@ fn decode_reserve() -> u64 {
     )
 }
 
-fn resident() -> Result<std::sync::Arc<SaoResident>> {
+fn resident(narrows: bool) -> Result<std::sync::Arc<SaoResident>> {
     let dir = model_dir().ok_or_else(|| {
         Error::msg(
             "stable-audio weights not found (expected <hf models dir>/stable-audio)".to_string(),
@@ -1118,7 +1173,7 @@ fn resident() -> Result<std::sync::Arc<SaoResident>> {
         .ok();
     let mut slot = resident_slot().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = slot.as_ref() {
-        if r.ckpt_mtime == mtime {
+        if r.ckpt_mtime == mtime && r.narrows == narrows {
             return Ok(r.clone());
         }
     }
@@ -1127,17 +1182,17 @@ fn resident() -> Result<std::sync::Arc<SaoResident>> {
         .to_str()
         .ok_or_else(|| Error::msg("bad t5 path".to_string()))?
         .to_string();
-    let sz = component_bytes(ckpt, &RESIDENT_PREFIXES)?;
+    let sz = component_bytes(ckpt, &RESIDENT_PREFIXES, narrows)?;
     let t5 = crate::inference::model::t5::flan::T5Encoder::from_dir(&t5_dir)?;
     // The DiT, the decoder and the conditioners share one device, placed whole by the
     // ladder in `place` with the decode's reserve beside them.
     let (dit, decoder, nc_start, nc_total, device) =
         crate::inference::place::ladder::load_whole("Stable Audio", sz, decode_reserve(), |dev| {
             Ok::<_, Error>((
-                load_dit(ckpt, dev)?,
-                load_decoder_on(ckpt, DECODER_PREFIX, dev)?,
-                SaoNumberConditioner::load(ckpt, "seconds_start", dev)?,
-                SaoNumberConditioner::load(ckpt, "seconds_total", dev)?,
+                load_dit(ckpt, dev, narrows)?,
+                load_decoder_on(ckpt, DECODER_PREFIX, dev, narrows)?,
+                SaoNumberConditioner::load(ckpt, "seconds_start", dev, narrows)?,
+                SaoNumberConditioner::load(ckpt, "seconds_total", dev, narrows)?,
                 dev.clone(),
             ))
         })?;
@@ -1150,6 +1205,7 @@ fn resident() -> Result<std::sync::Arc<SaoResident>> {
         nc_start,
         nc_total,
         ckpt_mtime: mtime,
+        narrows,
         device,
     });
     *slot = Some(r.clone());
@@ -1192,6 +1248,7 @@ pub fn render(
     steps: usize,
     cfg: f32,
     seed: u64,
+    narrows: bool,
     on_step: impl FnMut(&str, usize, usize) -> Result<()>,
 ) -> Result<(Vec<f32>, u32)> {
     render_with_init(
@@ -1202,6 +1259,7 @@ pub fn render(
         cfg,
         seed,
         None,
+        narrows,
         on_step,
     )
 }
@@ -1217,10 +1275,11 @@ pub fn render_with_init(
     cfg: f32,
     seed: u64,
     init: Option<(&[f32], f32)>,
+    narrows: bool,
     mut on_step: impl FnMut(&str, usize, usize) -> Result<()>,
 ) -> Result<(Vec<f32>, u32)> {
     let _precision = crate::inference::media::precision::GemmPrecision::full();
-    let res = resident()?;
+    let res = resident(narrows)?;
     crate::inference::place::vram_manager::touch("stable-audio");
     let device = res.device.clone();
 
@@ -1340,9 +1399,12 @@ pub fn render_with_init(
                 .ok_or_else(|| Error::msg("bad checkpoint path".to_string()))?;
             crate::inference::place::ladder::load_whole(
                 "Stable Audio decoder",
-                component_bytes(ckpt, &[DECODER_PREFIX])?,
+                component_bytes(ckpt, &[DECODER_PREFIX], res.narrows)?,
                 decode_reserve(),
-                |dev| load_decoder_on(ckpt, DECODER_PREFIX, dev)?.decode(&latent.to_device(dev)?),
+                |dev| {
+                    load_decoder_on(ckpt, DECODER_PREFIX, dev, res.narrows)?
+                        .decode(&latent.to_device(dev)?)
+                },
             )?
         }
         r => r?,
@@ -1497,6 +1559,7 @@ mod forward_determinism {
                 4,
                 7.0,
                 42,
+                crate::inference::engine::llm_engine::Fidelity::default().narrows(),
                 |_, _, _| Ok(()),
             )
             .unwrap();
@@ -1536,7 +1599,8 @@ mod forward_determinism {
         if let Device::Cuda(cd) = &dev {
             unsafe { cd.context().disable_event_tracking() };
         }
-        let dit = load_dit(ckpt.to_str().unwrap(), &dev).unwrap();
+        let narrows = crate::inference::engine::llm_engine::Fidelity::default().narrows();
+        let dit = load_dit(ckpt.to_str().unwrap(), &dev, narrows).unwrap();
         let mut st = 0x2545F4914F6CDD1Du64;
         let mut xs = || {
             st ^= st << 13;

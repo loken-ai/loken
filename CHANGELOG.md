@@ -15,6 +15,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Audio: keep Stable Audio, EzAudio and ACE-Step weights in F32 at reference.
 - ROCm: open a card whose memory is full without aborting the process.
 - Video: count the Wan DiT's embeddings and head on the card of its first block.
 - Images: keep room on the card for the SDXL VAE encode as well as its decode.

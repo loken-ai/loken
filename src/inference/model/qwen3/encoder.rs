@@ -101,25 +101,28 @@ pub(crate) fn load_t(
     Tensor::from_vec_f32(v, dims)?.to_device(device)
 }
 
-/// Load one GGUF matrix on `device` at its resident half-precision dtype.
+/// Load one GGUF matrix on `device`: at its resident half-precision dtype when `narrows` is
+/// set, in F32 otherwise.
 pub(crate) fn load_matrix(
     c: &crate::tensor::quantized::gguf_file::Content,
     f: &mut std::fs::File,
     name: &str,
     device: &Device,
+    narrows: bool,
 ) -> crate::tensor::Result<Tensor> {
-    crate::inference::model::half::to_resident(&load_t(c, f, name, &Device::Cpu)?)?
+    crate::inference::model::half::held(&load_t(c, f, name, &Device::Cpu)?, narrows)?
         .to_device(device)
 }
 
 /// Load a linear from `<prefix>.weight` and, when asked for, `<prefix>.bias`: the matrix in
-/// half precision, the bias in F32.
+/// half precision when `narrows` is set and in F32 otherwise, the bias in F32.
 pub(crate) fn lin(
     c: &crate::tensor::quantized::gguf_file::Content,
     f: &mut std::fs::File,
     prefix: &str,
     bias: bool,
     device: &Device,
+    narrows: bool,
 ) -> crate::tensor::Result<Linear> {
     let w = load_t(c, f, &format!("{prefix}.weight"), &Device::Cpu)?;
     let b = if bias {
@@ -127,7 +130,7 @@ pub(crate) fn lin(
     } else {
         None
     };
-    crate::inference::model::half::linear(&w, b.as_ref(), device)
+    crate::inference::model::half::linear(&w, b.as_ref(), device, narrows)
 }
 
 #[cfg(test)]

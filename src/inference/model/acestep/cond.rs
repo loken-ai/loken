@@ -39,66 +39,99 @@ pub struct CondModel {
 impl CondModel {
     /// Load the condition encoder from acestep-v15-turbo-Q8_0.gguf (`encoder.*`).
     /// The width, heads and layer counts are those of the checkpoint's tensors.
-    pub fn from_gguf(path: &str) -> crate::tensor::Result<Self> {
+    /// The projections are held in half precision when `narrows` is set, in F32 otherwise.
+    pub fn from_gguf(path: &str, narrows: bool) -> crate::tensor::Result<Self> {
         use crate::tensor::quantized::gguf_file;
         let mut f = std::fs::File::open(path)?;
         let c = gguf_file::read_mapped_file(&f)?;
-        load_component("ACE-Step condition encoder", &c, &["encoder."], |device| {
-            let lyric = StackGeometry::read(&c, "encoder.lyric_encoder")?;
-            let timbre = StackGeometry::read(&c, "encoder.timbre_encoder")?;
-            let lyric_layers =
-                load_stack(&c, &mut f, "encoder.lyric_encoder", lyric.layers, device)?;
-            let timbre_layers =
-                load_stack(&c, &mut f, "encoder.timbre_encoder", timbre.layers, device)?;
-            // The CLS token is used only when the checkpoint declares an encoder hidden
-            // size: the special_token tensor is present on every model and unused on the
-            // smaller ones.
-            let use_cls = c
-                .metadata
-                .get("acestep.encoder_hidden_size")
-                .and_then(|v| v.to_u32().ok())
-                .unwrap_or(0)
-                > 0;
-            let timbre_cls = if use_cls {
-                detok_load_t(&c, &mut f, "encoder.timbre_encoder.special_token", device).ok()
-            } else {
-                None
-            };
-            Ok(CondModel {
-                lyric_embed: detok_lin(
+        load_component(
+            "ACE-Step condition encoder",
+            &c,
+            &["encoder."],
+            narrows,
+            |device| {
+                let lyric = StackGeometry::read(&c, "encoder.lyric_encoder")?;
+                let timbre = StackGeometry::read(&c, "encoder.timbre_encoder")?;
+                let lyric_layers = load_stack(
                     &c,
                     &mut f,
-                    "encoder.lyric_encoder.embed_tokens",
-                    true,
+                    "encoder.lyric_encoder",
+                    lyric.layers,
                     device,
-                )?,
-                lyric_layers,
-                lyric_norm: detok_load_t(&c, &mut f, "encoder.lyric_encoder.norm.weight", device)?,
-                timbre_embed: detok_lin(
+                    narrows,
+                )?;
+                let timbre_layers = load_stack(
                     &c,
                     &mut f,
-                    "encoder.timbre_encoder.embed_tokens",
-                    true,
+                    "encoder.timbre_encoder",
+                    timbre.layers,
                     device,
-                )?,
-                timbre_layers,
-                timbre_norm: detok_load_t(
-                    &c,
-                    &mut f,
-                    "encoder.timbre_encoder.norm.weight",
-                    device,
-                )?,
-                timbre_cls,
-                text_proj: detok_lin(&c, &mut f, "encoder.text_projector", false, device)?,
-                hidden: lyric.hidden,
-                n_head: lyric.n_head,
-                n_kv: lyric.n_kv,
-                head_dim: lyric.head_dim,
-                rope_theta: 1e6,
-                sliding_window: 128,
-                device: device.clone(),
-            })
-        })
+                    narrows,
+                )?;
+                // The CLS token is used only when the checkpoint declares an encoder hidden
+                // size: the special_token tensor is present on every model and unused on the
+                // smaller ones.
+                let use_cls = c
+                    .metadata
+                    .get("acestep.encoder_hidden_size")
+                    .and_then(|v| v.to_u32().ok())
+                    .unwrap_or(0)
+                    > 0;
+                let timbre_cls = if use_cls {
+                    detok_load_t(&c, &mut f, "encoder.timbre_encoder.special_token", device).ok()
+                } else {
+                    None
+                };
+                Ok(CondModel {
+                    lyric_embed: detok_lin(
+                        &c,
+                        &mut f,
+                        "encoder.lyric_encoder.embed_tokens",
+                        true,
+                        device,
+                        narrows,
+                    )?,
+                    lyric_layers,
+                    lyric_norm: detok_load_t(
+                        &c,
+                        &mut f,
+                        "encoder.lyric_encoder.norm.weight",
+                        device,
+                    )?,
+                    timbre_embed: detok_lin(
+                        &c,
+                        &mut f,
+                        "encoder.timbre_encoder.embed_tokens",
+                        true,
+                        device,
+                        narrows,
+                    )?,
+                    timbre_layers,
+                    timbre_norm: detok_load_t(
+                        &c,
+                        &mut f,
+                        "encoder.timbre_encoder.norm.weight",
+                        device,
+                    )?,
+                    timbre_cls,
+                    text_proj: detok_lin(
+                        &c,
+                        &mut f,
+                        "encoder.text_projector",
+                        false,
+                        device,
+                        narrows,
+                    )?,
+                    hidden: lyric.hidden,
+                    n_head: lyric.n_head,
+                    n_kv: lyric.n_kv,
+                    head_dim: lyric.head_dim,
+                    rope_theta: 1e6,
+                    sliding_window: 128,
+                    device: device.clone(),
+                })
+            },
+        )
     }
 
     fn rms_eps(&self) -> f32 {
@@ -350,7 +383,11 @@ mod tests {
     fn validate_cond_vs_oracle() {
         let gguf =
             crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf");
-        let m = CondModel::from_gguf(gguf.to_str().unwrap()).unwrap();
+        let m = CondModel::from_gguf(
+            gguf.to_str().unwrap(),
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
+        )
+        .unwrap();
         let (enc, es) = load_dump("detok/enc_hidden.bin"); // [66,2048]
         let (lyric_in, ls) = load_dump("detok/lyric_embed.bin"); // [S_lyric,1024]
         let (text_in, ts) = load_dump("detok/text_hidden.bin"); // [S_text,1024]
@@ -412,7 +449,11 @@ mod tests {
     fn validate_cond_full_vs_oracle() {
         let gguf =
             crate::inference::model::acestep::fsq::acestep_gguf("acestep-v15-turbo-Q8_0.gguf");
-        let m = CondModel::from_gguf(gguf.to_str().unwrap()).unwrap();
+        let m = CondModel::from_gguf(
+            gguf.to_str().unwrap(),
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
+        )
+        .unwrap();
         let (enc, es) = load_dump("detok/enc_hidden.bin");
         let (lyric_in, ls) = load_dump("detok/lyric_embed.bin");
         let (text_in, ts) = load_dump("detok/text_hidden.bin");

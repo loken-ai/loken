@@ -101,6 +101,8 @@ What each level chooses:
 | Flux T5 text encoder on a CUDA card | F32 | BF16 | BF16 |
 | Parler-TTS decoder on a CUDA card | F32, as stored | F16 | F16 |
 | ACE-Step audio decoder kernels on a card | F32, as fused | F16 | F16 |
+| Stable Audio and EzAudio decoder kernels on a card | F32, as fused | F16 | F16 |
+| Projections of Stable Audio, EzAudio and ACE-Step, on a card and on the host | F32 | F16, or BF16 for a matrix with a value beyond the range of F16 | F16, or BF16 for a matrix with a value beyond the range of F16 |
 | Whisper projections and decoder cache on a CUDA card | F32 | Half precision for the decoder steps and the head. Half precision for the audio window when the card multiplies it faster | Half precision for the decoder steps and the head. Half precision for the audio window when the card multiplies it faster |
 | Rows that cross a cut between nodes, see [Boundary forms](CLUSTER.md#boundary-forms) | As computed, or 16 bits where every value reads back exactly | As computed, or 16 bits when the measured link needs it and its calibrated divergence fits the noise | As computed, 16 bits or 8 bits, as the measured link needs, each only when its calibrated divergence fits the budget of `fast` |
 | Context shift | Off | On | On |

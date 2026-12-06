@@ -122,12 +122,14 @@ impl StackGeometry {
 }
 
 /// Load the `{prefix}.layers.*` stack of `n` layers on `device`.
+/// The projections are held in half precision when `narrows` is set, in F32 otherwise.
 pub(crate) fn load_stack(
     c: &crate::tensor::quantized::gguf_file::Content,
     f: &mut std::fs::File,
     prefix: &str,
     n: usize,
     device: &Device,
+    narrows: bool,
 ) -> crate::tensor::Result<Vec<DetokLayer>> {
     let key = layers_key(prefix);
     let mut v = Vec::with_capacity(n);
@@ -141,15 +143,43 @@ pub(crate) fn load_stack(
                 &format!("{p}.post_attention_layernorm.weight"),
                 device,
             )?,
-            q: detok_lin(c, f, &format!("{p}.self_attn.q_proj"), false, device)?,
-            k: detok_lin(c, f, &format!("{p}.self_attn.k_proj"), false, device)?,
-            v: detok_lin(c, f, &format!("{p}.self_attn.v_proj"), false, device)?,
-            o: detok_lin(c, f, &format!("{p}.self_attn.o_proj"), false, device)?,
+            q: detok_lin(
+                c,
+                f,
+                &format!("{p}.self_attn.q_proj"),
+                false,
+                device,
+                narrows,
+            )?,
+            k: detok_lin(
+                c,
+                f,
+                &format!("{p}.self_attn.k_proj"),
+                false,
+                device,
+                narrows,
+            )?,
+            v: detok_lin(
+                c,
+                f,
+                &format!("{p}.self_attn.v_proj"),
+                false,
+                device,
+                narrows,
+            )?,
+            o: detok_lin(
+                c,
+                f,
+                &format!("{p}.self_attn.o_proj"),
+                false,
+                device,
+                narrows,
+            )?,
             q_norm: detok_load_t(c, f, &format!("{p}.self_attn.q_norm.weight"), device)?,
             k_norm: detok_load_t(c, f, &format!("{p}.self_attn.k_norm.weight"), device)?,
-            gate: detok_lin(c, f, &format!("{p}.mlp.gate_proj"), false, device)?,
-            up: detok_lin(c, f, &format!("{p}.mlp.up_proj"), false, device)?,
-            down: detok_lin(c, f, &format!("{p}.mlp.down_proj"), false, device)?,
+            gate: detok_lin(c, f, &format!("{p}.mlp.gate_proj"), false, device, narrows)?,
+            up: detok_lin(c, f, &format!("{p}.mlp.up_proj"), false, device, narrows)?,
+            down: detok_lin(c, f, &format!("{p}.mlp.down_proj"), false, device, narrows)?,
         });
     }
     Ok(v)
@@ -157,14 +187,15 @@ pub(crate) fn load_stack(
 
 /// Build a component that runs whole on one device from the tensors under `prefixes`,
 /// through the placement ladder: the bytes it takes are read from the checkpoint's tensor
-/// directory, and its reserve follows them.
+/// directory at the width `narrows` holds them, and its reserve follows them.
 pub(crate) fn load_component<T>(
     what: &str,
     c: &crate::tensor::quantized::gguf_file::Content,
     prefixes: &[&str],
+    narrows: bool,
     build: impl FnMut(&Device) -> crate::tensor::Result<T>,
 ) -> crate::tensor::Result<T> {
-    let sz = crate::inference::model::sdpa::gguf_resident_bytes(c, prefixes);
+    let sz = crate::inference::model::sdpa::gguf_resident_bytes(c, prefixes, narrows);
     crate::inference::place::ladder::load_whole(
         what,
         sz,
@@ -196,10 +227,11 @@ impl Pooler {
         f: &mut std::fs::File,
         prefix: &str,
         device: &Device,
+        narrows: bool,
     ) -> crate::tensor::Result<Self> {
         let g = StackGeometry::read(c, prefix)?;
         Ok(Self {
-            layers: load_stack(c, f, prefix, g.layers, device)?,
+            layers: load_stack(c, f, prefix, g.layers, device, narrows)?,
             hidden: g.hidden,
             n_head: g.n_head,
             n_kv: g.n_kv,
@@ -301,25 +333,45 @@ pub struct DetokModel {
 impl DetokModel {
     /// Load the detokenizer from acestep-v15-turbo-Q8_0.gguf (`tokenizer.*` /
     /// `detokenizer.*` tensors), at the geometry its tensors have.
-    pub fn from_gguf(path: &str) -> crate::tensor::Result<Self> {
+    pub fn from_gguf(path: &str, narrows: bool) -> crate::tensor::Result<Self> {
         use crate::tensor::quantized::gguf_file;
         let mut f = std::fs::File::open(path)?;
         let c = gguf_file::read_mapped_file(&f)?;
-        load_component("ACE-Step detokenizer", &c, &["detokenizer."], |device| {
-            let stack = Pooler::load(&c, &mut f, "detokenizer", device)?;
-            // special_tokens: one row of the stack's width per frame.
-            let special_tok = detok_load_t(&c, &mut f, "detokenizer.special_tokens", device)?;
-            let frames = special_tok.elem_count() / stack.hidden.max(1);
-            let special_tok = special_tok.reshape((frames, stack.hidden))?;
-            Ok(DetokModel {
-                fsq_proj: detok_lin(&c, &mut f, "tokenizer.quantizer.project_out", true, device)?,
-                embed: detok_lin(&c, &mut f, "detokenizer.embed_tokens", true, device)?,
-                special_tok,
-                stack,
-                norm: detok_load_t(&c, &mut f, "detokenizer.norm.weight", device)?,
-                proj_out: detok_lin(&c, &mut f, "detokenizer.proj_out", true, device)?,
-            })
-        })
+        load_component(
+            "ACE-Step detokenizer",
+            &c,
+            &["detokenizer."],
+            narrows,
+            |device| {
+                let stack = Pooler::load(&c, &mut f, "detokenizer", device, narrows)?;
+                // special_tokens: one row of the stack's width per frame.
+                let special_tok = detok_load_t(&c, &mut f, "detokenizer.special_tokens", device)?;
+                let frames = special_tok.elem_count() / stack.hidden.max(1);
+                let special_tok = special_tok.reshape((frames, stack.hidden))?;
+                Ok(DetokModel {
+                    fsq_proj: detok_lin(
+                        &c,
+                        &mut f,
+                        "tokenizer.quantizer.project_out",
+                        true,
+                        device,
+                        narrows,
+                    )?,
+                    embed: detok_lin(
+                        &c,
+                        &mut f,
+                        "detokenizer.embed_tokens",
+                        true,
+                        device,
+                        narrows,
+                    )?,
+                    special_tok,
+                    stack,
+                    norm: detok_load_t(&c, &mut f, "detokenizer.norm.weight", device)?,
+                    proj_out: detok_lin(&c, &mut f, "detokenizer.proj_out", true, device, narrows)?,
+                })
+            },
+        )
     }
 
     /// Decode LM audio `codes [T_5Hz]` -> context_latents `[T_25Hz.64]` row-major,
@@ -367,34 +419,61 @@ pub struct TokEncoder {
 
 impl TokEncoder {
     /// Load the tokenizer encoder from an ACE-Step DiT GGUF (same file the DetokModel uses).
-    pub fn from_gguf(path: &str) -> crate::tensor::Result<Self> {
+    pub fn from_gguf(path: &str, narrows: bool) -> crate::tensor::Result<Self> {
         use crate::tensor::quantized::gguf_file;
         let mut f = std::fs::File::open(path)?;
         let c = gguf_file::read_mapped_file(&f)?;
-        load_component("ACE-Step tokenizer", &c, &["tokenizer."], |device| {
-            let stack = Pooler::load(&c, &mut f, "tokenizer.attention_pooler", device)?;
-            let special_tok = detok_load_t(
-                &c,
-                &mut f,
-                "tokenizer.attention_pooler.special_token",
-                device,
-            )?
-            .reshape((1, stack.hidden))?;
-            Ok(TokEncoder {
-                proj: detok_lin(&c, &mut f, "tokenizer.audio_acoustic_proj", true, device)?,
-                embed: detok_lin(
+        load_component(
+            "ACE-Step tokenizer",
+            &c,
+            &["tokenizer."],
+            narrows,
+            |device| {
+                let stack =
+                    Pooler::load(&c, &mut f, "tokenizer.attention_pooler", device, narrows)?;
+                let special_tok = detok_load_t(
                     &c,
                     &mut f,
-                    "tokenizer.attention_pooler.embed_tokens",
-                    true,
+                    "tokenizer.attention_pooler.special_token",
                     device,
-                )?,
-                special_tok,
-                norm: detok_load_t(&c, &mut f, "tokenizer.attention_pooler.norm.weight", device)?,
-                fsq_in: detok_lin(&c, &mut f, "tokenizer.quantizer.project_in", true, device)?,
-                stack,
-            })
-        })
+                )?
+                .reshape((1, stack.hidden))?;
+                Ok(TokEncoder {
+                    proj: detok_lin(
+                        &c,
+                        &mut f,
+                        "tokenizer.audio_acoustic_proj",
+                        true,
+                        device,
+                        narrows,
+                    )?,
+                    embed: detok_lin(
+                        &c,
+                        &mut f,
+                        "tokenizer.attention_pooler.embed_tokens",
+                        true,
+                        device,
+                        narrows,
+                    )?,
+                    special_tok,
+                    norm: detok_load_t(
+                        &c,
+                        &mut f,
+                        "tokenizer.attention_pooler.norm.weight",
+                        device,
+                    )?,
+                    fsq_in: detok_lin(
+                        &c,
+                        &mut f,
+                        "tokenizer.quantizer.project_in",
+                        true,
+                        device,
+                        narrows,
+                    )?,
+                    stack,
+                })
+            },
+        )
     }
 
     /// Encode VAE latents `[T_25Hz.64]` (frame-major, `flat[t.64+c]`) -> FSQ codes `[T_5Hz]`.
@@ -517,7 +596,11 @@ mod tests {
     )]
     fn validate_detok_vs_oracle() {
         let gguf = super::acestep_gguf("acestep-v15-turbo-Q8_0.gguf");
-        let m = DetokModel::from_gguf(gguf.to_str().unwrap()).unwrap();
+        let m = DetokModel::from_gguf(
+            gguf.to_str().unwrap(),
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
+        )
+        .unwrap();
         let codes_path = crate::test_reference("acestep", "detok/detok_codes.csv");
         let codes: Vec<u32> = std::fs::read_to_string(codes_path)
             .unwrap()

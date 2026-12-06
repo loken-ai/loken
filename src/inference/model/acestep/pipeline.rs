@@ -660,6 +660,7 @@ mod tests {
             acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
                 .to_str()
                 .unwrap(),
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
         )
         .unwrap();
         let codes_path = crate::test_reference("acestep", "detok/detok_codes.csv");
@@ -690,12 +691,14 @@ mod tests {
             acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
                 .to_str()
                 .unwrap(),
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
         )
         .unwrap();
         let m = crate::inference::model::acestep::cond::CondModel::from_gguf(
             acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
                 .to_str()
                 .unwrap(),
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
         )
         .unwrap();
         let (lyric_in, ls) = load_dump("detok/lyric_embed.bin");
@@ -727,12 +730,14 @@ mod tests {
             acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
                 .to_str()
                 .unwrap(),
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
         )
         .unwrap();
         let detok_m = DetokModel::from_gguf(
             acestep_gguf("acestep-v15-turbo-Q8_0.gguf")
                 .to_str()
                 .unwrap(),
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
         )
         .unwrap();
         let codes_path = crate::test_reference("acestep", "detok/detok_codes.csv");

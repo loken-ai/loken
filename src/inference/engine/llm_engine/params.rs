@@ -91,6 +91,7 @@ impl Fidelity {
     /// At `reference` an F16 weight on the host reads the rows in F32.
     /// At `reference` the host keeps the block projections of a float video checkpoint as stored.
     /// At `reference` a 4-bit BitsAndBytes projection is held in the width its state names.
+    /// At `reference` Stable Audio, EzAudio and ACE-Step hold their projections and kernels in F32.
     pub fn narrows(self) -> bool {
         self != Fidelity::Reference
     }

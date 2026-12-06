@@ -15,7 +15,8 @@ use crate::tensor::{Result, Tensor, D};
 /// before placement in every one of these loaders and accounts for every weight.
 ///
 /// These loaders dequantise every weight they read and hand the card its matrices in half
-/// precision and its vectors in F32 (`half::card_bytes`), so what goes resident is neither
+/// precision when `narrows` is set and its vectors in F32 (`half::card_bytes`), so what goes
+/// resident is neither
 /// the quantised bytes nor the file. The shared ACE-Step GGUF holds the denoiser as well,
 /// so its size over-states a small encoder by the rest of the file.
 ///
@@ -26,9 +27,10 @@ use crate::tensor::{Result, Tensor, D};
 pub(crate) fn gguf_resident_bytes(
     c: &crate::tensor::quantized::gguf_file::Content,
     prefixes: &[&str],
+    narrows: bool,
 ) -> u64 {
     let bytes = |(n, i): (&String, &crate::tensor::quantized::gguf_file::TensorInfo)| {
-        crate::inference::model::half::card_bytes(n, i.shape.dims())
+        crate::inference::model::half::card_bytes(n, i.shape.dims(), narrows)
     };
     let matched: u64 = c
         .tensor_infos

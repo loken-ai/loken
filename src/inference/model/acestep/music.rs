@@ -499,7 +499,7 @@ pub fn render_with_progress(
                 fm[ti * 64 + c] = full[c * *t_ref + ti];
             }
         }
-        let tok = TokEncoder::from_gguf(&dit_g)?;
+        let tok = TokEncoder::from_gguf(&dit_g, narrows)?;
         let _tok_part = ph::placement::part("tokenizer", &tok.placement());
         let codes = tok.encode(&fm, *t_ref, &vec![0f32; 5 * 64])?;
         println!(
@@ -596,7 +596,7 @@ pub fn render_with_progress(
 
     // 2) detok -> context (one continuous timeline). OOM-backstopped.
     let context = rerun_under_pressure("detok", || -> Result<_, DynErr> {
-        let detok = DetokModel::from_gguf(&dit_g)?;
+        let detok = DetokModel::from_gguf(&dit_g, narrows)?;
         let _detok_part = ph::placement::part("detokenizer", &detok.placement());
         Ok(build_context(&detok.decode(&codes)?, t, t, &[]))
     })?;
@@ -633,15 +633,15 @@ pub fn render_with_progress(
                 .to_vec1::<f32>()?[..64]
                 .to_vec()
         };
-        let te = TextEncoder::from_gguf(&emb_g)?;
+        let te = TextEncoder::from_gguf(&emb_g, narrows)?;
         let _te_part = ph::placement::part("text-encoder", &te.placement());
         let lyric_embed = te.embed_lookup(&lyric_ids)?;
-        let cond = CondModel::from_gguf(&dit_g)?;
+        let cond = CondModel::from_gguf(&dit_g, narrows)?;
         let _cond_part = ph::placement::part("condition", &cond.placement());
         // Placed for THIS clip: the denoiser attends over the whole latent timeline, so
         // `t` is what decides whether a card can hold the render. A fixed reserve would be
         // the right answer for exactly one length.
-        let mut dit = DitModel::from_gguf_for(&dit_g, t)?;
+        let mut dit = DitModel::from_gguf_for(&dit_g, t, narrows)?;
         let dit_part = ph::placement::part("dit", &dit.placement());
         if !cfg.adapter.trim().is_empty() {
             let n = dit.apply_lora(cfg.adapter.trim(), cfg.adapter_scale)?;

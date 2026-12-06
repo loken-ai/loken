@@ -242,7 +242,12 @@ impl TextDecoder {
         // Text positions were learned rather than computed, so the table is read.
         let positional_embedding = host.get((span, width), "embed_positions.weight")?;
         let head = if narrows && vb.device().is_cuda() {
-            crate::inference::model::half::linear(token_embedding.table(), None, vb.device())?
+            crate::inference::model::half::linear(
+                token_embedding.table(),
+                None,
+                vb.device(),
+                narrows,
+            )?
         } else {
             Linear::new(token_embedding.table().to_device(vb.device())?, None)?
         };

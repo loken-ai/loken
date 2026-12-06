@@ -304,16 +304,17 @@ fn dit_lin(
     Ok(DitLinear { w, b })
 }
 
-/// [`dit_lin`] with the weight held in half precision, for a tower read back to the host
-/// at the width it is stored in.
+/// [`dit_lin`] with the weight held in half precision when `narrows` is set, for a tower
+/// read back to the host at the width it is stored in.
 fn dit_half_lin(
     device: &Device,
     content: &crate::tensor::quantized::gguf_file::Content,
     file: &mut std::fs::File,
     prefix: &str,
+    narrows: bool,
 ) -> crate::tensor::Result<DitLinear> {
     let w = dit_load_t(&Device::Cpu, content, file, &format!("{prefix}.weight"))?;
-    let w = crate::inference::model::half::to_resident(&w)?.to_device(device)?;
+    let w = crate::inference::model::half::held(&w, narrows)?.to_device(device)?;
     let b = dit_load_t(device, content, file, &format!("{prefix}.bias"))?;
     Ok(DitLinear { w, b: Some(b) })
 }
@@ -323,10 +324,12 @@ impl DitModel {
     /// (hidden 2048, 24 blocks, 16h/8kv, hd128, in_ch192, out_ch64, patch2,
     /// rope 1e6, SWA128 alternating) from the gguf metadata / known config.
     /// ⚠️ STRUCTURAL load only - numerical correctness pending acestep.cpp --dump.
-    pub fn from_gguf(path: &str) -> crate::tensor::Result<Self> {
+    /// The time embedders hold their weights in half precision when `narrows` is set.
+    pub fn from_gguf(path: &str, narrows: bool) -> crate::tensor::Result<Self> {
         Self::from_gguf_for(
             path,
             crate::inference::place::audio_demand::ACE_REFERENCE_FRAMES,
+            narrows,
         )
     }
 
@@ -342,7 +345,7 @@ impl DitModel {
     /// before it loads the model. [`Self::from_gguf`] stands in the reference clip for the
     /// callers that genuinely have no request in hand - the probes and the round-trips -
     /// so their placement is exactly what it has always been.
-    pub fn from_gguf_for(path: &str, frames: usize) -> crate::tensor::Result<Self> {
+    pub fn from_gguf_for(path: &str, frames: usize, narrows: bool) -> crate::tensor::Result<Self> {
         use crate::tensor::quantized::gguf_file;
         let mut f = std::fs::File::open(path)?;
         let c = gguf_file::read_mapped_file(&f)?;
@@ -532,14 +535,50 @@ impl DitModel {
                 proj_in: dit_lin(&device, &c, &mut f, "decoder.proj_in.1", true)?,
                 cond_emb: dit_lin(&device, &c, &mut f, "decoder.condition_embedder", true)?,
                 time_embed: DitTimeEmbed {
-                    linear_1: dit_half_lin(&device, &c, &mut f, "decoder.time_embed.linear_1")?,
-                    linear_2: dit_half_lin(&device, &c, &mut f, "decoder.time_embed.linear_2")?,
-                    time_proj: dit_half_lin(&device, &c, &mut f, "decoder.time_embed.time_proj")?,
+                    linear_1: dit_half_lin(
+                        &device,
+                        &c,
+                        &mut f,
+                        "decoder.time_embed.linear_1",
+                        narrows,
+                    )?,
+                    linear_2: dit_half_lin(
+                        &device,
+                        &c,
+                        &mut f,
+                        "decoder.time_embed.linear_2",
+                        narrows,
+                    )?,
+                    time_proj: dit_half_lin(
+                        &device,
+                        &c,
+                        &mut f,
+                        "decoder.time_embed.time_proj",
+                        narrows,
+                    )?,
                 },
                 time_embed_r: DitTimeEmbed {
-                    linear_1: dit_half_lin(&device, &c, &mut f, "decoder.time_embed_r.linear_1")?,
-                    linear_2: dit_half_lin(&device, &c, &mut f, "decoder.time_embed_r.linear_2")?,
-                    time_proj: dit_half_lin(&device, &c, &mut f, "decoder.time_embed_r.time_proj")?,
+                    linear_1: dit_half_lin(
+                        &device,
+                        &c,
+                        &mut f,
+                        "decoder.time_embed_r.linear_1",
+                        narrows,
+                    )?,
+                    linear_2: dit_half_lin(
+                        &device,
+                        &c,
+                        &mut f,
+                        "decoder.time_embed_r.linear_2",
+                        narrows,
+                    )?,
+                    time_proj: dit_half_lin(
+                        &device,
+                        &c,
+                        &mut f,
+                        "decoder.time_embed_r.time_proj",
+                        narrows,
+                    )?,
                 },
                 layers,
                 norm_out: dit_load_t(&device, &c, &mut f, "decoder.norm_out.weight")?,

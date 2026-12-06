@@ -150,6 +150,7 @@ fn assemble_input(
 /// the noise seed; `mask_val` the UDiT mask-channel value (the flagged "generate all"
 /// selector - 1.0 = fully masked/generate, the MAE convention). Components are loaded here
 /// (free-VRAM-gated placement is internal to each loader).
+/// `narrows` holds the DiT's projections and the card's decoder kernels in half precision.
 pub fn render(
     prompt: &str,
     seconds: f32,
@@ -158,6 +159,7 @@ pub fn render(
     seed: u64,
     mask_val: f32,
     negative: &str,
+    narrows: bool,
 ) -> Result<(Vec<f32>, usize)> {
     render_with_progress(
         prompt,
@@ -167,6 +169,7 @@ pub fn render(
         seed,
         mask_val,
         negative,
+        narrows,
         |_, _, _| {},
     )
 }
@@ -186,6 +189,7 @@ pub fn render_with_progress(
     // What the guidance steers AWAY from. Empty is the plain unconditional branch the
     // model was trained against, and stays the default.
     negative: &str,
+    narrows: bool,
     mut on_step: impl FnMut(&str, usize, usize),
 ) -> Result<(Vec<f32>, usize)> {
     let _precision = crate::inference::media::precision::GemmPrecision::full();
@@ -209,7 +213,7 @@ pub fn render_with_progress(
     drop(t5_part);
 
     // 2) DiT.
-    let dit = EzAudioDiT::load_s3_large(t)?;
+    let dit = EzAudioDiT::load_s3_large(t, narrows)?;
     let _dit_part = crate::inference::serve::progress::placement::part("dit", &dit.placement());
 
     // 3) init latent ~ N(0,1) [128, T] channel-major (LCG + Box-Muller, seed-driven).
@@ -300,6 +304,7 @@ pub fn render_with_progress(
             .to_str()
             .ok_or_else(|| crate::tensor::Error("ezaudio: bad VAE path".into()))?,
         1e-12,
+        narrows,
     )?;
     let _vae_part = crate::inference::serve::progress::placement::part("vae", &vae.placement());
     let t1 = std::time::Instant::now();
@@ -325,7 +330,7 @@ mod cancel_tests {
         let token = crate::inference::serve::cancel::CancelToken::new();
         token.cancel();
         let err = crate::inference::serve::cancel::scoped::with(&token, || {
-            render("rain on a tin roof", 1.0, 4, 3.0, 1, 1.0, "")
+            render("rain on a tin roof", 1.0, 4, 3.0, 1, 1.0, "", true)
         })
         .expect_err("a cancelled render must not run");
         assert!(err.to_string().contains("cancelled"), "{err}");

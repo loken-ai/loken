@@ -3,6 +3,9 @@
 //! A projection matrix or a convolution kernel is held in F16 on its device when every value
 //! fits F16's range, and in BF16 when one does not: BF16 has F32's range. Vectors - norms,
 //! biases, per-channel scales - stay F32. The GEMMs that read a half weight accumulate in F32.
+//!
+//! A load narrows only when its fidelity level does (`Fidelity::narrows`).
+//! A load that does not narrow holds every matrix and kernel in F32.
 
 use crate::tensor::layer::Linear;
 use crate::tensor::{DType, Device, Result, Tensor};
@@ -28,10 +31,24 @@ pub fn to_resident(t: &Tensor) -> Result<Tensor> {
     t.to_dtype(resident_dtype(absmax))
 }
 
-/// A projection from its published `[out, in]` weight, held at its resident dtype on `dev`,
-/// with an F32 bias.
-pub fn linear(weight: &Tensor, bias: Option<&Tensor>, dev: &Device) -> Result<Linear> {
-    let w = to_resident(weight)?.to_device(dev)?;
+/// `t` as a load holds it: at its resident half dtype when `narrows` is set, in F32 otherwise.
+pub fn held(t: &Tensor, narrows: bool) -> Result<Tensor> {
+    if narrows {
+        to_resident(t)
+    } else {
+        t.to_dtype(DType::F32)
+    }
+}
+
+/// A projection from its published `[out, in]` weight on `dev`, with an F32 bias.
+/// The weight is held at its resident half dtype when `narrows` is set, in F32 otherwise.
+pub fn linear(
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    dev: &Device,
+    narrows: bool,
+) -> Result<Linear> {
+    let w = held(weight, narrows)?.to_device(dev)?;
     let b = bias
         .map(|b| b.to_dtype(DType::F32)?.to_device(dev))
         .transpose()?;
@@ -55,7 +72,7 @@ pub fn projection(
     let host = vb.to(DType::F32, &Device::Cpu);
     let w = host.get((to, from), "weight")?;
     let b = bias.then(|| host.get(to, "bias")).transpose()?;
-    linear(&w, b.as_ref(), vb.device())
+    linear(&w, b.as_ref(), vb.device(), true)
 }
 
 /// Timed runs of each precision in [`half_matmul_pays`], after one that is not timed; the
@@ -83,7 +100,7 @@ pub fn half_matmul_pays(dev: &Device, rows: usize, width: usize) -> Result<bool>
     let (full, half) = crate::tensor::layer::held::aside(|| -> Result<(Linear, Linear)> {
         Ok((
             Linear::new(weight.to_device(dev)?, None)?,
-            linear(&weight, None, dev)?,
+            linear(&weight, None, dev, true)?,
         ))
     })?;
     // MEMORY: bounded by the probe's `rows` of `width`.
@@ -108,16 +125,18 @@ pub fn half_matmul_pays(dev: &Device, rows: usize, width: usize) -> Result<bool>
     Ok(pays)
 }
 
-/// Bytes the tensor `name` of shape `dims` takes once loaded for a card. A projection matrix
-/// (`*.weight` with two axes) and a weight-normed kernel direction (`*.weight_v`) are held in
-/// half precision; a weight-norm magnitude (`*.weight_g`) is folded into its kernel and takes
-/// nothing; every other tensor stays F32.
-pub fn card_bytes(name: &str, dims: &[usize]) -> u64 {
+/// Bytes the tensor `name` of shape `dims` takes once loaded for a card.
+/// A projection matrix (`*.weight` with two axes) and a weight-normed kernel direction
+/// (`*.weight_v`) are held in half precision when `narrows` is set, in F32 otherwise.
+/// A weight-norm magnitude (`*.weight_g`) is folded into its kernel and takes nothing.
+/// Every other tensor stays F32.
+pub fn card_bytes(name: &str, dims: &[usize], narrows: bool) -> u64 {
     let elems = dims.iter().product::<usize>() as u64;
     let width = |d: DType| d.size_in_bytes() as u64;
+    let matrix = name.ends_with(".weight_v") || (name.ends_with(".weight") && dims.len() == 2);
     if name.ends_with(".weight_g") {
         0
-    } else if name.ends_with(".weight_v") || (name.ends_with(".weight") && dims.len() == 2) {
+    } else if matrix && narrows {
         elems * width(DType::F16)
     } else {
         elems * width(DType::F32)
@@ -174,6 +193,16 @@ mod tests {
         assert_eq!(held.formats().as_deref(), Some("f16"));
     }
 
+    /// The largest relative move rounding to F16 makes: F16 keeps 11 significant bits.
+    const F16_ROUNDOFF: f32 = 1.0 / 2048.0;
+
+    /// The bound on `sum(x_k * w_k)` once both operands of every product are rounded to F16
+    /// and the sum is taken in F32, given `magnitude = sum(|x_k * w_k|)` over `terms` terms.
+    fn half_product_bound(magnitude: f32, terms: usize) -> f32 {
+        let rounded = 2.0 * F16_ROUNDOFF + F16_ROUNDOFF * F16_ROUNDOFF;
+        magnitude * (rounded + terms as f32 * f32::EPSILON)
+    }
+
     #[test]
     fn a_half_linear_keeps_an_f32_stream_and_its_values() {
         let (o, i) = (5usize, 7usize);
@@ -182,7 +211,7 @@ mod tests {
         let x: Vec<f32> = (0..3 * i).map(|k| ((k as f32) * 0.11).cos()).collect();
         let wt = Tensor::from_vec_f32(w.clone(), (o, i)).unwrap();
         let bt = Tensor::from_vec_f32(b.clone(), o).unwrap();
-        let lin = linear(&wt, Some(&bt), &Device::Cpu).unwrap();
+        let lin = linear(&wt, Some(&bt), &Device::Cpu, true).unwrap();
         assert_eq!(lin.weight().unwrap().dtype(), DType::F16);
         let y = lin
             .forward(&Tensor::from_vec_f32(x.clone(), (3usize, i)).unwrap())
@@ -192,9 +221,11 @@ mod tests {
         for r in 0..3 {
             for c in 0..o {
                 let want: f32 = b[c] + (0..i).map(|k| x[r * i + k] * w[c * i + k]).sum::<f32>();
+                let magnitude: f32 = (0..i).map(|k| (x[r * i + k] * w[c * i + k]).abs()).sum();
+                let bound = half_product_bound(magnitude, i);
                 assert!(
-                    (y[r * o + c] - want).abs() < 1e-2,
-                    "{} vs {want}",
+                    (y[r * o + c] - want).abs() <= bound,
+                    "{} vs {want}, bound {bound:.3e}",
                     y[r * o + c]
                 );
             }
@@ -215,42 +246,71 @@ mod tests {
         let build = |convt: bool, half: bool, dev: &Device| {
             ConvW::from_fused(w.clone(), (c_out, c_in, k), b.clone(), convt, half, dev).unwrap()
         };
+        // The same convolution over magnitudes gives `sum(|x * w|)` for every output.
+        let magnitudes = |convt: bool, dev: &Device| {
+            let w_abs = w.iter().map(|v| v.abs()).collect();
+            ConvW::from_fused(w_abs, (c_out, c_in, k), vec![0.0; c_out], convt, false, dev).unwrap()
+        };
         assert_eq!(build(false, true, &Device::Cpu).wt.dtype(), DType::F32);
         assert_eq!(build(true, true, &Device::Cpu).wt.dtype(), DType::F32);
         let Ok(dev) = Device::new_cuda(0) else { return };
         let t = 9usize;
         let x: Vec<f32> = (0..c_in * t).map(|i| ((i as f32) * 0.17).cos()).collect();
-        let x = Tensor::from_vec_f32(x, (1usize, c_in, t))
-            .unwrap()
-            .to_device(&dev)
-            .unwrap();
+        let on_card = |v: Vec<f32>| {
+            Tensor::from_vec_f32(v, (1usize, c_in, t))
+                .unwrap()
+                .to_device(&dev)
+                .unwrap()
+        };
+        let x_abs = on_card(x.iter().map(|v| v.abs()).collect());
+        let x = on_card(x);
         for convt in [false, true] {
             let (h, f) = (build(convt, true, &dev), build(convt, false, &dev));
             assert_eq!(h.wt.dtype(), DType::F16);
             assert_eq!(f.wt.dtype(), DType::F32);
-            let run = |c: &ConvW| {
+            let run = |c: &ConvW, x: &Tensor| {
                 if convt {
-                    c.conv_t(&x, 1, 2).unwrap().to_vec_f32()
+                    c.conv_t(x, 1, 2).unwrap().to_vec_f32()
                 } else {
-                    c.conv(&x, 1, 1).unwrap().to_vec_f32()
+                    c.conv(x, 1, 1).unwrap().to_vec_f32()
                 }
             };
-            let (yh, yf) = (run(&h), run(&f));
+            let (yh, yf) = (run(&h, &x), run(&f, &x));
+            let mag = run(&magnitudes(convt, &dev), &x_abs);
             assert_eq!(yh.len(), yf.len());
-            for (a, b) in yh.iter().zip(&yf) {
-                assert!((a - b).abs() < 1e-2, "{a} vs {b}");
+            for ((a, b), m) in yh.iter().zip(&yf).zip(&mag) {
+                let bound = half_product_bound(*m, c_in * k);
+                assert!((a - b).abs() <= bound, "{a} vs {b}, bound {bound:.3e}");
             }
         }
     }
 
+    /// A load that does not narrow keeps the matrix in F32, values and dtype.
+    #[test]
+    fn a_linear_that_does_not_narrow_keeps_its_f32_weight() {
+        let w: Vec<f32> = (0..6).map(|k| 1.0 + (k as f32) * 1.0e-4).collect();
+        let wt = Tensor::from_vec_f32(w.clone(), (2usize, 3usize)).unwrap();
+        let lin = linear(&wt, None, &Device::Cpu, false).unwrap();
+        assert_eq!(lin.weight().unwrap().dtype(), DType::F32);
+        assert_eq!(lin.weight().unwrap().to_vec_f32(), w);
+        assert_eq!(held(&wt, true).unwrap().dtype(), DType::F16);
+    }
+
     #[test]
     fn card_bytes_halve_matrices_and_kernels_and_drop_magnitudes() {
-        assert_eq!(card_bytes("blk.proj.weight", &[4, 8]), 64);
-        assert_eq!(card_bytes("blk.conv.weight_v", &[4, 8, 3]), 192);
-        assert_eq!(card_bytes("blk.conv.weight_g", &[4, 1, 1]), 0);
-        assert_eq!(card_bytes("blk.norm.weight", &[8]), 32);
-        assert_eq!(card_bytes("blk.conv.weight", &[4, 8, 1]), 128);
-        assert_eq!(card_bytes("blk.table", &[6, 8]), 192);
+        assert_eq!(card_bytes("blk.proj.weight", &[4, 8], true), 64);
+        assert_eq!(card_bytes("blk.conv.weight_v", &[4, 8, 3], true), 192);
+        assert_eq!(card_bytes("blk.conv.weight_g", &[4, 1, 1], true), 0);
+        assert_eq!(card_bytes("blk.norm.weight", &[8], true), 32);
+        assert_eq!(card_bytes("blk.conv.weight", &[4, 8, 1], true), 128);
+        assert_eq!(card_bytes("blk.table", &[6, 8], true), 192);
+    }
+
+    #[test]
+    fn card_bytes_keep_f32_when_the_load_does_not_narrow() {
+        assert_eq!(card_bytes("blk.proj.weight", &[4, 8], false), 128);
+        assert_eq!(card_bytes("blk.conv.weight_v", &[4, 8, 3], false), 384);
+        assert_eq!(card_bytes("blk.conv.weight_g", &[4, 1, 1], false), 0);
     }
 }
 
@@ -335,6 +395,7 @@ mod probes {
                 8,
                 7.0,
                 42,
+                crate::inference::engine::llm_engine::Fidelity::default().narrows(),
                 |ph, i, n| {
                     eprintln!("{ph} {i}/{n} at {:?}", t0.elapsed());
                     Ok(())
@@ -352,6 +413,7 @@ mod probes {
             8,
             7.0,
             42,
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
             |_, _, _| Ok(()),
         )
         .unwrap();
@@ -386,6 +448,7 @@ mod probes {
                 42,
                 1.0,
                 "",
+                crate::inference::engine::llm_engine::Fidelity::default().narrows(),
             )
         })
         .unwrap();

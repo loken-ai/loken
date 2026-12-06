@@ -722,7 +722,7 @@ pub(crate) async fn audio_generations(
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
     {
         let hot = if is_sao {
-            crate::inference::model::stable_audio::resident_bytes()
+            crate::inference::model::stable_audio::resident_bytes(narrows)
         } else {
             let sz = |n: &str| {
                 std::fs::metadata(crate::inference::model::acestep::fsq::acestep_gguf(n))
@@ -1114,6 +1114,7 @@ pub(crate) async fn audio_generations(
                 sao_cfg,
                 seed,
                 sao_init_s.as_ref().map(|(pcm, lvl)| (pcm.as_slice(), *lvl)),
+                narrows,
                 |phase: &str, step, total| {
                     record.note(phase, step, total);
                     let _ = tx.blocking_send((phase.to_string(), step, total));
@@ -1186,6 +1187,7 @@ pub(crate) async fn audio_generations(
                 seed,
                 mask,
                 &sfx_negative,
+                narrows,
                 |phase: &str, step, total| {
                     let _ = tx.blocking_send((phase.to_string(), step, total));
                 },
@@ -1321,6 +1323,7 @@ pub(crate) async fn audio_generations(
                 sao_cfg,
                 seed,
                 sao_init_s.as_ref().map(|(pcm, lvl)| (pcm.as_slice(), *lvl)),
+                narrows,
                 |_, _, _| cancel_n.bail(),
             )
         })
@@ -1369,6 +1372,7 @@ pub(crate) async fn audio_generations(
                 seed,
                 mask,
                 &sfx_negative,
+                narrows,
             )
         })
         .await;
