@@ -1027,11 +1027,10 @@ fn qwen3next_generic_route_matches_the_reference() {
 )]
 fn a_checkpoint_decodes_alike_on_the_card_and_the_host() {
     let dir = parity_dir();
-    let Ok(card) = Device::new_cuda(0) else {
-        eprintln!("no CUDA device");
+    let Some(routed) = routed_card(std::path::Path::new(&dir)) else {
         return;
     };
-    let cards: HashMap<usize, Device> = [(0usize, card)].into_iter().collect();
+    let cards: HashMap<usize, Device> = [(routed.index, routed.card.clone())].into_iter().collect();
     let (header, shards) =
         crate::inference::engine::llm_engine::awq_checkpoint(&dir, Default::default())
             .expect("a checkpoint folder");
@@ -1048,7 +1047,7 @@ fn a_checkpoint_decodes_alike_on_the_card_and_the_host() {
         crate::inference::engine::llm_engine::KvQuant::Q8,
     ] {
         let run = |on_card: usize| -> Vec<(u32, Vec<f32>)> {
-            let plan = HeteroPlan::forced_gpu(n_layers, on_card, 0);
+            let plan = routed.plan(n_layers, on_card);
             let mut m = crate::inference::engine::llm_engine::GenericWeights::Awq {
                 dir: &dir,
                 shards: &shards,
@@ -1091,8 +1090,8 @@ fn a_checkpoint_decodes_alike_on_the_card_and_the_host() {
             out
         };
         let host = run(0);
-        let on_card = run(n_layers);
-        println!("{kv:?}: {n_layers} layers on the card");
+        let on_card = run(routed.held);
+        println!("{kv:?}: {} of {n_layers} layers on the card", routed.held);
         for (i, ((ht, hl), (ct, cl))) in host.iter().zip(&on_card).enumerate() {
             println!(
                 "step {i:>2}: host {ht:>6} card {ct:>6}  logits cosine {:.6}",
@@ -1108,6 +1107,7 @@ fn a_checkpoint_decodes_alike_on_the_card_and_the_host() {
 /// The decode step the graph records, run eagerly (the per-step buffers filled, no capture),
 /// against the plain decode of the same token on the same card: the first token at which they
 /// part names whether the graph's state or its kernels are wrong.
+/// At most 2 copies of the model are held at once.
 #[test]
 #[cfg_attr(
     not(all(feature = "card-tests", feature = "model-tests")),
@@ -1115,11 +1115,7 @@ fn a_checkpoint_decodes_alike_on_the_card_and_the_host() {
 )]
 fn a_graph_step_decodes_like_the_plain_step() {
     let dir = parity_dir();
-    let Ok(card) = Device::new_cuda(0) else {
-        eprintln!("no CUDA device");
-        return;
-    };
-    let cards: HashMap<usize, Device> = [(0usize, card.clone())].into_iter().collect();
+    let path = std::path::Path::new(&dir);
     let (header, shards) =
         crate::inference::engine::llm_engine::awq_checkpoint(&dir, Default::default())
             .expect("a checkpoint folder");
@@ -1131,22 +1127,36 @@ fn a_graph_step_decodes_like_the_plain_step() {
         .unwrap()
         .n_layers;
     let kv = crate::inference::engine::llm_engine::KvQuant::Q8;
-    let build = || {
-        crate::inference::engine::llm_engine::GenericWeights::Awq {
+    // A copy of the model placed by the route's plan of the cards as they are now: the copies
+    // already built hold their part of the cards.
+    // `None`, said on the output, when the route keeps a layer on the host: the step this test
+    // compares runs the whole stack on the card.
+    let build = || -> Option<GenericHeteroTransformer> {
+        let routed = routed_card(path)?;
+        if routed.held < n_layers {
+            eprintln!(
+                "the route keeps {} of {n_layers} layers of {dir} on the card: no whole step to compare",
+                routed.held
+            );
+            return None;
+        }
+        let cards: HashMap<usize, Device> =
+            [(routed.index, routed.card.clone())].into_iter().collect();
+        let m = crate::inference::engine::llm_engine::GenericWeights::Awq {
             dir: &dir,
             shards: &shards,
         }
         .build(
             &cards,
-            &HeteroPlan::forced_gpu(n_layers, n_layers, 0),
+            &routed.plan(n_layers, n_layers),
             kv,
             None,
             false,
             false,
         )
-        .unwrap()
+        .unwrap();
+        Some(m)
     };
-    let (mut plain, mut stepped) = (build(), build());
     let prompt: Vec<u32> = vec![5, 17, 300, 42, 99];
     let input = Tensor::new(prompt.as_slice(), &Device::Cpu)
         .unwrap()
@@ -1162,44 +1172,51 @@ fn a_graph_step_decodes_like_the_plain_step() {
             .to_vec1::<f32>()
             .unwrap()
     };
-    let first = flat(&plain.forward(&input, 0).unwrap());
-    let _ = stepped.forward(&input, 0).unwrap();
-    let mut token = first
-        .iter()
-        .enumerate()
-        .fold(
-            (0usize, f32::MIN),
-            |b, (i, &v)| if v > b.1 { (i, v) } else { b },
-        )
-        .0 as u32;
-    stepped.ensure_graph_workspaces();
-    println!(
-        "graph capture decision: {:?}",
-        stepped.graph_capture_decision()
-    );
+    let arg = |v: &[f32]| {
+        v.iter()
+            .enumerate()
+            .fold(
+                (0usize, f32::MIN),
+                |b, (i, &x)| if x > b.1 { (i, x) } else { b },
+            )
+            .0
+    };
+    // A hidden state on the card of the layer `l`.
+    let on = |t: &Tensor, l: &GenericTransformerLayer| t.to_device(&l.cos.device()).unwrap();
+    let token = {
+        let Some(mut first) = build() else {
+            return;
+        };
+        arg(&flat(&first.forward(&input, 0).unwrap())) as u32
+    };
+    let mut token_in = Tensor::new(&[token], &Device::Cpu)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap();
     // Layer 0 alone, by three routes, each on a model of its own so the caches start alike.
     {
         let pos = prompt.len();
-        let tok = Tensor::new(&[token], &Device::Cpu)
-            .unwrap()
-            .unsqueeze(0)
-            .unwrap();
         for route in ["plain", "forward in the step", "forward_graph"] {
-            let mut m = build();
+            let Some(mut m) = build() else {
+                return;
+            };
             let _ = m.forward(&input, 0).unwrap();
             m.ensure_graph_workspaces();
             m.update_graph_state(pos).unwrap();
-            m.embed_for_graph(&tok.to_device(&card).unwrap()).unwrap();
+            m.embed_for_graph(&token_in).unwrap();
             let start = m
                 .graph_hidden_buffer
                 .clone()
                 .unwrap()
                 .force_contiguous()
                 .unwrap();
-            let mut reference = build();
+            let Some(mut reference) = build() else {
+                return;
+            };
             let _ = reference.forward(&input, 0).unwrap();
+            let first = on(&start, &reference.layers[0]);
             let want = reference.layers[0]
-                .forward(&start, None, pos, None, None, None, None)
+                .forward(&first, None, pos, None, None, None, None)
                 .unwrap();
             let got = match route {
                 "plain" => m.layers[0]
@@ -1222,50 +1239,21 @@ fn a_graph_step_decodes_like_the_plain_step() {
             );
         }
     }
-    // The layers one by one on the first step: where the graph's layer parts from the plain one.
-    {
-        let pos = prompt.len();
-        let tok = Tensor::new(&[token], &Device::Cpu)
-            .unwrap()
-            .unsqueeze(0)
-            .unwrap();
-        stepped.update_graph_state(pos).unwrap();
-        stepped
-            .embed_for_graph(&tok.to_device(&card).unwrap())
-            .unwrap();
-        let start = stepped.graph_hidden_buffer.clone().unwrap();
-        let mut plain_h = start.force_contiguous().unwrap();
-        let mut graph_h = start.force_contiguous().unwrap();
-        for li in 0..n_layers {
-            plain_h = plain.layers[li]
-                .forward(&plain_h, None, pos, None, None, None, None)
-                .unwrap();
-            graph_h = {
-                let _step = graph::GraphStep::enter();
-                stepped.layers[li].forward_graph(&graph_h).unwrap()
-            };
-            println!(
-                "layer {li:>2}: cosine {:.6}",
-                cosine(&flat(&plain_h), &flat(&graph_h))
-            );
-        }
-    }
     // Layer by layer on the second step, after a first step run whole on each side.
     {
-        let (mut plain2, mut stepped2) = (build(), build());
+        let Some(mut plain2) = build() else {
+            return;
+        };
+        let Some(mut stepped2) = build() else {
+            return;
+        };
         let _ = plain2.forward(&input, 0).unwrap();
         let _ = stepped2.forward(&input, 0).unwrap();
         stepped2.ensure_graph_workspaces();
         let pos0 = prompt.len();
-        let tok0 = Tensor::new(&[token], &Device::Cpu)
-            .unwrap()
-            .unsqueeze(0)
-            .unwrap();
-        let want0 = flat(&plain2.forward(&tok0, pos0).unwrap());
+        let want0 = flat(&plain2.forward(&token_in, pos0).unwrap());
         stepped2.update_graph_state(pos0).unwrap();
-        stepped2
-            .embed_for_graph(&tok0.to_device(&card).unwrap())
-            .unwrap();
+        stepped2.embed_for_graph(&token_in).unwrap();
         let got0 = {
             let _step = graph::GraphStep::enter();
             flat(&stepped2.forward_from_hidden().unwrap())
@@ -1275,25 +1263,16 @@ fn a_graph_step_decodes_like_the_plain_step() {
             "second-step study, first step cosine {:.6}",
             cosine(&want0, &got0)
         );
-        let next = want0
-            .iter()
-            .enumerate()
-            .fold(
-                (0usize, f32::MIN),
-                |b, (i, &v)| if v > b.1 { (i, v) } else { b },
-            )
-            .0 as u32;
+        let next = arg(&want0) as u32;
         let pos = pos0 + 1;
         let tok = Tensor::new(&[next], &Device::Cpu)
             .unwrap()
             .unsqueeze(0)
             .unwrap();
         stepped2.update_graph_state(pos).unwrap();
-        stepped2
-            .embed_for_graph(&tok.to_device(&card).unwrap())
-            .unwrap();
+        stepped2.embed_for_graph(&tok).unwrap();
         let start = stepped2.graph_hidden_buffer.clone().unwrap();
-        let mut plain_h = start.force_contiguous().unwrap();
+        let mut plain_h = on(&start, &plain2.layers[0]).force_contiguous().unwrap();
         let mut graph_h = start.force_contiguous().unwrap();
         for li in 0..n_layers {
             plain_h = plain2.layers[li]
@@ -1309,16 +1288,46 @@ fn a_graph_step_decodes_like_the_plain_step() {
             );
         }
     }
+    let Some(mut plain) = build() else {
+        return;
+    };
+    let Some(mut stepped) = build() else {
+        return;
+    };
+    let _ = plain.forward(&input, 0).unwrap();
+    let _ = stepped.forward(&input, 0).unwrap();
+    stepped.ensure_graph_workspaces();
+    println!(
+        "graph capture decision: {:?}",
+        stepped.graph_capture_decision()
+    );
+    // The layers one by one on the first step: where the graph's layer parts from the plain one.
+    {
+        let pos = prompt.len();
+        stepped.update_graph_state(pos).unwrap();
+        stepped.embed_for_graph(&token_in).unwrap();
+        let start = stepped.graph_hidden_buffer.clone().unwrap();
+        let mut plain_h = on(&start, &plain.layers[0]).force_contiguous().unwrap();
+        let mut graph_h = start.force_contiguous().unwrap();
+        for li in 0..n_layers {
+            plain_h = plain.layers[li]
+                .forward(&plain_h, None, pos, None, None, None, None)
+                .unwrap();
+            graph_h = {
+                let _step = graph::GraphStep::enter();
+                stepped.layers[li].forward_graph(&graph_h).unwrap()
+            };
+            println!(
+                "layer {li:>2}: cosine {:.6}",
+                cosine(&flat(&plain_h), &flat(&graph_h))
+            );
+        }
+    }
     for step in 0..10 {
         let pos = prompt.len() + step;
-        let tok = Tensor::new(&[token], &Device::Cpu)
-            .unwrap()
-            .unsqueeze(0)
-            .unwrap();
-        let want = flat(&plain.forward(&tok, pos).unwrap());
+        let want = flat(&plain.forward(&token_in, pos).unwrap());
         stepped.update_graph_state(pos).unwrap();
-        let tok_card = tok.to_device(&card).unwrap();
-        stepped.embed_for_graph(&tok_card).unwrap();
+        stepped.embed_for_graph(&token_in).unwrap();
         let got = {
             let _step = graph::GraphStep::enter();
             let logits = stepped.forward_from_hidden().unwrap();
@@ -1329,28 +1338,22 @@ fn a_graph_step_decodes_like_the_plain_step() {
             flat(&logits)
         };
         stepped.sync_kv_len_for_graph(pos + 1);
-        let arg = |v: &[f32]| {
-            v.iter()
-                .enumerate()
-                .fold(
-                    (0usize, f32::MIN),
-                    |b, (i, &x)| if x > b.1 { (i, x) } else { b },
-                )
-                .0
-        };
         println!(
             "step {step}: plain {} graph-step {}  logits cosine {:.6}",
             arg(&want),
             arg(&got),
             cosine(&want, &got)
         );
-        token = arg(&want) as u32;
+        token_in = Tensor::new(&[arg(&want) as u32], &Device::Cpu)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
     }
 }
 
 /// The words a checkpoint folder ([`PARITY_CHECKPOINT`]) gives for the prompt
-/// `The capital of France is` when the whole stack sits on the card, and when half of it spills
-/// to the host, which rebuilds the float weights in four bits instead of eight.
+/// `The capital of France is` with the layers the route keeps on the card, and with at most half
+/// of the stack there: the host rebuilds the float weights in four bits instead of eight.
 /// Prints the token ids of each answer: a tokenizer outside the test turns them back into words.
 #[test]
 #[cfg_attr(
@@ -1359,11 +1362,10 @@ fn a_graph_step_decodes_like_the_plain_step() {
 )]
 fn a_checkpoint_answers_in_each_precision() {
     let dir = parity_dir();
-    let Ok(card) = Device::new_cuda(0) else {
-        eprintln!("no CUDA device");
+    let Some(routed) = routed_card(std::path::Path::new(&dir)) else {
         return;
     };
-    let cards: HashMap<usize, Device> = [(0usize, card)].into_iter().collect();
+    let cards: HashMap<usize, Device> = [(routed.index, routed.card.clone())].into_iter().collect();
     let (header, shards) =
         crate::inference::engine::llm_engine::awq_checkpoint(&dir, Default::default())
             .expect("a checkpoint folder");
@@ -1375,11 +1377,10 @@ fn a_checkpoint_answers_in_each_precision() {
         .unwrap()
         .n_layers;
     let prompt: Vec<u32> = vec![700, 9689, 315, 10298, 357];
-    for (label, on_card) in [
-        ("all on the card (8 bits)", n_layers),
-        ("half on the host (4 bits)", n_layers / 2),
-    ] {
-        let plan = HeteroPlan::forced_gpu(n_layers, on_card, 0);
+    // The layers the route keeps on the card, then at most half of the stack.
+    for on_card in [routed.held, routed.held.min(n_layers / 2)] {
+        let label = format!("{on_card} of {n_layers} layers on the card");
+        let plan = routed.plan(n_layers, on_card);
         let mut m = crate::inference::engine::llm_engine::GenericWeights::Awq {
             dir: &dir,
             shards: &shards,
