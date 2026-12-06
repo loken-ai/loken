@@ -161,6 +161,50 @@ impl NoiseRng {
     }
 }
 
+/// The pixel side of an image whose latent is `latent` wide.
+pub fn pixels_of_latent(latent: usize) -> usize {
+    latent * VAE_STRIDE
+}
+
+/// Load the Boogu DiT of `dit_path` through the ladder.
+///
+/// Each card keeps free the runtime reserve a render of `geom` takes.
+/// A card that runs out of memory during the build hands the blocks to the next rung.
+pub fn load_dit(
+    dit_path: &std::path::Path,
+    geom: crate::inference::place::runtime_demand::RequestGeometry,
+    cancel: Option<&crate::inference::serve::cancel::CancelToken>,
+) -> AnyResult<BooguTransformer2DModel> {
+    let gpu_reserve = runtime_headroom_bytes(geom.width, geom.height);
+    tracing::info!(
+        "Boogu runtime reserve for {}x{}: {:.2} GB/GPU",
+        geom.width,
+        geom.height,
+        gpu_reserve as f64 / 1e9
+    );
+    let dit_sz = std::fs::metadata(dit_path).map(|m| m.len()).unwrap_or(0);
+    // The plan distributes the main stack, double-stream then single-stream blocks. Undivided
+    // on the fastest GPU that fits (hot path); OOM-fallback cascade -> split -> CPU (never OOM).
+    let dit_blocks = crate::inference::load::shapes::Shapes::read(&[dit_path])
+        .map(|s| {
+            crate::inference::model::boogu::dit::Config::default().with_depths_of(&s.canonical())
+        })
+        .map_err(|e| anyhow!("Boogu DiT: {e}"))?
+        .stack_blocks();
+    let dit_path_str = dit_path.to_string_lossy().to_string();
+    load_blocks_reserving(
+        dit_blocks,
+        dit_sz,
+        gpu_reserve,
+        "Boogu DiT",
+        cancel,
+        |plan| {
+            BooguTransformer2DModel::load_cancellable(&dit_path_str, plan, cancel)
+                .map_err(|e| anyhow!("{e}"))
+        },
+    )
+}
+
 /// Load Boogu RESIDENT: the DiT (Q8_0) on `primary` (the fastest GPU), the Qwen3-VL encoder (Q8_0)
 /// on a second GPU (or CPU on a single-GPU host), and the FLUX VAE - all quantized once and kept
 /// across generations. `generate` reuses them; nothing is reloaded or requantized per request.
@@ -197,33 +241,7 @@ pub fn load(
     // cards offer once the DiT is resident.
     let _ = primary; // placement comes from the plan, not the caller's hint
     let gpu_reserve = runtime_headroom_bytes(geom.width, geom.height);
-    tracing::info!(
-        "Boogu runtime reserve for {}x{}: {:.2} GB/GPU",
-        geom.width,
-        geom.height,
-        gpu_reserve as f64 / 1e9
-    );
-    let dit_sz = std::fs::metadata(&dit_path).map(|m| m.len()).unwrap_or(0);
-    // The plan distributes the main stack, double-stream then single-stream blocks. Undivided
-    // on the fastest GPU that fits (hot path); OOM-fallback cascade -> split -> CPU (never OOM).
-    let dit_blocks = crate::inference::load::shapes::Shapes::read(&[&dit_path])
-        .map(|s| {
-            crate::inference::model::boogu::dit::Config::default().with_depths_of(&s.canonical())
-        })
-        .map_err(|e| anyhow!("Boogu DiT: {e}"))?
-        .stack_blocks();
-    let dit_path_str = dit_path.to_string_lossy().to_string();
-    let dit = load_blocks_reserving(
-        dit_blocks,
-        dit_sz,
-        gpu_reserve,
-        "Boogu DiT",
-        cancel,
-        |plan| {
-            BooguTransformer2DModel::load_cancellable(&dit_path_str, plan, cancel)
-                .map_err(|e| anyhow!("{e}"))
-        },
-    )?;
+    let dit = load_dit(&dit_path, geom, cancel)?;
 
     let enc_sz = std::fs::metadata(&enc_path).map(|m| m.len()).unwrap_or(0);
     // One-shot encoder: best-fit remaining device (undivided on the fastest GPU that still fits,

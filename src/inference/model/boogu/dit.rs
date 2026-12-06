@@ -1201,26 +1201,10 @@ mod tests {
         ignore = "needs the Boogu DiT checkpoint and a card"
     )]
     fn boogu_dit_one_forward() {
-        let path = format!(
-            "{}/boogu/diffusion_models/boogu_image_turbo_fp8_scaled.safetensors",
-            crate::inference::cache::hf::models_dir()
-        );
-        // Plan across whatever CUDA devices are present (fastest-first, spill to CPU); the plan
-        // decides placement - the test never hardcodes a device.
-        let cuda_list: Vec<(usize, u64)> =
-            crate::inference::place::device_probe::probe_cuda_devices(0)
-                .into_iter()
-                .map(|(i, f, _)| (i, f))
-                .collect();
-        let cfg = Config::default();
-        let n_blocks = cfg.num_double_stream_layers + cfg.num_single_stream_layers;
-        let sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let plan = HeteroPlan::calculate(n_blocks, sz, &cuda_list, &[], 1.0);
-        println!("boogu DiT smoke test, plan: {:?}", plan.segments);
-        let model = BooguTransformer2DModel::load(&path, &plan).expect("load boogu DiT");
-        let dev = model.input_device().clone();
         // 16-channel latent, 8x8 spatial -> 4x4 = 16 image tokens; 6 caption tokens.
         let (c, h, w) = (16usize, 8usize, 8usize);
+        let model = routed_dit(h, w);
+        let dev = model.input_device().clone();
         let x = NT::from_vec_f32(vec![0.01f32; c * h * w], (c, h, w))
             .unwrap()
             .to_device(&dev)
@@ -1238,6 +1222,24 @@ mod tests {
             "output has non-finite values"
         );
         println!("boogu DiT forward ok: out[0..4]={:?}", &v[..4]);
+    }
+
+    /// The DiT placed by the route, as a render does it.
+    ///
+    /// The ladder plans the blocks with the runtime reserve of a render of a
+    /// `height` x `width` latent on each card.
+    /// A card that runs out of memory hands its blocks to the next rung.
+    fn routed_dit(height: usize, width: usize) -> BooguTransformer2DModel {
+        use crate::inference::engine::boogu_engine::{load_dit, pixels_of_latent};
+        let path = std::path::PathBuf::from(format!(
+            "{}/boogu/diffusion_models/boogu_image_turbo_fp8_scaled.safetensors",
+            crate::inference::cache::hf::models_dir()
+        ));
+        let geom = crate::inference::place::runtime_demand::RequestGeometry::new(
+            pixels_of_latent(width),
+            pixels_of_latent(height),
+        );
+        load_dit(&path, geom, None).expect("load boogu DiT")
     }
 
     // Reference-diff harness: run the SAME fixed inputs as the official torch implementation
@@ -1258,22 +1260,9 @@ mod tests {
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect()
         };
-        let path = format!(
-            "{}/boogu/diffusion_models/boogu_image_turbo_fp8_scaled.safetensors",
-            crate::inference::cache::hf::models_dir()
-        );
-        let cuda_list: Vec<(usize, u64)> =
-            crate::inference::place::device_probe::probe_cuda_devices(0)
-                .into_iter()
-                .map(|(i, f, _)| (i, f))
-                .collect();
-        let cfg = Config::default();
-        let n_blocks = cfg.num_double_stream_layers + cfg.num_single_stream_layers;
-        let sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let plan = HeteroPlan::calculate(n_blocks, sz, &cuda_list, &[], 1.0);
-        let model = BooguTransformer2DModel::load(&path, &plan).expect("load boogu DiT");
-        let dev = model.input_device().clone();
         let (c, h, w) = (16usize, 16usize, 16usize);
+        let model = routed_dit(h, w);
+        let dev = model.input_device().clone();
         let x = NT::from_vec_f32(read_f32("in_latent_16x16x16.f32"), (c, h, w))
             .unwrap()
             .to_device(&dev)
@@ -1317,22 +1306,9 @@ mod tests {
             let bytes: Vec<u8> = v.iter().flat_map(|z| z.to_le_bytes()).collect();
             std::fs::write(out_dir.join(format!("rust_stage_{name}.f32")), bytes).unwrap();
         };
-        let path = format!(
-            "{}/boogu/diffusion_models/boogu_image_turbo_fp8_scaled.safetensors",
-            crate::inference::cache::hf::models_dir()
-        );
-        let cuda_list: Vec<(usize, u64)> =
-            crate::inference::place::device_probe::probe_cuda_devices(0)
-                .into_iter()
-                .map(|(i, f, _)| (i, f))
-                .collect();
-        let cfg0 = Config::default();
-        let n_blocks = cfg0.num_double_stream_layers + cfg0.num_single_stream_layers;
-        let sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let plan = HeteroPlan::calculate(n_blocks, sz, &cuda_list, &[], 1.0);
-        let model = BooguTransformer2DModel::load(&path, &plan).expect("load");
-        let idev = model.input_device().clone();
         let (c, hgt, wid) = (16usize, 16usize, 16usize);
+        let model = routed_dit(hgt, wid);
+        let idev = model.input_device().clone();
         let xv = read_f32("in_latent_16x16x16.f32");
         let ctxv = read_f32("in_context_32x4096.f32");
         let cap_len = 32usize;

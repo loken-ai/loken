@@ -19,8 +19,15 @@ timestep of the tests and negates the result, so the dump is the prediction that
   ref_out_sigma0p001.f32      the prediction at timestep 0.001, in the layout of the latent
   ref_out_sigma0p5.f32        the prediction at timestep 0.5
 
-The tests write loken's outputs for the same inputs as `rust_out_sigma*.f32` in their test
-directories. Every file is little-endian float32, written under `tests/references/boogu/` of
+Forward hooks on ComfyUI's modules record every stage of the same forwards, under the names
+`boogu_dit_stage_diff` gives its own, without the batch axis:
+
+  ref_stage_<stage>_sigma<t>.f32  temb, caption_embed, context_refiner.<i>, x_embedder,
+                                  noise_refiner.<i>, double.<i> (the image stream),
+                                  single.<i> and norm_out
+
+The tests write loken's outputs for the same inputs as `rust_out_sigma*.f32` and
+`rust_stage_*.f32` in their test directories. Every file is little-endian float32, written under `tests/references/boogu/` of
 TREE, which git ignores.
 """
 
@@ -40,6 +47,27 @@ CHECKPOINT = "boogu/diffusion_models/boogu_image_turbo_fp8_scaled.safetensors"
 def write(path, tensor):
     path.write_bytes(tensor.detach().to(torch.float32).contiguous().numpy().astype("<f4").tobytes())
     print(f"wrote {path} {tuple(tensor.shape)}")
+
+
+def stage_hooks(dit, record):
+    """Registers a forward hook on each stage of `dit` that hands its output to `record`."""
+
+    def hook(name, pick):
+        return lambda _module, _inputs, output: record(name, pick(output))
+
+    first = lambda output: output[0] if isinstance(output, tuple) else output
+    dit.time_caption_embed.register_forward_hook(hook("temb", lambda o: o[0]))
+    dit.time_caption_embed.register_forward_hook(hook("caption_embed", lambda o: o[1]))
+    dit.x_embedder.register_forward_hook(hook("x_embedder", first))
+    dit.norm_out.register_forward_hook(hook("norm_out", first))
+    for group, name in (
+        ("context_refiner", "context_refiner"),
+        ("noise_refiner", "noise_refiner"),
+        ("double_stream_layers", "double"),
+        ("single_stream_layers", "single"),
+    ):
+        for i, layer in enumerate(getattr(dit, group)):
+            layer.register_forward_hook(hook(f"{name}.{i}", first))
 
 
 def main():
@@ -74,7 +102,10 @@ def main():
 
     x = lat[None].to(dtype)
     context = ctx[None].to(dtype)
+    stages = {}
+    stage_hooks(dit, lambda name, output: stages.__setitem__(name, output[0]))
     for t in TIMESTEPS:
+        stages.clear()
         with torch.no_grad():
             pred = -dit(x, torch.tensor([1.0 - t], dtype=dtype), context, TEXT_TOKENS)[0]
         pred = pred.float()
@@ -82,6 +113,8 @@ def main():
         tag = f"{t}".replace(".", "p")
         print(f"timestep {t}: mean={mean:.5f} std={std:.5f}")
         write(out / f"ref_out_sigma{tag}.f32", pred)
+        for name, value in stages.items():
+            write(out / f"ref_stage_{name}_sigma{tag}.f32", value)
 
 
 if __name__ == "__main__":
