@@ -213,6 +213,45 @@ impl OpenClLayers {
             .collect()
     }
 
+    /// Starts reading the activation buffers of every segment after each stage.
+    #[cfg(all(test, feature = "opencl"))]
+    pub(crate) fn start_probe(&mut self) {
+        for s in &mut self.segments {
+            s.stack.start_probe();
+        }
+    }
+
+    /// The buffers every segment read, stage by stage, and the end of the probe.
+    #[cfg(all(test, feature = "opencl"))]
+    pub(crate) fn take_probe(
+        &mut self,
+    ) -> Vec<(
+        &'static str,
+        crate::inference::kernel::opencl_stack::Snapshot,
+    )> {
+        self.segments
+            .iter_mut()
+            .flat_map(|s| s.stack.take_probe())
+            .collect()
+    }
+
+    /// The first `rows` positions of layer `li`'s key and value cache on its segment, the RoPE
+    /// tables of that segment and the values each position holds in them.
+    #[cfg(all(test, feature = "opencl"))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn cache_and_tables(
+        &self,
+        li: usize,
+        rows: usize,
+    ) -> anyhow::Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, usize)> {
+        let s = self
+            .segments
+            .iter()
+            .find(|s| s.from <= li && li < s.to)
+            .ok_or_else(|| anyhow::anyhow!("no segment runs layer {li}"))?;
+        s.stack.cache_and_tables(li - s.from, rows)
+    }
+
     /// Whether every segment holds the pairs of adapter `name` on its device.
     #[cfg(any(feature = "vulkan", feature = "opencl"))]
     pub(crate) fn holds_adapter(&self, name: &str) -> bool {

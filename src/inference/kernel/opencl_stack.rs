@@ -777,6 +777,28 @@ pub struct OpenClStack {
     /// The time of each stage, while a test traces the stack.
     #[cfg(test)]
     trace: std::sync::Mutex<Option<Trace>>,
+    /// The activation buffers after each stage, while a test probes the stack.
+    #[cfg(test)]
+    probe: std::sync::Mutex<Option<Vec<(&'static str, Snapshot)>>>,
+}
+
+/// The activation buffers of a chunk after one stage, read whole.
+///
+/// The codes of a quantised buffer come with their block scales: per block of 32, its f16 scale
+/// read as f32, then that scale times the sum of its codes.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct Snapshot {
+    pub b: Vec<f32>,
+    pub xn: Vec<f32>,
+    pub q: Vec<f32>,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub att: Vec<f32>,
+    pub act: Vec<f32>,
+    pub qn: (Vec<i8>, Vec<f32>),
+    pub qa: (Vec<i8>, Vec<f32>),
+    pub qf: (Vec<i8>, Vec<f32>),
 }
 
 /// The stages a traced run went through: each stage waits for the device, then takes the time
@@ -960,6 +982,8 @@ impl OpenClStack {
             layers: out,
             #[cfg(test)]
             trace: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            probe: std::sync::Mutex::new(None),
         };
         stack.settle_grid();
         stack.settle_gate_up()?;
@@ -1197,9 +1221,97 @@ impl OpenClStack {
                 }
             }
         }
+        #[cfg(test)]
+        self.snapshot(name)?;
         #[cfg(not(test))]
         let _ = name;
         Ok(())
+    }
+
+    /// Reads every activation buffer after stage `name`, while a test probes the stack.
+    #[cfg(test)]
+    fn snapshot(&self, name: &'static str) -> Result<()> {
+        let mut guard = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = guard.as_mut() else {
+            return Ok(());
+        };
+        self.queue.finish()?;
+        let s = &self.spec;
+        let (q_dim, kv_dim) = (s.n_head * s.head_dim, s.n_kv * s.head_dim);
+        let floats = |b: &Buffer<f32>, n: usize| -> Result<Vec<f32>> {
+            let mut v = vec![0f32; n];
+            unsafe {
+                self.queue
+                    .enqueue_read_buffer(b, CL_BLOCKING, 0, &mut v, &[])?
+            };
+            Ok(v)
+        };
+        let codes = |q: &Quant, cols: usize| -> Result<(Vec<i8>, Vec<f32>)> {
+            let mut z = vec![0u8; CHUNK * cols];
+            unsafe {
+                self.queue
+                    .enqueue_read_buffer(&q.qz, CL_BLOCKING, 0, &mut z, &[])?
+            };
+            let ds = floats(&q.ds, 2 * CHUNK * cols.div_ceil(32))?;
+            Ok((z.into_iter().map(|c| c as i8).collect(), ds))
+        };
+        let shot = Snapshot {
+            b: floats(&self.b, CHUNK * s.hidden)?,
+            xn: floats(&self.xn, CHUNK * s.hidden)?,
+            q: floats(&self.q, CHUNK * q_dim)?,
+            k: floats(&self.k, CHUNK * kv_dim)?,
+            v: floats(&self.v, CHUNK * kv_dim)?,
+            att: floats(&self.att, CHUNK * q_dim)?,
+            act: floats(&self.act, CHUNK * s.ffn)?,
+            qn: codes(&self.qn, s.hidden)?,
+            qa: codes(&self.qa, q_dim)?,
+            qf: codes(&self.qf, s.ffn)?,
+        };
+        p.push((name, shot));
+        Ok(())
+    }
+
+    /// Starts reading the activation buffers after each stage of the runs that follow.
+    #[cfg(test)]
+    pub(crate) fn start_probe(&mut self) {
+        *self.probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+    }
+
+    /// The buffers read since [`start_probe`](Self::start_probe), stage by stage, and the end of
+    /// the probe.
+    #[cfg(test)]
+    pub(crate) fn take_probe(&mut self) -> Vec<(&'static str, Snapshot)> {
+        self.probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default()
+    }
+
+    /// The first `rows` positions of layer `li`'s key and value cache, and the RoPE tables with
+    /// the values each position holds.
+    #[cfg(test)]
+    pub(crate) fn cache_and_tables(
+        &self,
+        li: usize,
+        rows: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, usize)> {
+        let kv_dim = self.spec.n_kv * self.spec.head_dim;
+        let l = &self.layers[li];
+        let (mut k, mut v) = (vec![0f32; rows * kv_dim], vec![0f32; rows * kv_dim]);
+        let n = self.table_positions * self.half;
+        let (mut cos, mut sin) = (vec![0f32; n], vec![0f32; n]);
+        unsafe {
+            self.queue
+                .enqueue_read_buffer(&l.cache_k, CL_BLOCKING, 0, &mut k, &[])?;
+            self.queue
+                .enqueue_read_buffer(&l.cache_v, CL_BLOCKING, 0, &mut v, &[])?;
+            self.queue
+                .enqueue_read_buffer(&self.cos, CL_BLOCKING, 0, &mut cos, &[])?;
+            self.queue
+                .enqueue_read_buffer(&self.sin, CL_BLOCKING, 0, &mut sin, &[])?;
+        }
+        Ok((k, v, cos, sin, self.half))
     }
 
     /// Starts tracing the stages of the runs that follow.
