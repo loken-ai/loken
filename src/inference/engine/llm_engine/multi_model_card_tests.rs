@@ -389,12 +389,11 @@ fn ollama_blob(tag: &str) -> Option<std::path::PathBuf> {
     blob.exists().then_some(blob)
 }
 
-/// An engine that has loaded the store's `tag`.
+/// An engine that has loaded the store's `tag`, found through its manifest as a served tag is.
 async fn loaded_tag(tag: &str) -> LlmEngine {
-    let blob = ollama_blob(tag).unwrap();
     let engine = LlmEngine::with_config(InferenceConfig {
         model_id: tag.to_string(),
-        models_dir: Some(blob),
+        models_dir: Some(crate::config::Config::load_test().get_ollama_models_dir()),
         context_length: 2048,
         ..InferenceConfig::default()
     });
