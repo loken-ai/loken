@@ -406,18 +406,22 @@ async fn loaded_tag(tag: &str) -> LlmEngine {
 
 /// T9 for `ranking`, whose requests end by moving the host locks of its hot experts, beside
 /// `decoding`, which decodes meanwhile.
+///
+/// The reference answer of `decoding` is read beside `ranking` loaded and idle.
+/// Both answers then come from the same placement.
+/// A placement on other cards rounds otherwise, and a greedy decode parts at a near tie.
 async fn registration_beside(ranking: &str, decoding: &str) {
     let text = "Write a short story about a lighthouse keeper who finds a message in a bottle.";
-    let alone = loaded_tag(decoding).await;
-    let started = std::time::Instant::now();
-    let want = answer(&alone, text, 96)
-        .await
-        .expect("the model alone answers");
-    let alone_secs = started.elapsed().as_secs_f64();
-    alone.unload().await.unwrap();
-    drop(alone);
-
     let a = std::sync::Arc::new(loaded_tag(ranking).await);
+    let idle = loaded_tag(decoding).await;
+    let started = std::time::Instant::now();
+    let want = answer(&idle, text, 96)
+        .await
+        .expect("the model beside an idle one answers");
+    let idle_secs = started.elapsed().as_secs_f64();
+    idle.unload().await.unwrap();
+    drop(idle);
+
     let b = loaded_tag(decoding).await;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ranks = {
@@ -443,12 +447,15 @@ async fn registration_beside(ranking: &str, decoding: &str) {
     let (requests, ranking_secs) = ranks.await.unwrap();
     b.unload().await.unwrap();
     a.unload().await.unwrap();
-    assert_eq!(got, want, "{decoding} answered otherwise beside {ranking}");
+    assert_eq!(
+        got, want,
+        "{decoding} answered otherwise beside {ranking}'s requests"
+    );
     // The decode may wait for a registration in progress, never for a whole run of them.
     let per_request = ranking_secs / requests.max(1) as f64;
     assert!(
-        beside_secs <= alone_secs * 2.0 + per_request,
-        "{decoding} took {beside_secs:.1} s beside {ranking}'s {requests} requests, {alone_secs:.1} s alone"
+        beside_secs <= idle_secs * 2.0 + per_request,
+        "{decoding} took {beside_secs:.1} s beside {ranking}'s {requests} requests, {idle_secs:.1} s beside it idle"
     );
 }
 
