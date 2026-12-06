@@ -1029,6 +1029,21 @@ pub fn is_resident() -> bool {
         .is_some()
 }
 
+/// Unloads the resident pipeline when a test that rendered through it ends.
+///
+/// A render keeps the pipeline resident, as a server keeps it between requests.
+/// The guard unloads it as the server's unload does, on a failure too.
+/// The cards it held are then free for the next test of the process.
+#[cfg(test)]
+pub(crate) struct UnloadResident;
+
+#[cfg(test)]
+impl Drop for UnloadResident {
+    fn drop(&mut self) {
+        unload_resident();
+    }
+}
+
 /// Drop the resident pipeline (vram_manager reclaim hook). Returns 1 if
 /// something was actually released.
 pub fn unload_resident() -> usize {
@@ -1472,15 +1487,7 @@ mod forward_determinism {
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
             .try_init();
-        // The renders keep the pipeline resident, as a server keeps it between requests.
-        // The test unloads it on its way out, as the server's unload does, even on a failure.
-        struct Unload;
-        impl Drop for Unload {
-            fn drop(&mut self) {
-                unload_resident();
-            }
-        }
-        let _unload = Unload;
+        let _unload = UnloadResident;
         let mut seen = std::collections::HashSet::new();
         for _ in 0..4 {
             let (pcm, _rate) = render(

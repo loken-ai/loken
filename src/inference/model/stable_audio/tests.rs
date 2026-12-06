@@ -225,6 +225,7 @@ fn sampler_matches_torch() {
     ignore = "needs the stable-audio checkpoint"
 )]
 fn render_smoke() {
+    let _unload = UnloadResident;
     let t_cold = std::time::Instant::now();
     let (pcm, sr) = render(
         "128 BPM tech house drum loop with deep bass and crisp hats",
@@ -415,6 +416,7 @@ fn oobleck_encoder_matches_torch() {
     ignore = "needs the stable-audio checkpoint"
 )]
 fn render_variation_smoke() {
+    let _unload = UnloadResident;
     let (base, _) = render(
         "128 BPM tech house drum loop with deep bass",
         "",
@@ -486,6 +488,7 @@ fn render_variation_smoke() {
     ignore = "needs the stable-audio checkpoint"
 )]
 fn render_long_clip_no_oom() {
+    let _unload = UnloadResident;
     let t0 = std::time::Instant::now();
     let (pcm, sr) = render(
         "evolving ambient pad with slow filter sweep",
@@ -516,6 +519,7 @@ fn render_long_clip_no_oom() {
     ignore = "needs the stable-audio checkpoint and a card"
 )]
 fn render_under_vram_pressure_no_oom() {
+    let _unload = UnloadResident;
     // Warm load (residency picks its device with normal free VRAM).
     let (_, _) = render("short noise burst", "", 2.0, 4, 1.0, 1, |_, _, _| Ok(())).expect("warm");
     let dev = {
