@@ -1,0 +1,56 @@
+diff --git a/src/dit-sampler.h b/src/dit-sampler.h
+index 15f32a2..b63840a 100644
+--- a/src/dit-sampler.h
++++ b/src/dit-sampler.h
+@@ -487,6 +487,9 @@ static int dit_ggml_generate(DiTGGML *           model,
+         }
+ 
+         // Update xt portion of input: [in_ch, T, N_graph] (context_latents pre-filled)
++        if (step == 0 && dbg && dbg->enabled) {
++            debug_dump_2d(dbg, "dit_step0_xt_in", xt.data(), T, Oc);
++        }
+         // Both cond and uncond slots receive the same noisy latent
+         for (int b = 0; b < N; b++) {
+             for (int t = 0; t < T; t++) {
+diff --git a/src/pipeline-synth-ops.cpp b/src/pipeline-synth-ops.cpp
+index 58bcd10..c7938fd 100644
+--- a/src/pipeline-synth-ops.cpp
++++ b/src/pipeline-synth-ops.cpp
+@@ -474,6 +474,10 @@ int ops_encode_text(const AceSynth * ctx, const AceRequest * reqs, int batch_n,
+             int  S_text    = (int) text_ids.size();
+             int  S_lyric   = (int) lyric_ids.size();
+ 
++            if (b == 0) {
++                std::vector<float> ids_f(text_ids.begin(), text_ids.end());
++                debug_dump_1d(&s.dbg, "text_ids", ids_f.data(), S_text);
++            }
+             main_fwd[b].S_text  = S_text;
+             main_fwd[b].S_lyric = S_lyric;
+             main_fwd[b].text_hidden.resize((size_t) H_text * S_text);
+@@ -542,6 +546,7 @@ int ops_encode_text(const AceSynth * ctx, const AceRequest * reqs, int batch_n,
+                     main_fwd[b].S_lyric, s.per_enc_S[b], s.timer.ms());
+         }
+         debug_dump_2d(&s.dbg, "enc_hidden", s.per_enc[0].data(), s.per_enc_S[0], H_cond);
++        debug_dump_2d(&s.dbg, "timbre_feats", s.timbre_feats.data(), s.S_ref_timbre, 64);
+ 
+         if (s.need_enc_switch) {
+             for (int b = 0; b < batch_n; b++) {
+@@ -699,6 +704,18 @@ int ops_build_context(const AceSynth * ctx, const AceRequest * reqs, int batch_n
+                 decoded_T_per_b[b] = T_25Hz_codes < s.T ? T_25Hz_codes : s.T;
+                 if (b == 0) {
+                     debug_dump_2d(&s.dbg, "detok_output", decoded_per_b[b].data(), T_25Hz_codes, s.Oc);
++                    if (s.dbg.enabled) {
++                        char codes_path[1024];
++                        snprintf(codes_path, sizeof(codes_path), "%s/detok_codes.csv", s.dbg.dir);
++                        FILE * f = fopen(codes_path, "w");
++                        if (f) {
++                            for (int i = 0; i < T_5Hz; i++) {
++                                fprintf(f, "%s%d", i ? "," : "", codes_b[i]);
++                            }
++                            fprintf(f, "\n");
++                            fclose(f);
++                        }
++                    }
+                 }
+             }
+         }
