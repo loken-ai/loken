@@ -713,8 +713,9 @@ fn a_route_faster_in_a_slow_moment_of_the_other_is_tied() {
     assert_eq!(choose(&e, &[first_slow, f32s], 0.3), Route::Q81);
 }
 
-/// The choice depends on the measurements alone: not on the order they are listed in, and the
-/// errors measured twice on the same rows are the same.
+/// The choice depends on the measurements alone: not on the order they are listed in.
+/// The errors measured twice on the same rows are the same.
+/// A measured route is the one its own errors and times give.
 #[test]
 #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_choice_is_deterministic_given_the_same_samples() {
@@ -744,13 +745,15 @@ fn the_choice_is_deterministic_given_the_same_samples() {
     let (out, inp, rows) = (96, 2 * WIDE, 9);
     let p = blocks(out, inp, 3, GgmlDType::Q6K);
     let xs = values(rows * inp, 91, 1.0);
-    let measured: Vec<(Errors, Route)> = (0..2)
+    let measured: Vec<Errors> = (0..2)
         .map(|_| {
             let packed = PackedDev::new(&dev, &p, &Choices::default()).unwrap();
             product_of(&packed, &dev, &xs, rows);
             let (errors, d) = packed.decision(rows).unwrap();
             eprintln!("measured {:?}, tick {} us", d.times, d.tick);
-            (errors, d.route)
+            // The route is the one its own samples give: 2 runs time apart and may choose apart.
+            assert_eq!(d.route, choose(&errors, &d.times, d.tick));
+            errors
         })
         .collect();
     assert_eq!(measured[0], measured[1]);
