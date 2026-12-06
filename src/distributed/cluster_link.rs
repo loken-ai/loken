@@ -39,8 +39,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use super::cluster::Cluster;
 use super::cluster_auth::ClusterAuth;
 use super::cluster_noise::{
-    self, refused, CipherState, Initiator, Transport, HANDSHAKE_LEN, KEY_LEN, MAX_MESSAGE,
-    MAX_PLAINTEXT,
+    self, refused, CipherState, Initiator, Transport, FIRST_LEN, HANDSHAKE_LEN, KEY_LEN,
+    MAX_MESSAGE, MAX_PLAINTEXT,
 };
 
 /// The first bytes of a link, a version included.
@@ -125,7 +125,11 @@ pub fn open(
     window: Duration,
 ) -> io::Result<Transport> {
     bound(stream, window)?;
-    let (initiator, first) = Initiator::start(key, &prologue(purpose))?;
+    let (initiator, first) = Initiator::start(
+        key,
+        &prologue(purpose),
+        crate::distributed::cluster_auth::wall_ms(),
+    )?;
     let mut hello = prologue(purpose).to_vec();
     cluster_noise::write_message(&mut hello, &first)?;
     stream.write_all(&hello)?;
@@ -185,14 +189,20 @@ pub fn answer(
     let len = cluster_noise::read_length(stream)
         .map_err(handshake_error)?
         .ok_or_else(|| refused(CLOSED))?;
-    if u16::from_be_bytes(len) as usize != HANDSHAKE_LEN {
+    if u16::from_be_bytes(len) as usize != FIRST_LEN {
         return Err(refused(
             "a peer does not speak this encrypted cluster link: it runs another version",
         ));
     }
-    let mut first = [0u8; HANDSHAKE_LEN];
+    let mut first = [0u8; FIRST_LEN];
     stream.read_exact(&mut first).map_err(handshake_error)?;
-    match cluster_noise::respond(key, &prologue(purpose), &first) {
+    let answered = cluster_noise::respond(key, &prologue(purpose), &first).and_then(
+        |(transport, second, time_ms)| {
+            fresh_first_message(&first, time_ms, window)?;
+            Ok((transport, second))
+        },
+    );
+    match answered {
         Ok((transport, second)) => {
             cluster_noise::write_message(stream, &second)?;
             stream.flush()?;
@@ -204,6 +214,34 @@ pub fn answer(
             Err(e)
         }
     }
+}
+
+/// Refuses message 1 `first`, dated `time_ms`, when it is dated more than `window` from this
+/// node's clock, or when its ephemeral key opened a handshake within the window.
+/// A recorded message 1 thus opens no link a second time.
+/// A zero window checks nothing.
+fn fresh_first_message(first: &[u8], time_ms: u64, window: Duration) -> io::Result<()> {
+    static SEEN: Mutex<Option<HashMap<[u8; 32], u64>>> = Mutex::new(None);
+    let window_ms = window.as_millis() as u64;
+    if window_ms == 0 {
+        return Ok(());
+    }
+    let now = crate::distributed::cluster_auth::wall_ms();
+    if now.abs_diff(time_ms) > window_ms {
+        return Err(refused(
+            "a peer sent a handshake dated outside one gossip interval: its clock is off, \
+             or the handshake was recorded",
+        ));
+    }
+    let ephemeral = cluster_noise::first_ephemeral(first)
+        .ok_or_else(|| refused("the first handshake message is short"))?;
+    let mut seen = lock(&SEEN);
+    let seen = seen.get_or_insert_with(HashMap::new);
+    seen.retain(|_, at| now.abs_diff(*at) <= window_ms);
+    if seen.insert(ephemeral, now).is_some() {
+        return Err(refused("a peer replayed a handshake"));
+    }
+    Ok(())
 }
 
 // -- A blocking stream for the pipeline wire --------------------------------------------------
@@ -377,7 +415,12 @@ async fn handshake<T: Send + 'static>(
 
 /// The plaintext end of the link `transport` opened on `tcp`.
 /// 2 tasks seal what is written to it and open what arrives.
-fn pump(tcp: tokio::net::TcpStream, transport: Transport) -> DuplexStream {
+/// With `first_within`, a link whose first frame does not arrive within it is closed.
+fn pump(
+    tcp: tokio::net::TcpStream,
+    transport: Transport,
+    first_within: Option<Duration>,
+) -> DuplexStream {
     // MEMORY: bounded by one Noise message in each direction.
     let (app, link) = tokio::io::duplex(MAX_MESSAGE);
     let (mut from_net, mut to_net) = tcp.into_split();
@@ -387,7 +430,17 @@ fn pump(tcp: tokio::net::TcpStream, transport: Transport) -> DuplexStream {
         // MEMORY: bounded by one Noise message, whose length is 2 bytes.
         let mut buf = vec![0u8; MAX_MESSAGE];
         let mut len = [0u8; 2];
-        while from_net.read_exact(&mut len).await.is_ok() {
+        if let Some(wait) = first_within.filter(|w| !w.is_zero()) {
+            let first = tokio::time::timeout(wait, from_net.read_exact(&mut len)).await;
+            if !matches!(first, Ok(Ok(_))) {
+                tracing::debug!("cluster link: no frame within one gossip interval; closed");
+                let _ = to_app.shutdown().await;
+                return;
+            }
+        }
+        let mut have_length = first_within.is_some_and(|w| !w.is_zero());
+        while have_length || from_net.read_exact(&mut len).await.is_ok() {
+            have_length = false;
             let n = u16::from_be_bytes(len) as usize;
             if from_net.read_exact(&mut buf[..n]).await.is_err() {
                 break;
@@ -436,7 +489,7 @@ async fn connect(
     let tcp = tokio::net::TcpStream::connect(authority).await?;
     tcp.set_nodelay(true)?;
     let (tcp, transport) = handshake(tcp, move |s| open(s, purpose, &key, window)).await?;
-    Ok(pump(tcp, transport))
+    Ok(pump(tcp, transport, None))
 }
 
 /// Serve `router` over the HTTP/2 connection `io`, each request marked [`SealedPeer`].
@@ -737,7 +790,8 @@ impl LinkServer {
                 return;
             }
         };
-        let io = pump(tcp, transport);
+        // A link whose opener sends nothing is closed after one gossip interval.
+        let io = pump(tcp, transport, Some(window));
         match purpose {
             Purpose::Tunnel => self.take_tunnel(io, from).await,
             _ => {
@@ -979,6 +1033,60 @@ mod tests {
                 "/api/cluster/state",
                 axum::routing::get(|| async { axum::Json(serde_json::json!({"node_id": "b"})) }),
             )
+    }
+
+    /// The length of the answer `node` gives a raw connection that sends `hello`, and whether
+    /// it then closes that connection within `within`.
+    fn answer_to(node: &str, hello: &[u8], within: Duration) -> (u16, bool) {
+        let mut s = TcpStream::connect(node.trim_start_matches("http://")).unwrap();
+        s.write_all(hello).unwrap();
+        let mut len = [0u8; 2];
+        s.read_exact(&mut len).unwrap();
+        let len = u16::from_be_bytes(len);
+        s.set_read_timeout(Some(within)).unwrap();
+        let mut sink = [0u8; 4096];
+        let closed = loop {
+            match s.read(&mut sink) {
+                Ok(0) => break true,
+                Ok(_) => continue,
+                Err(_) => break false,
+            }
+        };
+        (len, closed)
+    }
+
+    /// A first message opens 1 link, its replay none, and one dated outside the window none.
+    /// A link whose opener then sends no frame is closed after the window.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recorded_first_message_opens_no_second_link() {
+        let url = node("s", echo()).await;
+        let key = *auth("s").link_key();
+        let window = auth("s").window();
+        let hello = |time_ms: u64| {
+            let (_, m1) = Initiator::start(&key, &prologue(Purpose::Call), time_ms).unwrap();
+            let mut hello = prologue(Purpose::Call).to_vec();
+            cluster_noise::write_message(&mut hello, &m1).unwrap();
+            hello
+        };
+        let now = cluster_auth::wall_ms();
+        let recorded = hello(now);
+        let stale = hello(now - 10 * window.as_millis() as u64);
+        let (first, replayed, old) = tokio::task::spawn_blocking(move || {
+            (
+                answer_to(&url, &recorded, 10 * window),
+                answer_to(&url, &recorded, window),
+                answer_to(&url, &stale, window),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(first.0 as usize, HANDSHAKE_LEN);
+        assert!(first.1, "a link that sends nothing stays open");
+        assert_eq!(replayed.0, 0, "a replayed first message opened a link");
+        assert_eq!(
+            old.0, 0,
+            "a first message from outside the window opened a link"
+        );
     }
 
     /// A forwarded call crosses the link and comes back with its answer.

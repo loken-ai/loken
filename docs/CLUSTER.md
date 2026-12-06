@@ -74,7 +74,7 @@ The key of the link comes from the secret, and nothing else is configured.
 |---|---|
 | Construction | The pattern `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s` of the Noise Protocol Framework, revision 34. |
 | Pre-shared key | The SHA-256 of `loken cluster link`, the cluster name and the secret. |
-| Handshake | Each side sends 1 message with a fresh X25519 key. The pre-shared key and the agreement of both keys derive the keys of the link. |
+| Handshake | Each side sends 1 message with a fresh X25519 key. The pre-shared key and the agreement of both keys derive the keys of the link. The first message carries the sender's clock, sealed. |
 | Messages | ChaCha20-Poly1305, with a key and a counter for each direction. A message is at most 65535 bytes, behind a 2-byte length. |
 | Peer calls | HTTP/2 on a link to the HTTP port of the peer. A node keeps 1 link per peer and sends every call on it. |
 | Pipeline wire | The frames travel on a link to the wire port of the next segment. |
@@ -91,6 +91,9 @@ The request of a client reaches the API as before.
 | A call to a node without the link | The calling node logs that the peer answered in clear HTTP. |
 | A wire opened in clear | The segment logs that the peer opened the link in clear, closes it and waits for the next connection. |
 | A message changed on the way | Its tag does not match, and the link is closed. |
+| A first message dated more than one `gossip_interval_ms` from the receiver's clock | The receiver refuses the link. |
+| A first message whose X25519 key opened a link within one `gossip_interval_ms` | The receiver refuses the link, since the message was recorded and replayed. |
+| A link to the HTTP port whose opener sends nothing for one `gossip_interval_ms` | The receiver closes it. |
 
 A tool that polls `/api/cluster/state` in clear gets `426` from a node with a secret.
 

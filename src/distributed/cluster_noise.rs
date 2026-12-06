@@ -45,8 +45,14 @@ pub const MAX_MESSAGE: usize = u16::MAX as usize;
 /// The most plaintext one message carries.
 pub const MAX_PLAINTEXT: usize = MAX_MESSAGE - TAG_LEN;
 
-/// The bytes of each handshake message: an ephemeral key and the tag of an empty payload.
+/// The bytes of handshake message 2: an ephemeral key and the tag of an empty payload.
 pub const HANDSHAKE_LEN: usize = DH_LEN + TAG_LEN;
+
+/// Bytes of the wall time message 1 carries.
+const TIME_LEN: usize = 8;
+
+/// Bytes of message 1: a handshake message and its sealed wall time.
+pub const FIRST_LEN: usize = HANDSHAKE_LEN + TIME_LEN;
 
 /// Why a handshake message or a sealed message was refused.
 #[derive(Debug, PartialEq, Eq)]
@@ -429,9 +435,16 @@ pub struct Initiator {
 
 impl Initiator {
     /// The state and message 1 of a handshake under `psk`, bound to `prologue`.
-    pub fn start(psk: &[u8; KEY_LEN], prologue: &[u8]) -> io::Result<(Self, Vec<u8>)> {
+    /// Message 1 carries `time_ms`, the sender's wall time, sealed.
+    pub fn start(
+        psk: &[u8; KEY_LEN],
+        prologue: &[u8],
+        time_ms: u64,
+    ) -> io::Result<(Self, Vec<u8>)> {
         let mut hs = Handshake::with_prologue(true, *psk, rand::random(), prologue);
-        let msg = hs.write_message(&[]).map_err(handshake_error)?;
+        let msg = hs
+            .write_message(&time_ms.to_le_bytes())
+            .map_err(handshake_error)?;
         Ok((Self { hs }, msg))
     }
 
@@ -446,19 +459,31 @@ impl Initiator {
 }
 
 /// Read message 1 under `psk`, bound to `prologue`, and answer it.
-/// Returns the open link and message 2.
+/// Returns the open link, message 2 and the wall time message 1 carries.
 pub fn respond(
     psk: &[u8; KEY_LEN],
     prologue: &[u8],
     msg: &[u8],
-) -> io::Result<(Transport, Vec<u8>)> {
-    if msg.len() != HANDSHAKE_LEN {
+) -> io::Result<(Transport, Vec<u8>, u64)> {
+    if msg.len() != FIRST_LEN {
         return Err(broken("the first handshake message has the wrong length"));
     }
     let mut hs = Handshake::with_prologue(false, *psk, rand::random(), prologue);
-    hs.read_message(msg).map_err(handshake_error)?;
+    let payload = hs.read_message(msg).map_err(handshake_error)?;
+    let time_ms = <[u8; TIME_LEN]>::try_from(payload.as_slice())
+        .map(u64::from_le_bytes)
+        .map_err(|_| broken("the first handshake message carries no time"))?;
     let answer = hs.write_message(&[]).map_err(handshake_error)?;
-    Ok((hs.into_transport().map_err(handshake_error)?, answer))
+    Ok((
+        hs.into_transport().map_err(handshake_error)?,
+        answer,
+        time_ms,
+    ))
+}
+
+/// The ephemeral public key that opens message 1 `msg`, which no other handshake repeats.
+pub fn first_ephemeral(msg: &[u8]) -> Option<[u8; DH_LEN]> {
+    msg.get(..DH_LEN)?.try_into().ok()
 }
 
 /// Write `msg` with its 2-byte length.
@@ -567,8 +592,9 @@ mod tests {
     }
 
     fn open(psk_i: &[u8; KEY_LEN], psk_r: &[u8; KEY_LEN]) -> io::Result<(Transport, Transport)> {
-        let (init, m1) = Initiator::start(psk_i, b"prologue")?;
-        let (resp, m2) = respond(psk_r, b"prologue", &m1)?;
+        let (init, m1) = Initiator::start(psk_i, b"prologue", 7)?;
+        let (resp, m2, time_ms) = respond(psk_r, b"prologue", &m1)?;
+        assert_eq!(time_ms, 7);
         Ok((init.finish(&m2)?, resp))
     }
 
@@ -589,24 +615,24 @@ mod tests {
 
     #[test]
     fn a_responder_with_another_key_refuses_the_first_message() {
-        let (_, m1) = Initiator::start(&PSK, b"p").unwrap();
+        let (_, m1) = Initiator::start(&PSK, b"p", 7).unwrap();
         let err = respond(&[8u8; KEY_LEN], b"p", &m1).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
     fn another_prologue_is_refused() {
-        let (_, m1) = Initiator::start(&PSK, b"wire").unwrap();
+        let (_, m1) = Initiator::start(&PSK, b"wire", 7).unwrap();
         assert!(respond(&PSK, b"call", &m1).is_err());
     }
 
     #[test]
     fn a_tampered_handshake_is_refused_on_both_sides() {
-        let (_, mut m1) = Initiator::start(&PSK, b"p").unwrap();
+        let (_, mut m1) = Initiator::start(&PSK, b"p", 7).unwrap();
         m1[3] ^= 1;
         assert!(respond(&PSK, b"p", &m1).is_err());
-        let (init, m1) = Initiator::start(&PSK, b"p").unwrap();
-        let (_, mut m2) = respond(&PSK, b"p", &m1).unwrap();
+        let (init, m1) = Initiator::start(&PSK, b"p", 7).unwrap();
+        let (_, mut m2, _) = respond(&PSK, b"p", &m1).unwrap();
         m2[HANDSHAKE_LEN - 1] ^= 1;
         assert!(init.finish(&m2).is_err());
     }

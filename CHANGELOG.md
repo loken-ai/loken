@@ -6,6 +6,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Changed
 
+- Cluster: date the first handshake message and refuse a stale or replayed one.
 - Cluster: serve other machines' clients only with an API key.
 - Cluster: relay no request and copy no model without a cluster secret.
 - Server: refuse to listen beyond loopback without require_auth or a cluster secret.
