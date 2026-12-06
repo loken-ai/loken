@@ -203,12 +203,13 @@ pub(crate) async fn anthropic_messages_at(
     };
     // The gate, the in-flight count and the last user turn's images.
     let admission = match state
-        .admit(
+        .admit_reading(
             engine.clone(),
             &model_name,
             priority,
             "/v1/messages",
             &super::chat_prompt::last_user_images(&messages),
+            params.reads_serially(),
         )
         .await
     {

@@ -563,7 +563,7 @@ pub(crate) async fn chat_completion_at(
             priority,
             "/v1/chat/completions",
             &super::chat_prompt::last_user_images(&request.messages),
-            params.top_logprobs.is_some(),
+            params.reads_serially(),
         )
         .await?;
     state
@@ -1355,7 +1355,7 @@ pub(crate) async fn text_completions_at(
             priority,
             "/v1/completions",
             &[],
-            params.top_logprobs.is_some(),
+            params.reads_serially(),
         )
         .await?;
     if let Some(embeds) = prompt_embeds {

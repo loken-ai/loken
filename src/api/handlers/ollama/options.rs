@@ -405,7 +405,7 @@ pub(crate) async fn ollama_chat(
             crate::api::gate::Priority::of_request(&headers, false),
             "/api/chat",
             &crate::api::handlers::chat_prompt::last_user_images(&request.messages),
-            params.top_logprobs.is_some(),
+            params.reads_serially(),
         )
         .await?;
     state
@@ -1248,7 +1248,7 @@ pub(crate) async fn ollama_generate(
             crate::api::gate::Priority::of_request(&headers, is_fim),
             "/api/generate",
             request.images.as_deref().unwrap_or_default(),
-            params.top_logprobs.is_some(),
+            params.reads_serially(),
         )
         .await?;
     drop(inflight_guard);

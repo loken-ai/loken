@@ -2842,13 +2842,14 @@ impl APIServer {
     ///
     /// A peer's prompt is read on the serial path, which keeps the snapshot handed over.
     /// The read waits for the requests the worker serves to end.
-    /// New requests enter the worker meanwhile.
+    /// New arrivals for the worker wait behind it meanwhile.
     /// A serial generation holds the gate to its end: none runs beside the read.
     async fn serial_path_for_peer(
         &self,
         engine: &LlmEngine,
         model_id: &str,
     ) -> Result<crate::api::gate::RequestGuard, String> {
+        let _waiting = engine.wait_serially();
         loop {
             engine.until_worker_idle().await;
             // The asking instance's request waits on this read.

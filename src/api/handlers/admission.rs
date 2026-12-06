@@ -160,10 +160,12 @@ impl APIServer {
             .await
     }
 
-    /// [`Self::admit`] for a request that reads its log-probabilities when `logprobs` is set.
+    /// [`Self::admit`] for a request only the serial path serves when `logprobs` is set: it
+    /// reads its log-probabilities, follows a grammar or carries token rules.
     ///
-    /// The batch worker draws no log-probabilities.
+    /// The batch worker serves none of these.
     /// Such a request waits for the requests the worker serves to end.
+    /// The arrivals the worker would serve wait behind it meanwhile.
     /// It then takes the model out of the idle worker and holds the serial gate.
     /// It never moves the model into the worker.
     pub(crate) async fn admit_reading(
@@ -180,6 +182,10 @@ impl APIServer {
             .check_images(images)
             .map_err(ApiError::Validation)?;
         let arrived = std::time::Instant::now();
+        // An arrival the worker would serve waits behind a request that drains the worker.
+        if !logprobs {
+            engine.until_no_serial_waiter().await;
+        }
         let in_flight = crate::distributed::rate_meter::InFlight::enter();
         let serial = if logprobs {
             self.serial_gate(&engine, priority, model_name, endpoint)
@@ -240,7 +246,7 @@ impl APIServer {
     /// The serial gate of `engine`, held with its model out of the batch worker.
     ///
     /// The request waits for the requests the worker serves to end.
-    /// New requests enter the worker meanwhile, and the request waits for them too.
+    /// New arrivals for the worker wait behind it meanwhile.
     /// `None` when the worker keeps the model with no request admitted.
     async fn serial_gate(
         &self,
@@ -249,6 +255,7 @@ impl APIServer {
         model_name: &str,
         endpoint: &'static str,
     ) -> Result<Option<crate::api::gate::RequestGuard>, ApiError> {
+        let _waiting = engine.wait_serially();
         loop {
             engine.until_worker_idle().await;
             let gate = acquire_gate(self, priority, model_name.to_string(), endpoint).await?;

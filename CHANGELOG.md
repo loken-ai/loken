@@ -13,6 +13,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Serving: serve a serial request while batched requests keep arriving.
 - Cluster: end a call to a peer once the cluster marks the peer dead.
 - API: keep batched prompt reuse and answer drafts within each API key.
 - Speech: read a Piper text that starts with a dash as text, never as an option.

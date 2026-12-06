@@ -251,11 +251,46 @@ pub struct Batching {
     signal: std::sync::Mutex<BatchingSignal>,
     /// Woken when the model moves into its batch worker.
     moved: tokio::sync::Notify,
+    /// Requests that wait for the worker to drain, to take the model out of it.
+    serial_waiters: AtomicUsize,
+    /// Woken when the last of those requests stops waiting.
+    no_serial_waiter: tokio::sync::Notify,
+}
+
+/// A request counted as waiting to take the model out of its batch worker, until it drops.
+pub struct SerialWaiter<'a>(&'a Batching);
+
+impl Drop for SerialWaiter<'_> {
+    fn drop(&mut self) {
+        if self.0.serial_waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.no_serial_waiter.notify_waiters();
+        }
+    }
 }
 
 impl Batching {
     pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, BatchingSignal>> {
         self.signal.lock()
+    }
+
+    /// Counts a request that waits to take the model out of its batch worker.
+    /// The arrivals the worker would serve wait while one is counted, so the worker drains.
+    pub fn wait_serially(&self) -> SerialWaiter<'_> {
+        self.serial_waiters.fetch_add(1, Ordering::AcqRel);
+        SerialWaiter(self)
+    }
+
+    /// Returns once no request waits to take the model out of its batch worker.
+    pub async fn until_no_serial_waiter(&self) {
+        loop {
+            let ended = self.no_serial_waiter.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if self.serial_waiters.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            ended.await;
+        }
     }
 
     /// Wakes the requests waiting for the model to enter its batch worker.
@@ -461,6 +496,23 @@ impl Drop for ActiveRequest {
             let _held = IDLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             IDLE.notify_all();
         }
+        ENDED.notify_waiters();
+    }
+}
+
+/// Woken each time an admitted request of any engine ends.
+static ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Returns once at most `most` requests counted in `count` run, without holding a thread.
+pub(crate) async fn until_requests_at_most(count: &AtomicUsize, most: usize) {
+    loop {
+        let ended = ENDED.notified();
+        tokio::pin!(ended);
+        ended.as_mut().enable();
+        if count.load(Ordering::Acquire) <= most {
+            return;
+        }
+        ended.await;
     }
 }
 
@@ -521,6 +573,44 @@ pub(crate) fn wait_idle(count: &AtomicUsize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request that waits for the worker to drain is not starved by overlapping arrivals:
+    /// the arrivals wait behind it, and the worker drains once the requests admitted before it
+    /// end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_serial_request_is_not_starved_by_new_arrivals() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        let batching = Arc::new(Batching::default());
+        let count = Arc::new(AtomicUsize::new(0));
+        let first = ActiveRequest::enter(&count);
+        let stop = Arc::new(AtomicBool::new(false));
+        // Each arrival runs 20 ms and a new one comes every 5 ms: some always run.
+        let arrivals = {
+            let (batching, count, stop) = (batching.clone(), count.clone(), stop.clone());
+            tokio::spawn(async move {
+                while !stop.load(Ordering::Acquire) {
+                    let (batching, count) = (batching.clone(), count.clone());
+                    tokio::spawn(async move {
+                        batching.until_no_serial_waiter().await;
+                        let running = ActiveRequest::enter(&count);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        drop(running);
+                    });
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waiting = batching.wait_serially();
+        drop(first);
+        let drained =
+            tokio::time::timeout(Duration::from_secs(5), until_requests_at_most(&count, 0)).await;
+        drop(waiting);
+        stop.store(true, Ordering::Release);
+        arrivals.await.unwrap();
+        assert!(drained.is_ok(), "the arrivals kept the worker busy");
+    }
 
     fn decode(rate: f64, drafted: f64, lookup: f64) -> LoneDecode {
         LoneDecode {

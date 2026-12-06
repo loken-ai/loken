@@ -712,6 +712,12 @@ impl RequestRules {
 }
 
 impl GenerationParams {
+    /// Whether only the serial path serves the request: it reads log-probabilities, follows a
+    /// grammar, or carries token rules the sequential decode applies.
+    pub fn reads_serially(&self) -> bool {
+        self.top_logprobs.is_some() || self.grammar.is_some() || self.rules.decodes_sequentially()
+    }
+
     /// The tokens the request's answer may write over all its passes.
     pub fn answer_cap(&self) -> Option<usize> {
         self.request_max_tokens.unwrap_or(self.max_tokens)

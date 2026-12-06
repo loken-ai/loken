@@ -130,14 +130,22 @@ impl LlmEngine {
     /// Returns once no admitted request runs on the batch worker.
     /// Returns at once when the model serves serially.
     pub async fn until_worker_idle(&self) {
-        if !self.is_continuous().await
-            || self.active.load(std::sync::atomic::Ordering::Acquire) == 0
-        {
+        if !self.is_continuous().await {
             return;
         }
-        let active = std::sync::Arc::clone(&self.active);
-        let _ =
-            tokio::task::spawn_blocking(move || super::batching::wait_no_request(&active)).await;
+        super::batching::until_requests_at_most(&self.active, 0).await;
+    }
+
+    /// Counts the caller as a request that waits to take the model out of its batch worker,
+    /// until the guard drops.
+    /// The arrivals the worker would serve wait meanwhile: the worker drains.
+    pub fn wait_serially(&self) -> super::batching::SerialWaiter<'_> {
+        self.batching.wait_serially()
+    }
+
+    /// Returns once no request waits to take the model out of its batch worker.
+    pub async fn until_no_serial_waiter(&self) {
+        self.batching.until_no_serial_waiter().await
     }
 
     /// Returns once the model serves from its batch worker.
@@ -170,22 +178,33 @@ impl LlmEngine {
     }
 
     /// Takes the model out of its batch worker for a request that only the serial path
-    /// serves, and keeps an idle arrival from moving it back. Does nothing when the worker
-    /// still streams to another request.
+    /// serves, and keeps an idle arrival from moving it back.
+    ///
+    /// The caller is counted among the admitted requests.
+    /// The other requests the worker serves end first, and new arrivals wait meanwhile.
+    /// The worker's thread is joined on a blocking thread: no runtime thread waits on it.
     pub async fn serve_serially(&self) {
         self.batching
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .mark_serial_needed();
-        let mut guard = self.model_state.lock().await;
-        if let Some(state) = guard.as_mut() {
-            if super::load::demote_to_serial(state) {
-                info!(
-                    "{}: a request needs serial decode - serving serially",
-                    state.name
-                );
-            }
+        if !self.is_continuous().await {
+            return;
         }
+        let _waiting = self.wait_serially();
+        super::batching::until_requests_at_most(&self.active, 1).await;
+        let model_state = self.model_state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(state) = model_state.blocking_lock().as_mut() {
+                if super::load::demote_to_serial(state) {
+                    info!(
+                        "{}: a request needs serial decode - serving serially",
+                        state.name
+                    );
+                }
+            }
+        })
+        .await;
     }
 
     /// Takes the model out of its batch worker for a read of its hidden states or its logits,
@@ -196,6 +215,7 @@ impl LlmEngine {
     /// It returns with the model in the worker when the worker keeps it with no request
     /// admitted.
     pub async fn serve_serially_for_read(&self) {
+        let _waiting = self.wait_serially();
         while self.is_continuous().await {
             self.serve_serially().await;
             if !self.is_continuous().await || self.in_flight() == 0 {
