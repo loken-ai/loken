@@ -95,10 +95,14 @@ impl Tensor {
                 storage: self.storage_raw.clone(),
             }),
             #[cfg(feature = "gpu")]
-            Storage::Cuda { dev, .. } => kf::StorageView::Cuda(kf::CudaStorage {
-                storage: self.storage_raw.clone(),
-                device: crate::tensor::kernel_ffi::CudaDevice(dev.clone()),
-            }),
+            Storage::Cuda { dev, .. } => {
+                // A graph that records a launch on this storage holds it.
+                crate::tensor::cuda::keep_storage_while_recorded(&self.storage_raw);
+                kf::StorageView::Cuda(kf::CudaStorage {
+                    storage: self.storage_raw.clone(),
+                    device: crate::tensor::kernel_ffi::CudaDevice(dev.clone()),
+                })
+            }
         };
         (kf::StorageHandle(storage), layout)
     }

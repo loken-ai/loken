@@ -282,6 +282,33 @@ thread_local! {
     /// The shared buffers the capture in flight on this thread recorded, `None` outside one.
     static RECORDED: std::cell::RefCell<Option<Vec<Arc<dyn std::any::Any + Send + Sync>>>> =
         const { std::cell::RefCell::new(None) };
+    /// The stream the capture in flight on this thread records on, `None` outside one: a buffer
+    /// allocated on it during the capture is the graph's own.
+    static CAPTURING: std::cell::RefCell<Option<Arc<CudaStream>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The storages the capture in flight on this thread keeps, by address, each kept once.
+    static KEPT: std::cell::RefCell<std::collections::HashSet<usize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Keeps a tensor's card storage alive for as long as the graph the calling thread records
+/// lives: a replay never reads a buffer that was freed.
+/// Nothing outside a capture.
+/// Storage allocated on the capturing stream during the capture is the graph's own: the graph
+/// allocates and frees it at each replay, and it is not kept.
+#[inline]
+pub(crate) fn keep_storage_while_recorded(storage: &Arc<crate::tensor::Storage>) {
+    let crate::tensor::Storage::Cuda { data, .. } = storage.as_ref() else {
+        return;
+    };
+    let keep = CAPTURING.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|s| !Arc::ptr_eq(s, data.alloc_stream()))
+    });
+    if keep && KEPT.with(|k| k.borrow_mut().insert(Arc::as_ptr(storage) as usize)) {
+        keep_while_recorded(storage.clone());
+    }
 }
 
 /// Keeps `buffer` alive for as long as the graph the calling thread is capturing lives.
@@ -296,13 +323,17 @@ pub fn keep_while_recorded(buffer: Arc<dyn std::any::Any + Send + Sync>) {
     });
 }
 
-/// Starts the list of the buffers the calling thread's capture records.
-fn start_recorded() {
+/// Starts the list of the buffers the calling thread's capture on `stream` records.
+fn start_recorded(stream: &Arc<CudaStream>) {
     RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    CAPTURING.with(|c| *c.borrow_mut() = Some(stream.clone()));
+    KEPT.with(|k| k.borrow_mut().clear());
 }
 
 /// Ends the list of the buffers the calling thread's capture recorded, and returns it.
 fn take_recorded() -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
+    CAPTURING.with(|c| c.borrow_mut().take());
+    KEPT.with(|k| k.borrow_mut().clear());
     RECORDED.with(|r| r.borrow_mut().take().unwrap_or_default())
 }
 
@@ -315,7 +346,7 @@ pub fn begin_capture(
     let Some(dev) = card_of(stream) else {
         let begun = unsafe { result::stream::begin_capture(stream.cu_stream(), mode) };
         if begun.is_ok() {
-            start_recorded();
+            start_recorded(stream);
         }
         return begun;
     };
@@ -323,7 +354,7 @@ pub fn begin_capture(
     let begun = unsafe { result::stream::begin_capture(target.cu_stream(), mode) };
     match begun {
         Ok(()) => {
-            start_recorded();
+            start_recorded(&target);
             if let Some(set) = dev.recording_blas_set() {
                 keep_while_recorded(set);
             }
@@ -603,6 +634,59 @@ mod tests {
         assert!(!crate::tensor::cuda_ext::capture_active_on(dev.stream()));
         dev.stream().clone_htod(&[1u32; 4]).unwrap();
         dev.stream().synchronize().unwrap();
+    }
+
+    /// A graph holds every card buffer allocated before its capture that a launch it recorded
+    /// reads: the buffer outlives its tensor and goes with the graph.
+    /// The buffers the capture allocated itself are the graph's own, and are not held.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+    fn a_graph_holds_the_buffers_its_launches_read() {
+        use crate::tensor::{Device, Tensor};
+        let cards = CudaContext::device_count().map_or(0, |n| n as usize);
+        for ordinal in 0..cards {
+            let Ok(dev) = Device::new_cuda(ordinal) else {
+                continue;
+            };
+            let card = dev.as_cuda_device().unwrap().0.card_stream().clone();
+            let a = Tensor::from_vec(vec![1f32; 64], (64,), &Device::Cpu)
+                .unwrap()
+                .to_device(&dev)
+                .unwrap();
+            let out = Tensor::from_vec(vec![0f32; 64], (64,), &Device::Cpu)
+                .unwrap()
+                .to_device(&dev)
+                .unwrap();
+            dev.synchronize().unwrap();
+            assert_eq!(a.storage_holders(), 1);
+            begin_capture(&card, CAPTURE).unwrap();
+            let b = a.affine(2.0, 1.0).unwrap();
+            out.slice_set(&b, 0, 0).unwrap();
+            let b_holders = b.storage_holders();
+            drop(b);
+            let graph = end_capture(&card, default_flags()).unwrap().unwrap();
+            assert_eq!(
+                a.storage_holders(),
+                2,
+                "card {ordinal}: the graph holds the input"
+            );
+            assert_eq!(
+                b_holders, 1,
+                "card {ordinal}: the graph's own buffer is not held"
+            );
+            let held = a.clone();
+            drop(a);
+            graph.launch().unwrap();
+            card.synchronize().unwrap();
+            assert_eq!(out.to_vec1::<f32>().unwrap(), vec![3f32; 64]);
+            assert_eq!(held.storage_holders(), 2);
+            drop(graph);
+            assert_eq!(
+                held.storage_holders(),
+                1,
+                "card {ordinal}: freed with the graph"
+            );
+        }
     }
 
     /// A graph dropped on a thread that last bound a card of the other runtime is destroyed by

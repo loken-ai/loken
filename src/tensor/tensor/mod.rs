@@ -301,8 +301,19 @@ impl Tensor {
     /// (device lost / OOM - already fatal for the forward pass).
     /// `#[track_caller]` so the NATIVE_BOUNCE profile attributes each
     /// materialization to the op that forced it.
+    /// How many holders the tensor's allocation has: tensors and the graphs that recorded it.
+    #[cfg(test)]
+    pub(crate) fn storage_holders(&self) -> usize {
+        Arc::strong_count(&self.storage_raw)
+    }
+
     #[track_caller]
     fn storage(&self) -> &Arc<Storage> {
+        #[cfg(feature = "gpu")]
+        if let Storage::Cuda { .. } = self.storage_raw.as_ref() {
+            // A graph that records a launch on this storage holds it.
+            crate::tensor::cuda::keep_storage_while_recorded(&self.storage_raw);
+        }
         if self.spans_whole() {
             return &self.storage_raw;
         }
