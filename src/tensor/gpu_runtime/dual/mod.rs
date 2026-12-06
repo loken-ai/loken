@@ -245,15 +245,16 @@ pub(crate) fn remove_stream<T>(stream: *mut T) {
 
 /// The runtime that made `stream`.
 ///
-/// The null stream is the default stream of the thread's bound runtime.
 /// `None` for a stream no runtime of this process made.
+/// `None` for the null stream when both runtimes list cards: it names the default stream of
+/// whichever runtime the thread has bound, not one object.
 #[inline]
 pub(crate) fn stream_owner<T>(stream: *mut T) -> Option<Runtime> {
     if let Some(rt) = sole_runtime() {
         return Some(rt);
     }
     if stream.is_null() {
-        return Some(bound());
+        return None;
     }
     let removed = STREAMS_REMOVED.load(Ordering::Acquire);
     let (at, last, rt) = LAST_STREAM.with(Cell::get);

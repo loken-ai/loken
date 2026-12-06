@@ -9,6 +9,9 @@
 //!   registry its runtime entered it in when it made it (`on_owner!`);
 //! - a device address by the runtime that answers it allocated it (`pointer_owner`).
 //!
+//! A call on a stream that also names device memory is refused when the other runtime
+//! allocated that memory (`addressed`).
+//!
 //! A handle or an address no runtime of the process made is refused with an error and reaches
 //! no runtime.
 //! A call that takes a second object refuses one of the other runtime.
@@ -125,6 +128,44 @@ fn owner<T>(set: &Owners, h: *const T) -> Option<Runtime> {
 #[inline]
 fn both(a: Option<Runtime>, b: Option<Runtime>) -> Option<Runtime> {
     a.filter(|&a| Some(a) == b)
+}
+
+/// `rt`, the runtime of a stream, unless the other runtime allocated the device memory at `p`;
+/// `None` then, which refuses the call.
+/// The stream's runtime is asked first, the other only when the first does not know `p`.
+/// Memory neither knows, such as an address a capture reserves before its graph runs, stays
+/// with the stream's runtime.
+/// The null address names no memory: the runtime answers a copy to it.
+#[inline]
+pub(crate) fn addressed(rt: Option<Runtime>, p: CUdeviceptr) -> Option<Runtime> {
+    if sole_runtime().is_some() || p == 0 {
+        return rt;
+    }
+    let knows = |r: Runtime| match r {
+        Runtime::Cuda => {
+            let mut ctx: cu::CUcontext = std::ptr::null_mut();
+            // SAFETY: the driver looks the address up and writes one context handle.
+            let r = unsafe {
+                cu::cuPointerGetAttribute(
+                    &mut ctx as *mut cu::CUcontext as *mut c_void,
+                    cu::CUpointer_attribute::CU_POINTER_ATTRIBUTE_CONTEXT,
+                    p,
+                )
+            };
+            r == cu::CUresult::CUDA_SUCCESS
+        }
+        Runtime::Hip => hs::owns_pointer(p),
+    };
+    let mine = rt?;
+    let other = match mine {
+        Runtime::Cuda => Runtime::Hip,
+        Runtime::Hip => Runtime::Cuda,
+    };
+    if knows(mine) || !knows(other) {
+        rt
+    } else {
+        None
+    }
 }
 
 /// The runtime that allocated the device or page-locked host memory at `p`, as the runtimes
@@ -357,6 +398,7 @@ pub unsafe fn cuMemHostUnregister(p: *mut c_void) -> CUresult {
 }
 
 /// The runtime that made the page-locked host memory at `p`, as it was allocated or registered.
+#[cfg(test)]
 pub(crate) fn host_owner(p: *const c_void) -> Option<Runtime> {
     owner(&HOST, p)
 }
@@ -387,7 +429,7 @@ pub unsafe fn cuMemcpyHtoDAsync_v2(
     bytes: usize,
     stream: CUstream,
 ) -> CUresult {
-    on_stream!(stream, cuda => unsafe { cu::cuMemcpyHtoDAsync_v2(dst, src, bytes, cuh(stream)) },
+    on_owner!(addressed(stream_owner(stream), dst), cuda => unsafe { cu::cuMemcpyHtoDAsync_v2(dst, src, bytes, cuh(stream)) },
         hip => unsafe { hs::cuMemcpyHtoDAsync_v2(dst, src, bytes, stream) })
 }
 
@@ -397,7 +439,7 @@ pub unsafe fn cuMemcpyDtoHAsync_v2(
     bytes: usize,
     stream: CUstream,
 ) -> CUresult {
-    on_stream!(stream, cuda => unsafe { cu::cuMemcpyDtoHAsync_v2(dst, src, bytes, cuh(stream)) },
+    on_owner!(addressed(stream_owner(stream), src), cuda => unsafe { cu::cuMemcpyDtoHAsync_v2(dst, src, bytes, cuh(stream)) },
         hip => unsafe { hs::cuMemcpyDtoHAsync_v2(dst, src, bytes, stream) })
 }
 
@@ -407,12 +449,21 @@ pub unsafe fn cuMemcpyDtoDAsync_v2(
     bytes: usize,
     stream: CUstream,
 ) -> CUresult {
-    on_stream!(stream, cuda => unsafe { cu::cuMemcpyDtoDAsync_v2(dst, src, bytes, cuh(stream)) },
+    on_owner!(addressed(addressed(stream_owner(stream), src), dst),
+        cuda => unsafe { cu::cuMemcpyDtoDAsync_v2(dst, src, bytes, cuh(stream)) },
         hip => unsafe { hs::cuMemcpyDtoDAsync_v2(dst, src, bytes, stream) })
 }
 
 pub unsafe fn cuMemcpy2DAsync_v2(desc: *const CUDA_MEMCPY2D, stream: CUstream) -> CUresult {
-    match stream_owner(stream) {
+    let d = unsafe { &*desc };
+    let mut rt = stream_owner(stream);
+    if d.srcMemoryType == CUmemorytype::CU_MEMORYTYPE_DEVICE {
+        rt = addressed(rt, d.srcDevice);
+    }
+    if d.dstMemoryType == CUmemorytype::CU_MEMORYTYPE_DEVICE {
+        rt = addressed(rt, d.dstDevice);
+    }
+    match rt {
         None => CUresult::CUDA_ERROR_INVALID_HANDLE,
         Some(Runtime::Hip) => unsafe { hs::cuMemcpy2DAsync_v2(desc, stream) },
         Some(Runtime::Cuda) => {
@@ -447,7 +498,7 @@ pub unsafe fn cuMemsetD8_v2(dst: CUdeviceptr, value: u8, n: usize) -> CUresult {
 }
 
 pub unsafe fn cuMemsetD8Async(dst: CUdeviceptr, value: u8, n: usize, stream: CUstream) -> CUresult {
-    on_stream!(stream, cuda => unsafe { cu::cuMemsetD8Async(dst, value, n, cuh(stream)) },
+    on_owner!(addressed(stream_owner(stream), dst), cuda => unsafe { cu::cuMemsetD8Async(dst, value, n, cuh(stream)) },
         hip => unsafe { hs::cuMemsetD8Async(dst, value, n, stream) })
 }
 
@@ -462,7 +513,7 @@ pub unsafe fn cuStreamSynchronize(stream: CUstream) -> CUresult {
 }
 
 pub unsafe fn cuMemFreeAsync(dptr: CUdeviceptr, stream: CUstream) -> CUresult {
-    on_stream!(stream, cuda => unsafe { cu::cuMemFreeAsync(dptr, cuh(stream)) },
+    on_owner!(addressed(stream_owner(stream), dptr), cuda => unsafe { cu::cuMemFreeAsync(dptr, cuh(stream)) },
         hip => unsafe { hs::cuMemFreeAsync(dptr, stream) })
 }
 

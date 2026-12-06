@@ -1237,6 +1237,19 @@ fn check_len(a: usize, b: usize) -> Result<(), DriverError> {
     }
 }
 
+/// An error unless `range`'s memory belongs to `stream`'s runtime: a copy or a fill is queued
+/// only on a stream of the runtime that allocated the memory it names.
+fn check_runtime<T, D: DeviceSlice<T> + ?Sized>(
+    range: &D,
+    stream: &CudaStream,
+) -> Result<(), DriverError> {
+    if range.stream().ctx.runtime() == stream.ctx.runtime() {
+        Ok(())
+    } else {
+        Err(DriverError(CUresult::CUDA_ERROR_INVALID_HANDLE))
+    }
+}
+
 impl CudaStream {
     /// An empty array ordered on this stream.
     pub fn null<T>(self: &Arc<Self>) -> Result<CudaSlice<T>, DriverError> {
@@ -1305,6 +1318,7 @@ impl CudaStream {
         if bytes == 0 {
             return Ok(());
         }
+        check_runtime(dst, self)?;
         self.bind()?;
         let (ptr, _record) = dst.device_ptr_mut(self);
         self.raw_memset(ptr, 0, bytes).result()
@@ -1403,6 +1417,7 @@ impl CudaStream {
         if src.is_empty() {
             return Ok(());
         }
+        check_runtime(dst, self)?;
         self.bind()?;
         let (src, _record_src) = unsafe { src.stream_synced_slice(self) };
         let (dst, _record_dst) = dst.device_ptr_mut(self);
@@ -1450,6 +1465,7 @@ impl CudaStream {
         if src.is_empty() {
             return Ok(());
         }
+        check_runtime(src, self)?;
         self.bind()?;
         let (src, _record_src) = src.device_ptr(self);
         let (dst, _record_dst) = unsafe { dst.stream_synced_mut_slice(self) };
@@ -1473,6 +1489,7 @@ impl CudaStream {
         if bytes == 0 {
             return Ok(());
         }
+        check_runtime(dst, self)?;
         let src_stream = src.stream().clone();
         if src_stream.ctx.runtime() != self.ctx.runtime() {
             let mut host = vec![0u8; bytes];
