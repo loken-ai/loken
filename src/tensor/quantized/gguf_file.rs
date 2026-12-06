@@ -115,11 +115,19 @@ pub mod layout {
     }
 
     /// A string is its byte length as a `u64`, then the bytes.
+    /// The buffer grows with the bytes the file holds, never with the length it states.
     pub(super) fn read_string<R: Read>(r: &mut R) -> Result<String> {
-        let len = read_u64(r)? as usize;
-        let mut buf = vec![0u8; len];
-        r.read_exact(&mut buf)
+        let len = read_u64(r)?;
+        let mut buf = Vec::new();
+        r.take(len)
+            .read_to_end(&mut buf)
             .map_err(|e| Error(format!("gguf read: {e}")))?;
+        if buf.len() as u64 != len {
+            return Err(Error(format!(
+                "gguf read: a string of {len} bytes ends after {}",
+                buf.len()
+            )));
+        }
         String::from_utf8(buf).map_err(|e| Error(format!("gguf string: {e}")))
     }
 
@@ -139,8 +147,20 @@ pub mod layout {
     /// The payload begins at the first multiple of `alignment` at or after the
     /// directory's end, and each tensor at the first multiple at or after the
     /// previous one's end; the gaps between are zero padding.
+    /// `alignment` is a power of 2, as [`checked_alignment`] holds a read one to.
     pub fn align_up(offset: u64, alignment: u64) -> u64 {
         offset.next_multiple_of(alignment)
+    }
+
+    /// `alignment` when it is a power of 2, the only alignments the format allows.
+    pub fn checked_alignment(alignment: u64) -> Result<u64> {
+        if alignment.is_power_of_two() {
+            Ok(alignment)
+        } else {
+            Err(Error(format!(
+                "gguf: alignment {alignment} is not a power of 2"
+            )))
+        }
     }
 
     /// One tensor-directory entry, in file order:
@@ -182,23 +202,53 @@ pub mod layout {
 
         /// Read one descriptor: the tensor's name and the directory entry it
         /// describes, dimensions restored to row-major.
+        ///
+        /// The dimensions grow with the bytes the file holds.
+        /// A shape whose element count or byte size overflows is refused.
         pub fn decode<R: Read>(r: &mut R) -> Result<(String, TensorInfo)> {
             let name = read_string(r)?;
             let [n_dims] = read_scalars(r, &[Scalar::U32])?;
-            let mut dims = Vec::with_capacity(n_dims as usize);
+            let mut dims = Vec::new();
             for _ in 0..n_dims {
                 let [d] = read_scalars(r, &[Scalar::U64])?;
-                dims.push(d as usize);
+                let d = usize::try_from(d)
+                    .map_err(|_| Error(format!("gguf: tensor {name}: dimension {d} too large")))?;
+                dims.push(d);
             }
             flip_dim_order(&mut dims);
             let [dtype, offset] = read_scalars(r, &[Scalar::U32, Scalar::U64])?;
+            let ggml_dtype = GgmlDType::from_u32(dtype as u32)?;
+            let fits = dims
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d))
+                .and_then(|n| (n / ggml_dtype.block_size()).checked_mul(ggml_dtype.type_size()))
+                .and_then(|bytes| offset.checked_add(bytes as u64));
+            if fits.is_none() {
+                return Err(Error(format!(
+                    "gguf: tensor {name}: shape {dims:?} at offset {offset} overflows"
+                )));
+            }
             let info = TensorInfo {
-                ggml_dtype: GgmlDType::from_u32(dtype as u32)?,
+                ggml_dtype,
                 shape: dims.into(),
                 offset,
             };
             Ok((name, info))
         }
+    }
+}
+
+/// Refuses a tensor of `len` bytes at `start` that the file behind `r` does not hold,
+/// before anything is allocated for it.
+fn check_in_file<R: Seek>(r: &mut R, start: u64, len: usize) -> Result<()> {
+    let size = r
+        .seek(SeekFrom::End(0))
+        .map_err(|e| Error::msg(format!("gguf tensor seek: {e}")))?;
+    match start.checked_add(len as u64) {
+        Some(end) if end <= size => Ok(()),
+        _ => Err(Error::msg(format!(
+            "gguf tensor of {len} bytes at {start} is past the end of the file ({size} bytes)"
+        ))),
     }
 }
 
@@ -262,8 +312,12 @@ fn read_value<R: Read>(r: &mut R, vtype: u32) -> Result<Value> {
         value_type::STRING => Value::String(read_string(r)?),
         value_type::ARRAY => {
             let elem_type = read_u32(r)?;
-            let count = read_u64(r)? as usize;
-            let mut items = Vec::with_capacity(count.min(1 << 20));
+            if elem_type == value_type::ARRAY {
+                return Err(Error("gguf: an array of arrays is not a GGUF value".into()));
+            }
+            let count = read_u64(r)?;
+            // The list grows with the values the file holds, never with the count it states.
+            let mut items = Vec::new();
             for _ in 0..count {
                 items.push(read_value(r, elem_type)?);
             }
@@ -402,8 +456,12 @@ impl TensorInfo {
     ) -> Result<QTensor> {
         use std::io::SeekFrom;
         let n = self.size_in_bytes();
+        let start = tensor_data_offset
+            .checked_add(self.offset)
+            .ok_or_else(|| Error::msg("gguf tensor offset overflow"))?;
+        check_in_file(reader, start, n)?;
         reader
-            .seek(SeekFrom::Start(tensor_data_offset + self.offset))
+            .seek(SeekFrom::Start(start))
             .map_err(|e| Error::msg(format!("gguf tensor seek: {e}")))?;
         let mut raw = vec![0u8; n];
         reader
@@ -444,7 +502,10 @@ impl TensorInfo {
         owner: Option<&Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<QTensor> {
         let n = self.size_in_bytes();
-        let start = (tensor_data_offset + self.offset) as usize;
+        let start = tensor_data_offset
+            .checked_add(self.offset)
+            .and_then(|s| usize::try_from(s).ok())
+            .ok_or_else(|| Error::msg("gguf tensor offset overflow"))?;
         let end = start
             .checked_add(n)
             .ok_or_else(|| Error::msg("gguf tensor slice overflow"))?;
@@ -627,14 +688,25 @@ fn read_facts_from<R: Read + Seek>(r: &mut R) -> Result<HeaderFacts> {
         match t {
             value_type::STRING => {
                 let n = layout::read_u64(r)?;
-                r.seek(SeekFrom::Current(n as i64))
+                let n = i64::try_from(n)
+                    .map_err(|_| Error(format!("gguf: a string of {n} bytes overflows")))?;
+                r.seek(SeekFrom::Current(n))
                     .map_err(|e| Error(format!("gguf: {e}")))?;
             }
             value_type::ARRAY => {
                 let elem = layout::read_u32(r)?;
+                if elem == value_type::ARRAY {
+                    return Err(Error("gguf: an array of arrays is not a GGUF value".into()));
+                }
                 let count = layout::read_u64(r)?;
                 if let Some(n) = scalar_len(elem) {
-                    r.seek(SeekFrom::Current((n * count) as i64))
+                    let bytes = n
+                        .checked_mul(count)
+                        .and_then(|b| i64::try_from(b).ok())
+                        .ok_or_else(|| {
+                            Error(format!("gguf: an array of {count} values overflows"))
+                        })?;
+                    r.seek(SeekFrom::Current(bytes))
                         .map_err(|e| Error(format!("gguf: {e}")))?;
                 } else {
                     for _ in 0..count {
@@ -864,7 +936,7 @@ impl Content {
             if !name.starts_with(&prefix) {
                 continue;
             }
-            let start = (self.tensor_data_offset + info.offset) as usize;
+            let start = self.tensor_data_offset.saturating_add(info.offset) as usize;
             let a = start / page * page;
             let b = (start + info.size_in_bytes()).div_ceil(page) * page;
             let b = b.min(total);
@@ -887,23 +959,26 @@ impl Content {
         let magic = VersionedMagic::from_u32(version as u32)?;
         let (tensor_count, kv_count) = (tensor_count as usize, kv_count as usize);
 
-        let mut metadata = HashMap::with_capacity(kv_count);
+        // The maps grow with the entries the file holds, never with the counts it states.
+        let mut metadata = HashMap::new();
         for _ in 0..kv_count {
             let key = read_string(r)?;
             let vtype = read_u32(r)?;
             metadata.insert(key, read_value(r, vtype)?);
         }
 
-        let mut tensor_infos = HashMap::with_capacity(tensor_count);
+        let mut tensor_infos = HashMap::new();
         for _ in 0..tensor_count {
             let (name, info) = layout::TensorDescriptor::decode(r)?;
             tensor_infos.insert(name, info);
         }
 
-        let alignment = metadata
-            .get(layout::ALIGNMENT_KEY)
-            .and_then(|v| v.to_u64().ok())
-            .unwrap_or(layout::DEFAULT_ALIGNMENT);
+        let alignment = layout::checked_alignment(
+            metadata
+                .get(layout::ALIGNMENT_KEY)
+                .and_then(|v| v.to_u64().ok())
+                .unwrap_or(layout::DEFAULT_ALIGNMENT),
+        )?;
         let position = r
             .stream_position()
             .map_err(|e| Error(format!("gguf pos: {e}")))?;
@@ -947,7 +1022,12 @@ impl Content {
     /// zero-copy-view loaders' entry point).
     pub fn host_tensor<R: Read + Seek>(&self, r: &mut R, name: &str) -> Result<QHostTensor> {
         let info = self.info(name)?;
-        r.seek(SeekFrom::Start(self.tensor_data_offset + info.offset))
+        let start = self
+            .tensor_data_offset
+            .checked_add(info.offset)
+            .ok_or_else(|| Error::msg("gguf tensor offset overflow"))?;
+        check_in_file(r, start, info.size_in_bytes())?;
+        r.seek(SeekFrom::Start(start))
             .map_err(|e| Error(format!("gguf seek: {e}")))?;
         let mut data = AlignedBytes::zeroed(info.size_in_bytes());
         r.read_exact(data.as_mut_slice())
@@ -1114,5 +1194,136 @@ mod facts_tests {
         ]);
         let facts = read_facts_from(&mut std::io::Cursor::new(bytes)).expect("parses");
         assert!(!facts.pools);
+    }
+}
+
+#[cfg(test)]
+mod crafted_header_tests {
+    use super::*;
+
+    /// A GGUF v3 header with `tensors` directory entries and `kvs` metadata entries, then `rest`.
+    fn header(tensors: u64, kvs: u64, rest: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(layout::MAGIC.to_le_bytes());
+        b.extend(3u32.to_le_bytes());
+        b.extend(tensors.to_le_bytes());
+        b.extend(kvs.to_le_bytes());
+        b.extend(rest);
+        b
+    }
+
+    /// A metadata entry named `key` of type `vtype`, then `value`.
+    fn kv(key: &str, vtype: u32, value: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend((key.len() as u64).to_le_bytes());
+        b.extend(key.as_bytes());
+        b.extend(vtype.to_le_bytes());
+        b.extend(value);
+        b
+    }
+
+    /// A tensor directory entry of `dims`, innermost first, type F32 at offset 0.
+    fn tensor(dims: &[u64]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(1u64.to_le_bytes());
+        b.extend(b"t");
+        b.extend((dims.len() as u32).to_le_bytes());
+        for d in dims {
+            b.extend(d.to_le_bytes());
+        }
+        b.extend(0u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b
+    }
+
+    /// Each crafted header, a few bytes long, is an error from both readers.
+    /// None of them allocates what it states, recurses as deep as it states, or overflows.
+    #[test]
+    fn a_crafted_header_is_an_error() {
+        use layout::value_type::{ARRAY, STRING, U32};
+        let mut nested = Vec::new();
+        for _ in 0..100_000 {
+            nested.extend(ARRAY.to_le_bytes());
+            nested.extend(1u64.to_le_bytes());
+        }
+        let mut array_of_arrays = ARRAY.to_le_bytes().to_vec();
+        array_of_arrays.extend(1u64.to_le_bytes());
+        array_of_arrays.extend(nested);
+        let mut many_strings = STRING.to_le_bytes().to_vec();
+        many_strings.extend(u64::MAX.to_le_bytes());
+        let mut many_u32 = U32.to_le_bytes().to_vec();
+        many_u32.extend(u64::MAX.to_le_bytes());
+        // Each case, and whether the header walk of the catalogue also meets the fault.
+        // That walk reads the metadata only, so a fault of the tensor directory or of the
+        // alignment is the full reader's alone.
+        let crafted: Vec<(&str, Vec<u8>, bool)> = vec![
+            ("string length", header(0, 1, &u64::MAX.to_le_bytes()), true),
+            (
+                "string value",
+                header(0, 1, &kv("k", STRING, &u64::MAX.to_le_bytes())),
+                true,
+            ),
+            ("kv count", header(0, u64::MAX, &[]), true),
+            ("tensor count", header(u64::MAX, 0, &[]), false),
+            (
+                "array of arrays",
+                header(0, 1, &kv("k", ARRAY, &array_of_arrays)),
+                true,
+            ),
+            (
+                "array of strings",
+                header(0, 1, &kv("k", ARRAY, &many_strings)),
+                true,
+            ),
+            (
+                "array of numbers",
+                header(0, 1, &kv("k", ARRAY, &many_u32)),
+                true,
+            ),
+            (
+                "alignment 0",
+                header(0, 1, &kv(layout::ALIGNMENT_KEY, U32, &0u32.to_le_bytes())),
+                false,
+            ),
+            (
+                "alignment 3",
+                header(0, 1, &kv(layout::ALIGNMENT_KEY, U32, &3u32.to_le_bytes())),
+                false,
+            ),
+            (
+                "dimension count",
+                {
+                    let mut t = 1u64.to_le_bytes().to_vec();
+                    t.extend(b"t");
+                    t.extend(u32::MAX.to_le_bytes());
+                    header(1, 0, &t)
+                },
+                false,
+            ),
+            (
+                "shape product",
+                header(1, 0, &tensor(&[1 << 32, 1 << 32])),
+                false,
+            ),
+        ];
+        for (what, bytes, walk_fails) in crafted {
+            let read = Content::read(&mut std::io::Cursor::new(&bytes));
+            assert!(read.is_err(), "{what}: Content::read");
+            let facts = read_facts_from(&mut std::io::Cursor::new(&bytes));
+            if walk_fails {
+                assert!(facts.is_err(), "{what}: read_facts");
+            }
+        }
+    }
+
+    /// A directory entry whose tensor lies past the end of the file is refused before its bytes
+    /// are allocated.
+    #[test]
+    fn a_tensor_past_the_end_of_the_file_is_refused() {
+        let bytes = header(1, 0, &tensor(&[1 << 30, 1 << 20]));
+        let content = Content::read(&mut std::io::Cursor::new(&bytes)).unwrap();
+        let mut r = std::io::Cursor::new(&bytes);
+        assert!(content.host_tensor(&mut r, "t").is_err());
+        assert!(content.tensor(&mut r, "t", &Device::Cpu).is_err());
     }
 }

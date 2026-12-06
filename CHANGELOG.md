@@ -14,6 +14,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Models: refuse a GGUF header whose sizes, nesting or alignment the file cannot hold.
 - Cluster: open a pipeline wire port only in a cluster and on the API's address.
 - Experts: free the room of a prompt's work on a card that routed experts fill.
 - Placement: keep the out of memory notes of each model to that model.
