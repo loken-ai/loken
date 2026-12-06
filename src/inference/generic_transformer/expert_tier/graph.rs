@@ -25,11 +25,55 @@ fn check(what: &str, r: CUresult) -> Result<()> {
     }
 }
 
-/// `bytes` of page-locked memory the card addresses, zeroed: the host's pointer and the card's.
-pub(crate) fn mapped(dev: &Device, bytes: usize) -> Result<(*mut u8, u64)> {
-    dev.as_cuda_device()?
-        .0
-        .context()
+/// Page-locked host memory a card reads and writes through its own address.
+///
+/// Invariant: the memory is freed only once no work of the card can read it.
+/// Every kernel and every graph replay that addresses it runs on the card's stream.
+/// Drop waits for that stream, then frees the memory.
+/// A card that does not answer keeps the memory: it is leaked, never freed under the card.
+/// A graph that records its address holds it through `keep_while_recorded`, so the graph drops
+/// first.
+pub(crate) struct Mapped {
+    host: *mut u8,
+    device: u64,
+    stream: Arc<crate::tensor::gpu_runtime::driver::CudaStream>,
+}
+
+unsafe impl Send for Mapped {}
+unsafe impl Sync for Mapped {}
+
+impl Mapped {
+    /// The host's pointer.
+    pub(crate) fn host(&self) -> *mut u8 {
+        self.host
+    }
+
+    /// The card's address.
+    pub(crate) fn device(&self) -> u64 {
+        self.device
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        if let Err(e) = self.stream.synchronize() {
+            tracing::error!(
+                "card-mapped host memory left allocated: its card did not finish: {e:?}"
+            );
+            return;
+        }
+        // SAFETY: allocated by `mapped` and freed once, after its card's stream finished.
+        let r = unsafe { sys::cuMemFreeHost(self.host as *mut std::ffi::c_void) };
+        if r != CUresult::CUDA_SUCCESS {
+            tracing::error!("card-mapped host memory: free refused: {r:?}");
+        }
+    }
+}
+
+/// `bytes` of page-locked memory the card of `dev` addresses, zeroed.
+pub(crate) fn mapped(dev: &Device, bytes: usize) -> Result<Mapped> {
+    let cd = dev.as_cuda_device()?;
+    cd.0.context()
         .bind_to_thread()
         .map_err(|e| crate::tensor::Error::msg(format!("bind context: {e:?}")))?;
     let mut host = std::ptr::null_mut();
@@ -40,12 +84,17 @@ pub(crate) fn mapped(dev: &Device, bytes: usize) -> Result<(*mut u8, u64)> {
             sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE,
         )
     })?;
-    unsafe { std::ptr::write_bytes(host as *mut u8, 0, bytes) };
-    let mut device = 0;
+    // The memory is owned from here: an error below frees it.
+    let mut mem = Mapped {
+        host: host as *mut u8,
+        device: 0,
+        stream: cd.0.card_stream().clone(),
+    };
+    unsafe { std::ptr::write_bytes(mem.host, 0, bytes) };
     check("map", unsafe {
-        sys::cuMemHostGetDevicePointer_v2(&mut device, host, 0)
+        sys::cuMemHostGetDevicePointer_v2(&mut mem.device, host, 0)
     })?;
-    Ok((host as *mut u8, device))
+    Ok(mem)
 }
 
 /// The cache's table for the card: the slot each expert holds, or a negative number.
@@ -53,6 +102,8 @@ pub(super) struct SlotTable {
     host: *mut i32,
     device: u64,
     n: usize,
+    /// Owns the memory `host` and `device` address.
+    _mem: Mapped,
 }
 
 unsafe impl Send for SlotTable {}
@@ -60,11 +111,12 @@ unsafe impl Sync for SlotTable {}
 
 impl SlotTable {
     fn new(dev: &Device, slot_of: &[i32]) -> Result<Self> {
-        let (host, device) = mapped(dev, 4 * slot_of.len().max(1))?;
+        let mem = mapped(dev, 4 * slot_of.len().max(1))?;
         let table = Self {
-            host: host as *mut i32,
-            device,
+            host: mem.host() as *mut i32,
+            device: mem.device(),
             n: slot_of.len(),
+            _mem: mem,
         };
         for (e, &s) in slot_of.iter().enumerate() {
             table.set(e, s);
@@ -75,14 +127,6 @@ impl SlotTable {
     pub(super) fn set(&self, expert: usize, slot: i32) {
         debug_assert!(expert < self.n);
         unsafe { std::ptr::write_volatile(self.host.add(expert), slot) };
-    }
-}
-
-impl Drop for SlotTable {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = sys::cuMemFreeHost(self.host as *mut std::ffi::c_void);
-        }
     }
 }
 
@@ -103,6 +147,9 @@ pub(super) struct Mailbox {
     late_pairs: usize,
     late_experts: usize,
     late_weights: usize,
+    /// Owns the memory `host` and `device` address; dropped after `Mailbox::drop` raised the
+    /// abort word.
+    _mem: Mapped,
 }
 
 unsafe impl Send for Mailbox {}
@@ -153,10 +200,11 @@ impl Mailbox {
         let late_pairs = product + line(4 * hidden * products);
         let late_experts = late_pairs + line(4 * pairs);
         let late_weights = late_experts + line(4 * pairs);
-        let (host, device) = mapped(dev, late_weights + line(4 * pairs))?;
+        let mem = mapped(dev, late_weights + line(4 * pairs))?;
         Ok(Self {
-            host,
-            device,
+            host: mem.host(),
+            device: mem.device(),
+            _mem: mem,
             k,
             hidden,
             rows_max,
@@ -305,11 +353,11 @@ impl Mailbox {
     }
 }
 
+/// A card still waiting on the mailbox is released before its memory goes: the card's stream
+/// can then finish, which the memory's own drop waits for.
 impl Drop for Mailbox {
     fn drop(&mut self) {
-        unsafe {
-            let _ = sys::cuMemFreeHost(self.host as *mut std::ffi::c_void);
-        }
+        self.abort();
     }
 }
 
@@ -1013,8 +1061,12 @@ impl LayerTier {
             st.table
                 .as_ref()
                 .expect("a graph layer has its table")
-                .device
+                .clone()
         };
+        // A graph that records these launches holds the table and the mailbox they address.
+        crate::tensor::cuda::keep_while_recorded(table.clone());
+        crate::tensor::cuda::keep_while_recorded(g.mail.clone());
+        let table = table.device;
         unsafe {
             moe_cuda::tier_graph::plan(
                 address_of::<u32>(&ids)? as *const u32,
@@ -1121,6 +1173,8 @@ impl LayerTier {
         } = pending;
         let cd = dev.as_cuda_device()?;
         let stream = cd.0.stream().cu_stream() as i64;
+        // A graph that records these launches holds the mailbox they address.
+        crate::tensor::cuda::keep_while_recorded(g.mail.clone());
         let out = unsafe { cd.alloc::<f32>(rows * hidden) }?;
         unsafe {
             moe_cuda::tier_graph::wait(
@@ -2095,5 +2149,68 @@ impl Drop for TierWorker {
             let _ = h.join();
         }
         self.health.copies.stop();
+    }
+}
+
+#[cfg(test)]
+mod mapped_tests {
+    use super::*;
+
+    /// Page-locked memory a recorded copy writes to lives as long as the graph that recorded
+    /// it: a replay after every other holder dropped it still lands there, and the memory goes
+    /// with the graph.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+    fn mapped_memory_a_graph_recorded_lives_as_long_as_the_graph() {
+        use crate::tensor::gpu_runtime::driver::DevicePtr;
+        let cards = crate::tensor::gpu_runtime::driver::CudaContext::device_count()
+            .map_or(0, |n| n as usize);
+        for ordinal in 0..cards {
+            let dev = Device::new_cuda(ordinal).unwrap();
+            let cd = dev.as_cuda_device().unwrap();
+            let mem = Arc::new(mapped(&dev, 16).unwrap());
+            let weak = Arc::downgrade(&mem);
+            let host = mem.host();
+            let src = cd.0.stream().clone_htod(&[5u32; 4]).unwrap();
+            cd.0.stream().synchronize().unwrap();
+            let card = cd.0.card_stream().clone();
+            crate::tensor::cuda::begin_capture(
+                &card,
+                sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
+            )
+            .unwrap();
+            crate::tensor::cuda::keep_while_recorded(mem.clone());
+            let recording = cd.0.stream().clone();
+            let (from, _record) = src.device_ptr(&recording);
+            let r = unsafe {
+                sys::cuMemcpyDtoHAsync_v2(
+                    host as *mut std::ffi::c_void,
+                    from,
+                    16,
+                    recording.cu_stream(),
+                )
+            };
+            let graph = crate::tensor::cuda::end_capture(
+                &card,
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(r, CUresult::CUDA_SUCCESS, "card {ordinal}: recorded copy");
+
+            drop(mem);
+            let held = weak.upgrade().expect("the graph holds the memory");
+            graph.launch().unwrap();
+            card.synchronize().unwrap();
+            let words = unsafe { std::slice::from_raw_parts(held.host() as *const u32, 4) };
+            assert_eq!(words, [5; 4], "card {ordinal}: the replay's copy");
+            drop(held);
+
+            drop(graph);
+            assert!(
+                weak.upgrade().is_none(),
+                "card {ordinal}: freed with the graph"
+            );
+        }
     }
 }

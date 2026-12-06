@@ -214,6 +214,8 @@ enum DraftKind {
 struct Told {
     host: *mut u32,
     device: u64,
+    /// Owns the memory `host` and `device` address; a graph that records a write to it holds it.
+    mem: std::sync::Arc<super::expert_tier::Mapped>,
 }
 
 #[cfg(feature = "gpu")]
@@ -229,10 +231,11 @@ impl Told {
     const SEQ: usize = 2;
 
     fn new(dev: &Device) -> Result<Self> {
-        let (host, device) = super::expert_tier::mapped(dev, Self::WORDS * 4)?;
+        let mem = std::sync::Arc::new(super::expert_tier::mapped(dev, Self::WORDS * 4)?);
         Ok(Self {
-            host: host as *mut u32,
-            device,
+            host: mem.host() as *mut u32,
+            device: mem.device(),
+            mem,
         })
     }
 
@@ -240,18 +243,6 @@ impl Told {
         // SAFETY: the mapping holds `WORDS` words for as long as this lives; the card writes
         // them, so each read is a fresh one.
         unsafe { std::ptr::read_volatile(self.host.add(at)) }
-    }
-}
-
-#[cfg(feature = "gpu")]
-impl Drop for Told {
-    fn drop(&mut self) {
-        // SAFETY: allocated by `mapped` and freed once here.
-        unsafe {
-            let _ = crate::tensor::gpu_runtime::driver::sys::cuMemFreeHost(
-                self.host as *mut std::ffi::c_void,
-            );
-        }
     }
 }
 
@@ -860,7 +851,7 @@ impl GenericHeteroTransformer {
             .draft
             .as_mut()
             .ok_or_else(|| crate::tensor::Error::msg("this model has no draft head".to_string()))?;
-        let (emb, rows_in, hidden, ids, read, tok_ids, counter, told_device) = {
+        let (emb, rows_in, hidden, ids, read, tok_ids, counter, told_device, told_mem) = {
             let s = d
                 .step
                 .as_ref()
@@ -874,6 +865,7 @@ impl GenericHeteroTransformer {
                 s.tok_ids.clone(),
                 s.counter.clone(),
                 s.told.device,
+                s.told.mem.clone(),
             )
         };
         // The rows of the tokens, decoded on the card from its table where it has one.
@@ -938,6 +930,8 @@ impl GenericHeteroTransformer {
             .and_then(|d| d.step.as_ref())
             .map(|s| s.told.host)
             .ok_or_else(|| crate::tensor::Error::msg("the guess was not prepared"))?;
+        // A graph that records the writes below holds the words they land in.
+        crate::tensor::cuda::keep_while_recorded(told_mem);
         let tell_copy = |from: u64, word: usize| -> Result<()> {
             let r = unsafe {
                 crate::tensor::gpu_runtime::driver::sys::cuMemcpyDtoHAsync_v2(

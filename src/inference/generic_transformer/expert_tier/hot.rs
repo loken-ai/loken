@@ -506,7 +506,17 @@ impl HotLocks {
             .copied()
             .collect();
         let off = registering(|| {
-            gone.iter().for_each(|&r| unlock(r));
+            // A range is released only once no copy reads it: every tier's copies are waited
+            // for first.
+            // A card that does not answer keeps its ranges registered.
+            if !gone.is_empty() && self.tiers.iter().all(|(_, t)| t.settle_copies()) {
+                gone.iter().for_each(|&r| unlock(r));
+            } else if !gone.is_empty() {
+                tracing::error!(
+                    "hot experts: ranges left registered: a card did not finish its copies"
+                );
+                ranges.extend(gone.iter().copied());
+            }
             if st.off {
                 return true;
             }
@@ -545,8 +555,15 @@ impl HotLocks {
     }
 }
 
+/// Invariant: a registered range is released only once no copy reads it.
 impl Drop for HotLocks {
     fn drop(&mut self) {
+        if !self.tiers.iter().all(|(_, t)| t.settle_copies()) {
+            tracing::error!(
+                "hot experts: ranges left registered: a card did not finish its copies"
+            );
+            return;
+        }
         let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         st.ranges.iter().for_each(|&r| unlock(r));
     }

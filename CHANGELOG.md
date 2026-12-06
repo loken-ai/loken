@@ -15,6 +15,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Expert tier: free host memory a card reads only once the card has finished.
 - GPU: send each call to the runtime that made its stream, graph or memory.
 - CLI: use the server's model when -m is not given.
 - Audio: keep Stable Audio, EzAudio and ACE-Step weights in F32 at reference.

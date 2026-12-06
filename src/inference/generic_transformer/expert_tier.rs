@@ -89,8 +89,8 @@ mod exact;
 pub use exact::bench::{ExactPairs, HostPairs, Projection};
 mod graph;
 mod hot;
-pub(crate) use graph::mapped;
 pub use graph::TierWorker;
+pub(crate) use graph::{mapped, Mapped};
 pub use hot::{HotLocks, StepHold};
 
 /// The finest sleep a thread gets: the timer slack the kernel grants its timers, by which a
@@ -269,8 +269,13 @@ pub struct LayerTier {
 /// What one decoded token moves between the card and the host, in page-locked memory and in
 /// buffers on the card that stay where they are: the copies are asynchronous and the token waits
 /// once, for the last of those that come back.
+///
+/// Invariant: the page-locked block is freed only once no copy of the card can read it.
+/// Every copy of the block runs on `stream`, which drop waits for before the free.
 struct Scratch {
     pinned: *mut u8,
+    /// The card's stream, which runs every copy from and to `pinned`.
+    stream: Arc<crate::tensor::gpu_runtime::driver::CudaStream>,
     /// Floats of the hidden row, and the routed experts per token, that the buffers are sized for.
     hidden: usize,
     k: usize,
@@ -306,11 +311,11 @@ struct Pinned<'a> {
 
 impl Scratch {
     fn new(dev: &Device, hidden: usize, k: usize) -> Result<Self> {
-        dev.as_cuda_device()?
-            .0
-            .context()
+        let cd = dev.as_cuda_device()?;
+        cd.0.context()
             .bind_to_thread()
             .map_err(|e| crate::tensor::Error::msg(format!("bind context: {e:?}")))?;
+        let stream = cd.0.card_stream().clone();
         let bytes = 4 * (2 * hidden + 6 * k);
         let pinned = unsafe { crate::tensor::gpu_runtime::driver::result::malloc_host(bytes, 0) }
             .map_err(|e| crate::tensor::Error::msg(format!("pinned scratch: {e}")))?
@@ -318,6 +323,7 @@ impl Scratch {
         let host = Device::Cpu;
         Ok(Self {
             pinned,
+            stream,
             hidden,
             k,
             slots: Tensor::from_vec(vec![0u32; k], (k,), &host)?.to_device(dev)?,
@@ -355,6 +361,22 @@ impl Scratch {
     }
 }
 
+impl LayerTier {
+    /// Waits for every stream that copies from this layer's host memory: the layer's copy
+    /// stream, its stager's and the card's.
+    /// False when one of them reports an error: its copies may still read.
+    pub(super) fn settle_copies(&self) -> bool {
+        let Ok(cd) = self.dev.as_cuda_device() else {
+            return true;
+        };
+        let mut streams = vec![&self.copy, cd.0.card_stream()];
+        if let Some(stage) = self.stage.as_ref() {
+            streams.push(&stage.stager.copy);
+        }
+        streams.into_iter().all(|s| s.synchronize().is_ok())
+    }
+}
+
 /// An event that keeps the time it was reached at.
 fn timed_event(dev: &Device) -> Result<crate::tensor::gpu_runtime::driver::CudaEvent> {
     dev.as_cuda_device()?
@@ -368,6 +390,12 @@ fn timed_event(dev: &Device) -> Result<crate::tensor::gpu_runtime::driver::CudaE
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if let Err(e) = self.stream.synchronize() {
+            tracing::error!(
+                "expert tier: pinned scratch left allocated: its card did not finish: {e:?}"
+            );
+            return;
+        }
         unsafe {
             crate::tensor::gpu_runtime::driver::result::free_host(
                 self.pinned as *mut std::ffi::c_void,
@@ -4462,8 +4490,20 @@ impl Stage {
     }
 }
 
+/// Invariant: the page-locked ranges are released only once no copy reads them.
+/// Every copy from them runs on the stager's copy stream, which drop waits for first.
+/// A card that does not answer keeps them registered.
 impl Drop for Stage {
     fn drop(&mut self) {
+        if self.pinned.iter().all(Option::is_none) {
+            return;
+        }
+        if let Err(e) = self.stager.copy.synchronize() {
+            tracing::error!(
+                "expert tier: page-locked ranges left registered: the card did not finish: {e:?}"
+            );
+            return;
+        }
         for r in self.pinned.iter().flatten() {
             unsafe {
                 crate::tensor::gpu_runtime::driver::sys::cuMemHostUnregister(
