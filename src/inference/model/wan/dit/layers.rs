@@ -522,13 +522,24 @@ impl WanDit {
         // `[tokens, dim]` F32 buffers (hidden/residual/q/k/v/attn-out/ffn) plus the
         // tiled-attention scores `[tile, tokens, heads]` x2 (scores + softmax). The
         // activation demand is each card's reserve; the blocks are what the plan divides.
+        //
+        // The stem - the patch, text and time embeddings and the head - is built whole on
+        // the card of the first block, so the plan holds it there beside that card's blocks.
+        use crate::inference::place::ladder::load_with_stem;
+        let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let stem_bytes: u64 = ld
+            .byte_sizes()
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with("blocks."))
+            .map(|(_, bytes)| bytes as u64)
+            .sum();
         let demand = crate::inference::place::ladder::Demand {
             layers: n_layers,
-            block_bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+            block_bytes: file_bytes.saturating_sub(stem_bytes),
             runtime_reserve: dit_activation_bytes(clip_tokens, dim, n_heads),
             ..Default::default()
         };
-        let dit = crate::inference::place::ladder::load("Wan DiT", &demand, |plan| {
+        let dit = load_with_stem("Wan DiT", &demand, stem_bytes, |plan| {
             let layer_devices = crate::inference::place::ladder::layer_devices(plan, n_layers);
             // The stem and head are not blocks; they live on the first card the plan uses.
             let device = crate::inference::place::ladder::primary_device(plan);

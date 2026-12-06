@@ -1361,6 +1361,29 @@ pub fn load<T, E: std::fmt::Display + Refusal>(
     load_on(what, demand, &cards(0), build)
 }
 
+/// [`load`] for a component whose stem is built on the card its first block runs on.
+///
+/// The stem is `stem_bytes` outside `demand.block_bytes`.
+/// The first plan holds it beside the blocks on that card, with the reserve kept free.
+pub fn load_with_stem<T, E: std::fmt::Display + Refusal>(
+    what: &str,
+    demand: &Demand,
+    stem_bytes: u64,
+    build: impl FnMut(&HeteroPlan) -> Result<T, E>,
+) -> Result<T, E> {
+    let cards = cards(0);
+    let first_plan = demand.plan_with_stem(&cards, stem_bytes, demand.runtime_reserve);
+    load_planned(
+        what,
+        first_plan,
+        demand,
+        &cards,
+        &[],
+        scoped_cancelled,
+        build,
+    )
+}
+
 /// Build `what` through the ladder on `cards`, as [`cards`] read them for its demand.
 /// A cancelled load stops.
 pub fn load_on<T, E: std::fmt::Display + Refusal>(

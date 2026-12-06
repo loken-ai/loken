@@ -15,6 +15,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Video: count the Wan DiT's embeddings and head on the card of its first block.
 - Images: keep room on the card for the SDXL VAE encode as well as its decode.
 - Placement: count the memory a card's driver keeps and this process's context as used.
 - Calibration: resume a calibration that gave way to a request already gone.
