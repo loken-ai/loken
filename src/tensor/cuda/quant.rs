@@ -1144,7 +1144,7 @@ pub fn gpu_quant_linear_tiled(
     // From the page-locked copy a layer's read-ahead made, where it made one: the mapping's
     // pages are then not in memory. Every upload below completes before its download returns,
     // and the slab is refilled only two layers on.
-    let staged = staged_weight(blocks.as_ptr() as usize, blocks.len()).map(|at| {
+    let staged = staged_weight(blocks.as_ptr() as usize, blocks.len(), dev.stream()).map(|at| {
         // Safety: the slab holds `blocks.len()` bytes of this weight at `at` until its refill.
         unsafe { std::slice::from_raw_parts(at as *const u8, blocks.len()) }
     });
@@ -1382,7 +1382,7 @@ pub(super) fn release_host_buffers(ordinal: usize, ctx: usize) -> bool {
         if g.ptr == 0 || (g.ctx != 0 && g.ctx != ctx) {
             continue;
         }
-        if g.active > 0 {
+        if g.active > 0 || !g.settle() {
             clean = false;
             continue;
         }
@@ -1442,6 +1442,21 @@ struct SlabInner {
     entries: std::collections::BTreeMap<usize, (usize, usize, bool)>,
     /// Reader threads still running on this slab.
     active: usize,
+    /// The streams whose copies read the slab since its fill: the slab's memory is written
+    /// again or freed only once they are done.
+    copiers: Vec<std::sync::Arc<crate::tensor::gpu_runtime::driver::CudaStream>>,
+}
+
+impl SlabInner {
+    /// Waits for every copy that reads the slab.
+    /// False when a stream reports an error: its copies may still read, and the memory stays.
+    fn settle(&mut self) -> bool {
+        let done = self.copiers.iter().all(|s| s.synchronize().is_ok());
+        if done {
+            self.copiers.clear();
+        }
+        done
+    }
 }
 
 struct Slab {
@@ -1460,6 +1475,7 @@ impl Slab {
                 generation: 0,
                 entries: Default::default(),
                 active: 0,
+                copiers: Vec::new(),
             }),
             cv: std::sync::Condvar::new(),
         }
@@ -1472,12 +1488,25 @@ impl Slab {
     }
 
     /// The page-locked address of the weight at `addr`, `len` bytes, once this slab has read it
-    /// in; waits for a read that has begun. `None` when no span of this slab covers it.
-    fn staged(&self, addr: usize, len: usize) -> Option<usize> {
+    /// in, for a copy on `copier`; waits for a read that has begun. `None` when no span of this
+    /// slab covers it. A read on the host alone names no copier.
+    fn staged(
+        &self,
+        addr: usize,
+        len: usize,
+        copier: Option<&std::sync::Arc<crate::tensor::gpu_runtime::driver::CudaStream>>,
+    ) -> Option<usize> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             match slab_entry(&g, addr, len) {
-                Some((at, true)) => return Some(g.ptr + at),
+                Some((at, true)) => {
+                    if let Some(copier) = copier {
+                        if !g.copiers.iter().any(|c| std::sync::Arc::ptr_eq(c, copier)) {
+                            g.copiers.push(copier.clone());
+                        }
+                    }
+                    return Some(g.ptr + at);
+                }
                 Some((_, false)) => {
                     g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
@@ -1629,6 +1658,10 @@ fn fill_slab(slab: &'static Slab, spans: Vec<(usize, usize)>, readers: usize) ->
             while g.active > 0 {
                 g = slab.cv.wait(g).unwrap_or_else(|e| e.into_inner());
             }
+            // The slab is written again or freed only once no copy reads it.
+            if !g.settle() {
+                return false;
+            }
             if g.cap < taken {
                 // Grown with headroom up to the budget: the layers' fills differ by a few
                 // experts, and a page-locked allocation costs far more than the copies it serves.
@@ -1716,11 +1749,17 @@ fn fill_slab(slab: &'static Slab, spans: Vec<(usize, usize)>, readers: usize) ->
     }
 }
 
-/// The page-locked address of the weight at `addr`, `len` bytes, once a slab has read it in;
-/// waits for a read that has begun. `None` when no slab holds it.
-fn staged_weight(addr: usize, len: usize) -> Option<usize> {
+/// The page-locked address of the weight at `addr`, `len` bytes, once a slab has read it in,
+/// for a copy on `copier`; waits for a read that has begun. `None` when no slab holds it.
+fn staged_weight(
+    addr: usize,
+    len: usize,
+    copier: &std::sync::Arc<crate::tensor::gpu_runtime::driver::CudaStream>,
+) -> Option<usize> {
     let started = std::time::Instant::now();
-    let found = slabs().iter().find_map(|slab| slab.staged(addr, len));
+    let found = slabs()
+        .iter()
+        .find_map(|slab| slab.staged(addr, len, Some(copier)));
     if found.is_some() {
         crate::inference::stage_prof::prof_record("slab wait", started.elapsed().as_nanos() as u64);
     }
@@ -1766,7 +1805,7 @@ impl<'a> Staging<'a> {
 
     fn upload_inner(&mut self, dev: &CudaDevice, bytes: &[u8]) -> Result<CudaSlice<u8>> {
         // Already in page-locked memory, read ahead: sent from there.
-        if let Some(src) = staged_weight(bytes.as_ptr() as usize, bytes.len()) {
+        if let Some(src) = staged_weight(bytes.as_ptr() as usize, bytes.len(), &self.copy) {
             return self.send(dev, src as *const std::ffi::c_void, bytes.len());
         }
         let pin = {
@@ -5338,13 +5377,13 @@ mod iq2_xxs_gpu_tests {
             "the slab took nothing"
         );
         let at = slab
-            .staged(base + page + 100, 1000)
+            .staged(base + page + 100, 1000, None)
             .expect("a weight inside the first span");
         // Safety: the slab holds the span the weight lies in until its refill.
         let got = unsafe { std::slice::from_raw_parts(at as *const u8, 1000) };
         assert_eq!(got, &bytes[page + 100..page + 1100]);
         let at = slab
-            .staged(base + 5 * page, page)
+            .staged(base + 5 * page, page, None)
             .expect("the second span whole");
         let got = unsafe { std::slice::from_raw_parts(at as *const u8, page) };
         assert_eq!(got, &bytes[5 * page..6 * page]);
@@ -5357,12 +5396,43 @@ mod iq2_xxs_gpu_tests {
             "a weight past the end of a span"
         );
         assert!(!slab.holds(base, page), "a weight before the first span");
+        // A copy from the slab names its stream, which the slab waits for before it is written
+        // again or freed.
+        let copier = dev.stream().clone();
+        let at = slab
+            .staged(base + 5 * page, page, Some(&copier))
+            .expect("the second span whole");
+        let mut dst = unsafe { copier.alloc::<u8>(page) }.unwrap();
+        {
+            use crate::tensor::gpu_runtime::driver::DevicePtrMut;
+            let (d, _record) = dst.device_ptr_mut(&copier);
+            let r = unsafe {
+                crate::tensor::gpu_runtime::driver::sys::cuMemcpyHtoDAsync_v2(
+                    d,
+                    at as *const std::ffi::c_void,
+                    page,
+                    copier.cu_stream(),
+                )
+            };
+            assert_eq!(
+                r,
+                crate::tensor::gpu_runtime::driver::sys::CUresult::CUDA_SUCCESS
+            );
+        }
+        {
+            let mut g = slab.inner.lock().unwrap();
+            assert_eq!(g.copiers.len(), 1, "the copy's stream is named");
+            assert!(g.settle(), "the copy is waited for");
+            assert!(g.copiers.is_empty());
+        }
+        assert_eq!(copier.clone_dtoh(&dst).unwrap(), &bytes[5 * page..6 * page]);
         // The readers are done once every span has arrived; the slab's memory goes back.
         {
             let mut g = slab.inner.lock().unwrap();
             while g.active > 0 {
                 g = slab.cv.wait(g).unwrap();
             }
+            assert!(g.settle());
             let _ = unsafe {
                 crate::tensor::gpu_runtime::driver::result::free_host(
                     g.ptr as *mut std::ffi::c_void,
