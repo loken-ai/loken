@@ -179,6 +179,22 @@ impl SdxlVae {
     }
 }
 
+/// Bytes the VAE takes on its device for a `height` x `width` image.
+///
+/// They are its F32 weights, read from the checkpoint header, and the larger of its
+/// encode and decode peaks at that size.
+pub fn placed_bytes(checkpoint: &str, height: usize, width: usize) -> u64 {
+    use crate::inference::place::runtime_demand::{vae_decode_bytes, vae_encode_bytes};
+    let weights = super::pipeline::component_bytes(
+        checkpoint,
+        CHECKPOINT_PREFIX,
+        crate::tensor::DType::F32.size_in_bytes() as u64,
+    );
+    // The decoder's last stage carries the first block's width at full resolution.
+    let decoder_width = sdxl_vae_config().block_out_channels[0];
+    weights + vae_encode_bytes(height, width).max(vae_decode_bytes(height, width, decoder_width))
+}
+
 /// Load the VAE out of an SDXL single-file checkpoint.
 ///
 /// `dtype` is the load dtype for the conv weights; the checkpoint stores them F32.
@@ -325,18 +341,20 @@ mod tests {
             })
             .expect("an SDXL .safetensors");
         let src = crate::test_reference("sdxl", "vae_input.png");
-
-        // Fastest probed GPU, CPU when there is none - never a fixed device.
-        let dev = crate::inference::place::vram_manager::probe(0)
-            .into_iter()
-            .next()
-            .map(|(_, _, d)| d)
-            .unwrap_or(Device::Cpu);
-        let vae = load(ckpt.to_str().unwrap(), &dev, crate::tensor::DType::F32)
-            .expect("VAE load (a name-mapping gap surfaces here)");
-
         let img = image::open(&src).expect("test image").to_rgb8();
         let (w, h) = (img.width() as usize, img.height() as usize);
+
+        // The route places the VAE with the room its encode and decode take at this
+        // size: on the fastest card that holds it, else on the host.
+        let ckpt = ckpt.to_str().unwrap();
+        let vae = crate::inference::place::ladder::load_whole(
+            "SDXL VAE",
+            placed_bytes(ckpt, h, w),
+            0,
+            |dev| load(ckpt, dev, crate::tensor::DType::F32),
+        )
+        .expect("VAE load (a name-mapping gap surfaces here)");
+
         // [1, 3, h, w] in [-1, 1], the autoencoder's input convention.
         let mut v = vec![0f32; 3 * h * w];
         for y in 0..h {

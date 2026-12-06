@@ -54,11 +54,9 @@ pub struct SdxlPipeline {
 }
 
 /// Architecture of this family, used to DERIVE what a render needs rather than to
-/// state it: the VAE reduces space by 8 and its last decode stage carries 128
-/// channels at full output resolution; the transformer blocks are built at a
+/// state it: the VAE reduces space by 8; the transformer blocks are built at a
 /// feed-forward ratio of 4; the text towers see a 77-token window.
 const VAE_STRIDE: usize = 8;
-const VAE_DECODER_WIDTH: usize = 128;
 const UNET_MLP_RATIO: f64 = 4.0;
 const CLIP_CONTEXT_TOKENS: usize = 77;
 /// Both text towers live under one wrapper in a single-file checkpoint.
@@ -165,7 +163,7 @@ fn sample_rows(
 /// facts about ONE checkpoint, and this family is a family of checkpoints: a fine-tune
 /// that widens a block makes them quietly wrong, in the direction that under-reserves.
 /// The file is open at this point anyway, and it knows.
-fn component_bytes(checkpoint: &str, prefix: &str, elem: u64) -> u64 {
+pub(super) fn component_bytes(checkpoint: &str, prefix: &str, elem: u64) -> u64 {
     let Some(obj) = header(checkpoint) else {
         return 0;
     };
@@ -322,17 +320,10 @@ impl SdxlPipeline {
         .map_err(to_tensor)?;
 
         // The VAE stays F32 - its decode is short and its convolutions are the part
-        // most visible in the output - and it is placed against its DECODE peak, not
-        // its weights: the widest full-resolution feature map plus its 3x3 im2col.
-        let vae_bytes = component_bytes(
-            checkpoint,
-            crate::inference::model::sdxl::vae::CHECKPOINT_PREFIX,
-            4,
-        ) + crate::inference::place::runtime_demand::vae_decode_bytes(
-            geom.height,
-            geom.width,
-            VAE_DECODER_WIDTH,
-        );
+        // most visible in the output - and it is placed against its weights and the
+        // larger of its encode and decode peaks at the render's size.
+        let vae_bytes =
+            crate::inference::model::sdxl::vae::placed_bytes(checkpoint, geom.height, geom.width);
         let (vae, _) = crate::inference::place::ladder::load_whole_on(
             "SDXL VAE",
             vae_bytes,
