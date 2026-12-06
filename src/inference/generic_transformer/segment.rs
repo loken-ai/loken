@@ -382,7 +382,7 @@ mod tests {
     /// for a prefill chunk and the decode steps after it.
     #[test]
     fn shares_loaded_alone_run_as_the_whole_model_does() {
-        let path = tiny_model::write("share", LAYERS);
+        let path = tiny_model::write("segment-share", LAYERS);
         let mut whole = tiny_model::load(&path, LAYERS);
         let mut first = share(&path, 0, 1);
         let mut middle = share(&path, 1, 2);
@@ -401,7 +401,7 @@ mod tests {
     /// A model loaded whole and narrowed to a share is the share loaded alone.
     #[test]
     fn a_narrowed_model_runs_as_the_whole_model_does() {
-        let path = tiny_model::write("narrow", LAYERS);
+        let path = tiny_model::write("segment-narrow", LAYERS);
         let mut whole = tiny_model::load(&path, LAYERS);
         let mut head = tiny_model::load(&path, LAYERS);
         head.narrow_to_layers(0, 2).unwrap();
@@ -468,7 +468,7 @@ mod tests {
     /// A model without n-gram features allows every cut.
     #[test]
     fn cut_allowed_allows_every_position_without_ngram() {
-        let path = tiny_model::write("cuts", LAYERS);
+        let path = tiny_model::write("cuts-ngram", LAYERS);
         let m = tiny_model::load(&path, LAYERS);
         for at in 0..LAYERS {
             assert!(m.cut_allowed(at), "cut at {at} allowed");
@@ -479,7 +479,7 @@ mod tests {
     /// A model without shared KV allows every cut.
     #[test]
     fn cut_allowed_allows_every_cut_without_shared_kv() {
-        let path = tiny_model::write("cuts", LAYERS);
+        let path = tiny_model::write("cuts-shared-kv", LAYERS);
         let m = tiny_model::load(&path, LAYERS);
         assert_eq!(m.config.shared_kv_layers, 0);
         for at in 0..LAYERS {

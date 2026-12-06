@@ -1753,6 +1753,8 @@ fn write_gptq(dir: &std::path::Path, twin: &std::path::Path, case: GptqCase) {
 /// projection as the reference's dequantised weights, and gives the logits its float twin gives.
 fn gptq_matches_its_twin(tag: &str, case: GptqCase) {
     use crate::inference::load::awq_loader as awql;
+    // Both loads run at the default level: no test sets another level until they end.
+    let _level = super::LEVEL_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let (dir, twin) = (scratch(tag), scratch(&format!("{tag}_twin")));
     write_gptq(&dir, &twin, case);
     let path = dir.to_string_lossy().to_string();

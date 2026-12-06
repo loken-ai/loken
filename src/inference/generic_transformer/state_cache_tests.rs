@@ -274,11 +274,20 @@ pub(super) struct Fixture {
     dir: std::path::PathBuf,
     file: std::path::PathBuf,
     _serial: std::sync::MutexGuard<'static, ()>,
+    /// Keeps the level of the next loads at the default while the fixture lives.
+    _level: std::sync::RwLockWriteGuard<'static, ()>,
 }
 
 impl Fixture {
+    /// A fixture whose models all load at the default level.
+    /// Another test cannot set a level of its own until the fixture drops.
+    /// A level an earlier load left set does not apply.
     pub(super) fn new(tag: &str) -> Self {
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let level = super::LEVEL_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        let default = crate::inference::engine::llm_engine::Fidelity::default();
+        super::set_float_weights(default.float_weights());
+        super::set_narrows(default.narrows());
         let dir = scratch_dir(tag);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("hybrid.gguf");
@@ -287,6 +296,7 @@ impl Fixture {
             dir,
             file,
             _serial: serial,
+            _level: level,
         }
     }
     fn store_dir(&self) -> std::path::PathBuf {
