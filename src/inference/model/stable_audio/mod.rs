@@ -1472,6 +1472,15 @@ mod forward_determinism {
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
             .try_init();
+        // The renders keep the pipeline resident, as a server keeps it between requests.
+        // The test unloads it on its way out, as the server's unload does, even on a failure.
+        struct Unload;
+        impl Drop for Unload {
+            fn drop(&mut self) {
+                unload_resident();
+            }
+        }
+        let _unload = Unload;
         let mut seen = std::collections::HashSet::new();
         for _ in 0..4 {
             let (pcm, _rate) = render(
