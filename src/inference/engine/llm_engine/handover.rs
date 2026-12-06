@@ -209,42 +209,37 @@ pub(super) fn pull_prompt_from_peer(
     crate::request_metrics::note_prefill(0, total).ok()?;
     let started = std::time::Instant::now();
     // A long prompt takes the peer as long as it takes: the request has no deadline of its own.
-    let reply = reqwest::blocking::Client::builder()
-        .timeout(None)
-        .build()
-        .map_err(crate::distributed::cluster_auth::SendError::from)
-        .and_then(|client| {
-            crate::distributed::cluster_auth::send_blocking(
-                client
-                    .post(format!(
-                        "{}/api/cluster/prefill",
-                        peer.trim_end_matches('/')
-                    ))
-                    .header(
-                        reqwest::header::ACCEPT,
-                        format!("{}, application/octet-stream", prefill_stream::MEDIA_TYPE),
-                    )
-                    .json(&serde_json::json!({ "model": model_name, "prompt": prompt })),
+    // The call ends once the membership detector marks the peer dead.
+    let reply = crate::distributed::cluster_auth::send_blocking(
+        reqwest::Client::new()
+            .post(format!(
+                "{}/api/cluster/prefill",
+                peer.trim_end_matches('/')
+            ))
+            .header(
+                reqwest::header::ACCEPT,
+                format!("{}, application/octet-stream", prefill_stream::MEDIA_TYPE),
             )
+            .json(&serde_json::json!({ "model": model_name, "prompt": prompt })),
+    )
+    .and_then(|r| r.error_for_status().map_err(Into::into))
+    .map_err(|e| e.to_string())
+    .and_then(|r| {
+        let streamed = r
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(prefill_stream::accepted);
+        if !streamed {
+            // A peer without the streamed answer sends the handover alone.
+            return r.bytes().map(|b| b.to_vec()).map_err(|e| e.to_string());
+        }
+        // The tokens the peer has left to read are the ones this request has left.
+        prefill_stream::read(std::io::BufReader::new(r), |done, of| {
+            let left = of.saturating_sub(done) as usize;
+            crate::request_metrics::relay_prefill(total.saturating_sub(left), total);
         })
-        .and_then(|r| r.error_for_status().map_err(Into::into))
-        .map_err(|e| e.to_string())
-        .and_then(|r| {
-            let streamed = r
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(prefill_stream::accepted);
-            if !streamed {
-                // A peer without the streamed answer sends the handover alone.
-                return r.bytes().map(|b| b.to_vec()).map_err(|e| e.to_string());
-            }
-            // The tokens the peer has left to read are the ones this request has left.
-            prefill_stream::read(std::io::BufReader::new(r), |done, of| {
-                let left = of.saturating_sub(done) as usize;
-                crate::request_metrics::relay_prefill(total.saturating_sub(left), total);
-            })
-        });
+    });
     let bytes = match reply {
         Ok(b) => b,
         Err(e) => {

@@ -14,6 +14,7 @@
 //! [`super::cluster_link`] opens the encrypted links.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -338,21 +339,6 @@ impl ClusterAuth {
             req.headers_mut().insert(HEADER, v);
         }
     }
-
-    /// [`Self::sign_request`] for a blocking request.
-    pub fn sign_blocking(&self, req: &mut reqwest::blocking::Request) {
-        let body = req.body().and_then(|b| b.as_bytes()).unwrap_or_default();
-        let value = self.sign_call(
-            req.method().as_str(),
-            &path_and_query(req.url()),
-            forwarded_of(req.headers()),
-            body,
-            wall_ms(),
-        );
-        if let Ok(v) = reqwest::header::HeaderValue::from_str(&value) {
-            req.headers_mut().insert(HEADER, v);
-        }
-    }
 }
 
 fn forwarded_of(headers: &reqwest::header::HeaderMap) -> &str {
@@ -369,6 +355,8 @@ pub enum SendError {
     Request(reqwest::Error),
     /// The encrypted link failed.
     Link(io::Error),
+    /// The membership detector marked the peer dead during the call.
+    Gone(io::Error),
 }
 
 impl std::fmt::Display for SendError {
@@ -376,6 +364,7 @@ impl std::fmt::Display for SendError {
         match self {
             SendError::Request(e) => e.fmt(f),
             SendError::Link(e) => write!(f, "encrypted cluster link: {e}"),
+            SendError::Gone(e) => e.fmt(f),
         }
     }
 }
@@ -395,40 +384,77 @@ pub async fn send(builder: reqwest::RequestBuilder) -> Result<reqwest::Response,
 }
 
 /// Send `builder`, signed and encrypted with `auth` when there is one.
+/// The call and its answer's body end once the membership detector marks the peer dead.
 pub async fn send_with(
     builder: reqwest::RequestBuilder,
     auth: Option<&ClusterAuth>,
 ) -> Result<reqwest::Response, SendError> {
-    let (client, request) = builder.build_split();
-    let mut request = request?;
-    let Some(auth) = auth else {
-        return Ok(client.execute(request).await?);
-    };
-    auth.sign_request(&mut request);
-    cluster_link::execute(auth, request)
-        .await
-        .map_err(SendError::Link)
+    send_watching(builder, auth, super::peer_watch::until_gone).await
 }
 
-/// [`send`] for a blocking request.
-pub fn send_blocking(
-    builder: reqwest::blocking::RequestBuilder,
-) -> Result<reqwest::blocking::Response, SendError> {
+/// [`send_with`], the call and its answer's body ending once what `watch` gives for the URL
+/// of the call resolves.
+pub async fn send_watching(
+    builder: reqwest::RequestBuilder,
+    auth: Option<&ClusterAuth>,
+    watch: impl FnOnce(&str) -> Option<super::peer_watch::Gone>,
+) -> Result<reqwest::Response, SendError> {
     let (client, request) = builder.build_split();
     let mut request = request?;
-    let Some(auth) = current() else {
-        return Ok(client.execute(request)?);
+    let url = request.url().to_string();
+    let gone = watch(&url);
+    let exchange = async {
+        let Some(auth) = auth else {
+            return Ok(client.execute(request).await?);
+        };
+        auth.sign_request(&mut request);
+        cluster_link::execute(auth, request)
+            .await
+            .map_err(SendError::Link)
     };
-    auth.sign_blocking(&mut request);
-    let mut sealed = reqwest::Request::new(request.method().clone(), request.url().clone());
-    *sealed.headers_mut() = request.headers().clone();
-    *sealed.timeout_mut() = request.timeout().copied();
-    if let Some(body) = request.body().and_then(|b| b.as_bytes()) {
-        *sealed.body_mut() = Some(reqwest::Body::from(body.to_vec()));
-    }
-    let answer = futures::executor::block_on(cluster_link::execute(&auth, sealed))
-        .map_err(SendError::Link)?;
+    let Some(mut gone) = gone else {
+        return exchange.await;
+    };
+    let answer = tokio::select! {
+        answer = exchange => answer?,
+        () = &mut gone => return Err(SendError::Gone(super::peer_watch::gone_error(&url))),
+    };
+    Ok(super::peer_watch::watch_body(answer, gone))
+}
+
+/// [`send`] for a caller on a blocking thread.
+/// The call runs on the runtime of the cluster links.
+/// It and its answer's body end once the membership detector marks the peer dead.
+pub fn send_blocking(
+    builder: reqwest::RequestBuilder,
+) -> Result<reqwest::blocking::Response, SendError> {
+    blocking_answer(send(builder))
+}
+
+/// The answer of `call`, run on the runtime of the cluster links, for a blocking reader.
+/// A task on that runtime reads the body and hands each chunk to the reader.
+pub fn blocking_answer(
+    call: impl Future<Output = Result<reqwest::Response, SendError>> + Send + 'static,
+) -> Result<reqwest::blocking::Response, SendError> {
+    use futures::StreamExt;
+    let answer = futures::executor::block_on(cluster_link::runtime().spawn(call))
+        .map_err(|e| SendError::Link(io::Error::other(e)))??;
     let answer: axum::http::Response<reqwest::Body> = answer.into();
+    let (parts, body) = answer.into_parts();
+    let mut chunks = reqwest::Response::from(axum::http::Response::new(body)).bytes_stream();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, reqwest::Error>>(1);
+    cluster_link::runtime().spawn(async move {
+        while let Some(chunk) = chunks.next().await {
+            let failed = chunk.is_err();
+            if tx.send(chunk).await.is_err() || failed {
+                return;
+            }
+        }
+    });
+    let read = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    });
+    let answer = axum::http::Response::from_parts(parts, reqwest::Body::wrap_stream(read));
     Ok(reqwest::blocking::Response::from(answer))
 }
 

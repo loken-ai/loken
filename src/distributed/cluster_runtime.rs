@@ -273,6 +273,8 @@ pub fn spawn_gossip(
 ) {
     let interval = Duration::from_millis(cluster.config.gossip_interval_ms);
     cluster.attach_book(book.clone());
+    // The calls to a peer end once this gossip's detector marks it dead.
+    super::peer_watch::install(cluster.clone(), started);
     tokio::spawn(async move {
         let client = reqwest::Client::new();
         // The reach check, then the tunnel, of each peer, by its endpoint.

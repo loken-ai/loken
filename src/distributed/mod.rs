@@ -20,6 +20,7 @@ pub mod link_matrix;
 pub mod membership;
 pub mod model_copy;
 pub mod network;
+pub mod peer_watch;
 pub mod prefill_stream;
 pub mod protocol;
 pub mod rate_meter;
@@ -61,7 +62,7 @@ mod wiring_gate {
     ///
     /// One table, not two: a module that appears in neither list is the case a pair of tables
     /// lets through.
-    const MODULES: [(&str, &str, bool); 26] = [
+    const MODULES: [(&str, &str, bool); 27] = [
         ("auto_tune", "auto_distribution", true),
         ("cluster", "distributed::cluster::", true),
         ("cluster_auth", "cluster_auth::", true),
@@ -79,6 +80,7 @@ mod wiring_gate {
         ("membership", "membership::", true),
         ("model_copy", "model_copy::", true),
         ("network", "NetworkClient", false),
+        ("peer_watch", "peer_watch::", true),
         ("prefill_stream", "prefill_stream::", true),
         ("protocol", "protocol::", true),
         ("rate_meter", "rate_meter::", true),

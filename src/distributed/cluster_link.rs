@@ -347,7 +347,7 @@ impl Write for WireStream {
 
 /// The runtime that runs the outgoing links of this process.
 /// A link outlives the runtime of the task that opened it.
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()

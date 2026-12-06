@@ -338,6 +338,25 @@ impl Cluster {
         );
     }
 
+    /// The peer whose endpoint serves `url`: the same scheme, host and port.
+    pub fn node_at(&self, url: &str) -> Option<NodeId> {
+        let origin = reqwest::Url::parse(url).ok()?.origin();
+        self.urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, endpoint)| reqwest::Url::parse(endpoint).is_ok_and(|e| e.origin() == origin))
+            .map(|(node, _)| node.clone())
+    }
+
+    /// Whether the detector counts `node` alive at `now_ms`.
+    pub fn is_alive(&self, node: &NodeId, now_ms: u64) -> bool {
+        let members = self.members.lock().unwrap_or_else(|e| e.into_inner());
+        members
+            .phi(node, now_ms)
+            .is_some_and(|phi| phi < members.threshold)
+    }
+
     /// Peers currently worth routing to.
     pub fn alive(&self, now_ms: u64) -> Vec<NodeId> {
         self.members
