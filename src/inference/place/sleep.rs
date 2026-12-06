@@ -30,7 +30,8 @@ pub fn fits(image_bytes: u64, budget: u64, held_unpinned: u64) -> bool {
 /// The files of a sleeping model, resident in host memory.
 pub struct SleepImage {
     maps: Vec<memmap2::Mmap>,
-    pinned: bool,
+    /// Why the pages are not locked in memory, `None` when every file's are.
+    unpinned: Option<String>,
     /// The order the image was taken in: a lower number is older.
     taken: u64,
 }
@@ -39,9 +40,11 @@ impl SleepImage {
     /// Map each of `paths`, read every page in and lock them in memory when the system allows.
     ///
     /// An empty file holds no page and is left out.
+    /// A file the system does not let the process lock is named, with the error, in
+    /// [`Self::unpinned`], and logged.
     pub fn capture(paths: &[PathBuf]) -> std::io::Result<Self> {
         let mut maps = Vec::with_capacity(paths.len());
-        let mut pinned = true;
+        let mut unpinned = None;
         for path in paths {
             let file = std::fs::File::open(path)?;
             if file.metadata()?.len() == 0 {
@@ -49,17 +52,16 @@ impl SleepImage {
             }
             // Safety: the map is read only, and a checkpoint file is not written while it is served.
             let map = unsafe { memmap2::MmapOptions::new().populate().map(&file)? };
-            #[cfg(unix)]
-            // Safety: the range is the whole live mapping.
-            let locked = unsafe { libc::mlock(map.as_ptr().cast(), map.len()) } == 0;
-            #[cfg(not(unix))]
-            let locked = false;
-            pinned &= locked;
+            if let Err(e) = pin(&map) {
+                let why = format!("{} is not locked in memory: {e}", path.display());
+                tracing::warn!("sleep: {why}; its pages may be read from disk at the wake");
+                unpinned.get_or_insert(why);
+            }
             maps.push(map);
         }
         Ok(Self {
             maps,
-            pinned,
+            unpinned,
             taken: 0,
         })
     }
@@ -71,8 +73,60 @@ impl SleepImage {
 
     /// Whether the pages of every file are locked in memory.
     pub fn pinned(&self) -> bool {
-        self.pinned
+        self.unpinned.is_none()
     }
+
+    /// Why the pages of a file are not locked in memory, `None` when every file's are.
+    pub fn unpinned(&self) -> Option<&str> {
+        self.unpinned.as_deref()
+    }
+}
+
+/// Locks the pages of `map` in memory.
+///
+/// A lock refused for the limit of locked memory is tried once more with the soft limit raised
+/// to the hard limit the process has.
+#[cfg(unix)]
+fn pin(map: &memmap2::Mmap) -> std::io::Result<()> {
+    let lock = || {
+        // Safety: the range is the whole live mapping.
+        match unsafe { libc::mlock(map.as_ptr().cast(), map.len()) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    let refused = match lock() {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if !matches!(
+        refused.raw_os_error(),
+        Some(libc::ENOMEM) | Some(libc::EAGAIN)
+    ) {
+        return Err(refused);
+    }
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // Safety: the call fills the structure it is given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0
+        || limit.rlim_cur >= limit.rlim_max
+    {
+        return Err(refused);
+    }
+    limit.rlim_cur = limit.rlim_max;
+    // Safety: a soft limit raised to the hard limit the process already has.
+    if unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) } != 0 {
+        return Err(refused);
+    }
+    lock()
+}
+
+/// Locks nothing: the system has no page lock the process can ask for.
+#[cfg(not(unix))]
+fn pin(_map: &memmap2::Mmap) -> std::io::Result<()> {
+    Err(std::io::Error::other("this system does not lock pages"))
 }
 
 /// The images that give way to `needed` bytes, oldest first, from `images`: each image's id, the
@@ -110,17 +164,17 @@ impl Sleepers {
     fn held_unpinned(&self) -> u64 {
         self.images()
             .values()
-            .filter(|i| !i.pinned)
+            .filter(|i| !i.pinned())
             .map(SleepImage::bytes)
             .sum()
     }
 
     /// Put the model `id` to sleep on the files its load reads.
     ///
-    /// Returns the bytes held and whether they are locked.
+    /// Returns the bytes held and, when they are not locked in memory, why.
     /// Returns `None` when the files do not fit the host or one cannot be read: the caller
     /// unloads the model.
-    pub fn sleep(&self, id: &str, files: &[PathBuf]) -> Option<(u64, bool)> {
+    pub fn sleep(&self, id: &str, files: &[PathBuf]) -> Option<(u64, Option<String>)> {
         let mut size = 0u64;
         for file in files {
             size = size.checked_add(std::fs::metadata(file).ok()?.len())?;
@@ -131,7 +185,7 @@ impl Sleepers {
         }
         let mut image = SleepImage::capture(files).ok()?;
         image.taken = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let held = (image.bytes(), image.pinned());
+        let held = (image.bytes(), image.unpinned().map(str::to_string));
         self.images().insert(id.to_string(), image);
         Some(held)
     }

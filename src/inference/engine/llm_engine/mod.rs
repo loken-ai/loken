@@ -2416,10 +2416,11 @@ mod sleep_tests {
         let size = |f: &PathBuf| std::fs::metadata(f).unwrap().len();
         let total: u64 = image.iter().map(size).sum();
         let sleepers = Sleepers::default();
-        let (bytes, _) = sleepers
+        let (bytes, unpinned) = sleepers
             .sleep(model_id, &image)
             .expect("the files fit the host");
         assert_eq!(bytes, total);
+        assert_eq!(unpinned, None, "{model_id}: the image is locked in memory");
         engine.unload().await.unwrap();
         assert!(engine.model_state.lock().await.is_none());
         assert!(sleepers.sleeping(model_id));
@@ -2640,7 +2641,8 @@ mod sleep_tests {
             let reference = logit_bits(&engine, &prompt).await;
             let loaded = card_used_bytes();
             let t = std::time::Instant::now();
-            let (_, pinned) = sleepers.sleep(model_id, &files).expect("the files fit");
+            let (_, unpinned) = sleepers.sleep(model_id, &files).expect("the files fit");
+            let pinned = unpinned.is_none();
             let image = t.elapsed().as_secs_f64();
             engine.unload().await.unwrap();
             let asleep = card_used_bytes();

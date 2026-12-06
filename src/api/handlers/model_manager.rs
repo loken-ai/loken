@@ -1045,12 +1045,15 @@ impl APIServer {
                 if let Err(e) = entry.unload_all().await {
                     info!("Error unloading model {}: {}", entry.model_id, e);
                     server.sleepers.release(&entry.model_id);
-                } else if let Some((bytes, pinned)) = slept {
+                } else if let Some((bytes, unpinned)) = slept {
                     info!(
                         "Model {} asleep after keep_alive expired: {} MB held in host memory ({}), card memory released",
                         entry.model_id,
                         bytes / 1_000_000,
-                        if pinned { "pinned" } else { "resident" }
+                        match &unpinned {
+                            None => "pinned".to_string(),
+                            Some(why) => format!("resident, not pinned: {why}"),
+                        }
                     );
                 } else {
                     info!("Model {} unloaded after keep_alive expired", entry.model_id);
