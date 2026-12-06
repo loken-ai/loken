@@ -1012,6 +1012,7 @@ pub(super) mod gpu {
             return Err(Error::msg("a card cost needs a CUDA device"));
         };
         let free = || -> Result<u64> {
+            // PLACEMENT-EXEMPT: read only to measure the bytes the allocations made here take.
             Ok(dev
                 .stream()
                 .context()
