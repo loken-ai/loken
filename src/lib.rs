@@ -84,6 +84,7 @@ mod notice_gate;
 mod build_stamp;
 pub mod privacy;
 pub mod request_metrics;
+pub mod stamp;
 pub mod stats;
 // Wall-clock timestamps as the API writes and reads them.
 pub mod timestamp;

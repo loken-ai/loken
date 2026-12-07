@@ -2404,6 +2404,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "loken-bin"
+version = "0.6.0"
+dependencies = [
+ "async-stream",
+ "axum",
+ "clap",
+ "dirs 5.0.1",
+ "futures",
+ "libc",
+ "loken",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "loop9"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -105,14 +105,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # The org keeps one repository per binary. A `path = "..."` added in a hurry would
-      # quietly couple two repositories that are meant to be buildable on their own.
-      - name: Reject path dependencies
+      # The org keeps one repository per binary. A `path = "..."` that leaves the repository
+      # would quietly couple two repositories that are meant to be buildable on their own.
+      # The packages of this workspace name each other by paths inside it.
+      - name: Reject path dependencies outside the repository
         run: |
-          if grep -nE '^\s*[A-Za-z0-9_-]+\s*=.*\bpath\s*=' Cargo.toml; then
-            echo "::error::this crate must build on its own - no path dependencies"
-            exit 1
-          fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(".").resolve()
+          bad = []
+          for manifest in [pathlib.Path("Cargo.toml"), *sorted(pathlib.Path("crates").glob("*/Cargo.toml"))]:
+              for n, line in enumerate(manifest.read_text().splitlines(), 1):
+                  for path in re.findall(r'\bpath\s*=\s*"([^"]+)"', line):
+                      if not (manifest.parent / path).resolve().is_relative_to(root):
+                          bad.append(f"{manifest}:{n}: {line.strip()}")
+          for b in bad:
+              print(f"::error::a path outside the repository: {b}")
+          sys.exit(1 if bad else 0)
+          PY
 
   audit:
     name: dependencies

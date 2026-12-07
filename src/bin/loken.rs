@@ -426,6 +426,8 @@ async fn follow(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The library answers with the version and the commit of this binary.
+    loken::stamp::set(env!("LOKEN_VERSION"), env!("LOKEN_COMMIT"));
     // Refuse a CPU below the build's baseline before any other code runs.
     if let Err(why) = loken::cpu::check_baseline() {
         eprintln!("error: {why}");

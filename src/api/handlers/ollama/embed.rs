@@ -52,12 +52,12 @@ pub(crate) async fn list_models(
 /// Reports loken's own version: this server is not an ollama release and does not name one.
 pub(crate) async fn ollama_version() -> Json<serde_json::Value> {
     Json(serde_json::json!({
-        "version": env!("LOKEN_VERSION"),
-        "loken": env!("LOKEN_VERSION"),
+        "version": crate::stamp::version(),
+        "loken": crate::stamp::version(),
         // Which build, not just which release: two binaries of one version answer
         // differently, and a measurement that cannot name the build cannot be compared
         // with another. "unknown" when built from a tarball with no repository.
-        "commit": env!("LOKEN_COMMIT"),
+        "commit": crate::stamp::commit(),
     }))
 }
 

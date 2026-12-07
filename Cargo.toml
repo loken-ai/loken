@@ -1,6 +1,6 @@
 [package]
 name = "loken"
-version = "0.6.0"
+version.workspace = true
 edition = "2021"
 description = "A local, multimodal inference server: language, image, audio and video models, in Rust"
 repository = "https://github.com/loken-ai/loken"
@@ -217,21 +217,19 @@ long-tests = []
 criterion = "0.5"
 
 # ---------------------------------------------------------------------------
-# Binaries. `autobins = false` (see [package]): both are listed explicitly, so a stray file
-# under src/bin/ never becomes a shipped program by accident.
+# Binaries. `lokend` and `loken` are in crates/loken-bin, the package that carries the build
+# stamp. `autobins = false` (see [package]): a file under src/bin/ is no program of this package.
 # ---------------------------------------------------------------------------
 
-# The daemon and the client, split the way Unix has always split them: `lokend` serves, `loken`
-# talks to it. The name anyone types often is the short one, and it is also the small binary  - 
-# every subcommand but `serve` is an HTTP call, so a laptop needs 11 MB rather than the 180 MB
-# of CUDA kernels the daemon carries.
-[[bin]]
-name = "lokend"
-path = "src/bin/lokend.rs"
+[workspace]
+members = [".", "crates/loken-bin"]
+# A command at the root builds the library and the binaries, as when they were one package.
+default-members = [".", "crates/loken-bin"]
+resolver = "2"
 
-[[bin]]
-name = "loken"
-path = "src/bin/loken.rs"
+# The one version of every package of the workspace.
+[workspace.package]
+version = "0.6.0"
 
 # The microbenches: `cargo bench --features cuda,microbench --bench microbench -- <name>`.
 # Their own command line, so no harness runs them, and only with the feature that compiles the

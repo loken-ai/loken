@@ -23,8 +23,8 @@ impl Build {
             features.push("rocm".to_string());
         }
         Self {
-            version: env!("LOKEN_VERSION").to_string(),
-            commit: env!("LOKEN_COMMIT").to_string(),
+            version: crate::stamp::version().to_string(),
+            commit: crate::stamp::commit().to_string(),
             features,
         }
     }

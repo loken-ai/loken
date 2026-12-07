@@ -1408,7 +1408,7 @@ impl ChatCompletionResponse {
             model,
             choices,
             usage,
-            system_fingerprint: SYSTEM_FINGERPRINT.to_string(),
+            system_fingerprint: system_fingerprint(),
             service_tier: "default".to_string(),
         }
     }
@@ -1435,7 +1435,7 @@ impl ChatCompletionResponse {
             model: ollama.model,
             choices: vec![Choice::new(0, ollama.message, finish_reason.to_string())],
             usage: Usage::new(prompt_tokens, completion_tokens),
-            system_fingerprint: SYSTEM_FINGERPRINT.to_string(),
+            system_fingerprint: system_fingerprint(),
             service_tier: "default".to_string(),
         }
     }
@@ -1444,7 +1444,9 @@ impl ChatCompletionResponse {
 /// Stable identifier surfaced as OpenAI's `system_fingerprint` field.
 /// Tied to the binary version so clients can detect backend updates
 /// between calls (helpful when comparing deterministic seed runs).
-const SYSTEM_FINGERPRINT: &str = concat!("loken-", env!("LOKEN_VERSION"));
+fn system_fingerprint() -> String {
+    format!("loken-{}", crate::stamp::version())
+}
 
 /// Chat completion choice
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1509,7 +1511,7 @@ impl ChatCompletionChunk {
                 logprobs: None,
             }],
             usage: None,
-            system_fingerprint: SYSTEM_FINGERPRINT.to_string(),
+            system_fingerprint: system_fingerprint(),
             service_tier: "default".to_string(),
         }
     }
@@ -1524,7 +1526,7 @@ impl ChatCompletionChunk {
             model: model.to_string(),
             choices: vec![],
             usage: Some(usage),
-            system_fingerprint: SYSTEM_FINGERPRINT.to_string(),
+            system_fingerprint: system_fingerprint(),
             service_tier: "default".to_string(),
         }
     }

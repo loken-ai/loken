@@ -186,7 +186,7 @@ The API key, rate and upload limits, user content kept out of logs, metrics and 
 | `notice_gate`<br>[`src/notice_gate.rs`](../../src/notice_gate.rs) |  | Holds NOTICE.md to the measurement. |  |
 | `request_metrics`<br>[`src/request_metrics.rs`](../../src/request_metrics.rs)<br>[`src/api/handlers/metrics.rs`](../../src/api/handlers/metrics.rs)<br>[`src/stats.rs`](../../src/stats.rs)<br>[`src/api/handlers/system.rs`](../../src/api/handlers/system.rs) |  | What each request spent, OpenMetrics over it, the health and device routes. | Per-request metrics<br>Per-stage and per-kernel timing on /api/stage_perf |
 | `limits`<br>[`src/api/rate_limiter.rs`](../../src/api/rate_limiter.rs)<br>[`src/api/media_limits.rs`](../../src/api/media_limits.rs) |  | A token bucket per client, caps on the media a request hands the model. | Rate limiting<br>Upload, body and image-URL limits |
-| `daemon`<br>[`src/bin/lokend.rs`](../../src/bin/lokend.rs)<br>[`src/bin/loken.rs`](../../src/bin/loken.rs)<br>[`src/cli.rs`](../../src/cli.rs)<br>[`src/config.rs`](../../src/config.rs) |  | The daemon, the client and the configuration. |  |
+| `daemon`<br>[`src/bin/lokend.rs`](../../src/bin/lokend.rs)<br>[`src/bin/loken.rs`](../../src/bin/loken.rs)<br>[`crates/loken-bin`](../../crates/loken-bin)<br>[`src/cli.rs`](../../src/cli.rs)<br>[`src/config.rs`](../../src/config.rs) |  | The daemon, the client, their package with the build stamp, and the configuration. |  |
 
 ## Development tools
 

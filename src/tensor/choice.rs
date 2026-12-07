@@ -138,7 +138,7 @@ impl PickEntry {
         self.card == device.card
             && self.driver == device.driver
             && self.loken_version == env!("CARGO_PKG_VERSION")
-            && self.loken_commit == env!("LOKEN_COMMIT")
+            && self.loken_commit == crate::stamp::commit()
             && self.kernel == kernel
             && self.shape == shape
     }
@@ -243,7 +243,7 @@ pub fn kept_or_measure<K: Eq + Hash + Clone, V: Clone + Kept>(
             card: device.card.clone(),
             driver: device.driver.clone(),
             loken_version: env!("CARGO_PKG_VERSION").to_string(),
-            loken_commit: env!("LOKEN_COMMIT").to_string(),
+            loken_commit: crate::stamp::commit().to_string(),
             kernel: kind.to_string(),
             shape: shape.to_string(),
             pick: v.encode(),

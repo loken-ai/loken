@@ -555,7 +555,7 @@ impl Pace {
 
     /// Unique key for persisting pace measures of `model_id`.
     pub fn key(model_id: &str) -> String {
-        let version = env!("LOKEN_VERSION");
+        let version = crate::stamp::version();
         let machine = crate::inference::place::device_probe::cards_signature();
         format!("{}|{}|{}", model_id, version, machine)
     }

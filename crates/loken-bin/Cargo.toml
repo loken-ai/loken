@@ -1,0 +1,58 @@
+# The two programs: `lokend` serves, `loken` talks to it.
+# They live in a package of their own so that their build stamp (the commit and the version) is
+# not an input of the library.
+[package]
+name = "loken-bin"
+version.workspace = true
+edition = "2021"
+description = "The lokend daemon and the loken client"
+repository = "https://github.com/loken-ai/loken"
+license = "MIT OR Apache-2.0"
+publish = false
+autobins = false
+
+[dependencies]
+loken = { path = "../..", default-features = false }
+async-stream = "0.3"
+axum = { version = "0.8", features = ["multipart"] }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "5.0"
+futures = "0.3"
+libc = "0.2"
+reqwest = { version = "0.13", features = ["json", "blocking", "stream", "multipart"] }
+serde_json = "1.0"
+tokio = { version = "1.0", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Each feature of the library, under the same name, so a command line names them as before.
+[features]
+default = ["cuda", "opencl", "media"]
+media = ["loken/media", "image", "video", "audio", "midi"]
+image = ["loken/image"]
+audio = ["loken/audio"]
+video = ["loken/video", "image"]
+midi = ["loken/midi", "audio"]
+gpu = ["loken/gpu"]
+cuda = ["loken/cuda", "gpu"]
+rocm = ["loken/rocm", "gpu"]
+metrics = ["loken/metrics"]
+opencl = ["loken/opencl"]
+vulkan = ["loken/vulkan"]
+cpu = ["loken/cpu"]
+microbench = ["loken/microbench"]
+card-tests = ["loken/card-tests"]
+model-tests = ["loken/model-tests"]
+long-tests = ["loken/long-tests"]
+
+# The daemon carries the GPU kernels. The client is every subcommand but `serve`, each an HTTP
+# call, so a laptop needs the small binary only.
+[[bin]]
+name = "lokend"
+path = "../../src/bin/lokend.rs"
+
+# Not documented: it shares its name, and so its output directory, with the library.
+[[bin]]
+name = "loken"
+path = "../../src/bin/loken.rs"
+doc = false
