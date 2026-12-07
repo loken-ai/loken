@@ -14,12 +14,13 @@ use loken::tensor::gpu_runtime::driver::{
 };
 use loken::tensor::gpu_runtime::nvrtc;
 
-/// The first AMD card and its default stream, or `None` when none is listed.
+/// The first AMD card and a stream of its own, or `None` when none is listed.
+/// The stream is a created one: the runtimes refuse the null stream, which no runtime owns.
 fn device() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
     let n = CudaContext::device_count().ok()?.max(0) as usize;
     let ordinal = (0..n).find(|&i| !loken::tensor::gpu_runtime::is_nvidia_ordinal(i))?;
     let ctx = CudaContext::new(ordinal).expect("open the AMD card");
-    let stream = ctx.default_stream();
+    let stream = ctx.new_stream().expect("create a stream on the AMD card");
     Some((ctx, stream))
 }
 
