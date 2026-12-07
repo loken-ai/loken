@@ -644,6 +644,12 @@ impl GenericHeteroTransformer {
             .saturating_add(self.answer_tokens)
             .max(len.saturating_add(1));
         if self.largest_card_cache() <= uses || self.capturing() {
+            tracing::info!(
+                "the caches keep their size: they hold {} positions for the {uses} the request \
+                 uses, capturing {}",
+                self.largest_card_cache(),
+                self.capturing()
+            );
             return 0;
         }
         let (mut keep, mut pinned) = self.rows_kept_in_caches(len);
@@ -672,6 +678,12 @@ impl GenericHeteroTransformer {
             }
             self.shrink_caches(uses.max(keep.saturating_add(1)), keep)
         } else {
+            tracing::info!(
+                "the caches keep their size: {} positions, {keep} kept, would not leave the {} MB \
+                 the request needs",
+                beside,
+                need >> 20
+            );
             0
         };
         if freed > 0 {

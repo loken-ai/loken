@@ -2366,13 +2366,9 @@ impl GenericBackend {
         Ok(logits)
     }
 
-    /// Before a prefill is sized: when the cards have less free than the chunk the plan kept
-    /// room for needs, the caches give back what they hold past the request, the pools are
-    /// handed back, then card memory that only serves later requests is given back, the
-    /// cheapest to lose first (see [`take_prefill_room`]).
-    /// A conversation state is given back only when the cards lack room even for one tile of
-    /// the products.
-    fn make_room_for_prefill(&mut self, from: usize, tokens: usize) {
+    /// The card memory a prefill of the `tokens` rows from position `from` asks for: the chunk the
+    /// plan kept room for, the smallest chunk, and the chunk with the rows the caches grow by.
+    pub(crate) fn prefill_room_need(&self, from: usize, tokens: usize) -> (u64, u64, u64) {
         let rows = tokens.min(self.prefill_shape().reserve_rows.max(1));
         let history = self.prefill_history_bytes(from + tokens);
         // A prompt read layer by layer keeps every row's residual between layers beside the
@@ -2394,6 +2390,17 @@ impl GenericBackend {
         // The prompt's rows join the cache beside the chunk's work, as the caches grow to hold
         // them.
         let with_rows = need.saturating_add(self.prompt_cache_growth(from, tokens));
+        (need, least, with_rows)
+    }
+
+    /// Before a prefill is sized: when the cards have less free than the chunk the plan kept
+    /// room for needs, the caches give back what they hold past the request, the pools are
+    /// handed back, then card memory that only serves later requests is given back, the
+    /// cheapest to lose first (see [`take_prefill_room`]).
+    /// A conversation state is given back only when the cards lack room even for one tile of
+    /// the products.
+    fn make_room_for_prefill(&mut self, from: usize, tokens: usize) {
+        let (need, least, with_rows) = self.prefill_room_need(from, tokens);
         self.give_back_kept_pool(with_rows);
         // Without a card the kept states sit in host memory, which a prefill does not take.
         if self.0.free_device_memory().is_none() {

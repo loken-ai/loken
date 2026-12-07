@@ -7273,6 +7273,29 @@ mod tests {
         }
     }
 
+    /// The context a test's long conversation holds: `held` positions, doubled until the room the
+    /// caches take for it is twice the card memory the prefill of a `tokens` row prompt asks for.
+    /// A card filled to its last bytes then holds that prefill's full chunk once the caches give
+    /// that room back.
+    fn context_past(
+        b: &crate::inference::engine::model_backend::GenericBackend,
+        mut held: usize,
+        tokens: usize,
+    ) -> usize {
+        let (_, _, need) = b.prefill_room_need(0, tokens);
+        let room = |held: usize| {
+            b.0.history_growth_by_card(held)
+                .iter()
+                .map(|&(_, bytes)| bytes)
+                .max()
+                .unwrap_or(0)
+        };
+        while room(held) < 2 * need {
+            held *= 2;
+        }
+        held
+    }
+
     /// A short prompt read after a long conversation grew the caches far past what the prompt
     /// needs, on a card with no room left beside them.
     /// The caches give back what they hold past the prompt before it is read: the prompt reads
@@ -7365,6 +7388,7 @@ mod tests {
         drop(fresh);
         let mut b = place();
         turn(&mut b, &long).unwrap();
+        let held = context_past(&b, held, short.len());
         b.0.hold_context(held)
             .unwrap_or_else(|e| panic!("the long conversation's context was not held: {e}"));
         assert!(
@@ -7501,6 +7525,7 @@ mod tests {
         let (_, a1) = turn(&mut m, &a).unwrap();
         same("A's first turn", &a_ref, &a1);
         turn(&mut m, &b).unwrap();
+        let held = context_past(&m, held, c.len());
         m.0.hold_context(held)
             .unwrap_or_else(|e| panic!("B's context was not held: {e}"));
         let (covered, a2) = turn(&mut m, &a).unwrap();
@@ -7661,6 +7686,7 @@ mod tests {
                 .any(|s| a.starts_with(&s.tokens) && s.resident.is_some()),
             "A's state did not leave its rows in the cache"
         );
+        let held = context_past(&m, held, b.len());
         m.0.hold_context(held)
             .unwrap_or_else(|e| panic!("A's context was not held: {e}"));
         // Buffers that take what the card has free, down to its smallest pieces.
