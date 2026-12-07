@@ -5,7 +5,7 @@
 
 use clap::{Parser, Subcommand};
 use std::time::Instant;
-use tracing::{error, info};
+use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use loken::api::{Client, Message, OllamaChatRequest, OllamaGenerateRequest};
@@ -442,14 +442,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .with(tracing_subscriber::fmt::layer())
             .init();
-    } else {
-        tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "loken=info".into()),
-            )
-            .with(tracing_subscriber::fmt::layer())
-            .init();
     }
 
     let server_addr = cli.server.clone();
@@ -542,12 +534,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             match client.load_model(&model).await {
                 Ok(response) => {
-                    println!("✅ {}", response.message);
+                    println!("{}", response.message);
                     println!("  Model: {}", response.model);
                     println!("  Status: {}", response.status);
                 }
                 Err(e) => {
-                    eprintln!("❌ Failed to load model: {}", e);
+                    eprintln!("Failed to load model: {}", e);
                     eprintln!("Make sure the server is running and the model exists.");
                     std::process::exit(1);
                 }
@@ -573,7 +565,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Err(e) => {
-                    error!("Failed to list models: {}", e);
+                    eprintln!("Failed to list models: {}", e);
                     std::process::exit(1);
                 }
             }
@@ -584,10 +576,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             match client.delete_model(&model).await {
                 Ok(()) => {
-                    println!("✅ Model {} deleted successfully", model);
+                    println!("Model {} deleted", model);
                 }
                 Err(e) => {
-                    error!("Failed to delete model: {}", e);
+                    eprintln!("Failed to delete model: {}", e);
                     std::process::exit(1);
                 }
             }
@@ -599,7 +591,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             match client.validate_model(&model).await {
                 Ok(result) => {
                     if result.is_valid {
-                        println!("✅ Model '{}' is valid", model);
+                        println!("Model '{}' is valid", model);
                         println!(
                             "  GGUF: {}, SafeTensors: {}",
                             result.has_gguf, result.has_safetensors
@@ -616,13 +608,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     } else {
-                        println!("❌ Model '{}' is broken", model);
+                        println!("Model '{}' is broken", model);
                         println!("  {}", result.message);
                         println!("  Use 'loken repair {}' to re-download", model);
                     }
                 }
                 Err(e) => {
-                    error!("Failed to validate model: {}", e);
+                    eprintln!("Failed to validate model: {}", e);
                     std::process::exit(1);
                 }
             }
@@ -631,7 +623,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Fit { model } => match client.plan_model(&model).await {
             Ok(plan) => print!("{}", plan.table()),
             Err(e) => {
-                error!("Failed to plan model: {}", e);
+                eprintln!("Failed to plan model: {}", e);
                 std::process::exit(1);
             }
         },
@@ -641,7 +633,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             match client.repair_model(&model).await {
                 Ok(metadata) => {
-                    println!("✅ Model '{}' repaired successfully", model);
+                    println!("Model '{}' repaired", model);
                     println!("  Name: {}", metadata.name);
                     println!(
                         "  Size: {} bytes ({:.2} MB)",
@@ -651,7 +643,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("  Files: {:?}", metadata.files);
                 }
                 Err(e) => {
-                    error!("Failed to repair model: {}", e);
+                    eprintln!("Failed to repair model: {}", e);
                     std::process::exit(1);
                 }
             }
@@ -665,7 +657,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let model_name = match model_for(&client, model).await {
                 Ok(name) => name,
                 Err(why) => {
-                    error!("{why}");
+                    eprintln!("{why}");
                     std::process::exit(1);
                 }
             };
@@ -674,7 +666,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if let Some(p) = prompt {
                 p
             } else {
-                error!("No message provided. Use --prompt or provide message text.");
+                eprintln!("No message provided. Use --prompt or provide message text.");
                 std::process::exit(1);
             };
 
@@ -695,7 +687,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Err(e) => {
-                    error!("Failed to chat: {}", e);
+                    eprintln!("Failed to chat: {}", e);
                     std::process::exit(1);
                 }
             }
@@ -712,7 +704,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let model_name = match model_for(&client, model).await {
                 Ok(name) => name,
                 Err(why) => {
-                    error!("{why}");
+                    eprintln!("{why}");
                     std::process::exit(1);
                 }
             };
@@ -721,7 +713,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if let Some(p) = prompt {
                 p
             } else {
-                error!("No prompt provided. Use --prompt or provide text.");
+                eprintln!("No prompt provided. Use --prompt or provide text.");
                 std::process::exit(1);
             };
 
@@ -744,7 +736,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Err(e) => {
-                    error!("Failed to generate: {}", e);
+                    eprintln!("Failed to generate: {}", e);
                     std::process::exit(1);
                 }
             }

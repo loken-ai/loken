@@ -16,6 +16,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 ### Fixed
 
 - CLI: send the API key with every command.
+- CLI: print the command's output without log lines or emoji.
 - Experts: end a card's wait once the tier worker has stopped beating.
 - Experts: free a read-ahead slab only once the copies reading it are done.
 - GPU: keep the buffers a recorded graph reads until the graph is dropped.
