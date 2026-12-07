@@ -1,0 +1,17 @@
+# The kernels compiled by nvcc and hipcc, apart from the library that calls them.
+[package]
+name = "loken-kernels"
+version.workspace = true
+edition = "2021"
+description = "The GPU kernels of loken, compiled ahead of time"
+repository = "https://github.com/loken-ai/loken"
+license = "MIT OR Apache-2.0"
+publish = false
+build = "build.rs"
+
+[lib]
+path = "lib.rs"
+
+[features]
+cuda = []
+rocm = []

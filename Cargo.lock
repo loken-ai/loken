@@ -2362,6 +2362,7 @@ dependencies = [
  "libc",
  "libloading 0.9.0",
  "llguidance",
+ "loken-kernels",
  "memmap2",
  "metal",
  "minijinja",
@@ -2414,12 +2415,17 @@ dependencies = [
  "futures",
  "libc",
  "loken",
+ "loken-kernels",
  "reqwest",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "loken-kernels"
+version = "0.6.0"
 
 [[package]]
 name = "loop9"

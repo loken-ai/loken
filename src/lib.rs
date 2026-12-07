@@ -82,6 +82,9 @@ mod notice_gate;
 // Read by build.rs, and compiled here for its tests only.
 #[cfg(test)]
 mod build_stamp;
+// The kernel archives the tests call into.
+#[cfg(test)]
+use loken_kernels as _;
 pub mod privacy;
 pub mod request_metrics;
 pub mod stamp;

@@ -13,6 +13,7 @@ autobins = false
 
 [dependencies]
 loken = { path = "../..", default-features = false }
+loken-kernels = { path = "../loken-kernels" }
 async-stream = "0.3"
 axum = { version = "0.8", features = ["multipart"] }
 clap = { version = "4.5", features = ["derive"] }
@@ -34,8 +35,8 @@ audio = ["loken/audio"]
 video = ["loken/video", "image"]
 midi = ["loken/midi", "audio"]
 gpu = ["loken/gpu"]
-cuda = ["loken/cuda", "gpu"]
-rocm = ["loken/rocm", "gpu"]
+cuda = ["loken/cuda", "loken-kernels/cuda", "gpu"]
+rocm = ["loken/rocm", "loken-kernels/rocm", "gpu"]
 metrics = ["loken/metrics"]
 opencl = ["loken/opencl"]
 vulkan = ["loken/vulkan"]

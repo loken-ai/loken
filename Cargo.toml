@@ -176,9 +176,9 @@ gpu = []
 # arrived in 12.8, so an older toolkit fails the build rather than skipping the arch it
 # cannot name. Built and tested against 13.3; see the README for the rest.
 # https://developer.nvidia.com/cuda-downloads
-cuda = ["gpu", "dep:cudarc"]
+cuda = ["gpu", "dep:cudarc", "loken-kernels/cuda"]
 # ROCm/HIP for AMD cards: the same GPU code paths over the HIP runtime, opened at run time.
-rocm = ["gpu", "dep:libloading"]
+rocm = ["gpu", "dep:libloading", "loken-kernels/rocm"]
 # A GET /metrics scrape endpoint. Off by default: the published default binds localhost and
 # does not authenticate, and compiling a scrape endpoint in regardless would widen that
 # surface without anyone asking. When on it sits behind the same authentication as every
@@ -215,6 +215,8 @@ long-tests = []
 
 [dev-dependencies]
 criterion = "0.5"
+# The kernels the tests, the benches and the test programs of the library link.
+loken-kernels = { path = "crates/loken-kernels" }
 
 # ---------------------------------------------------------------------------
 # Binaries. `lokend` and `loken` are in crates/loken-bin, the package that carries the build
@@ -222,9 +224,9 @@ criterion = "0.5"
 # ---------------------------------------------------------------------------
 
 [workspace]
-members = [".", "crates/loken-bin"]
+members = [".", "crates/loken-bin", "crates/loken-kernels"]
 # A command at the root builds the library and the binaries, as when they were one package.
-default-members = [".", "crates/loken-bin"]
+default-members = [".", "crates/loken-bin", "crates/loken-kernels"]
 resolver = "2"
 
 # The one version of every package of the workspace.

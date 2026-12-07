@@ -6,6 +6,9 @@
 use clap::Parser;
 use loken::inference::bench::{args::Args, parse_layers, run, Controls};
 
+// The kernel archives the library calls into.
+use loken_kernels as _;
+
 fn main() {
     let a = Args::parse();
     let layers = parse_layers(&a.layers).unwrap_or_else(|e| fail(&e.to_string()));

@@ -60,6 +60,9 @@ enum Commands {
     },
 }
 
+// The kernel archives the library calls into.
+use loken_kernels as _;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The library answers with the version and the commit of this binary.

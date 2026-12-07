@@ -1,7 +1,21 @@
-// Build script of the library: the C++ runtime it links and the GPU kernels it calls.
-// The kernels compile when the cuda or the rocm feature is on.
+// Build script of the kernel package: the GPU kernels the library calls and the C++ runtime
+// they link. The kernels compile when the cuda or the rocm feature is on.
+//
+// The sources sit at the repository root, and every relative path below starts there.
+// Cargo reads a watched path from the package directory, so `watch` prints it absolute.
+
+/// Asks cargo to rerun the script when `path` changes; a relative path starts at the root.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+fn watch(path: &str) {
+    let full = std::env::current_dir()
+        .expect("current directory")
+        .join(path);
+    println!("cargo:rerun-if-changed={}", full.display());
+}
 
 fn main() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::env::set_current_dir(&root).expect("the repository root");
     link_cxx_runtime_statically();
 
     // WMMA/IMMA tensor-core kernels that NVRTC cannot JIT-compile (they use
@@ -10,7 +24,7 @@ fn main() {
     // then driven via `extern "C"` from inference::quantized_cuda.
     #[cfg(feature = "cuda")]
     {
-        println!("cargo:rerun-if-changed=cuda/q4k_mmvq_imma.cu");
+        watch("cuda/q4k_mmvq_imma.cu");
         compile_imma_kernels();
         compile_mmq_kernels();
         compile_marlin_kernels();
@@ -169,7 +183,7 @@ fn compile_hip_kernels() {
         "cuda/moe/imma_amd.cu",
         "cuda/moe/moe_wmma_amd.cu",
     ]);
-    println!("cargo:rerun-if-changed=cuda/hip");
+    watch("cuda/hip");
     let mut flags: Vec<String> = vec!["-x".into(), "hip".into()];
     flags.extend(archs.iter().map(|a| format!("--offload-arch={a}")));
     flags.extend(
@@ -194,7 +208,7 @@ fn compile_hip_kernels() {
     let handles: Vec<std::thread::JoinHandle<PathBuf>> = sources
         .into_iter()
         .map(|src| {
-            println!("cargo:rerun-if-changed={src}");
+            watch(src);
             let (hipcc, out_dir, flags) = (hipcc.clone(), out_dir.clone(), flags.clone());
             std::thread::spawn(move || {
                 let stem = std::path::Path::new(src)
@@ -507,9 +521,9 @@ fn compile_flash_wmma_kernels() {
         );
     }
     let gencodes = portable_gencodes();
-    println!("cargo:rerun-if-changed=cuda/flash_prefill_f16.cu");
-    println!("cargo:rerun-if-changed=cuda/flash_prefill_gqa.cu");
-    println!("cargo:rerun-if-changed=cuda/flash_dit_bf16.cu");
+    watch("cuda/flash_prefill_f16.cu");
+    watch("cuda/flash_prefill_gqa.cu");
+    watch("cuda/flash_dit_bf16.cu");
     // The DiT kernel's 52 KB static shared-memory tile exceeds the pre-Hopper limit, so it
     // ships for the architectures that can hold it; a card below that never runs a DiT
     // through this path. The LLM kernels ship for every real architecture in the fleet.
@@ -602,7 +616,7 @@ fn compile_marlin_kernels() {
         "cuda/marlin/marlin_awq_f16_m32.cu",
         "cuda/marlin/marlin_launcher.cu",
     ];
-    println!("cargo:rerun-if-changed=cuda/marlin");
+    watch("cuda/marlin");
 
     // Each unit is a heavy template expansion - compile in parallel.
     let handles: Vec<std::thread::JoinHandle<PathBuf>> = sources
@@ -687,7 +701,7 @@ fn compile_mmq_kernels() {
     let gencode_list = portable_gencodes();
 
     let sources = KERNELS_MMQ;
-    println!("cargo:rerun-if-changed=cuda/mmq_gguf");
+    watch("cuda/mmq_gguf");
 
     // The instance files are heavy template expansions (~20s each)  -
     // compile them in parallel.
@@ -779,7 +793,7 @@ fn compile_imma_kernels() {
     let handles: Vec<std::thread::JoinHandle<PathBuf>> = work
         .into_iter()
         .map(|(src, gencodes)| {
-            println!("cargo:rerun-if-changed={src}");
+            watch(src);
             let nvcc = nvcc.clone();
             let out_dir = out_dir.clone();
             std::thread::spawn(move || {
@@ -878,7 +892,7 @@ fn compile_kernel(nvcc: &std::path::Path, src: &str, flags: &[String], obj: &std
     inputs.dedup();
     for input in inputs {
         // Every file the object is made of reruns the script when it changes, headers included.
-        println!("cargo:rerun-if-changed={input}");
+        watch(input);
         input.hash(&mut hasher);
         std::fs::read(input)
             .unwrap_or_else(|e| panic!("cannot read {input}: {e}"))

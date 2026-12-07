@@ -9,6 +9,9 @@ use loken::tensor::quantized::{GgmlDType, QHostTensor, QKernelMatMul};
 use loken::tensor::{quant_cpu, Device, Tensor};
 use std::sync::Arc;
 
+// The kernel archives the library calls into.
+use loken_kernels as _;
+
 /// The dispatch level is process-wide, so the tests that change it take turns.
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

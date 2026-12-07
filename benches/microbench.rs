@@ -6,6 +6,9 @@
 use clap::Parser;
 use loken::microbench::{benches, run, Options};
 
+// The kernel archives the library calls into.
+use loken_kernels as _;
+
 fn main() {
     let opts = Options::parse();
     if opts.name == "list" {
