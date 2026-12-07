@@ -1025,7 +1025,6 @@ pub fn sparse_attention_dev(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::{Device, Tensor};
 
     fn wave(len: usize, k: f32, amp: f32) -> Vec<f32> {
         (0..len).map(|i| ((i as f32) * k).sin() * amp).collect()

@@ -418,11 +418,6 @@ impl PleBlock {
         })
     }
 
-    /// The history rows and the width of the carried rows.
-    pub(crate) fn rows_shape(&self) -> (usize, usize) {
-        ((self.taps - 1) * self.dilation, self.streams * self.dim)
-    }
-
     /// Make `state` the carried state; the copy stays reusable. The rows are written where the
     /// carried ones lie when they have the shape, so a recorded step keeps reading them.
     pub fn restore(&mut self, state: &PleState) -> Result<()> {

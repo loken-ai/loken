@@ -817,7 +817,6 @@ impl SdxlPipeline {
         }
         crate::tensor::rng::clear_global_seed();
 
-        let n = rows.len();
         let guidance: Vec<f32> = rows.iter().map(|r| r.guidance).collect();
         // The sampler works in F32 on the host; the UNet meets it in its own dtype, and
         // hands the prediction back to the host as F32.

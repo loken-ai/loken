@@ -7,7 +7,6 @@ use super::{
     ClockInfo, Device, FanInfo, GPUDevice, GPUError, GPUManagerInterface, MemoryInfo,
     PerformanceState, PowerInfo, TemperatureInfo, UtilizationInfo,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 

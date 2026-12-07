@@ -100,7 +100,7 @@ pub fn native_runtime_drives(vendor_id: u32) -> bool {
     let built = |b: Backend| match b {
         Backend::Cuda => cfg!(feature = "cuda"),
         Backend::Rocm => cfg!(feature = "rocm"),
-        _ => false,
+        Backend::Vulkan | Backend::OpenCl | Backend::Cpu => false,
     };
     native_drives(vendor_id, built, allows)
 }

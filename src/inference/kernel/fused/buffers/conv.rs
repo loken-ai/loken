@@ -748,7 +748,7 @@ pub fn fused_split_gelu_mul(gu: &Tensor) -> Result<Tensor> {
             unsafe { b.launch(qcfg) }.map_err(|e| {
                 crate::tensor::Error::msg(format!("fused_split_gelu_mul q8_1: {e}"))
             })?;
-            crate::tensor::cuda::stash_prequant(&stream, o_slice, n, q81);
+            crate::tensor::cuda::stash_prequant(stream, o_slice, n, q81);
         } else {
             let mut builder = func.builder();
             builder.arg(&g_view);
@@ -847,7 +847,7 @@ pub fn fused_split_silu_mul(gu: &Tensor) -> Result<Tensor> {
             unsafe { b.launch(qcfg) }.map_err(|e| {
                 crate::tensor::Error::msg(format!("fused_split_silu_mul q8_1: {e}"))
             })?;
-            crate::tensor::cuda::stash_prequant(&stream, o_slice, n, q81);
+            crate::tensor::cuda::stash_prequant(stream, o_slice, n, q81);
         } else {
             let mut builder = func.builder();
             builder.arg(&g_view);
@@ -1025,7 +1025,7 @@ pub fn fused_post_norm_add_norm(
         let cfg = crate::tensor::cuda::wide_norm_cfg(ndev, &func, rows, cols)?;
         unsafe { b.launch(cfg) }
             .map_err(|e| crate::tensor::Error::msg(format!("fused_post_norm_add_norm: {e}")))?;
-        crate::tensor::cuda::stash_prequant(&stream, no_s, cols, q81);
+        crate::tensor::cuda::stash_prequant(stream, no_s, cols, q81);
     }
     drop((a_s, r_s, wp_s, wf_s, x_s, n_s));
     Ok(Some((x_out, norm_out)))
@@ -1130,7 +1130,7 @@ pub fn fused_add_rmsnorm_dual(
             unsafe { b.launch(cfg) }.map_err(|e| {
                 crate::tensor::Error::msg(format!("fused_add_rmsnorm_dual q8_1: {e}"))
             })?;
-            crate::tensor::cuda::stash_prequant(&stream, n_slice, cols, q81);
+            crate::tensor::cuda::stash_prequant(stream, n_slice, cols, q81);
         } else {
             let mut builder = func.builder();
             builder.arg(&x_view);

@@ -255,6 +255,7 @@ pub(super) enum Native {
 /// Without a native runtime, a pick that leaves the host's passes only on an exact tie.
 /// When the model does not fit the native card, a step where the picks part is reported
 /// unjudged.
+#[cfg(all(test, feature = "vulkan"))]
 pub(super) fn judge_picks(at: &str, host: &[Vec<f32>], native: &Native, got: &[usize]) {
     let gaps = pick_gaps(at, host, native, got);
     assert!(gaps.is_empty(), "{at}: {}", gaps.join("; "));

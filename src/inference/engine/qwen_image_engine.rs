@@ -1124,7 +1124,7 @@ mod tests {
                     let got = e.forward(&ids).unwrap().to_vec_f32();
                     let cos = cosine(&want_txt, &got);
                     eprintln!("card {ordinal}: encoder cosine {cos}");
-                    failed |= !(cos > 0.99);
+                    failed |= cos.partial_cmp(&0.99) != Some(std::cmp::Ordering::Greater);
                 }
                 Err(e) => eprintln!("card {ordinal}: encoder not loaded ({e})"),
             }
@@ -1141,7 +1141,7 @@ mod tests {
                     }
                     let cos = cosine(&want_v, &got);
                     eprintln!("card {ordinal}: DiT cosine {cos}");
-                    failed |= !(cos > 0.99);
+                    failed |= cos.partial_cmp(&0.99) != Some(std::cmp::Ordering::Greater);
                 }
                 Err(e) => eprintln!("card {ordinal}: DiT not loaded ({e})"),
             }

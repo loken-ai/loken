@@ -1610,6 +1610,7 @@ pub fn serve_segment_within(
 /// [`serve_segment`] over a borrowed model, with `pace` run before each boundary.
 /// An error of `pace` fails that boundary as an error of the layers does.
 /// Returns the sequences still open when the head hung up.
+#[cfg(test)]
 pub(crate) fn serve_paced(
     model: &mut GenericHeteroTransformer,
     next: Option<SocketAddr>,

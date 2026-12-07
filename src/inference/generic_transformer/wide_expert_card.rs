@@ -1145,21 +1145,9 @@ pub(super) mod gpu {
             (floats * std::mem::size_of::<f32>()) as u64
         }
 
-        /// The outputs of `ids` over their `rows` of `x` `[n, dim]`, in the order of `ids`.
-        pub(crate) fn run(
-            &self,
-            ids: &[usize],
-            rows: &[Vec<usize>],
-            x: &[f32],
-            dim: usize,
-            limit: f32,
-        ) -> Result<Vec<Vec<f32>>> {
-            self.launch(ids, rows, x, dim, limit)?.finish()
-        }
-
-        /// [`Self::run`] queued on the card's stream.
+        /// Queue a run of `ids` over their `rows` of `x` `[n, dim]` on the card's stream.
         ///
-        /// The outputs come down with [`Launched::finish`].
+        /// The outputs come down with [`Launched::finish_through`].
         pub(crate) fn launch(
             &self,
             ids: &[usize],
@@ -1232,12 +1220,7 @@ pub(super) mod gpu {
     }
 
     impl Launched {
-        /// The outputs of each expert, once the run ends.
-        pub(crate) fn finish(self) -> Result<Vec<Vec<f32>>> {
-            self.finish_through(None)
-        }
-
-        /// [`Self::finish`], the outputs brought down through the page-locked buffers of
+        /// The outputs of each expert, brought down through the page-locked buffers of
         /// `through` when it has them open.
         pub(crate) fn finish_through(self, through: Option<&Transit>) -> Result<Vec<Vec<f32>>> {
             let Some((_xq, _h, y)) = &self.held else {

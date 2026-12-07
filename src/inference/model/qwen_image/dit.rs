@@ -1654,7 +1654,7 @@ mod tests {
                         .map(|(p, q)| (p - q).abs())
                         .fold(0f32, f32::max);
                     eprintln!("card {ordinal} seq {seq}: {name} worst difference {worst}");
-                    failed |= !(worst < 1e-4);
+                    failed |= worst.partial_cmp(&1e-4) != Some(std::cmp::Ordering::Less);
                 }
             }
         }

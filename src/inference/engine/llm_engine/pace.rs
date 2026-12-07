@@ -923,9 +923,9 @@ mod tests {
         let now = std::time::Instant::now();
         let pace = Pace::default();
         // We can't actually wait, so we use begin_at which lets us set a fake now
-        let id1 = pace.begin_at(Some(100), now);
-        let id2 = pace.begin_at(Some(100), now + std::time::Duration::from_secs(2));
-        let id3 = pace.begin_at(Some(100), now + std::time::Duration::from_secs(5));
+        pace.begin_at(Some(100), now);
+        pace.begin_at(Some(100), now + std::time::Duration::from_secs(2));
+        pace.begin_at(Some(100), now + std::time::Duration::from_secs(5));
 
         // We have 2 gaps: 2 seconds and 3 seconds, mean = 2.5
         assert_eq!(pace.mean_gap_secs(), Some(2.5));

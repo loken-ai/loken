@@ -340,6 +340,7 @@ fn sort_requests(requests: &mut [TrackedRequest]) {
 }
 
 /// The requests `gates` let run at once, added up.
+#[cfg(test)]
 pub fn capacity_of(gates: &[Arc<RequestGate>]) -> usize {
     gates.iter().map(|g| g.capacity()).sum()
 }

@@ -704,7 +704,7 @@ impl LlmEngine {
             }
             // --- 3. Build tokenizer ---
             debug!("🔍 Looking for tokenizer.json...");
-            let mut tokenizer: Tokenizer = {
+            let tokenizer: Tokenizer = {
                 let tokenizer_path = model_file.parent()
                     .map(|p| p.join("tokenizer.json"))
                     .filter(|p| p.exists());

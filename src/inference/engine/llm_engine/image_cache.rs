@@ -1,5 +1,7 @@
 use crate::inference::place::layer_executor::host_spill_budget_bytes;
-use crate::tensor::{DType, Device, Tensor};
+#[cfg(test)]
+use crate::tensor::DType;
+use crate::tensor::{Device, Tensor};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -140,6 +142,7 @@ impl ImageEmbedCache {
 
     /// Drop least recently used entries until `needed` bytes are freed or the cache is empty.
     /// Return the bytes freed. A poisoned lock is treated as an empty cache.
+    #[cfg(test)]
     pub(crate) fn free(&self, needed: u64) -> u64 {
         let mut freed = 0u64;
         let mut guard = match self.inner.lock() {

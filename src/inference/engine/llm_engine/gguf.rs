@@ -1354,35 +1354,6 @@ mod token_lookup_tests {
 }
 
 #[cfg(test)]
-mod opening_bos_tests {
-    use super::*;
-    use crate::tensor::quantized::gguf_file::{Content, Value, VersionedMagic};
-
-    fn content(template: &str) -> Content {
-        let tokens = ["<pad>", "<｜begin▁of▁sentence｜>", "<｜User｜>"]
-            .iter()
-            .map(|t| Value::String(t.to_string()))
-            .collect();
-        Content {
-            magic: VersionedMagic::GgufV3,
-            metadata: [
-                ("tokenizer.ggml.tokens".to_string(), Value::Array(tokens)),
-                ("tokenizer.ggml.bos_token_id".to_string(), Value::U32(1)),
-                (
-                    "tokenizer.chat_template".to_string(),
-                    Value::String(template.to_string()),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-            tensor_infos: std::collections::HashMap::new(),
-            tensor_data_offset: 0,
-            mmap_owner: None,
-        }
-    }
-}
-
-#[cfg(test)]
 mod trained_context_tests {
     use super::*;
     use crate::tensor::quantized::gguf_file::{Content, Value, VersionedMagic};

@@ -997,8 +997,6 @@ pub(crate) struct Source<'a> {
 pub(crate) struct Placement {
     /// What one card keeps free beside the model for its cache and its work.
     pub(crate) runtime_reserve: u64,
-    /// Why every layer stays on the host, when the model says so.
-    pub(crate) host_only: Option<&'static str>,
     /// The cards offered, as read.
     pub(crate) offer: crate::inference::place::llm::Offer,
     /// The cards the plan divides the layers over, each with the bytes it offers.
@@ -1125,7 +1123,6 @@ pub(crate) fn plan(
     if places_whole(content) {
         return Ok(Placement {
             runtime_reserve: runtime_reserve_bytes,
-            host_only,
             offer,
             cards: cuda_devices,
             layers: None,
@@ -1854,7 +1851,6 @@ pub(crate) fn plan(
     };
     Ok(Placement {
         runtime_reserve: runtime_reserve_bytes,
-        host_only,
         offer,
         cards: cuda_devices.clone(),
         layers: Some(Layers {

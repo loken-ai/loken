@@ -3742,7 +3742,6 @@ mod sqrt_softplus_router_tests {
     use crate::tensor::blockscaled::projection::Projection;
 
     const DIM: usize = 16;
-    const INTER: usize = 8;
     const ROUTED: usize = 16;
     const TOKENS: usize = 7;
 

@@ -440,6 +440,7 @@ struct Lent {
 impl Mixer {
     /// Lends the state to the device of another runtime, which runs the mixer from then on:
     /// `false`, with nothing lent, for a mixer whose state has no such form.
+    #[cfg(feature = "vulkan")]
     pub(super) fn lend(&mut self, held: std::sync::Arc<dyn HeldState>) -> bool {
         match self {
             Mixer::DeltaNet(m) => {
@@ -457,6 +458,7 @@ impl Mixer {
     /// that starts at `index_pos` runs there.
     /// At position 0 the device starts from zeros.
     /// The device's copy is current after the step.
+    #[cfg(feature = "vulkan")]
     pub(super) fn hand_to_device(&mut self, index_pos: usize) -> Result<()> {
         match self {
             Mixer::DeltaNet(m) => m.hand_to_device(index_pos),
@@ -1746,12 +1748,14 @@ impl GatedDeltaNet {
     /// The host weights the device of another runtime runs the mixer with: the convolution's
     /// taps `[conv_dim, conv_kernel]`, the decay rates, the step biases and the output norm's
     /// weight.
+    #[cfg(feature = "vulkan")]
     pub(super) fn host_weights(&self) -> [&[f32]; 4] {
         let w = &self.host;
         [&w.conv_w, &w.a, &w.dt_bias, &w.norm]
     }
 
     /// The epsilon of the output norm.
+    #[cfg(feature = "vulkan")]
     pub(super) fn eps(&self) -> f64 {
         self.eps
     }
@@ -1792,6 +1796,7 @@ impl GatedDeltaNet {
     }
 
     /// See [`Mixer::hand_to_device`].
+    #[cfg(feature = "vulkan")]
     fn hand_to_device(&mut self, index_pos: usize) -> Result<()> {
         let Some(l) = self.lent.as_mut() else {
             return Ok(());

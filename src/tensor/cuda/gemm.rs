@@ -342,9 +342,9 @@ pub fn matmul_nt_bf16_f32(
         let (c_ptr, _gc) = out.device_ptr_mut(stream);
         gemm_nt_half_f32(
             dev,
-            a_ptr as u64,
-            b_ptr as u64,
-            c_ptr as u64,
+            a_ptr,
+            b_ptr,
+            c_ptr,
             sys::cudaDataType_t::CUDA_R_16BF,
             sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
             [batch, m, k, n],
@@ -379,15 +379,15 @@ pub fn matmul_nt_f16_f32(
         let run = |compute| {
             gemm_nt_half_f32(
                 dev,
-                a_ptr as u64,
-                b_ptr as u64,
-                c_ptr as u64,
+                a_ptr,
+                b_ptr,
+                c_ptr,
                 sys::cudaDataType_t::CUDA_R_16F,
                 compute,
                 [batch, m, k, n],
             )
         };
-        let compute = if batch * m == 1 || half_tensor_ops_pay(dev, &run)? {
+        let compute = if batch * m == 1 || half_tensor_ops_pay(dev, run)? {
             sys::cublasComputeType_t::CUBLAS_COMPUTE_32F
         } else {
             sys::cublasComputeType_t::CUBLAS_COMPUTE_32F_PEDANTIC
@@ -816,7 +816,7 @@ pub fn rms_norm_f32(
         b.arg(&eps);
         b.arg(&cols_i32);
         unsafe { b.launch(cfg) }.map_err(|e| Error(format!("rms_norm q8_1 launch: {e}")))?;
-        stash_prequant(&stream, &out, cols, q81);
+        stash_prequant(stream, &out, cols, q81);
         return Ok(out);
     }
     let func = dev.fused_fn(kname)?;

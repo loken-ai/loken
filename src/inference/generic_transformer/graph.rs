@@ -4597,7 +4597,7 @@ impl GenericHeteroTransformer {
         let mut hidden = hidden.clone();
         // FIX: shared-KV layers. gemma4 8B's last
         // `shared_kv_layers` layers reuse K/V from a type-matched reference
-        // layer (mirrors forward_layers_and_output:6163-6208). The split path
+        // layer (mirrors `run_layers`). The split path
         // previously ignored this -> 18 layers attended to their own (wrong)
         // K/V. Resolve the donor and pass its padded KV buffer.
         let n_layers = self.layers.len();

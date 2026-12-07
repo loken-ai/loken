@@ -1433,7 +1433,7 @@ fn a_projection_on_a_card_keeps_every_stored_value() {
             &files,
             None,
             DType::BF16,
-            &[card.clone()],
+            std::slice::from_ref(&card),
             &layer_slot,
         )
     }

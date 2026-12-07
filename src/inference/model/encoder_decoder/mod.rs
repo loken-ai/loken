@@ -24,7 +24,9 @@ use crate::inference::place::ladder;
 use crate::inference::place::layer_executor::HeteroPlan;
 use crate::inference::sample::token_sampling::LogitsProcessor;
 use crate::tensor::safetensors_io::SafeTensorsLoader;
-use crate::tensor::{DType, Device, Error, Result, Tensor};
+#[cfg(test)]
+use crate::tensor::Device;
+use crate::tensor::{DType, Error, Result, Tensor};
 use std::path::Path;
 
 fn read_json(path: &Path) -> Result<serde_json::Value> {

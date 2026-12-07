@@ -125,6 +125,7 @@ impl VoiceStore {
     }
 
     /// The directory of the store.
+    #[cfg(test)]
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }

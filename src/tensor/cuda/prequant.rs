@@ -86,7 +86,7 @@ mod tests {
         // The producer's row, then the quantise kernel's, over the same buffer.
         let (ptr, _g) = {
             use crate::tensor::gpu_runtime::driver::DevicePtr;
-            out.device_ptr(&stream)
+            out.device_ptr(stream)
         };
         let fused = take(ptr as usize, cols).expect("the norm leaves its row");
         let plain = quantize_q8_1(&dev, &out, cols).unwrap();
@@ -157,7 +157,7 @@ mod tests {
             let stream = ndev.stream();
             let ptr = {
                 use crate::tensor::gpu_runtime::driver::DevicePtr;
-                slice.device_ptr(&stream).0 as usize
+                slice.device_ptr(stream).0 as usize
             };
             let fused = take(ptr, cols).unwrap_or_else(|| panic!("{name} leaves its row"));
             let plain = quantize_q8_1(&ndev, slice, cols).unwrap();
@@ -211,7 +211,7 @@ mod tests {
         let (slice, _) = norm.cuda_f32_slice().unwrap();
         let ptr = {
             use crate::tensor::gpu_runtime::driver::DevicePtr;
-            slice.device_ptr(&stream).0 as usize
+            slice.device_ptr(stream).0 as usize
         };
         let fused = take(ptr, cols).expect("the kernel leaves its row");
         let plain = quantize_q8_1(&ndev, slice, cols).unwrap();

@@ -921,7 +921,7 @@ fn prefill_rope_kv_write_f16_matches_the_separate_launches() {
                     format!("rows {rows} hd {hd} interleaved {interleaved} norms {with_norms}");
                 let kp = Tensor::zeros_on((num_slots, kvd), DType::F16, &dev).unwrap();
                 let vp = Tensor::zeros_on((num_slots, kvd), DType::F16, &dev).unwrap();
-                let norms = with_norms.then(|| [(&qw, eps), (&kw, eps)]);
+                let norms = with_norms.then_some([(&qw, eps), (&kw, eps)]);
                 let (q, k, v) = prefill_rope_kv_write_f16(
                     [(&qkv, 0), (&qkv, qd), (&qkv, qd + kvd)],
                     norms,

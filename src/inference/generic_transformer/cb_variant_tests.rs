@@ -579,9 +579,7 @@ fn a_real_sink_mixture_decodes_to_the_same_tokens_alone_and_inside_a_batch() {
 /// in, and names the same one once moved back out.
 #[test]
 fn a_batched_model_names_the_format_it_runs_in() {
-    use crate::inference::engine::model_backend::{
-        BoxedModelBackend, ContinuousBackend, ModelBackend,
-    };
+    use crate::inference::engine::model_backend::{BoxedModelBackend, ContinuousBackend};
     let path = tiny_model::write("cb-format", LAYERS);
     let model = tiny_model::load(&path, LAYERS);
     let format = model.running_format();

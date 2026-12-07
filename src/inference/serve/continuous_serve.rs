@@ -717,6 +717,7 @@ struct Sequence {
 
 impl SequenceBatched {
     /// Refused for a model whose layers do not keep latent and band states.
+    #[cfg(test)]
     pub(crate) fn new(model: GenericHeteroTransformer) -> crate::tensor::Result<Self> {
         model.sequence_mixers()?;
         Ok(Self {

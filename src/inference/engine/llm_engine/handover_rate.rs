@@ -336,7 +336,7 @@ mod tests {
     fn a_change_of_speed_is_followed() {
         let prompt = 1000;
         let mut r = Rates::default();
-        let mut step = |r: &mut Rates, local_s: f64, peer_s: f64| {
+        let step = |r: &mut Rates, local_s: f64, peer_s: f64| {
             let ask = decide(r, "b", prompt, prompt);
             if ask {
                 r.note_peer("b", prompt, peer_s);

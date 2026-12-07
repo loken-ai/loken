@@ -2188,7 +2188,7 @@ mod dev_pos_tests {
                     StorageView::Cuda(c) => c.as_cuda_slice::<f32>().unwrap(),
                     _ => unreachable!(),
                 };
-                let (ptr, _g) = slice.device_ptr(&stream);
+                let (ptr, _g) = slice.device_ptr(stream);
                 let fused = crate::tensor::cuda::prequant::take(ptr as usize, cols)
                     .expect("the combine leaves its row");
                 let plain = crate::tensor::cuda::quantize_q8_1(&ndev, slice, cols).unwrap();

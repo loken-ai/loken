@@ -138,38 +138,6 @@ fn median(v: &[f64]) -> f64 {
     s[s.len() / 2]
 }
 
-/// The line per prompt of a path and its distances to the reference.
-///
-/// Returns the relative L2 distances, the cosines and whether every greedy run equals the
-/// reference's.
-fn report(name: &str, reference: &[Run], runs: &Runs, lens: &[usize]) -> (Vec<f64>, bool) {
-    let mut l2s = Vec::new();
-    let mut tokens_equal = true;
-    for (p, ((first, second), want)) in runs.iter().zip(reference).enumerate() {
-        let (cos, l2) = closeness(&want.last, &second.last);
-        let equal = second.greedy == want.greedy && first.greedy == want.greedy;
-        tokens_equal &= equal;
-        l2s.push(l2);
-        println!(
-            "TABLE {name:<10} {:<6} len {:>4} cosine {cos:.6} l2 {l2:.6} tokens equal {equal} prefill {:.2}s / {:.2}s decode {:.3}s / {:.3}s per step",
-            PROMPTS[p].0,
-            lens[p],
-            first.prefill_secs,
-            second.prefill_secs,
-            first.decode_secs / STEPS as f64,
-            second.decode_secs / STEPS as f64,
-        );
-    }
-    (l2s, tokens_equal)
-}
-
-/// The seconds a path spends on the second runs: prefill and decode, over every prompt.
-fn warm_totals(runs: &Runs) -> (f64, f64) {
-    runs.iter().fold((0.0, 0.0), |(p, d), (_, s)| {
-        (p + s.prefill_secs, d + s.decode_secs / STEPS as f64)
-    })
-}
-
 /// The tokens of every prompt, and the model's meta, read from the file.
 fn prompts_of(path: &std::path::Path) -> (WideSparseMeta, Vec<Vec<u32>>) {
     let split = SplitGguf::open(path).expect("the file opens");

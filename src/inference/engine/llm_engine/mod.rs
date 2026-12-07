@@ -60,7 +60,6 @@ pub(crate) fn reset_adaptive_prefill_chunk() {
 mod params;
 pub use params::*;
 mod image_cache;
-pub(crate) use image_cache::ImageEmbedCache;
 mod load;
 pub(crate) use load::*;
 
@@ -2111,7 +2110,7 @@ mod handover_rate;
 mod kept_memory;
 mod loading;
 mod pace;
-pub(crate) use pace::{Kept, Pace};
+pub(crate) use pace::Pace;
 mod placement;
 #[cfg(test)]
 pub(crate) use placement::planned_now;

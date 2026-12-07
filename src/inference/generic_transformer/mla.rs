@@ -293,6 +293,7 @@ impl Mla {
 
     /// The cell the layer leaves its selection in and finds an earlier layer's, when the model
     /// has an indexer.
+    #[cfg(test)]
     pub(super) fn selection_cell(&self) -> Option<&Arc<SelectionCell>> {
         self.selection.as_ref()
     }

@@ -118,11 +118,11 @@ pub(crate) fn alloc(
             crate::tensor::cuda::prequant::forget(p);
             return Ok(p as sys::CUdeviceptr);
         }
-        if !s.cards.contains_key(&card) {
+        s.cards.entry(card).or_insert_with(|| {
             // PLACEMENT-EXEMPT: the substrate sizing its own cache from the card's total.
             let cap = result::mem_get_info().map_or(0, |(_, total)| total / CACHE_SHARE);
-            s.cards.insert(card, Card { cap, cached: 0 });
-        }
+            Card { cap, cached: 0 }
+        });
     }
     let ptr = match unsafe { result::malloc_sync(class) } {
         Ok(p) => p,

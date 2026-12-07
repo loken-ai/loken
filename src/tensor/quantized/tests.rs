@@ -1794,7 +1794,7 @@ fn the_bf16_gemm_sums_in_f32_on_every_card() {
         }
         let rel = (num / den.max(1e-30)).sqrt();
         eprintln!("card {ordinal}: BF16 product relative error {rel:.5}");
-        failed |= !(rel < 5e-3);
+        failed |= rel.partial_cmp(&5e-3) != Some(std::cmp::Ordering::Less);
     }
     assert!(!failed, "a card's BF16 product does not sum in F32");
 }

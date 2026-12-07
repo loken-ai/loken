@@ -125,7 +125,7 @@ pub(super) fn quantize_q8_1_rows_t<T: crate::tensor::gpu_runtime::driver::Device
     // An f32 row the kernel that wrote it already quantised is taken as it is.
     if rows == 1 && kernel == "mmvq_gguf_quantize_q8_1_f32" && x.len() == k {
         use crate::tensor::gpu_runtime::driver::DevicePtr;
-        let (ptr, _guard) = x.device_ptr(&stream);
+        let (ptr, _guard) = x.device_ptr(stream);
         if let Some(q81) = prequant::take(ptr as usize, k) {
             return Ok(q81);
         }

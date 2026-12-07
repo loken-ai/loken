@@ -149,13 +149,6 @@ impl OpenClLayers {
             .map_or(0, |s| s.stack.single_launch_groups())
     }
 
-    #[cfg(all(test, feature = "opencl"))]
-    pub(crate) fn set_single_launch_groups(&mut self, groups: usize) {
-        for s in &mut self.segments {
-            s.stack.set_single_launch_groups(groups);
-        }
-    }
-
     /// What the device of each segment reports of its single-launch layer kernel.
     #[cfg(all(test, feature = "opencl"))]
     pub(crate) fn single_launch_facts(&self) -> String {

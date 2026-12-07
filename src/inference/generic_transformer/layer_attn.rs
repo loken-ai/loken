@@ -3124,7 +3124,7 @@ mod fused_decode_parity;
 /// for, and a query group of one to sixteen heads per KV head (eight at 256 wide).
 #[cfg(feature = "gpu")]
 fn splitk_serves(n_head: usize, n_kv_head: usize, head_dim: usize) -> bool {
-    if n_kv_head == 0 || n_head < n_kv_head || n_head % n_kv_head != 0 {
+    if n_kv_head == 0 || n_head < n_kv_head || !n_head.is_multiple_of(n_kv_head) {
         return false;
     }
     let group = n_head / n_kv_head;

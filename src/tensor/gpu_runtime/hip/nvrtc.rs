@@ -71,15 +71,15 @@ pub mod safe {
     /// Why a compilation failed.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum CompileError {
-        CreationError(NvrtcError),
-        CompileError {
+        Creation(NvrtcError),
+        Compile {
             nvrtc: NvrtcError,
             options: Vec<String>,
             log: CString,
         },
-        GetLogError(NvrtcError),
-        GetPtxError(NvrtcError),
-        DestroyError(NvrtcError),
+        GetLog(NvrtcError),
+        GetPtx(NvrtcError),
+        Destroy(NvrtcError),
     }
 
     impl std::fmt::Display for CompileError {
@@ -295,17 +295,16 @@ pub mod safe {
         src: S,
         opts: CompileOptions,
     ) -> Result<Ptx, CompileError> {
-        let api = Hiprtc::get().ok_or(CompileError::CreationError(NvrtcError::LIBRARY_MISSING))?;
-        let missing = CompileError::CreationError(NvrtcError::LIBRARY_MISSING);
+        let api = Hiprtc::get().ok_or(CompileError::Creation(NvrtcError::LIBRARY_MISSING))?;
+        let missing = CompileError::Creation(NvrtcError::LIBRARY_MISSING);
         let create = api.hiprtcCreateProgram.ok_or(missing.clone())?;
         let compile = api.hiprtcCompileProgram.ok_or(missing.clone())?;
         let destroy = api.hiprtcDestroyProgram.ok_or(missing.clone())?;
-        let target = target(opts.arch).map_err(CompileError::CreationError)?;
+        let target = target(opts.arch).map_err(CompileError::Creation)?;
 
-        let src =
-            CString::new(src.as_ref()).map_err(|_| CompileError::CreationError(NvrtcError(1)))?;
+        let src = CString::new(src.as_ref()).map_err(|_| CompileError::Creation(NvrtcError(1)))?;
         let name = CString::new(opts.name.clone().unwrap_or_else(|| "kernel.cu".into()))
-            .map_err(|_| CompileError::CreationError(NvrtcError(1)))?;
+            .map_err(|_| CompileError::Creation(NvrtcError(1)))?;
         let header_names: Vec<CString> = HEADERS
             .iter()
             .map(|(n, _)| CString::new(*n).expect("header name"))
@@ -329,7 +328,7 @@ pub mod safe {
             )
         };
         if r != 0 {
-            return Err(CompileError::CreationError(NvrtcError(r)));
+            return Err(CompileError::Creation(NvrtcError(r)));
         }
 
         let mut options = opts.build(&target);
@@ -343,7 +342,7 @@ pub mod safe {
         let option_ptrs: Vec<*const c_char> = option_c.iter().map(|c| c.as_ptr()).collect();
         let r = unsafe { compile(prog, option_ptrs.len() as c_int, option_ptrs.as_ptr()) };
         let out = if r != 0 {
-            Err(CompileError::CompileError {
+            Err(CompileError::Compile {
                 nvrtc: NvrtcError(r),
                 options,
                 log: program_log(api, prog),
@@ -353,7 +352,7 @@ pub mod safe {
         };
         let d = unsafe { destroy(&mut prog) };
         match (out, d) {
-            (Ok(_), d) if d != 0 => Err(CompileError::DestroyError(NvrtcError(d))),
+            (Ok(_), d) if d != 0 => Err(CompileError::Destroy(NvrtcError(d))),
             (out, _) => out,
         }
     }
@@ -397,18 +396,18 @@ pub mod safe {
     }
 
     fn code(api: &Hiprtc, prog: *mut c_void) -> Result<Vec<u8>, CompileError> {
-        let missing = CompileError::GetPtxError(NvrtcError::LIBRARY_MISSING);
+        let missing = CompileError::GetPtx(NvrtcError::LIBRARY_MISSING);
         let size = api.hiprtcGetCodeSize.ok_or(missing.clone())?;
         let get = api.hiprtcGetCode.ok_or(missing)?;
         let mut n = 0usize;
         let r = unsafe { size(prog, &mut n) };
         if r != 0 {
-            return Err(CompileError::GetPtxError(NvrtcError(r)));
+            return Err(CompileError::GetPtx(NvrtcError(r)));
         }
         let mut buf = vec![0u8; n];
         let r = unsafe { get(prog, buf.as_mut_ptr() as *mut c_char) };
         if r != 0 {
-            return Err(CompileError::GetPtxError(NvrtcError(r)));
+            return Err(CompileError::GetPtx(NvrtcError(r)));
         }
         Ok(buf)
     }

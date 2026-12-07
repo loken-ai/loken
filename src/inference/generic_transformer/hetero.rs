@@ -1126,8 +1126,6 @@ impl GenericHeteroTransformer {
         let group_rows = self.ffn_group_rows(chunk, index_pos + seq_len);
         // The layer each chunk goes through next.
         let mut next = vec![0usize; spans.len()];
-        // Whether the span being read was sized, once its first chunk's residual was on a card.
-        let mut sized = false;
         // Whether a card did not hold one chunk's work when a span was sized.
         let mut chunk_short = false;
         let mut on_cuda = true;
@@ -1136,7 +1134,8 @@ impl GenericHeteroTransformer {
         let mut first = 0;
         while first < spans.len() {
             let mut end = spans.len();
-            sized = false;
+            // Whether the span being read was sized, once its first chunk's residual was on a card.
+            let mut sized = false;
             let from = next[first..end].iter().copied().min().unwrap_or(n_layers);
             // The rows of the earlier spans have run every layer.
             let rows_before = spans[first].0;
@@ -1820,7 +1819,7 @@ impl GenericHeteroTransformer {
         // weights de-anisotropize the raw hidden. `output_norm` lives on CPU, so bring the
         // feature to CPU first. The feature shape is `[1, seq, hidden]` for all positions.
         let feat_cpu = feat.to_device(&crate::tensor::Device::Cpu).unwrap_or(feat);
-        let (b, s, h) = feat_cpu.dims3()?;
+        let (_, s, _) = feat_cpu.dims3()?;
         let mut result = Vec::with_capacity(s);
         for i in 0..s {
             let row = feat_cpu.i((0, i, ..))?;
@@ -4457,29 +4456,6 @@ impl GenericHeteroTransformer {
         Ok((hidden, ple_inputs))
     }
 
-    /// Run the per-layer loop + final norm + output projection given a
-    /// pre-embedded `hidden` state. Factored out of `forward_inner` so the
-    /// vision-prefill path (`forward_with_image_embeds`) can splice image
-    /// embeddings into `hidden` between the BOS and text token embeddings
-    /// before reusing the standard layer + output-proj logic.
-    ///
-    /// `hidden`: (batch, seq_len, embedding_length) on CPU or a single CUDA
-    /// device. The function moves it across segment boundaries as needed.
-    /// `ple_inputs`: per-layer Gemma4 PLE tensors, or None for arches that
-    /// don't use PLE (phi2, qwen2/3, llama, etc).
-    /// `seq_len` must equal `hidden.dim(1)`.
-    pub(super) fn forward_layers_and_output(
-        &mut self,
-        hidden: Tensor,
-        ple_inputs: Option<Vec<Tensor>>,
-        index_pos: usize,
-        seq_len: usize,
-        all_positions: bool,
-    ) -> Result<Tensor> {
-        let (hidden, on_cuda) = self.run_layers(hidden, ple_inputs, index_pos, seq_len)?;
-        self.output_stage(hidden, on_cuda, seq_len, all_positions)
-    }
-
     /// The layer loop of a forward: `hidden` through every layer, crossing the placement
     /// segments, returned with whether it ends on a card.
     pub(super) fn run_layers(
@@ -5083,7 +5059,7 @@ impl GenericHeteroTransformer {
     ) -> Result<Tensor> {
         // Embedding table lives on CPU; move all token tensors to CPU
         // before the embedding lookup, then cat with image embeds (also
-        // on CPU). The segment loop inside forward_layers_and_output
+        // on CPU). The segment loop inside `run_layers`
         // will move hidden onto the model's first GPU on entry.
         // Path A prep: target the embeddings table's actual device
         // (CPU today; future commit moves small tables to GPU 0). bos/text
@@ -5138,7 +5114,7 @@ impl GenericHeteroTransformer {
     /// chunking, a long splice (image ≈ 3-4k tokens + question) runs as ONE
     /// monolithic forward whose attention-score transient
     /// (`heads x seq x seq x f32`) OOMs at long context. Mirrors
-    /// `forward_prefill_with_chunk`: per-chunk `forward_layers_and_output`
+    /// `forward_prefill_with_chunk`: per-chunk `run_layers`
     /// at increasing `index_pos` (first chunk at 0 resets the KV caches,
     /// later chunks append); the last chunk's logits are the next-token
     /// prediction, identical to the monolithic result.
@@ -5886,7 +5862,6 @@ mod prefill_fit_tests {
 #[cfg(test)]
 mod embedding_tests {
     use super::*;
-    use crate::tensor::DType;
     use crate::tensor::Tensor;
 
     /// Embedding tests: uses a tiny model built on the fly or a test GGUF.

@@ -940,24 +940,8 @@ pub(crate) fn format_mistral_tools(
     out
 }
 
-#[cfg(test)]
-/// `format_chat_prompt` with the tools handed to a template that renders them.
-pub(crate) fn format_chat_prompt_with_tools(
-    messages: &[Message],
-    template: Option<&str>,
-    tools: &[Tool],
-) -> String {
-    format_chat_prompt_with_tools_opts(
-        messages,
-        template,
-        tools,
-        false,
-        &TemplateOptions::default(),
-    )
-}
-
-/// [`format_chat_prompt_with_tools`] rendered with `opts`, with `enable_thinking` false when
-/// `thinking_off`.
+/// `format_chat_prompt` with the tools handed to a template that renders them, rendered with
+/// `opts`, with `enable_thinking` false when `thinking_off`.
 pub(crate) fn format_chat_prompt_with_tools_opts(
     messages: &[Message],
     template: Option<&str>,

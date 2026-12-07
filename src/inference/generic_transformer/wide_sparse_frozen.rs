@@ -77,6 +77,7 @@ pub(crate) fn digest_f32(values: &[f32]) -> String {
 }
 
 /// [`digest`] of the file at `path`.
+#[cfg(all(test, not(feature = "gpu")))]
 pub(crate) fn digest_file(path: &std::path::Path) -> String {
     digest(&std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
 }

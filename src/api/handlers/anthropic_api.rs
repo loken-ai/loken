@@ -340,7 +340,7 @@ pub(crate) async fn anthropic_messages_at(
                         .event("ping")
                         .data(anthropic::sse::ping().to_string()));
                     // A prompt still being read reports its reading as comment lines.
-                    let mut rx = match opening {
+                    let rx = match opening {
                         crate::api::request_figures::Opening::Open(rx) => rx,
                         crate::api::request_figures::Opening::Reading(start) => {
                             let mut reading = Box::pin(crate::api::request_figures::read_prompt(

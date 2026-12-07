@@ -342,7 +342,7 @@ fn the_new_formats_dot_like_ggml() {
 fn a_gguf_of_each_new_format_loads_and_answers_like_ggml() {
     use super::quantized::gguf_file::{layout, Content};
     use super::quantized::{GgmlDType, QMatMul};
-    use super::{Device, Module, Tensor};
+    use super::{Device, Tensor};
     let (input, refs) = load_vectors();
     let (_, dots) = load_extras();
     let formats = [

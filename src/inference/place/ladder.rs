@@ -632,7 +632,7 @@ fn fastest_accelerators_first(
 /// `reserve` is kept free on it: the Vulkan devices first, then the OpenCL ones.
 /// A backend the allowed backends leave out offers none.
 pub fn layer_accelerators(reserve: u64) -> Vec<(DeviceKind, u64)> {
-    use crate::gpu::backends::{allows, Backend};
+    use crate::gpu::backends::allows;
     offered_by(allows, || vulkan_devices(reserve), || accelerators(reserve))
 }
 

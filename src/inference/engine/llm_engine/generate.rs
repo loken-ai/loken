@@ -1692,8 +1692,7 @@ impl LlmEngine {
                         //  isolation probe REMOVED - it
                         // proved arena==non-arena (correct); residual bug is in
                         // split-path layer compute, isolated via per-layer
-                        // numerical diff in compute_all_from_kv vs
-                        // forward_layers_and_output. The probe's extra
+                        // numerical diff in compute_all_from_kv vs `run_layers`. The probe's extra
                         // compute_all_from_kv_captured runs polluted the
                         // per-layer once-counters, so it's gone.
 
