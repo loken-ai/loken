@@ -29,8 +29,7 @@ pub const ACCEPTED_IMAGE_FORMATS: &str =
 /// The widest and tallest image the decoder takes, in pixels.
 pub const DECODE_MAX_SIDE: u32 = 16384;
 
-/// The bytes one image decode may allocate.
-pub const DECODE_MAX_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
+pub use crate::api::media_limits::DECODE_MAX_ALLOC_BYTES;
 
 pub fn decode_image_oriented(bytes: &[u8]) -> Result<DynamicImage> {
     // Bound the decode so a tiny "decompression bomb" (a small file declaring

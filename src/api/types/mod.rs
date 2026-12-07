@@ -1010,18 +1010,7 @@ fn fold_content_parts(v: Option<serde_json::Value>) -> Result<FoldedContent, Str
     })
 }
 
-/// The base64 payload of a `data:<type>;base64,<payload>` URL.
-pub(crate) fn data_url_base64(url: &str) -> Option<&str> {
-    let rest = url.strip_prefix("data:")?;
-    let (meta, payload) = rest.split_once(',')?;
-    meta.ends_with(";base64").then_some(payload)
-}
-
-/// The base64 a field carries, given bare or as a `data:<type>;base64,` URL - the form
-/// a browser's FileReader hands a web client.
-pub(crate) fn base64_payload(s: &str) -> &str {
-    data_url_base64(s).unwrap_or(s)
-}
+pub(crate) use crate::api::media_limits::{base64_payload, data_url_base64};
 
 impl TryFrom<MessageWire> for Message {
     type Error = String;

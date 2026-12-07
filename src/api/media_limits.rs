@@ -7,8 +7,23 @@
 //! container's header where it states them, and from the decoded frames otherwise). A
 //! request past a cap is refused with the cap's key and the value it carried.
 
-use crate::inference::media::image_processor::DECODE_MAX_ALLOC_BYTES;
 use base64::Engine as _;
+
+/// The bytes one image decode may allocate.
+pub const DECODE_MAX_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The base64 payload of a `data:<type>;base64,<payload>` URL.
+pub fn data_url_base64(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    meta.ends_with(";base64").then_some(payload)
+}
+
+/// The base64 a field carries, given bare or as a `data:<type>;base64,` URL - the form
+/// a browser's FileReader hands a web client.
+pub fn base64_payload(s: &str) -> &str {
+    data_url_base64(s).unwrap_or(s)
+}
 
 /// Images one request hands the vision encoder by default: the most one message carries
 /// on the wire.
@@ -86,7 +101,7 @@ impl MediaLimits {
             ));
         }
         for (i, b64) in images.iter().enumerate() {
-            let payload = crate::api::types::base64_payload(b64).trim();
+            let payload = base64_payload(b64).trim();
             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload) {
                 self.check_image_bytes(i + 1, &bytes)?;
             }
