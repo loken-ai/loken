@@ -3,7 +3,7 @@
 //! This module provides a client implementation for communicating with
 //! the LLM server or Ollama server using the Ollama API protocol.
 
-use reqwest::{Client as HttpClient, Response};
+use reqwest::{Client as HttpClient, Method, Response};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 
@@ -15,11 +15,13 @@ pub struct Client {
     http_client: reqwest::Client,
 }
 
+/// The round-trip budget a plain request gets when the caller names none.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl Client {
     /// Create a new client
     pub fn new(base_url: String) -> Self {
         let http_client = HttpClient::builder()
-            .timeout(Duration::from_secs(30))
             .build()
             .expect("Failed to initialize HTTP client");
 
@@ -29,24 +31,53 @@ impl Client {
         }
     }
 
+    /// Build a request to `path`.
+    /// Every request of the client is built here.
+    /// It carries `Authorization: Bearer <key>` when `LOKEN_API_KEY` names the key.
+    /// `timeout` bounds the round trip.
+    /// `None` leaves the read open.
+    pub fn request(
+        &self,
+        method: Method,
+        path: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> reqwest::RequestBuilder {
+        let url = format!("{}{}", self.base_url, path);
+        let builder = self.http_client.request(method, url);
+        let builder = match timeout {
+            Some(at) => builder.timeout(at),
+            None => builder,
+        };
+        match std::env::var("LOKEN_API_KEY")
+            .ok()
+            .filter(|key| !key.is_empty())
+        {
+            Some(key) => builder.bearer_auth(key),
+            None => builder,
+        }
+    }
+
     /// List available models (GET /api/tags)
     pub async fn list_models(&self) -> Result<ListModelsResponse, ClientError> {
-        let url = format!("{}/api/tags", self.base_url);
-
-        let response = self.http_client.get(&url).send().await?;
+        let response = self
+            .request(Method::GET, "/api/tags", Some(REQUEST_TIMEOUT))
+            .send()
+            .await?;
         let ollama_response: OllamaListModelsResponse = self.handle_response(response).await?;
         Ok(ListModelsResponse::from_ollama(ollama_response))
     }
 
     /// Delete a model (DELETE /api/delete)
     pub async fn delete_model(&self, model_name: &str) -> Result<(), ClientError> {
-        let url = format!("{}/api/delete", self.base_url);
-
         let request = OllamaDeleteRequest {
             name: model_name.to_string(),
         };
 
-        let response = self.http_client.delete(&url).json(&request).send().await?;
+        let response = self
+            .request(Method::DELETE, "/api/delete", Some(REQUEST_TIMEOUT))
+            .json(&request)
+            .send()
+            .await?;
 
         // Ollama returns empty response on success, just check status
         if response.status().is_success() {
@@ -63,15 +94,17 @@ impl Client {
 
     /// Show model info (POST /api/show)
     pub async fn show_model(&self, model_name: &str) -> Result<OllamaShowResponse, ClientError> {
-        let url = format!("{}/api/show", self.base_url);
-
         let request = OllamaShowRequest {
             model: model_name.to_string(),
             name: String::new(),
             verbose: false,
         };
 
-        let response = self.http_client.post(&url).json(&request).send().await?;
+        let response = self
+            .request(Method::POST, "/api/show", Some(REQUEST_TIMEOUT))
+            .json(&request)
+            .send()
+            .await?;
 
         self.handle_response(response).await
     }
@@ -81,13 +114,9 @@ impl Client {
         &self,
         request: &OllamaChatRequest,
     ) -> Result<OllamaChatResponse, ClientError> {
-        let url = format!("{}/api/chat", self.base_url);
-
         let response = self
-            .http_client
-            .post(&url)
+            .request(Method::POST, "/api/chat", Some(Duration::from_secs(300)))
             .json(request)
-            .timeout(Duration::from_secs(300)) // 5 minutes for generation
             .send()
             .await?;
 
@@ -101,13 +130,9 @@ impl Client {
         &self,
         request: &OllamaChatRequest,
     ) -> Result<reqwest::Response, ClientError> {
-        let url = format!("{}/api/chat", self.base_url);
-
         let response = self
-            .http_client
-            .post(&url)
+            .request(Method::POST, "/api/chat", Some(Duration::from_secs(1800)))
             .json(request)
-            .timeout(Duration::from_secs(1800)) // 30 minutes for streaming
             .send()
             .await?;
 
@@ -130,11 +155,11 @@ impl Client {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<reqwest::Response, ClientError> {
-        let url = format!("{}{}", self.base_url, path);
-        let client = HttpClient::builder()
-            .build()
-            .map_err(|e| ClientError::Http(e.to_string()))?;
-        let response = client.post(&url).json(body).send().await?;
+        let response = self
+            .request(Method::POST, path, None)
+            .json(body)
+            .send()
+            .await?;
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
@@ -151,13 +176,13 @@ impl Client {
         &self,
         request: &OllamaGenerateRequest,
     ) -> Result<OllamaGenerateResponse, ClientError> {
-        let url = format!("{}/api/generate", self.base_url);
-
         let response = self
-            .http_client
-            .post(&url)
+            .request(
+                Method::POST,
+                "/api/generate",
+                Some(Duration::from_secs(300)),
+            )
             .json(request)
-            .timeout(Duration::from_secs(300)) // 5 minutes for generation
             .send()
             .await?;
 
@@ -182,9 +207,10 @@ impl Client {
     /// List loaded models (custom endpoint, may not be available on all servers)
     pub async fn list_loaded_models(&self) -> Result<ListLoadedModelsResponse, ClientError> {
         // Try custom endpoint first
-        let url = format!("{}/api/models/loaded", self.base_url);
-
-        let response = self.http_client.get(&url).send().await;
+        let response = self
+            .request(Method::GET, "/api/models/loaded", Some(REQUEST_TIMEOUT))
+            .send()
+            .await;
 
         match response {
             Ok(resp) if resp.status().is_success() => self.handle_response(resp).await,
@@ -197,8 +223,6 @@ impl Client {
 
     /// Load a model (POST /api/generate with empty prompt per Ollama spec)
     pub async fn load_model(&self, model_name: &str) -> Result<LoadModelResponse, ClientError> {
-        let url = format!("{}/api/generate", self.base_url);
-
         // Load model by sending empty prompt with keep_alive parameter
         let mut request = OllamaGenerateRequest::new(
             model_name.to_string(),
@@ -207,10 +231,12 @@ impl Client {
         request.keep_alive = Some("5m".to_string()); // Keep loaded for 5 minutes
 
         let response = self
-            .http_client
-            .post(&url)
+            .request(
+                Method::POST,
+                "/api/generate",
+                Some(Duration::from_secs(600)),
+            )
             .json(&request)
-            .timeout(Duration::from_secs(600)) // 10 minutes for loading large models
             .send()
             .await?;
 
@@ -229,8 +255,6 @@ impl Client {
 
     /// Unload a model (POST /api/generate with empty prompt and keep_alive: 0 per Ollama spec)
     pub async fn unload_model(&self, model_name: &str) -> Result<(), ClientError> {
-        let url = format!("{}/api/generate", self.base_url);
-
         // Unload model by sending empty prompt with keep_alive: 0
         let mut request = OllamaGenerateRequest::new(
             model_name.to_string(),
@@ -238,17 +262,19 @@ impl Client {
         );
         request.keep_alive = Some("0".to_string()); // Keep_alive: 0 means unload immediately
 
-        let response = self.http_client.post(&url).json(&request).send().await;
+        let response = self
+            .request(Method::POST, "/api/generate", Some(REQUEST_TIMEOUT))
+            .json(&request)
+            .send()
+            .await;
 
         match response {
             Ok(resp) if resp.status().is_success() => Ok(()),
             Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
                 // Endpoint not found, try Ollama-style unload
                 // Ollama unloads by sending a generate request with keep_alive: 0
-                let url = format!("{}/api/generate", self.base_url);
                 let response = self
-                    .http_client
-                    .post(&url)
+                    .request(Method::POST, "/api/generate", Some(REQUEST_TIMEOUT))
                     .json(&serde_json::json!({
                         "model": model_name,
                         "keep_alive": 0
@@ -277,10 +303,8 @@ impl Client {
             }
             Err(e) => {
                 // Network error, try Ollama-style as fallback
-                let url = format!("{}/api/generate", self.base_url);
                 let response = self
-                    .http_client
-                    .post(&url)
+                    .request(Method::POST, "/api/generate", Some(REQUEST_TIMEOUT))
                     .json(&serde_json::json!({
                         "model": model_name,
                         "keep_alive": 0
@@ -302,11 +326,8 @@ impl Client {
         &self,
         model_name: &str,
     ) -> Result<crate::inference::load::model_manager::ModelValidationResult, ClientError> {
-        let url = format!("{}/api/models/validate", self.base_url);
-
         let response = self
-            .http_client
-            .post(&url)
+            .request(Method::POST, "/api/models/validate", Some(REQUEST_TIMEOUT))
             .json(&serde_json::json!({ "name": model_name }))
             .send()
             .await?;
@@ -320,11 +341,8 @@ impl Client {
         &self,
         model_name: &str,
     ) -> Result<crate::inference::place::preview::PlacementPreview, ClientError> {
-        let url = format!("{}/api/models/plan", self.base_url);
-
         let response = self
-            .http_client
-            .post(&url)
+            .request(Method::POST, "/api/models/plan", Some(REQUEST_TIMEOUT))
             .json(&serde_json::json!({ "model": model_name }))
             .send()
             .await?;
@@ -337,13 +355,13 @@ impl Client {
         &self,
         model_name: &str,
     ) -> Result<crate::inference::load::model_manager::ModelMetadata, ClientError> {
-        let url = format!("{}/api/models/repair", self.base_url);
-
         let response = self
-            .http_client
-            .post(&url)
+            .request(
+                Method::POST,
+                "/api/models/repair",
+                Some(Duration::from_secs(600)),
+            )
             .json(&serde_json::json!({ "name": model_name }))
-            .timeout(Duration::from_secs(600)) // 10 minutes for re-downloading
             .send()
             .await?;
 

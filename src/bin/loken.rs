@@ -836,6 +836,30 @@ mod tests {
         Cli::command().debug_assert()
     }
 
+    /// The request builder adds the bearer header only while the variable names a key.
+    #[test]
+    fn the_request_carries_the_key_only_when_the_variable_names_one() {
+        std::env::set_var("LOKEN_API_KEY", "test-key");
+        let request = Client::new("http://127.0.0.1:1".to_string())
+            .request(reqwest::Method::GET, "/api/tags", None)
+            .build()
+            .unwrap();
+        assert_eq!(
+            request
+                .headers()
+                .get("authorization")
+                .map(|v| v.as_bytes().to_vec()),
+            Some("Bearer test-key".as_bytes().to_vec()),
+        );
+
+        std::env::remove_var("LOKEN_API_KEY");
+        let request = Client::new("http://127.0.0.1:1".to_string())
+            .request(reqwest::Method::GET, "/api/tags", None)
+            .build()
+            .unwrap();
+        assert!(request.headers().get("authorization").is_none());
+    }
+
     /// A stub daemon whose pull answers the `n`th request with `streams[n]`, the last one to
     /// any later request: each frame after `pause`, then the end of the stream or, without
     /// `ends`, silence.
