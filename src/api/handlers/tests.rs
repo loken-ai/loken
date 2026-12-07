@@ -1588,3 +1588,20 @@ async fn a_batch_line_takes_a_rate_token() {
     assert!(third.is_err(), "a third line ran past an empty bucket");
     assert!(state.admit_batch_line(Some("d")).await, "another caller");
 }
+
+/// The reclaim hooks are registered in a map that lives for the whole process, so they
+/// must not hold a server: a strong handle would pin the last server built, and every
+/// model it loaded, for as long as the process runs.
+#[test]
+fn the_reclaim_hooks_hold_their_server_weakly() {
+    let state = APIServer::new(
+        "/nonexistent-ollama-models".to_string(),
+        "/nonexistent-hf-models".to_string(),
+    );
+    let engines = Arc::downgrade(&state.engines);
+    drop(state);
+    assert!(
+        engines.upgrade().is_none(),
+        "the server and its engines are still alive"
+    );
+}

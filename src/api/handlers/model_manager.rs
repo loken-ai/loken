@@ -996,6 +996,175 @@ async fn wait_until_idle<'a>(
     }
 }
 
+/// The engine state that holds the residents: what the teardown of an idle resident reads.
+pub(crate) struct ResidentState {
+    engines: Arc<RwLock<Vec<LoadedModelEntry>>>,
+    #[cfg(feature = "image")]
+    image_engine: Arc<ImageEngine>,
+    #[cfg(feature = "audio")]
+    audio_engine: Arc<AudioEngine>,
+    #[cfg(feature = "audio")]
+    tts_engine: Arc<crate::inference::engine::TtsEngine>,
+}
+
+/// The same handles held weakly, as the reclaim hooks hold them.
+/// A hook that finds the server gone frees nothing.
+#[derive(Clone)]
+pub(crate) struct ReclaimHandles {
+    pub(crate) engines: std::sync::Weak<RwLock<Vec<LoadedModelEntry>>>,
+    #[cfg(feature = "image")]
+    pub(crate) image_engine: std::sync::Weak<ImageEngine>,
+    #[cfg(feature = "audio")]
+    pub(crate) audio_engine: std::sync::Weak<AudioEngine>,
+    #[cfg(feature = "audio")]
+    pub(crate) tts_engine: std::sync::Weak<crate::inference::engine::TtsEngine>,
+}
+
+impl ReclaimHandles {
+    /// The engine state still alive, `None` once every copy of the server is gone.
+    pub(crate) fn residents(&self) -> Option<ResidentState> {
+        Some(ResidentState {
+            engines: self.engines.upgrade()?,
+            #[cfg(feature = "image")]
+            image_engine: self.image_engine.upgrade()?,
+            #[cfg(feature = "audio")]
+            audio_engine: self.audio_engine.upgrade()?,
+            #[cfg(feature = "audio")]
+            tts_engine: self.tts_engine.upgrade()?,
+        })
+    }
+
+    pub(crate) async fn release_resident(&self, kind: ResidentEngine) -> u64 {
+        let Some(residents) = self.residents() else {
+            return 0;
+        };
+        residents.release_resident(kind).await
+    }
+
+    pub(crate) async fn resident_bytes(&self, kind: ResidentEngine) -> u64 {
+        let Some(residents) = self.residents() else {
+            return 0;
+        };
+        residents.resident_bytes(kind).await
+    }
+}
+
+impl ResidentState {
+    /// Let go of `kind`'s idle resident, whatever it is holding, and report roughly how
+    /// many bytes came back.
+    ///
+    /// THE teardown for every engine but the LLM one: the pressure protocol calls this
+    /// through the hook it registers, and an unload naming a model calls the same arm,
+    /// so a `keep_alive:0` and a pressure eviction cannot come to mean different things.
+    /// (The LLM arm differs by necessity: pressure takes the least-recently-used entry
+    /// while an unload names one, so `release_named` handles that engine itself.)
+    pub(crate) async fn release_resident(&self, kind: ResidentEngine) -> u64 {
+        let freed = match kind {
+            ResidentEngine::Llm => {
+                let victim = {
+                    let mut guard = self.engines.write().await;
+                    let pos = guard
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed))
+                        .map(|(i, _)| i);
+                    pos.map(|i| guard.remove(i))
+                };
+                match victim {
+                    Some(entry) => {
+                        if let Some(h) = &entry.expire_handle {
+                            h.abort();
+                        }
+                        let name = entry.model_id.clone();
+                        if entry.unload_all().await.is_ok() {
+                            info!("vram_manager: evicted idle LLM '{name}' under pressure");
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    None => 0,
+                }
+            }
+            #[cfg(feature = "image")]
+            ResidentEngine::Image => {
+                if self.image_engine.is_loaded().await {
+                    self.image_engine.unload().await;
+                    1
+                } else {
+                    0
+                }
+            }
+            #[cfg(feature = "audio")]
+            ResidentEngine::Asr => {
+                if self.audio_engine.is_loaded().await {
+                    self.audio_engine.unload().await;
+                    1
+                } else {
+                    0
+                }
+            }
+            #[cfg(feature = "audio")]
+            ResidentEngine::Tts => {
+                if self.tts_engine.is_loaded().await {
+                    self.tts_engine.unload().await;
+                    1
+                } else {
+                    0
+                }
+            }
+            #[cfg(feature = "audio")]
+            ResidentEngine::StableAudio => {
+                crate::inference::model::stable_audio::unload_resident() as u64
+            }
+            #[cfg(feature = "audio")]
+            ResidentEngine::Separation => crate::api::handlers::separate::unload_resident() as u64,
+        };
+        // GIVE THE MEMORY BACK TO THE DRIVER, not just to the pool.
+        //
+        // Dropping an engine's state releases its tensors to the allocator, which KEEPS the
+        // blocks for its own reuse - so the card still reads as full to anything that probes
+        // it. Measured: an unload reported four gigabytes freed and `nvidia-smi` did not move
+        // by a byte, and the next model, too large for what was left, was planned onto the
+        // slower card. Nobody saw an error; the render was simply 1.7x slower.
+        //
+        // The bookkeeping was right and the memory was still gone, which is the failure mode
+        // a unit test cannot see: it proves the path was called, not that the card came back.
+        #[cfg(feature = "gpu")]
+        if freed > 0 {
+            crate::inference::engine::llm_engine::release_cuda_pools();
+        }
+        crate::inference::engine::llm_engine::release_idle_cards();
+        crate::inference::place::heap::release_unloaded();
+        freed
+    }
+
+    /// Bytes `kind` is holding that the pressure protocol could take back, without
+    /// taking them.
+    ///
+    /// An engine that does not measure its residency reports nothing rather than a
+    /// guess: understating capacity only makes the protocol more cautious, while
+    /// overstating it would promise room that is not there.
+    pub(crate) async fn resident_bytes(&self, kind: ResidentEngine) -> u64 {
+        match kind {
+            // This engine MEASURES its resident across the load, so it can say what it
+            // holds - and that figure is what makes an idle image model count as
+            // capacity rather than as memory that is gone.
+            #[cfg(feature = "image")]
+            ResidentEngine::Image => self.image_engine.resident_bytes().await,
+            ResidentEngine::Llm => 0,
+            #[cfg(feature = "audio")]
+            ResidentEngine::Asr => 0,
+            #[cfg(feature = "audio")]
+            ResidentEngine::Tts => 0,
+            #[cfg(feature = "audio")]
+            ResidentEngine::StableAudio => 0,
+            #[cfg(feature = "audio")]
+            ResidentEngine::Separation => 0,
+        }
+    }
+}
+
 impl APIServer {
     /// Get effective keep_alive duration in minutes
     pub(crate) fn get_effective_keep_alive(&self, keep_alive: Option<&str>) -> i64 {
@@ -1627,122 +1796,22 @@ impl APIServer {
         }
     }
 
-    /// Let go of `kind`'s idle resident, whatever it is holding, and report roughly how
-    /// many bytes came back.
-    ///
-    /// THE teardown for every engine but the LLM one: the pressure protocol calls this
-    /// through the hook it registers, and an unload naming a model calls the same arm,
-    /// so a `keep_alive:0` and a pressure eviction cannot come to mean different things.
-    /// (The LLM arm differs by necessity: pressure takes the least-recently-used entry
-    /// while an unload names one, so `release_named` handles that engine itself.)
+    /// The engine state the residents live in, as handles the teardown reads.
+    fn residents(&self) -> ResidentState {
+        ResidentState {
+            engines: self.engines.clone(),
+            #[cfg(feature = "image")]
+            image_engine: self.image_engine.clone(),
+            #[cfg(feature = "audio")]
+            audio_engine: self.audio_engine.clone(),
+            #[cfg(feature = "audio")]
+            tts_engine: self.tts_engine.clone(),
+        }
+    }
+
+    /// Let go of `kind`'s idle resident and report roughly how many bytes came back.
     pub(crate) async fn release_resident(&self, kind: ResidentEngine) -> u64 {
-        let freed = self.release_resident_inner(kind).await;
-        // GIVE THE MEMORY BACK TO THE DRIVER, not just to the pool.
-        //
-        // Dropping an engine's state releases its tensors to the allocator, which KEEPS the
-        // blocks for its own reuse - so the card still reads as full to anything that probes
-        // it. Measured: an unload reported four gigabytes freed and `nvidia-smi` did not move
-        // by a byte, and the next model, too large for what was left, was planned onto the
-        // slower card. Nobody saw an error; the render was simply 1.7x slower.
-        //
-        // The bookkeeping was right and the memory was still gone, which is the failure mode
-        // a unit test cannot see: it proves the path was called, not that the card came back.
-        #[cfg(feature = "gpu")]
-        if freed > 0 {
-            crate::inference::engine::llm_engine::release_cuda_pools();
-        }
-        crate::inference::engine::llm_engine::release_idle_cards();
-        crate::inference::place::heap::release_unloaded();
-        freed
-    }
-
-    async fn release_resident_inner(&self, kind: ResidentEngine) -> u64 {
-        match kind {
-            ResidentEngine::Llm => {
-                let victim = {
-                    let mut guard = self.engines.write().await;
-                    let pos = guard
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed))
-                        .map(|(i, _)| i);
-                    pos.map(|i| guard.remove(i))
-                };
-                match victim {
-                    Some(entry) => {
-                        if let Some(h) = &entry.expire_handle {
-                            h.abort();
-                        }
-                        let name = entry.model_id.clone();
-                        if entry.unload_all().await.is_ok() {
-                            info!("vram_manager: evicted idle LLM '{name}' under pressure");
-                            1
-                        } else {
-                            0
-                        }
-                    }
-                    None => 0,
-                }
-            }
-            #[cfg(feature = "image")]
-            ResidentEngine::Image => {
-                if self.image_engine.is_loaded().await {
-                    self.image_engine.unload().await;
-                    1
-                } else {
-                    0
-                }
-            }
-            #[cfg(feature = "audio")]
-            ResidentEngine::Asr => {
-                if self.audio_engine.is_loaded().await {
-                    self.audio_engine.unload().await;
-                    1
-                } else {
-                    0
-                }
-            }
-            #[cfg(feature = "audio")]
-            ResidentEngine::Tts => {
-                if self.tts_engine.is_loaded().await {
-                    self.tts_engine.unload().await;
-                    1
-                } else {
-                    0
-                }
-            }
-            #[cfg(feature = "audio")]
-            ResidentEngine::StableAudio => {
-                crate::inference::model::stable_audio::unload_resident() as u64
-            }
-            #[cfg(feature = "audio")]
-            ResidentEngine::Separation => crate::api::handlers::separate::unload_resident() as u64,
-        }
-    }
-
-    /// Bytes `kind` is holding that the pressure protocol could take back, without
-    /// taking them.
-    ///
-    /// An engine that does not measure its residency reports nothing rather than a
-    /// guess: understating capacity only makes the protocol more cautious, while
-    /// overstating it would promise room that is not there.
-    pub(crate) async fn resident_bytes(&self, kind: ResidentEngine) -> u64 {
-        match kind {
-            // This engine MEASURES its resident across the load, so it can say what it
-            // holds - and that figure is what makes an idle image model count as
-            // capacity rather than as memory that is gone.
-            #[cfg(feature = "image")]
-            ResidentEngine::Image => self.image_engine.resident_bytes().await,
-            ResidentEngine::Llm => 0,
-            #[cfg(feature = "audio")]
-            ResidentEngine::Asr => 0,
-            #[cfg(feature = "audio")]
-            ResidentEngine::Tts => 0,
-            #[cfg(feature = "audio")]
-            ResidentEngine::StableAudio => 0,
-            #[cfg(feature = "audio")]
-            ResidentEngine::Separation => 0,
-        }
+        self.residents().release_resident(kind).await
     }
 
     /// Release `kind`'s resident IF `model_id` names it. `Ok(false)` = not this engine's.

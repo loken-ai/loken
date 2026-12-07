@@ -2031,6 +2031,24 @@ impl APIServer {
         #[cfg(any(feature = "audio", feature = "image"))]
         let fidelity = inference_config.fidelity;
         let request_gate = crate::api::gate::RequestGate::new(1);
+        let engines = Arc::new(RwLock::new(Vec::new()));
+        #[cfg(feature = "image")]
+        let image_engine = Arc::new(ImageEngine::new(fidelity));
+        #[cfg(feature = "audio")]
+        let audio_engine = Arc::new(AudioEngine::new(fidelity));
+        #[cfg(feature = "audio")]
+        let tts_engine = Arc::new(crate::inference::engine::TtsEngine::new(fidelity));
+        // The handles the reclaim hooks hold: weak, so a server that every other copy has
+        // let go of frees nothing when a hook fires.
+        let residents = ReclaimHandles {
+            engines: Arc::downgrade(&engines),
+            #[cfg(feature = "image")]
+            image_engine: Arc::downgrade(&image_engine),
+            #[cfg(feature = "audio")]
+            audio_engine: Arc::downgrade(&audio_engine),
+            #[cfg(feature = "audio")]
+            tts_engine: Arc::downgrade(&tts_engine),
+        };
         let server = Self {
             ollama_models_dir,
             huggingface_models_dir,
@@ -2038,18 +2056,18 @@ impl APIServer {
             servable: Arc::new(RwLock::new(None)),
             model_costs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             model_card_bytes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            engines: Arc::new(RwLock::new(Vec::new())),
+            engines,
             sleepers: Arc::default(),
             gpu_manager: Some(gpu_manager),
             stats_monitor,
             default_keep_alive: keep_alive_minutes,
             default_inference_config: inference_config,
             #[cfg(feature = "image")]
-            image_engine: Arc::new(ImageEngine::new(fidelity)),
+            image_engine,
             #[cfg(feature = "audio")]
-            audio_engine: Arc::new(AudioEngine::new(fidelity)),
+            audio_engine,
             #[cfg(feature = "audio")]
-            tts_engine: Arc::new(crate::inference::engine::TtsEngine::new(fidelity)),
+            tts_engine,
             forecast_engine: Arc::new(
                 crate::inference::engine::forecast_engine::ForecastEngine::new(),
             ),
@@ -2088,8 +2106,8 @@ impl APIServer {
         // retried OOMs in matmul with no way to free them short of a restart.
         for kind in ResidentEngine::ALL {
             let kind = *kind;
-            let releaser = server.clone();
-            let holder = server.clone();
+            let releaser = residents.clone();
+            let holder = residents.clone();
             crate::inference::place::vram_manager::register_reclaimer(
                 kind.reclaimer_name(),
                 Box::new(move || {
