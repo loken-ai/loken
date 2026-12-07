@@ -197,7 +197,7 @@ mod tests {
         let model = Arc::new(std::sync::Mutex::new(()));
         let watched = Arc::new(AtomicBool::new(false));
         let (done, ended) = std::sync::mpsc::channel();
-        {
+        let call = {
             let (model, url, watched) = (model.clone(), url.clone(), watched.clone());
             std::thread::spawn(move || {
                 let _held = model.lock().unwrap();
@@ -222,14 +222,16 @@ mod tests {
                         super::super::prefill_stream::read(std::io::BufReader::new(r), |_, _| {})
                     });
                 let _ = done.send(read);
-            });
-        }
+            })
+        };
         // The detector marks a silent peer dead within a few of its beats.
         let read = ended
             .recv_timeout(Duration::from_secs(20))
             .expect("the call to a frozen peer never ended");
         assert!(watched.load(Ordering::Acquire), "a live peer is watched");
         assert!(read.is_err(), "a frozen peer handed over nothing");
+        // The model lock is free once the thread that held it has ended.
+        call.join().unwrap();
         assert!(model.try_lock().is_ok(), "the model lock is still held");
         let _ = release.send(());
         gossip.join().unwrap();
