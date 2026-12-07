@@ -382,6 +382,8 @@ mod probes {
         if sa::model_dir().is_none() {
             return;
         }
+        // The pipeline the renders keep resident is unloaded when the probe ends.
+        let _unload = sa::UnloadResident;
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
             .try_init();
