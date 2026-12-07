@@ -17,6 +17,19 @@ A kernel without such a test has shipped wrong answers for 2 days.
 [The code map](docs/dev/code-map.md) names the code behind each part of lokend.  
 [Inside lokend](https://loken-ai.github.io/loken/map/) explains the same parts without the code.
 
+## Packages
+
+The repository is a Cargo workspace.
+The sources stay under `src/` and `cuda/`, and each package names its files there.
+A command at the root acts on every package.
+
+| Package | Holds |
+|---|---|
+| `loken`, at the root | The library. |
+| `crates/loken-base` | The CPU, GPU, time, energy and media-cap helpers the library builds on. |
+| `crates/loken-kernels` | The kernels nvcc and hipcc compile ahead of time. |
+| `crates/loken-bin` | `lokend` and `loken`, with the build stamp. |
+
 ## Build
 
 | Setup | Command |

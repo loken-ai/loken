@@ -39,6 +39,8 @@ license-files = []
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+# The packages of this workspace name each other by path, and none is published.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

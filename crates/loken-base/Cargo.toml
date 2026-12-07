@@ -1,0 +1,37 @@
+# The helpers under every layer of loken, apart from the library so that a change above them
+# leaves them compiled.
+[package]
+name = "loken-base"
+version.workspace = true
+edition = "2021"
+description = "The CPU, GPU, time, energy and media-cap helpers of loken"
+repository = "https://github.com/loken-ai/loken"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
+core_affinity = "0.8"
+image = "0.25"
+jiff = { version = "0.2.39", default-features = false, features = ["std"] }
+libc = "0.2"
+num_cpus = "1.16"
+nvml-wrapper = "0.12"
+rayon = "1.10"
+reqwest = { version = "0.13", features = ["json", "blocking", "stream", "multipart"] }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+tokio = { version = "1.0", features = ["full"] }
+toml = "1.1"
+tracing = "0.1"
+
+# The GPU features of the library that these helpers read.
+[features]
+gpu = []
+cuda = ["gpu"]
+rocm = ["gpu"]

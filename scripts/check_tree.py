@@ -88,10 +88,22 @@ def stacked_cfgs():
                 yield f"{mod}: mod {name} requires all of {' '.join(cfgs)}"
 
 
+def package_roots():
+    """The files the roots of the workspace packages declare by `#[path]`, resolved."""
+    found = set()
+    for root in sorted(pathlib.Path("crates").glob("*/*.rs")):
+        for p in PATH_ATTR.findall(root.read_text()):
+            found.add((root.parent / p).resolve())
+    return found
+
+
 def undeclared_files():
+    # A file of src/ that a package root declares is declared.
+    packaged = package_roots()
     for mod in sorted(SRC.rglob("mod.rs")):
         body = mod.read_text()
         declared = set(re.findall(r"mod ([a-z_0-9]+);", body)) | set(PATH_ATTR.findall(body))
+        declared |= {f.name for f in mod.parent.glob("*.rs") if f.resolve() in packaged}
         # A sibling file may declare a module of this directory through `#[path]`.
         for f in mod.parent.glob("*.rs"):
             declared |= {pathlib.Path(p).name for p in PATH_ATTR.findall(f.read_text())}

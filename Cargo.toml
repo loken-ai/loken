@@ -7,9 +7,12 @@ repository = "https://github.com/loken-ai/loken"
 keywords = ["llm", "inference", "multimodal", "cuda"]
 categories = ["science", "multimedia"]
 license = "MIT OR Apache-2.0"
+publish = false
 autobins = false
 
 [dependencies]
+# The helpers under the library, files in place under src/.
+loken-base = { path = "crates/loken-base" }
 libc = "0.2"
 # Web framework and HTTP
 axum = { version = "0.8", features = ["multipart"] }
@@ -171,14 +174,14 @@ audio = []
 video = ["image"]   # a clip is conditioned on an image and decoded through its VAE
 midi = ["audio"]    # rendered to sound through the audio stack
 # The GPU code paths: kernels, graphs, the expert tier. A runtime feature brings them in.
-gpu = []
+gpu = ["loken-base/gpu"]
 # CUDA. The kernels are compiled for a fixed architecture list ending at sm_120a, which
 # arrived in 12.8, so an older toolkit fails the build rather than skipping the arch it
 # cannot name. Built and tested against 13.3; see the README for the rest.
 # https://developer.nvidia.com/cuda-downloads
-cuda = ["gpu", "dep:cudarc", "loken-kernels/cuda"]
+cuda = ["gpu", "dep:cudarc", "loken-base/cuda", "loken-kernels/cuda"]
 # ROCm/HIP for AMD cards: the same GPU code paths over the HIP runtime, opened at run time.
-rocm = ["gpu", "dep:libloading", "loken-kernels/rocm"]
+rocm = ["gpu", "dep:libloading", "loken-base/rocm", "loken-kernels/rocm"]
 # A GET /metrics scrape endpoint. Off by default: the published default binds localhost and
 # does not authenticate, and compiling a scrape endpoint in regardless would widen that
 # surface without anyone asking. When on it sits behind the same authentication as every
@@ -224,9 +227,9 @@ loken-kernels = { path = "crates/loken-kernels" }
 # ---------------------------------------------------------------------------
 
 [workspace]
-members = [".", "crates/loken-bin", "crates/loken-kernels"]
+members = [".", "crates/loken-base", "crates/loken-bin", "crates/loken-kernels"]
 # A command at the root builds the library and the binaries, as when they were one package.
-default-members = [".", "crates/loken-bin", "crates/loken-kernels"]
+default-members = [".", "crates/loken-base", "crates/loken-bin", "crates/loken-kernels"]
 resolver = "2"
 
 # The one version of every package of the workspace.

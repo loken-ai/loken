@@ -65,15 +65,15 @@
 
 // Public modules
 pub mod api;
-pub mod cli;
+pub use loken_base::cli;
 pub mod config;
-pub mod cpu;
+pub use loken_base::cpu;
 pub mod distributed;
 // Per-request energy measurement (CPU RAPL + GPU NVML) - same core the bench uses,
 // here wired into the request path for systematic energy reporting.
-pub mod energy;
+pub use loken_base::energy;
 pub mod energy_report;
-pub mod gpu;
+pub use loken_base::gpu;
 pub mod inference;
 // The microbenches' library side, driven by benches/microbench.rs; a developer's feature.
 #[cfg(feature = "microbench")]
@@ -87,10 +87,10 @@ mod build_stamp;
 use loken_kernels as _;
 pub mod privacy;
 pub mod request_metrics;
-pub mod stamp;
+pub use loken_base::stamp;
 pub mod stats;
 // Wall-clock timestamps as the API writes and reads them.
-pub mod timestamp;
+pub use loken_base::timestamp;
 // Tensor substrate (in-crate native implementation).
 pub mod tensor;
 
