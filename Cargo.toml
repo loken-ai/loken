@@ -259,7 +259,10 @@ debug = "line-tables-only"
 
 # What a change is checked with on a workstation: the release build's code, rebuilt in place, so
 # a change to one file recompiles the units that hold it rather than the whole crate.
+# Each test binary links without LTO: the link of every binary otherwise optimises the whole
+# program again after any change.
 [profile.gate]
 inherits = "release"
 incremental = true
 codegen-units = 256
+lto = false
