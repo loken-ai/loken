@@ -5,14 +5,14 @@
 //! part of the system a file belongs to, which is the whole reason the directory exists.
 
 pub mod batched_forward;
-pub mod cancel;
+pub use loken_tensor::inference::serve::cancel;
 pub mod continuous_batch;
 pub mod continuous_serve;
 pub mod eagle;
 pub mod gather;
 pub mod pipeline;
 pub mod pipeline_segment;
-pub mod progress;
+pub use loken_tensor::inference::serve::progress;
 pub mod prompt_lookup;
 pub mod scheduler;
 pub mod spec_kv_cache;

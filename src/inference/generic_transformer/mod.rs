@@ -1518,3 +1518,11 @@ pub(super) fn tp_sum(own: Tensor, parts: Vec<Tensor>, comms: Option<&TpComms>) -
         .into_iter()
         .try_fold(own, |sum, part| sum + part.to_device(&dev)?)
 }
+
+// What a GGUF load and one forward take from a card, measured on a counting device.
+#[cfg(test)]
+mod gguf_cost_tests;
+
+// The card kernels of the tensor layer held to this layer's host code.
+#[cfg(all(test, feature = "gpu"))]
+mod tensor_card_tests;

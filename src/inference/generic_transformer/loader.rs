@@ -1649,7 +1649,7 @@ fn opencl_float_format(stored: QTensor) -> Result<QTensor> {
     let from = stored.dtype();
     // A build without OpenCL builds no OpenCL layer.
     #[cfg(feature = "opencl")]
-    let read = crate::inference::kernel::opencl_stack::runs_format(from);
+    let read = crate::inference::opencl_stack::runs_format(from);
     #[cfg(not(feature = "opencl"))]
     let read = true;
     if !is_float_format(from) || read {
@@ -2411,7 +2411,7 @@ fn vulkan_context_fit(
             })
             .map(|(_, info)| info.size_in_bytes() as u64)
             .sum();
-        let free = crate::inference::kernel::vulkan::free_bytes(index);
+        let free = crate::inference::vulkan::free_bytes(index);
         let fit = cache_tokens_that_fit(
             free,
             weights,

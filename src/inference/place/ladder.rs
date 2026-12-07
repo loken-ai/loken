@@ -570,7 +570,7 @@ pub fn accelerators(reserve: u64) -> Vec<(DeviceKind, u64)> {
             .enumerate()
             .filter(|(_, id)| {
                 crate::inference::kernel::opencl_probe::offered(&opencl3::device::Device::new(*id))
-                    && crate::inference::kernel::opencl_stack::runs_layers(*id)
+                    && crate::inference::opencl_stack::runs_layers(*id)
             })
             .map(|(i, id)| {
                 let mem = crate::inference::kernel::opencl::offered_memory(id);
@@ -593,7 +593,7 @@ pub fn accelerators(reserve: u64) -> Vec<(DeviceKind, u64)> {
 pub fn vulkan_devices(reserve: u64) -> Vec<(DeviceKind, u64)> {
     #[cfg(feature = "vulkan")]
     {
-        use crate::inference::kernel::vulkan;
+        use crate::inference::vulkan;
         let offered: Vec<(DeviceKind, u64)> = vulkan::offered()
             .into_iter()
             .map(|d| {
@@ -659,7 +659,7 @@ fn offered_by(
 pub fn accelerator_facts(kind: DeviceKind) -> Option<(String, u64)> {
     match kind {
         #[cfg(feature = "vulkan")]
-        DeviceKind::Vulkan(index) => crate::inference::kernel::vulkan::devices()
+        DeviceKind::Vulkan(index) => crate::inference::vulkan::devices()
             .into_iter()
             .find(|d| d.index == index)
             // The driver's own suffix, as in "(RADV GFX1201)", is not part of the card's name.

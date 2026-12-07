@@ -1077,39 +1077,6 @@ mod tests {
         assert_eq!(bits(&download(&dev, &out)), bits(&want));
     }
 
-    /// The card's fp8 and fp4 round trips give the host's bits on rows of varied magnitude.
-    #[test]
-    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
-    fn the_card_rounds_as_the_host_does() {
-        let Ok(dev) = CudaDevice::new(0) else {
-            eprintln!("no CUDA device; the card rounding is NOT covered by this run");
-            return;
-        };
-        let rows = 7usize;
-        let v: Vec<f32> = (0..rows * 128)
-            .map(|i| {
-                let r = i / 128;
-                ((i as f32) * 0.37).sin() * 10f32.powi(r as i32 - 3)
-                    + if i % 97 == 0 { 400.0 } else { 0.0 }
-            })
-            .collect();
-        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
-        let mut want8 = v.clone();
-        crate::inference::generic_transformer::latent_mqa::fp8_round_trip(&mut want8, 32);
-        let mut x = upload_f32(&dev, "t", &v).unwrap();
-        fp8_round(&dev, &mut x, 32).unwrap();
-        assert_eq!(bits(&download(&dev, &x)), bits(&want8), "fp8");
-        for (block, pow2) in [(16usize, false), (32, true)] {
-            let mut want4 = v.clone();
-            crate::inference::generic_transformer::compressed_band::fp4_round_trip(
-                &mut want4, block, pow2,
-            );
-            let mut x = upload_f32(&dev, "t", &v).unwrap();
-            fp4_round(&dev, &mut x, block, pow2).unwrap();
-            assert_eq!(bits(&download(&dev, &x)), bits(&want4), "fp4 block {block}");
-        }
-    }
-
     /// The card's top-k keeps the set a stable descending sort keeps, ties to the lower index,
     /// within the reachable positions, and fills the rest with -1.
     #[test]
@@ -1233,54 +1200,6 @@ mod tests {
                     got[t]
                 );
             }
-        }
-    }
-
-    /// The card keeps the candidate blocks the host keeps, and a reader's scores outside them
-    /// become -inf, for scores with ties and a reach short of the width.
-    #[test]
-    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
-    fn the_card_keeps_the_hosts_candidate_blocks() {
-        use crate::inference::generic_transformer::compressed_band::{
-            apply_candidate_mask as host_apply, select_candidate_blocks,
-        };
-        let Ok(dev) = CudaDevice::new(0) else {
-            eprintln!("no CUDA device; the card candidate blocks are NOT covered by this run");
-            return;
-        };
-        for (width, reach, block, keep) in [
-            (5000usize, 4321usize, 64usize, 16usize),
-            (700, 700, 32, 8),
-            (100, 37, 16, 4),
-            (50, 50, 64, 3),
-            (9, 0, 4, 2),
-        ] {
-            // Ties: every third score repeats; positions past the reach are -inf.
-            let scores: Vec<f32> = (0..width)
-                .map(|i| {
-                    if i < reach {
-                        ((i / 3) as f32 * 0.731).sin()
-                    } else {
-                        f32::NEG_INFINITY
-                    }
-                })
-                .collect();
-            let want = select_candidate_blocks(&scores, 1, width, &[reach], keep, block);
-            let sd = upload_f32(&dev, "s", &scores).unwrap();
-            let mask = candidate_mask(&dev, &sd, reach, block, keep).unwrap();
-            let got: Vec<bool> = download(&dev, &mask).iter().map(|&f| f != 0.0).collect();
-            assert_eq!(
-                got, want,
-                "width {width} reach {reach} block {block} keep {keep}"
-            );
-            let reader: Vec<f32> = wave(width, 0.37, 2.0);
-            let mut rd = upload_f32(&dev, "r", &reader).unwrap();
-            apply_candidate_mask(&dev, &mut rd, &mask).unwrap();
-            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
-            assert_eq!(
-                bits(&download(&dev, &rd)),
-                bits(&host_apply(&reader, &want))
-            );
         }
     }
 

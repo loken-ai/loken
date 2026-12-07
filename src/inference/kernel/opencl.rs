@@ -711,7 +711,7 @@ pub fn shares_host_memory(device_id: opencl3::types::cl_device_id) -> bool {
 pub fn offered_memory(device_id: opencl3::types::cl_device_id) -> u64 {
     let global = get_opencl_device_memory(device_id);
     if shares_host_memory(device_id) {
-        global.min(crate::inference::place::layer_executor::host_spill_budget_bytes())
+        global.min(crate::host_memory::host_spill_budget_bytes())
     } else {
         global
     }

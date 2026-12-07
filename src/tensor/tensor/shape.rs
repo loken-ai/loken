@@ -56,7 +56,7 @@ impl Tensor {
     /// Borrow the shared storage (compat-shim projection).
     /// Views return the materialized packed copy (offset-0 data), so every
     /// external consumer stays correct without offset awareness.
-    pub(crate) fn storage_arc(&self) -> &Arc<Storage> {
+    pub fn storage_arc(&self) -> &Arc<Storage> {
         self.storage()
     }
 

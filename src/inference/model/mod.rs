@@ -53,7 +53,7 @@ pub mod qwen3_tts;
 pub mod qwen3vl;
 pub mod qwen_image;
 pub mod reranker;
-pub mod rope;
+pub use loken_tensor::inference::model::rope;
 /// Scaled dot-product attention shared by every DiT and encoder.
 pub mod sdpa;
 pub mod sdxl;

@@ -39,7 +39,7 @@ mod routing;
 pub use routing::*;
 mod norm;
 pub use norm::*;
-pub(crate) mod gemm;
+pub mod gemm;
 mod mmq_experts;
 pub use mmq_experts::*;
 
@@ -288,8 +288,9 @@ cuda_launchers! {
 /// # Safety
 /// Every pointer is a card's address, or a page-locked mapping's, of the extent the kernel reads
 /// and writes; the stream is the card's.
-#[allow(clippy::too_many_arguments)]
-pub(crate) mod tier_graph {
+// Each function's safety contract is the module's, written above.
+#[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
+pub mod tier_graph {
     pub unsafe fn plan(
         ids: *const u32,
         weights: *const f32,
@@ -405,8 +406,9 @@ cuda_launchers! {
 ///
 /// # Safety
 /// Every pointer is the card's address of `rows * k` elements; the stream is the card's.
-#[allow(clippy::too_many_arguments)]
-pub(crate) mod tp_local {
+// Each function's safety contract is the module's, written above.
+#[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
+pub mod tp_local {
     /// Most experts a row routes to.
     pub const MAX_K: usize = 32;
     pub unsafe fn pairs(

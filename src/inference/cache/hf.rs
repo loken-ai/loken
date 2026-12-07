@@ -20,18 +20,8 @@ pub fn models_dir() -> String {
         .into_owned()
 }
 
-/// The `hub/` directory under a configured models directory.
-///
-/// The configured value may point at the cache root or at `hub/` itself; both are
-/// written in the wild, so both are accepted and normalised here rather than at each
-/// of the call sites.
-fn hub_of(dir: PathBuf) -> PathBuf {
-    if dir.file_name().is_some_and(|n| n == "hub") {
-        dir
-    } else {
-        dir.join("hub")
-    }
-}
+// The `hub/` directory of a models directory, from loken-base.
+use loken_base::stores::hub_of;
 
 /// The `hub/` directory of the first configured models directory.
 pub fn hub() -> PathBuf {

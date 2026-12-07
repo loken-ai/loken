@@ -464,35 +464,12 @@ impl Config {
 
     /// Get OS-aware default Ollama models directory
     pub fn default_ollama_models_dir() -> PathBuf {
-        #[cfg(target_os = "windows")]
-        {
-            let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
-            PathBuf::from(home).join(".ollama").join("models")
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".ollama")
-                .join("models")
-        }
+        loken_base::stores::default_ollama_models_dir()
     }
 
     /// Get OS-aware default HuggingFace models directory
     pub fn default_hf_models_dir() -> PathBuf {
-        #[cfg(target_os = "windows")]
-        {
-            let app_data = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-            PathBuf::from(app_data).join("huggingface").join("hub")
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".cache")
-                .join("huggingface")
-                .join("hub")
-        }
+        loken_base::stores::default_hf_models_dir()
     }
 
     /// The configured Ollama models directories in the order listed, or the default one.

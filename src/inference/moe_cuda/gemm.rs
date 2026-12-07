@@ -48,7 +48,7 @@ const EXPERT_QUANT_CODES: [(GgmlDType, i32); 19] = [
 /// keep them apart, and they used to answer it with a list of their own. Four such lists
 /// disagreed: two of them left MXFP4 out, so a gpt-oss checkpoint was refused a path its
 /// kernels serve. The table above is the only thing that knows, so it is what answers.
-pub(crate) fn expert_kernels_serve(dtype: GgmlDType) -> bool {
+pub fn expert_kernels_serve(dtype: GgmlDType) -> bool {
     gguf_quant_code(dtype, "").is_ok()
 }
 

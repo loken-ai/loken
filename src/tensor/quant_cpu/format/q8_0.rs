@@ -15,8 +15,8 @@ use super::*;
 #[derive(Debug, Clone, PartialEq)]
 #[repr(C)]
 pub struct BlockQ8_0 {
-    pub(crate) d: f16,
-    pub(crate) qs: [i8; QK8_0],
+    pub d: f16,
+    pub qs: [i8; QK8_0],
 }
 // The GGUF layout is the struct layout: two bytes of scale then the codes, no padding.
 const _: () = assert!(std::mem::size_of::<BlockQ8_0>() == 2 + QK8_0);

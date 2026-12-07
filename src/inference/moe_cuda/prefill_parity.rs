@@ -364,7 +364,7 @@ fn the_expert_gemms_read_the_low_bit_formats_as_the_host_decodes_them() {
 #[test]
 #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_expert_gemms_read_the_iq1_and_ternary_formats_as_the_host_decodes_them() {
-    let cards = crate::inference::place::device_probe::card_count();
+    let cards = crate::tensor::cards::card_count();
     if cards == 0 {
         eprintln!("no card; the IQ1 and ternary expert formats are NOT covered by this run");
     }

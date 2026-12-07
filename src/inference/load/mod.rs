@@ -29,3 +29,11 @@ pub mod variant_files;
 // Low-rank adapters: reading them off disk is a loading concern, and applying them is
 // the projection's, so the type lives with the layers and the reader lives here.
 pub mod lora;
+
+// The loader's encoders held to ggml's on the same rows.
+#[cfg(test)]
+mod ggml_parity;
+
+// The card kernels of the tensor layer held to this layer's host code.
+#[cfg(all(test, feature = "gpu"))]
+mod tensor_card_tests;

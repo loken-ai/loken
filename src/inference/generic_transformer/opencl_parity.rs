@@ -47,7 +47,7 @@ fn exact(_: GgmlDType, x: &[f32], _: usize) -> Vec<f32> {
 }
 
 /// Activation rows read as the OpenCL products read them.
-const CARD: Read = crate::inference::kernel::opencl_stack::host_quantised;
+const CARD: Read = crate::inference::opencl_stack::host_quantised;
 
 /// Layers `layers` of the model in f32 over dequantised weights, each product reading its
 /// activations through `read`.
@@ -969,7 +969,7 @@ fn hold_layer(
     let p = format!("blk.{l}");
     let opt = |n: &str| has(&format!("{p}.{n}")).then(|| w(&format!("{p}.{n}")));
     assert!(
-        tokens <= crate::inference::kernel::opencl_stack::CHUNK,
+        tokens <= crate::inference::opencl_stack::CHUNK,
         "{tokens} rows in 1 chunk"
     );
     m.opencl.start_probe();
@@ -995,7 +995,7 @@ fn hold_layer(
         .iter()
         .position(|(n, _)| *n == "norms")
         .expect("a norm stage");
-    let s: Vec<&crate::inference::kernel::opencl_stack::Snapshot> = shots[at..at + names.len()]
+    let s: Vec<&crate::inference::opencl_stack::Snapshot> = shots[at..at + names.len()]
         .iter()
         .zip(names)
         .map(|((n, shot), want)| {

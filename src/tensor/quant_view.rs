@@ -362,8 +362,9 @@ mod tests {
         ignore = "needs a checkpoint in the model store"
     )]
     fn native_gguf_mmap_view_matches_copy() {
-        let dir = crate::config::Config::load_test()
-            .get_ollama_models_dir()
+        let dir = loken_base::stores::test_config_stores()
+            .0
+            .swap_remove(0)
             .join("blobs");
         let Ok(rd) = std::fs::read_dir(&dir) else {
             return;

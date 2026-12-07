@@ -105,7 +105,7 @@ pub struct BlockQ8K32S {
     pub(crate) d: [f16; Q8K32_RUNS],
     pub(crate) qs: [i8; QK_K],
     /// Run `r`'s code sum times its scale before the scale is rounded to f16, see [`run_s`].
-    pub(crate) s: [f32; Q8K32_RUNS],
+    pub s: [f32; Q8K32_RUNS],
 }
 
 const _: () = assert!(std::mem::size_of::<BlockQ8K32S>() == 6 * Q8K32_RUNS + QK_K);

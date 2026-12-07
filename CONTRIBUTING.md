@@ -27,6 +27,7 @@ A command at the root acts on every package.
 |---|---|
 | `loken`, at the root | The library. |
 | `crates/loken-base` | The CPU, GPU, time, energy and media-cap helpers the library builds on. |
+| `crates/loken-tensor` | The tensors, the GPU runtimes, the kernels and their launchers. |
 | `crates/loken-kernels` | The kernels nvcc and hipcc compile ahead of time. |
 | `crates/loken-bin` | `lokend` and `loken`, with the build stamp. |
 

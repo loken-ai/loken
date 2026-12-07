@@ -27,7 +27,7 @@ pub(super) type RawRead<'a> = dyn Fn(&str) -> Result<Option<(crate::tensor::quan
 
 /// A delta rule's state in a stack, as the host mixer reads and writes it.
 #[cfg(feature = "vulkan")]
-struct DeviceHeld(std::sync::Arc<crate::inference::kernel::vulkan::stack::DeltaState>);
+struct DeviceHeld(std::sync::Arc<crate::inference::vulkan::stack::DeltaState>);
 
 #[cfg(feature = "vulkan")]
 impl super::mixer::HeldState for DeviceHeld {
@@ -50,7 +50,7 @@ struct Segment {
     to: usize,
     /// The Vulkan device that runs the segment.
     device: usize,
-    stack: crate::inference::kernel::vulkan::VulkanStack,
+    stack: crate::inference::vulkan::VulkanStack,
 }
 
 /// The model's Vulkan segments, by the layers they run.
@@ -239,7 +239,7 @@ impl VulkanLayers {
 
     /// The stack of the first Vulkan segment, for a test to drive.
     #[cfg(all(test, feature = "vulkan"))]
-    pub(crate) fn stack_mut(&mut self) -> &mut crate::inference::kernel::vulkan::VulkanStack {
+    pub(crate) fn stack_mut(&mut self) -> &mut crate::inference::vulkan::VulkanStack {
         &mut self.segments[0].stack
     }
 
@@ -421,7 +421,7 @@ fn runs_on_stack(l: &GenericTransformerLayer) -> bool {
     match &l.mixer {
         super::mixer::Mixer::Attention => true,
         super::mixer::Mixer::DeltaNet(m) => {
-            crate::inference::kernel::vulkan::stack::delta_refusal(&delta_shape(m)).is_none()
+            crate::inference::vulkan::stack::delta_refusal(&delta_shape(m)).is_none()
         }
         _ => false,
     }
@@ -429,11 +429,9 @@ fn runs_on_stack(l: &GenericTransformerLayer) -> bool {
 
 /// The shape the stack runs the gated delta rule `m` in.
 #[cfg(feature = "vulkan")]
-fn delta_shape(
-    m: &super::mixer::GatedDeltaNet,
-) -> crate::inference::kernel::vulkan::stack::DeltaShape {
+fn delta_shape(m: &super::mixer::GatedDeltaNet) -> crate::inference::vulkan::stack::DeltaShape {
     let d = m.dims;
-    crate::inference::kernel::vulkan::stack::DeltaShape {
+    crate::inference::vulkan::stack::DeltaShape {
         k_heads: d.k_heads,
         v_heads: d.v_heads,
         k_dim: d.k_dim,
@@ -481,7 +479,7 @@ pub(crate) fn header_refusal(
 ) -> Option<String> {
     #[cfg(feature = "vulkan")]
     {
-        use crate::inference::kernel::vulkan::stack::{heads_refusal, matrix_refusal};
+        use crate::inference::vulkan::stack::{heads_refusal, matrix_refusal};
         if let Some(why) = config_refusal(config) {
             return Some(format!("the Vulkan layers do not run {why}"));
         }
@@ -642,13 +640,13 @@ fn refusal(
 /// of rows, each a run of the first half then one of the second.
 #[cfg(feature = "vulkan")]
 fn split_heads(
-    t: crate::inference::kernel::vulkan::stack::RawTensor<'static>,
+    t: crate::inference::vulkan::stack::RawTensor<'static>,
     heads: usize,
 ) -> anyhow::Result<(
-    crate::inference::kernel::vulkan::stack::RawTensor<'static>,
-    crate::inference::kernel::vulkan::stack::RawTensor<'static>,
+    crate::inference::vulkan::stack::RawTensor<'static>,
+    crate::inference::vulkan::stack::RawTensor<'static>,
 )> {
-    use crate::inference::kernel::vulkan::stack::RawTensor;
+    use crate::inference::vulkan::stack::RawTensor;
     if heads == 0 || !t.rows.is_multiple_of(2 * heads) {
         anyhow::bail!(
             "{} rows do not split into 2 halves of {heads} heads",
@@ -684,8 +682,8 @@ fn build_stack(
     cos: &Tensor,
     sin: &Tensor,
     head_norm: Option<&Tensor>,
-) -> anyhow::Result<crate::inference::kernel::vulkan::VulkanStack> {
-    use crate::inference::kernel::vulkan::stack::{
+) -> anyhow::Result<crate::inference::vulkan::VulkanStack> {
+    use crate::inference::vulkan::stack::{
         matrix_refusal, runs_format, AttentionTensors, DeltaTensors, DenseSpec, FfnTensors,
         GateTensors, LayerTensors, MixerTensors, RawTensor, Routing, SharedTensors,
     };
@@ -1001,7 +999,7 @@ fn build_stack(
             Ok(layer)
         };
     let half = cos.dim(1)?;
-    let mut stack = crate::inference::kernel::vulkan::VulkanStack::new(
+    let mut stack = crate::inference::vulkan::VulkanStack::new(
         device,
         spec.clone(),
         layers.iter().enumerate().map(|(i, l)| tensors_of(i, l)),

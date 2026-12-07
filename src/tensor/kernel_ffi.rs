@@ -246,7 +246,7 @@ use crate::tensor;
 /// native per-ordinal device (context + default stream + kernel modules).
 #[cfg(feature = "gpu")]
 #[derive(Debug, Clone)]
-pub struct CudaDevice(pub(crate) Arc<tensor::cuda::CudaDevice>);
+pub struct CudaDevice(pub Arc<tensor::cuda::CudaDevice>);
 
 /// Non-CUDA builds: a stub so `Device::Cuda` still exists (the type is kept so the
 /// variant with a stub device too); constructors error at runtime.

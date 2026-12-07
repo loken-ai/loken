@@ -221,7 +221,7 @@ fn vulkan_first_layer_matches_the_host() {
     // The native runtime of the card, where the build has one, sets the bound.
     // Without it, the host sets it: it reads the same quantised weights.
     let bound = fx.first_layer_bound(TAG, &h, prompt.len(), host_err, max_err);
-    for d in crate::inference::kernel::vulkan::devices() {
+    for d in crate::inference::vulkan::devices() {
         let mut m = fx.build(&fx.on_vulkan(d.index, 1));
         let (got, _) = m
             .run_layers_in(h.clone(), None, 0, prompt.len(), 0, 1)
@@ -297,7 +297,7 @@ fn vulkan_decode_step_matches_the_host() {
     drop(host);
     println!("{TAG} layer 0 at one token on the host: {}", sci(&host_err));
     let mut vulkan = Vec::new();
-    for d in crate::inference::kernel::vulkan::devices() {
+    for d in crate::inference::vulkan::devices() {
         let Some(mut m) = whole_on(&fx, TAG, &d) else {
             continue;
         };
@@ -347,7 +347,7 @@ fn vulkan_greedy_text_matches_the_host() {
 fn whole_on(
     fx: &Fixture,
     tag: &str,
-    d: &crate::inference::kernel::vulkan::DeviceInfo,
+    d: &crate::inference::vulkan::DeviceInfo,
 ) -> Option<GenericHeteroTransformer> {
     first_on(fx, tag, d, fx.n_layers)
 }
@@ -357,7 +357,7 @@ fn whole_on(
 fn first_on(
     fx: &Fixture,
     tag: &str,
-    d: &crate::inference::kernel::vulkan::DeviceInfo,
+    d: &crate::inference::vulkan::DeviceInfo,
     layers: usize,
 ) -> Option<GenericHeteroTransformer> {
     match fx.try_build(&fx.on_vulkan(d.index, layers)) {
@@ -391,7 +391,7 @@ fn greedy_text_matches_on(tag: &str, layers: Option<usize>) {
     release_host();
     let host = fx.host_rows(&prompt, STEPS);
     let mut picks = Vec::new();
-    for d in crate::inference::kernel::vulkan::devices() {
+    for d in crate::inference::vulkan::devices() {
         release_host();
         let Some(mut whole) = first_on(&fx, tag, &d, layers) else {
             continue;
@@ -437,7 +437,7 @@ fn long_prompt_matches(tag: &str, repeats: usize) {
         crate::inference::engine::llm_engine::build_tokenizer_from_gguf(&self_content(&fx.mmap))
             .unwrap();
     // The text repeats in runs of `repeats` until the prompt spans more than 2 chunks of a step.
-    let chunk = crate::inference::kernel::vulkan::stack::MAX_TOKENS;
+    let chunk = crate::inference::vulkan::stack::MAX_TOKENS;
     let mut runs = 1;
     let prompt = loop {
         let text = TEXT.repeat(repeats * runs);
@@ -453,7 +453,7 @@ fn long_prompt_matches(tag: &str, repeats: usize) {
     };
     let host = fx.host_rows(&prompt, 8);
     let mut picks = Vec::new();
-    for d in crate::inference::kernel::vulkan::devices() {
+    for d in crate::inference::vulkan::devices() {
         let Some(mut m) = whole_on(&fx, tag, &d) else {
             continue;
         };
@@ -492,7 +492,7 @@ fn first_layers_match(tag: &str, layers: usize, tolerance: f32) {
         .iter()
         .zip(&embed)
         .fold(0f32, |m, (w, e)| m.max((w - e).abs()));
-    for d in crate::inference::kernel::vulkan::devices() {
+    for d in crate::inference::vulkan::devices() {
         release_host();
         let mut m = fx.build(&fx.on_vulkan(d.index, layers));
         let (got, _) = m
@@ -518,7 +518,7 @@ fn first_layers_match(tag: &str, layers: usize, tolerance: f32) {
 fn experts_match(tag: &str) {
     let fx = Fixture::open_tag(tag);
     let mut host = fx.build(&fx.host());
-    let step = crate::inference::kernel::vulkan::stack::MAX_TOKENS;
+    let step = crate::inference::vulkan::stack::MAX_TOKENS;
     for prompt in [prompt(), prompt_of(step)] {
         experts_match_on(&fx, &mut host, tag, &prompt);
     }
@@ -528,7 +528,7 @@ fn experts_match_on(fx: &Fixture, host: &mut GenericHeteroTransformer, tag: &str
     let (h, _) = host.embed_stage(&ids(prompt), 0).unwrap();
     let rows = host_vec(&h);
     let hidden = rows.len() / prompt.len();
-    for d in crate::inference::kernel::vulkan::devices() {
+    for d in crate::inference::vulkan::devices() {
         let mut m = fx.build(&fx.on_vulkan(d.index, 1));
         let stack = m.vulkan.stack_mut();
         let router = stack.first_dispatch(prompt.len(), "router").unwrap();
@@ -724,7 +724,7 @@ mod lfm2 {
     )]
     fn layers_are_reported_where_they_run() {
         let fx = super::Fixture::open_tag(TAG);
-        for d in crate::inference::kernel::vulkan::devices() {
+        for d in crate::inference::vulkan::devices() {
             let m = fx.build(&fx.on_vulkan(d.index, fx.n_layers));
             let mut want: Vec<(String, usize, u32, u32)> = Vec::new();
             for (i, l) in m.layers.iter().enumerate() {
@@ -871,7 +871,7 @@ fn greedy_through_state_paths(tag: &str) {
     let (want, host_rate) = greedy(&mut fx.build(&fx.host()), &prompt);
     println!("{tag}: host {host_rate:.1} tok/s {:?}", decode(&want));
     release_host();
-    for d in crate::inference::kernel::vulkan::devices() {
+    for d in crate::inference::vulkan::devices() {
         release_host();
         let Some(mut m) = whole_on(&fx, tag, &d) else {
             continue;
@@ -1146,7 +1146,7 @@ fn logit_noise(tag: &str, limit: f64, with_cuda: bool) {
             // 0.5 to 0.8 from it on these models, a faulty kernel far beyond.
             assert!(rms < limit, "{tag} {name}: logit rms {rms} from the host");
         };
-        for d in crate::inference::kernel::vulkan::devices() {
+        for d in crate::inference::vulkan::devices() {
             if let Some(model) = whole_on(&fx, tag, &d) {
                 run(format!("vulkan {}", d.name), model);
             }
@@ -1181,7 +1181,7 @@ fn logit_noise(tag: &str, limit: f64, with_cuda: bool) {
 )]
 fn vulkan_layers_are_reported_on_their_device() {
     let fx = Fixture::open_tag(TAG);
-    for d in crate::inference::kernel::vulkan::devices() {
+    for d in crate::inference::vulkan::devices() {
         let m = fx.build(&fx.on_vulkan(d.index, fx.n_layers));
         assert_eq!(
             m.device_layer_distribution(),
@@ -1260,7 +1260,7 @@ fn decode_profile(tag: &str) {
         .map(|i| 1000 + (i * 37) % 20000)
         .collect();
     let fx = Fixture::open_tag(tag);
-    for d in crate::inference::kernel::vulkan::devices() {
+    for d in crate::inference::vulkan::devices() {
         // A card too small for the model has nothing to profile.
         if d.total < 8 << 30 {
             continue;
@@ -1272,7 +1272,7 @@ fn decode_profile(tag: &str) {
         while warm.elapsed() < std::time::Duration::from_secs(2) {
             m.vulkan.profile(128, prompt.len());
         }
-        let chunk = crate::inference::kernel::vulkan::stack::MAX_TOKENS;
+        let chunk = crate::inference::vulkan::stack::MAX_TOKENS;
         for tokens in [1, 32, 128, chunk] {
             // The card's clock wanders: the fastest of several runs is the kernels' own time.
             let total_of =
@@ -1315,8 +1315,8 @@ fn prompt_wall(tag: &str) {
         .map(|i| 1000 + (i * 37) % 20000)
         .collect();
     let fx = Fixture::open_tag(tag);
-    let chunk = crate::inference::kernel::vulkan::stack::MAX_TOKENS;
-    for d in crate::inference::kernel::vulkan::devices() {
+    let chunk = crate::inference::vulkan::stack::MAX_TOKENS;
+    for d in crate::inference::vulkan::devices() {
         // A card too small for the model has nothing to time.
         if d.total < 8 << 30 {
             continue;
@@ -1402,7 +1402,7 @@ fn bench_model(label: &str, m: &mut GenericHeteroTransformer) {
 /// Speed of `tag` on every Vulkan device.
 fn bench_vulkan(tag: &str) {
     let fx = Fixture::open_tag(tag);
-    for d in crate::inference::kernel::vulkan::devices() {
+    for d in crate::inference::vulkan::devices() {
         let mut m = fx.build(&fx.on_vulkan(d.index, fx.n_layers));
         bench_model(&format!("{tag} vulkan {}", d.name), &mut m);
     }

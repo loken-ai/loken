@@ -40,7 +40,7 @@ impl std::fmt::Debug for QTensor {
 
 impl QTensor {
     /// Wrap a host-side [`QHostTensor`], placing its blob on `device`.
-    pub(crate) fn from_native(inner: Arc<QHostTensor>, device: &Device) -> Result<Self> {
+    pub fn from_native(inner: Arc<QHostTensor>, device: &Device) -> Result<Self> {
         let storage = match device {
             #[cfg(feature = "gpu")]
             Device::Cuda(d) => QStorage::Cuda(QCudaStorage::upload(
@@ -76,11 +76,7 @@ impl QTensor {
     /// The tensor `inner` describes, held by `storage` on the card in place of an upload of its
     /// blocks: the storage is filled by the caller, as often as it likes.
     #[cfg(feature = "gpu")]
-    pub(crate) fn over_card(
-        inner: Arc<QHostTensor>,
-        device: &Device,
-        storage: QCudaStorage,
-    ) -> Self {
+    pub fn over_card(inner: Arc<QHostTensor>, device: &Device, storage: QCudaStorage) -> Self {
         Self {
             shape: Shape::from(inner.dims.clone()),
             inner,
@@ -303,7 +299,7 @@ impl QTensor {
     }
 
     /// The host-side [`QHostTensor`] (quant_view expert slicing).
-    pub(crate) fn native_qtensor(&self) -> &Arc<QHostTensor> {
+    pub fn native_qtensor(&self) -> &Arc<QHostTensor> {
         &self.inner
     }
 
@@ -484,7 +480,7 @@ impl QTensor {
 
     /// The production-kernel matmul over this tensor's shared blob
     /// (built once; QMatMul::forward delegates here).
-    pub(crate) fn native_qmm(&self) -> Result<&QKernelMatMul> {
+    pub fn native_qmm(&self) -> Result<&QKernelMatMul> {
         if let Some(q) = self.qmm.get() {
             return Ok(q);
         }

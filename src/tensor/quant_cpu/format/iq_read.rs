@@ -217,8 +217,8 @@ mod tests {
     use crate::tensor::quant_cpu::to_float_bytes;
 
     fn vectors() -> serde_json::Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/vectors/ggml_low_bit_blocks.json");
+        let path =
+            std::path::Path::new(repo_root!()).join("tests/vectors/ggml_low_bit_blocks.json");
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
@@ -309,7 +309,7 @@ mod tests {
         use super::super::iq2_xxs::KSIGNS_IQ2XS;
         use super::super::iq4_nl::LEVELS;
         use super::super::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cuda/moe/iq_tables.cuh");
+        let path = std::path::Path::new(repo_root!()).join("cuda/moe/iq_tables.cuh");
         let text = std::fs::read_to_string(path).unwrap();
         let table = |name: &str| -> Vec<i64> {
             let start = text

@@ -7,8 +7,8 @@
 use crate::inference::engine::model_backend::{GenericBackend, ModelBackend};
 use crate::inference::engine::pipeline_head::PipelineHeadBackend;
 use crate::inference::generic_transformer::{vulkan_layers::kinds_tests, GenericHeteroTransformer};
-use crate::inference::kernel::vulkan;
 use crate::inference::place::layer_executor::{DeviceKind, HeteroPlan, HeteroSegment};
+use crate::inference::vulkan;
 use crate::tensor::{Device, Tensor};
 use std::collections::HashMap;
 

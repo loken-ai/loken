@@ -21,8 +21,8 @@ use opencl3::{
 use std::collections::HashMap;
 use std::ptr::null_mut;
 
-use super::low_rank::{self, LowRank};
-use super::opencl_probe::{device_language_option, LanguageNeed};
+use crate::inference::kernel::low_rank::{self, LowRank};
+use crate::inference::kernel::opencl_probe::{device_language_option, LanguageNeed};
 use crate::tensor::quantized::GgmlDType;
 
 /// Build `source` for the device of `ctx` in the OpenCL C that `need` asks of it, with `options`
@@ -890,7 +890,7 @@ impl OpenClStack {
         if let Some(why) = heads_refusal(spec.n_head, spec.n_kv, spec.head_dim) {
             bail!("{why}");
         }
-        let ids = super::opencl::layer_devices();
+        let ids = crate::inference::kernel::opencl::layer_devices();
         let id = *ids
             .get(device)
             .ok_or_else(|| anyhow!("no OpenCL device {device}"))?;
@@ -2086,7 +2086,7 @@ const GRID_BARRIER_SRC: &str = "
 
 /// Whether the layers may run on `device`: not on Mesa's platform, and only where the barrier
 /// above holds with the group counts the layers launch. Decided once per device and remembered.
-pub(crate) fn runs_layers(device: cl_device_id) -> bool {
+pub fn runs_layers(device: cl_device_id) -> bool {
     !on_mesa_platform(device) && barrier_probe_holds(device)
 }
 
@@ -2237,7 +2237,7 @@ mod tests {
         ignore = "a measurement on an OpenCL device"
     )]
     fn memory_bandwidth() {
-        for (i, id) in super::super::opencl::layer_devices()
+        for (i, id) in crate::inference::kernel::opencl::layer_devices()
             .into_iter()
             .enumerate()
         {
@@ -2394,7 +2394,7 @@ mod tests {
     #[cfg_attr(not(feature = "card-tests"), ignore = "needs an OpenCL device")]
     fn quantiser_matches_the_host() {
         use crate::tensor::quant_cpu::{BlockFormat, BlockQ8_0};
-        for (i, id) in super::super::opencl::layer_devices()
+        for (i, id) in crate::inference::kernel::opencl::layer_devices()
             .into_iter()
             .enumerate()
         {
@@ -2458,7 +2458,7 @@ mod tests {
         let halves: Vec<u32> = (0..=u16::MAX as u32)
             .filter(|h| h & 0x7c00 != 0x7c00)
             .collect();
-        for (i, id) in super::super::opencl::layer_devices()
+        for (i, id) in crate::inference::kernel::opencl::layer_devices()
             .into_iter()
             .enumerate()
         {
@@ -2512,7 +2512,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(feature = "card-tests"), ignore = "needs an OpenCL device")]
     fn mat_vec_matches_the_dequantised_weights() {
-        for (i, id) in super::super::opencl::layer_devices()
+        for (i, id) in crate::inference::kernel::opencl::layer_devices()
             .into_iter()
             .enumerate()
         {
@@ -2575,7 +2575,7 @@ mod tests {
         ignore = "a measurement on an OpenCL device"
     )]
     fn mat_vec_rates() {
-        for (i, id) in super::super::opencl::layer_devices()
+        for (i, id) in crate::inference::kernel::opencl::layer_devices()
             .into_iter()
             .enumerate()
         {
@@ -2662,7 +2662,7 @@ mod tests {
         ignore = "a measurement on an OpenCL device"
     )]
     fn chunk_mat_vec_rates() {
-        for (i, id) in super::super::opencl::layer_devices()
+        for (i, id) in crate::inference::kernel::opencl::layer_devices()
             .into_iter()
             .enumerate()
         {
@@ -2730,7 +2730,7 @@ mod tests {
         ignore = "a measurement on an OpenCL device"
     )]
     fn launch_costs() {
-        for (i, id) in super::super::opencl::layer_devices()
+        for (i, id) in crate::inference::kernel::opencl::layer_devices()
             .into_iter()
             .enumerate()
         {
@@ -2788,7 +2788,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(feature = "card-tests"), ignore = "needs an OpenCL device")]
     fn the_layers_are_offered_only_where_they_run() {
-        for (i, id) in super::super::opencl::layer_devices()
+        for (i, id) in crate::inference::kernel::opencl::layer_devices()
             .into_iter()
             .enumerate()
         {
@@ -2804,7 +2804,7 @@ mod tests {
         ignore = "a measurement on an OpenCL device"
     )]
     fn grid_barrier() {
-        for (i, id) in super::super::opencl::layer_devices()
+        for (i, id) in crate::inference::kernel::opencl::layer_devices()
             .into_iter()
             .enumerate()
         {

@@ -727,7 +727,7 @@ fn adapters_on_device(
 #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn adapters_run_on_vulkan() {
     use crate::inference::place::layer_executor::DeviceKind;
-    let devices = crate::inference::kernel::vulkan::devices();
+    let devices = crate::inference::vulkan::devices();
     if devices.is_empty() {
         eprintln!("skipping: no Vulkan device");
         return;

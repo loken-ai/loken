@@ -111,7 +111,7 @@ pub fn gated_delta_net(
 /// [`gated_delta_net`] with the form named: `chunked` runs the rows in chunks of matrix
 /// products, otherwise one row after the other, each row's arithmetic that of a single row.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn delta_net_launch(
+pub fn delta_net_launch(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,

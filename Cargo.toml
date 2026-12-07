@@ -13,6 +13,8 @@ autobins = false
 [dependencies]
 # The helpers under the library, files in place under src/.
 loken-base = { path = "crates/loken-base" }
+# The tensor layer, files in place under src/.
+loken-tensor = { path = "crates/loken-tensor" }
 libc = "0.2"
 # Web framework and HTTP
 axum = { version = "0.8", features = ["multipart"] }
@@ -174,14 +176,14 @@ audio = []
 video = ["image"]   # a clip is conditioned on an image and decoded through its VAE
 midi = ["audio"]    # rendered to sound through the audio stack
 # The GPU code paths: kernels, graphs, the expert tier. A runtime feature brings them in.
-gpu = ["loken-base/gpu"]
+gpu = ["loken-base/gpu", "loken-tensor/gpu"]
 # CUDA. The kernels are compiled for a fixed architecture list ending at sm_120a, which
 # arrived in 12.8, so an older toolkit fails the build rather than skipping the arch it
 # cannot name. Built and tested against 13.3; see the README for the rest.
 # https://developer.nvidia.com/cuda-downloads
-cuda = ["gpu", "dep:cudarc", "loken-base/cuda", "loken-kernels/cuda"]
+cuda = ["gpu", "dep:cudarc", "loken-base/cuda", "loken-kernels/cuda", "loken-tensor/cuda"]
 # ROCm/HIP for AMD cards: the same GPU code paths over the HIP runtime, opened at run time.
-rocm = ["gpu", "dep:libloading", "loken-base/rocm", "loken-kernels/rocm"]
+rocm = ["gpu", "dep:libloading", "loken-base/rocm", "loken-kernels/rocm", "loken-tensor/rocm"]
 # A GET /metrics scrape endpoint. Off by default: the published default binds localhost and
 # does not authenticate, and compiling a scrape endpoint in regardless would widen that
 # surface without anyone asking. When on it sits behind the same authentication as every
@@ -190,10 +192,10 @@ metrics = []
 # Enable GGUF format support (for Ollama models)
 # Enable SYCL support (Intel Arc/Xe)
 # Enable OpenCL backend for Intel Arc / AMD GPU inference via OpenCL kernels
-opencl = ["dep:opencl3"]
+opencl = ["dep:opencl3", "loken-tensor/opencl"]
 # Vulkan for the cards no other runtime the backends keep drives: the dense
 # decoder layers a placement gives a Vulkan device run there.
-vulkan = ["dep:ash", "dep:naga"]
+vulkan = ["dep:ash", "dep:naga", "loken-tensor/vulkan"]
 # Pure CPU build - no GPU runtime deps. Useful for cloud CPU
 # instances and constrained environments. Build with:
 #   cargo build --release --no-default-features --features cpu
@@ -203,15 +205,15 @@ vulkan = ["dep:ash", "dep:naga"]
 cpu = []
 # The microbenches of `benches/microbench.rs`: one mechanism each at a model's shapes, with the
 # library module that drives them. A developer's feature; no release build enables it.
-microbench = []
+microbench = ["loken-tensor/microbench"]
 # Test segments. A plain `cargo test` runs the fast set. Each feature below adds the tests that
 # carry it in a `cfg_attr(not(feature = ...), ignore = ...)`. They change no library code.
 # The tests that open a card: CUDA, ROCm, OpenCL or Vulkan.
-card-tests = []
+card-tests = ["loken-tensor/card-tests"]
 # The tests that read what lives outside the repository: the model stores, a checkpoint or a dump.
-model-tests = []
+model-tests = ["loken-tensor/model-tests"]
 # The tests that need neither and run long on the host.
-long-tests = []
+long-tests = ["loken-tensor/long-tests"]
 # Build the one-off dev validator / parity / microbench binaries (see the
 # [[bin]] section below). Off by default so ~100 dev bins do not compile on
 # every build; some have pre-existing breakage and must not block releases.
@@ -227,9 +229,9 @@ loken-kernels = { path = "crates/loken-kernels" }
 # ---------------------------------------------------------------------------
 
 [workspace]
-members = [".", "crates/loken-base", "crates/loken-bin", "crates/loken-kernels"]
+members = [".", "crates/loken-base", "crates/loken-bin", "crates/loken-kernels", "crates/loken-tensor"]
 # A command at the root builds the library and the binaries, as when they were one package.
-default-members = [".", "crates/loken-base", "crates/loken-bin", "crates/loken-kernels"]
+default-members = [".", "crates/loken-base", "crates/loken-bin", "crates/loken-kernels", "crates/loken-tensor"]
 resolver = "2"
 
 # The one version of every package of the workspace.

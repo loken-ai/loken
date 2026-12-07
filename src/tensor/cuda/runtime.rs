@@ -113,7 +113,7 @@ pub fn nccl_present() -> bool {
 
 /// The error a CUDA entry point returns when the libraries are missing, so that the caller
 /// takes its host path instead of calling into a library that is not there.
-pub(crate) fn require() -> super::Result<()> {
+pub fn require() -> super::Result<()> {
     match missing() {
         [] => Ok(()),
         names => Err(super::Error(format!(

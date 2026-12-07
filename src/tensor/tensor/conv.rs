@@ -110,7 +110,7 @@ impl Tensor {
     /// Borrow the f32 CPU elements in place. Callers that only read the values
     /// should prefer this over the `to_vec*` family, which copies the whole
     /// tensor (and, for the rank-2 form, allocates one buffer per row).
-    pub(crate) fn f32_data(&self) -> Result<&[f32]> {
+    pub fn f32_data(&self) -> Result<&[f32]> {
         match self.storage().as_ref() {
             Storage::Cpu(CpuStorage::F32(v)) => Ok(v),
             other => Err(Error(format!(
@@ -123,7 +123,7 @@ impl Tensor {
 
     /// Borrow contiguous CPU f32 data without copying (quantized-matmul
     /// decode fast path); errors on device tensors / other dtypes.
-    pub(crate) fn cpu_f32_data(&self) -> Result<&[f32]> {
+    pub fn cpu_f32_data(&self) -> Result<&[f32]> {
         self.f32_data()
     }
 

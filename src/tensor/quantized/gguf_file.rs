@@ -581,7 +581,7 @@ impl MappedGguf {
 pub fn advise_if_it_fits(maps: &[&memmap2::Mmap]) {
     let total: u64 = maps.iter().map(|m| m.len() as u64).sum();
     // The memory this process may take, its control group included.
-    if total <= crate::inference::place::layer_executor::available_host_ram_bytes() {
+    if total <= crate::host_memory::available_host_ram_bytes() {
         for m in maps {
             #[cfg(unix)]
             let _ = m.advise(memmap2::Advice::WillNeed);

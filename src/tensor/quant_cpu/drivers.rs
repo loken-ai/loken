@@ -1563,7 +1563,7 @@ mod repack_q4k_plain_bench {
 /// length or alignment mismatch - owned `QTensor` storage is 8-byte aligned
 /// and GGUF mmap offsets are 32-aligned, so this only trips on foreign
 /// pointers.
-pub(crate) fn cast_blocks<T>(bytes: &[u8]) -> Result<&[T]> {
+pub fn cast_blocks<T>(bytes: &[u8]) -> Result<&[T]> {
     let ts = std::mem::size_of::<T>();
     if !bytes.len().is_multiple_of(ts) {
         return Err(Error(format!(

@@ -332,7 +332,7 @@ impl Tensor {
     /// The tensor's F32 elements where they lie in its host allocation, a view included.
     /// A view is a contiguous range of its allocation, so nothing is copied.
     /// `None` for a tensor held otherwise.
-    pub(crate) fn host_f32_in_place(&self) -> Option<&[f32]> {
+    pub fn host_f32_in_place(&self) -> Option<&[f32]> {
         match self.storage_raw.as_ref() {
             Storage::Cpu(CpuStorage::F32(v)) => {
                 Some(&v[self.offset..self.offset + self.shape.elem_count()])
@@ -822,7 +822,7 @@ const DOT_LANES: usize = 8;
 /// Each row of `b` is read once for all the rows of `a`, the rows of `b` split over the threads.
 ///
 /// Each key's dots are [`dots_of_key_f32`]'s.
-pub(crate) fn dots_by_key_f32(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+pub fn dots_by_key_f32(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
     use rayon::prelude::*;
     let lanes = dot_lanes_f32(a, m, k);
     let mut out = vec![0f32; n * m];
@@ -840,7 +840,7 @@ pub(crate) fn dots_by_key_f32(a: &[f32], b: &[f32], m: usize, k: usize, n: usize
 /// The `m` rows of `a`, rows of `k` values, laid out for [`dots_of_key_f32`]: group `g` holds
 /// rows `g * DOT_LANES..`, element `e` of its lane `l` at `(g * k + e) * DOT_LANES + l`, the lanes
 /// past `m` zero.
-pub(crate) fn dot_lanes_f32(a: &[f32], m: usize, k: usize) -> Vec<f32> {
+pub fn dot_lanes_f32(a: &[f32], m: usize, k: usize) -> Vec<f32> {
     let groups = m.div_ceil(DOT_LANES);
     let mut lanes = vec![0f32; groups * k * DOT_LANES];
     for i in 0..m {
@@ -856,7 +856,7 @@ pub(crate) fn dot_lanes_f32(a: &[f32], m: usize, k: usize) -> Vec<f32> {
 /// into `out[i]`, each summed as [`nt_dot`] sums it.
 /// [`DOT_LANES`] rows go together, one lane each: each lane keeps the 4 sums of [`nt_dot`] in its
 /// order and adds them as it does.
-pub(crate) fn dots_of_key_f32(lanes: &[f32], m: usize, k: usize, key: &[f32], out: &mut [f32]) {
+pub fn dots_of_key_f32(lanes: &[f32], m: usize, k: usize, key: &[f32], out: &mut [f32]) {
     for g in 0..m.div_ceil(DOT_LANES) {
         let x = &lanes[g * k * DOT_LANES..][..k * DOT_LANES];
         let mut s = [[0f32; DOT_LANES]; 4];
@@ -897,7 +897,7 @@ const FOLD_DEPTH: usize = 256;
 /// the fold [`gemm_f32_cpu`] sums.
 /// A block of [`FOLD_ROWS`] rows by [`FOLD_COLS`] columns keeps its sums in registers over
 /// [`FOLD_DEPTH`] elements of `k` at a time, and the blocks of columns are split over the threads.
-pub(crate) fn gemm_f32_rows(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+pub fn gemm_f32_rows(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
     use rayon::prelude::*;
     let stripes = n.div_ceil(FOLD_COLS);
     let tiles: Vec<Vec<f32>> = (0..stripes)

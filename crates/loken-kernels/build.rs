@@ -34,6 +34,19 @@ fn main() {
     // the CUDA ones under a prefix of their own when both are.
     #[cfg(feature = "rocm")]
     compile_hip_kernels();
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    link_cxx_runtime_shared();
+}
+
+/// Links the shared C++ runtime the host code of the kernels calls, on a GNU target, unless
+/// `LOKEN_STATIC_CXX` links the static one: every program that links the kernels needs it.
+/// It comes after the kernel archives on the link line, which name its symbols.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+fn link_cxx_runtime_shared() {
+    let gnu = std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "gnu");
+    if gnu && std::env::var_os("LOKEN_STATIC_CXX").is_none() {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
 }
 
 /// Kernels in NVIDIA's Ampere tensor-core instructions (bf16 warp-matrix, `m16n8k32` integer MMA).

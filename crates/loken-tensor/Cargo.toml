@@ -1,0 +1,53 @@
+# The tensor layer of loken, apart from the library so that a change above it leaves it
+# compiled.
+[package]
+name = "loken-tensor"
+version.workspace = true
+edition = "2021"
+description = "The tensors, GPU runtimes and kernels of loken"
+repository = "https://github.com/loken-ai/loken"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+loken-base = { path = "../loken-base" }
+anyhow = "1.0"
+cudarc = { version = "0.19.10", package = "cudarc", optional = true, default-features = false, features = [
+    "std", "cublas", "cublaslt", "curand", "driver", "nvrtc", "f16", "f8",
+    "cuda-version-from-build-system", "dynamic-loading", "nccl",
+] }
+dirs = "5.0"
+half = "2.4"
+libc = "0.2"
+libloading = { version = "0.9", optional = true }
+memmap2 = "0.9"
+num_cpus = "1.16"
+nvml-wrapper = "0.12"
+opencl3 = { version = "0.12", optional = true }
+rand = "0.10"
+rayon = "1.10"
+safetensors = "0.7.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.0", features = ["full"] }
+tracing = "0.1"
+
+[dev-dependencies]
+# The kernel archives the card tests call into.
+loken-kernels = { path = "../loken-kernels" }
+
+# The features of the library that this layer reads, under the same names.
+[features]
+gpu = ["loken-base/gpu"]
+cuda = ["gpu", "dep:cudarc", "loken-base/cuda", "loken-kernels/cuda"]
+rocm = ["gpu", "dep:libloading", "loken-base/rocm", "loken-kernels/rocm"]
+opencl = ["dep:opencl3"]
+vulkan = []
+microbench = []
+card-tests = []
+model-tests = []
+long-tests = []

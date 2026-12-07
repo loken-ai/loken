@@ -2364,6 +2364,7 @@ dependencies = [
  "llguidance",
  "loken-base",
  "loken-kernels",
+ "loken-tensor",
  "memmap2",
  "metal",
  "minijinja",
@@ -2413,6 +2414,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "core_affinity",
+ "dirs 5.0.1",
  "image",
  "jiff",
  "libc",
@@ -2450,6 +2452,32 @@ dependencies = [
 [[package]]
 name = "loken-kernels"
 version = "0.6.0"
+
+[[package]]
+name = "loken-tensor"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "cudarc",
+ "dirs 5.0.1",
+ "half",
+ "libc",
+ "libloading 0.9.0",
+ "loken-base",
+ "loken-kernels",
+ "memmap2",
+ "num_cpus",
+ "nvml-wrapper",
+ "opencl3",
+ "rand 0.10.2",
+ "rayon",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "loop9"

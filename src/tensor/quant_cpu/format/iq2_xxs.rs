@@ -84,10 +84,7 @@ mod tests {
     /// fixture carries the weights, the importance and the prototype's own reconstruction.
     #[test]
     fn encodes_as_well_as_the_recipe_it_was_gated_on() {
-        let path = format!(
-            "{}/tests/vectors/iq2xxs_encode.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let path = format!("{}/tests/vectors/iq2xxs_encode.json", repo_root!());
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let floats = |key: &str| -> Vec<f32> {

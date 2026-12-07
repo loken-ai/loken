@@ -660,10 +660,11 @@ mod tests {
         ignore = "prints the tensors of the EzAudio VAE checkpoint"
     )]
     fn probe_ezaudio_vae() {
-        let p = crate::inference::cache::hf::hub()
-            .join("models--OpenSound--EzAudio/snapshots/main/ckpts/vae/1m.pt")
-            .to_string_lossy()
-            .into_owned();
+        let p =
+            loken_base::stores::hub_of(loken_base::stores::test_config_stores().1.swap_remove(0))
+                .join("models--OpenSound--EzAudio/snapshots/main/ckpts/vae/1m.pt")
+                .to_string_lossy()
+                .into_owned();
         let t = read_pt(&p).expect("read .pt");
         println!("tensors: {}", t.len());
         let mut names: Vec<_> = t.keys().cloned().collect();

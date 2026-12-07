@@ -100,7 +100,7 @@ impl Projection {
     }
 
     /// The same weight as dense F32 values: what a product with no weight quantisation reads.
-    #[cfg(all(test, feature = "gpu"))]
+    #[cfg(feature = "gpu")]
     pub fn dense_form(&self) -> Result<Self> {
         let dims = self.dims();
         Ok(Self::Dense(Tensor::from_vec(

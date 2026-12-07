@@ -118,7 +118,7 @@ pub(crate) fn compile_logged(
 /// The architecture string for ONE device, so each card loads PTX compiled for itself.
 /// A single lowest-common PTX would hand the faster card of a mixed machine a JIT from
 /// below - the exact pattern build.rs documents as producing silent garbage.
-pub(crate) fn nvrtc_arch_of_ordinal(ordinal: usize) -> Option<&'static str> {
+pub fn nvrtc_arch_of_ordinal(ordinal: usize) -> Option<&'static str> {
     static BY_ORD: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<usize, &'static str>>,
     > = std::sync::OnceLock::new();
@@ -234,8 +234,7 @@ pub fn compile_ahead(ordinals: Vec<usize>) {
 
 /// Whether both modules [`compile_ahead`] compiles are compiled for card `ordinal`.
 /// False while one of them compiles.
-#[cfg(test)]
-pub(crate) fn compiled_for(ordinal: usize) -> bool {
+pub fn compiled_for(ordinal: usize) -> bool {
     let key = nvrtc_arch_of_ordinal(ordinal).unwrap_or("default");
     [&QUANTIZED_PTX, &MMVQ_PTX].iter().all(|map| {
         map.get()

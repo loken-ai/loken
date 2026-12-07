@@ -49,6 +49,6 @@ impl Drop for InPlaceState {
 }
 
 /// Whether the state launches on this thread advance their state in place.
-pub(crate) fn in_place_state_on() -> bool {
+pub fn in_place_state_on() -> bool {
     IN_PLACE_STATE.with(|f| f.get())
 }

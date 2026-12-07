@@ -32,7 +32,7 @@ use tensor::{Device, Error, Result, Tensor};
 /// input dim is not a multiple of that is read past its last row. Stated once: the
 /// upload, the allocation and the count of either cannot disagree about how much room
 /// a weight takes.
-pub(crate) const BLOB_TAIL_PAD_BYTES: usize = 4096;
+pub const BLOB_TAIL_PAD_BYTES: usize = 4096;
 
 /// The ledger entry a placement on a counting device takes for a quantised weight.
 ///
@@ -95,7 +95,7 @@ pub fn pad_to(x: usize, q: usize) -> usize {
 #[cfg(feature = "gpu")]
 pub use cuda_storage::release_lent_pool;
 #[cfg(feature = "gpu")]
-pub(crate) use cuda_storage::trim_lent_pool;
+pub use cuda_storage::trim_lent_pool;
 #[cfg(feature = "gpu")]
 pub use cuda_storage::QCudaStorage;
 pub use dtype::GgmlDType;

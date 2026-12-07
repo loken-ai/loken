@@ -533,7 +533,7 @@ fn the_expert_batched_matmul_serves_the_codebook_formats() {
 #[test]
 #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn the_expert_batched_matmul_serves_the_iq1_and_ternary_formats() {
-    let cards = crate::inference::place::device_probe::card_count();
+    let cards = crate::tensor::cards::card_count();
     if cards == 0 {
         eprintln!("no card; the IQ1 and ternary formats are NOT covered by this run");
     }
@@ -682,7 +682,7 @@ fn expert_batched_matmul_timings() {
 #[test]
 #[cfg_attr(not(feature = "long-tests"), ignore = "a measurement, not a check")]
 fn the_iq1_and_ternary_gate_up_timings() {
-    let cards = crate::inference::place::device_probe::card_count();
+    let cards = crate::tensor::cards::card_count();
     let (e, topk, hidden, inter) = (128usize, 8usize, 2048usize, 768usize);
     let formats = [
         GgmlDType::Q8_0,

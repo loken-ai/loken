@@ -8,8 +8,6 @@ use super::*;
 
 #[cfg(target_arch = "x86_64")]
 mod exact_runs;
-#[cfg(test)]
-mod ggml_parity;
 mod iq1_grid;
 pub mod iq1_m;
 pub mod iq1_s;

@@ -75,6 +75,8 @@ pub mod host_memory;
 pub mod media_limits;
 #[path = "../../src/stamp.rs"]
 pub mod stamp;
+#[path = "../../src/stores.rs"]
+pub mod stores;
 #[path = "../../src/timestamp.rs"]
 pub mod timestamp;
 

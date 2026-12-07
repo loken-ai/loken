@@ -505,7 +505,7 @@ impl QMatMul {
 
     /// The blocks of a quantised weight on a card, as stored: `(blocks, type, n, k)`.
     #[cfg(feature = "gpu")]
-    pub(crate) fn card_blocks(
+    pub fn card_blocks(
         &self,
     ) -> Option<(
         &crate::tensor::gpu_runtime::driver::CudaSlice<u8>,
@@ -520,7 +520,7 @@ impl QMatMul {
     }
 
     /// The kernel matmul `forward` runs, `None` for a dense weight.
-    pub(crate) fn kernel(&self) -> Option<&super::QKernelMatMul> {
+    pub fn kernel(&self) -> Option<&super::QKernelMatMul> {
         match self {
             Self::QTensor(qt) if !host_half_view(qt) && qt.out_scale().is_none() => {
                 qt.native_qmm().ok()

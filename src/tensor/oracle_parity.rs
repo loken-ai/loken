@@ -55,7 +55,7 @@ fn hex_to_floats(s: &str) -> Vec<f32> {
 }
 
 fn load_vectors() -> (Vec<f32>, std::collections::HashMap<String, Reference>) {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/oracle/vectors.txt");
+    let path = concat!(repo_root!(), "/scripts/oracle/vectors.txt");
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
         panic!(
             "oracle: cannot read {path}: {e}\n\
@@ -115,7 +115,7 @@ fn load_vectors() -> (Vec<f32>, std::collections::HashMap<String, Reference>) {
 /// The records that are not block formats: ggml's reading of every unsigned E4M3 code, and the
 /// dot of each format's blocks against the input, by format name.
 fn load_extras() -> (Vec<f32>, std::collections::HashMap<String, f32>) {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/oracle/vectors.txt");
+    let path = concat!(repo_root!(), "/scripts/oracle/vectors.txt");
     let text = std::fs::read_to_string(path).expect("oracle: cannot read the vectors");
     let mut ue4m3 = Vec::new();
     let mut dots = std::collections::HashMap::new();

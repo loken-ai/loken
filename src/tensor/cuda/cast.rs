@@ -1225,8 +1225,9 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
         use crate::tensor::quantized::{self, gguf_file};
         let Some(dev) = gpu() else { return };
         // find a real 2-D Q4_K weight in the model store
-        let dir = crate::config::Config::load_test()
-            .get_ollama_models_dir()
+        let dir = loken_base::stores::test_config_stores()
+            .0
+            .swap_remove(0)
             .join("blobs");
         let Ok(rd) = std::fs::read_dir(&dir) else {
             return;
@@ -1318,8 +1319,9 @@ extern "C" __global__ void native_silu_f32(const float* x, float* y, int n) {
         use crate::tensor::quantized::{self, gguf_file};
         let Some(dev) = gpu() else { return };
         // find a real 3-D Q4_K gate_exps + matching up_exps pair
-        let dir = crate::config::Config::load_test()
-            .get_ollama_models_dir()
+        let dir = loken_base::stores::test_config_stores()
+            .0
+            .swap_remove(0)
             .join("blobs");
         let Ok(rd) = std::fs::read_dir(&dir) else {
             return;

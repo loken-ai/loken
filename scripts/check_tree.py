@@ -89,21 +89,36 @@ def stacked_cfgs():
 
 
 def package_roots():
-    """The files the roots of the workspace packages declare by `#[path]`, resolved."""
+    """The files a `#[path]` names, resolved: from the roots of the workspace packages, and from
+    a `mod.rs` of src/ that declares a file of another directory."""
     found = set()
     for root in sorted(pathlib.Path("crates").glob("*/*.rs")):
         for p in PATH_ATTR.findall(root.read_text()):
             found.add((root.parent / p).resolve())
+    for mod in sorted(SRC.rglob("mod.rs")):
+        for p in PATH_ATTR.findall(mod.read_text()):
+            found.add((mod.parent / p).resolve())
     return found
 
 
+def package_reexports(body: str) -> set[str]:
+    """The modules a `mod.rs` takes from a workspace package: `pub use loken_x::a::b;` and
+    `pub use loken_x::a::{b, c};` name `b` and `c`. The package compiles their files in place."""
+    names = set(re.findall(r"pub use loken_[a-z_]+::(?:[a-z_0-9]+::)*([a-z_0-9]+);", body))
+    for group in re.findall(r"pub use loken_[a-z_]+::(?:[a-z_0-9]+::)*\{([^}]*)\};", body):
+        names |= {n.strip() for n in group.split(",") if n.strip()}
+    return names
+
+
 def undeclared_files():
-    # A file of src/ that a package root declares is declared.
+    # A file of src/ that a package root declares, or that a mod.rs takes from a package, is
+    # declared.
     packaged = package_roots()
     for mod in sorted(SRC.rglob("mod.rs")):
         body = mod.read_text()
         declared = set(re.findall(r"mod ([a-z_0-9]+);", body)) | set(PATH_ATTR.findall(body))
         declared |= {f.name for f in mod.parent.glob("*.rs") if f.resolve() in packaged}
+        declared |= package_reexports(body)
         # A sibling file may declare a module of this directory through `#[path]`.
         for f in mod.parent.glob("*.rs"):
             declared |= {pathlib.Path(p).name for p in PATH_ATTR.findall(f.read_text())}
@@ -126,6 +141,7 @@ def unknown_module_paths():
     known |= set(re.findall(r"^\s*(?:pub(?:\([a-z]+\))? )?mod ([a-z_0-9]+);",
                             (root / "mod.rs").read_text(), re.M))
     known |= set(re.findall(r"pub use [a-z_0-9]+ as ([a-z_0-9]+);", (root / "mod.rs").read_text()))
+    known |= package_reexports((root / "mod.rs").read_text())
 
     single = re.compile(r"\binference::([a-z_0-9]+)\b")
     grouped = re.compile(r"\binference::\{([^}]*)\}")

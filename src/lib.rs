@@ -93,7 +93,9 @@ pub mod stats;
 // Wall-clock timestamps as the API writes and reads them.
 pub use loken_base::timestamp;
 // Tensor substrate (in-crate native implementation).
-pub mod tensor;
+pub use loken_tensor::tensor;
+// The macros of the tensor layer, at the root as before.
+pub use loken_tensor::serde_defaults;
 
 // Re-export commonly used types
 pub use inference::InferenceEngine;

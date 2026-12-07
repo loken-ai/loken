@@ -20,7 +20,7 @@ struct Segment {
     to: usize,
     /// The OpenCL device that runs the segment.
     device: usize,
-    stack: crate::inference::kernel::opencl_stack::OpenClStack,
+    stack: crate::inference::opencl_stack::OpenClStack,
 }
 
 /// The model's OpenCL segments, by the layers they run.
@@ -225,10 +225,7 @@ impl OpenClLayers {
     #[cfg(all(test, feature = "opencl"))]
     pub(crate) fn take_probe(
         &mut self,
-    ) -> Vec<(
-        &'static str,
-        crate::inference::kernel::opencl_stack::Snapshot,
-    )> {
+    ) -> Vec<(&'static str, crate::inference::opencl_stack::Snapshot)> {
         self.segments
             .iter_mut()
             .flat_map(|s| s.stack.take_probe())
@@ -429,7 +426,7 @@ pub(crate) fn header_refusal(
 ) -> Option<String> {
     #[cfg(feature = "opencl")]
     {
-        use crate::inference::kernel::opencl_stack::{heads_refusal, matrix_refusal, runs_format};
+        use crate::inference::opencl_stack::{heads_refusal, matrix_refusal, runs_format};
         use crate::tensor::quantized::GgmlDType;
         if let Some(why) = config_refusal(config) {
             return Some(format!("the OpenCL layers do not run {why}"));
@@ -566,8 +563,8 @@ fn build_stack(
     cos: &Tensor,
     sin: &Tensor,
     head_norm: Option<&Tensor>,
-) -> anyhow::Result<crate::inference::kernel::opencl_stack::OpenClStack> {
-    use crate::inference::kernel::opencl_stack::{
+) -> anyhow::Result<crate::inference::opencl_stack::OpenClStack> {
+    use crate::inference::opencl_stack::{
         matrix_refusal, runs_format, DenseSpec, LayerTensors, RawTensor,
     };
     if let Some(why) = refusal(config, layers) {
@@ -662,7 +659,7 @@ fn build_stack(
         _ => (cos.clone(), sin.clone()),
     };
     let half = cos.dim(1)?;
-    let mut stack = crate::inference::kernel::opencl_stack::OpenClStack::new(
+    let mut stack = crate::inference::opencl_stack::OpenClStack::new(
         device,
         spec,
         tensors,

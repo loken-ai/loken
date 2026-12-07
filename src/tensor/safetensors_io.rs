@@ -483,7 +483,8 @@ mod tests {
     }
 
     pub(crate) fn find_safetensors() -> Option<std::path::PathBuf> {
-        let hub = crate::inference::cache::hf::hub();
+        let hub =
+            loken_base::stores::hub_of(loken_base::stores::test_config_stores().1.swap_remove(0));
         fn scan(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             let Ok(rd) = std::fs::read_dir(d) else { return };
             for e in rd.flatten() {
@@ -663,7 +664,8 @@ mod tests {
     )]
     fn loads_i32_awq_tensors() {
         // find an AWQ safetensors with an I32 tensor in the HF cache
-        let hub = crate::inference::cache::hf::hub();
+        let hub =
+            loken_base::stores::hub_of(loken_base::stores::test_config_stores().1.swap_remove(0));
         fn scan(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             let Ok(rd) = std::fs::read_dir(d) else { return };
             for e in rd.flatten() {

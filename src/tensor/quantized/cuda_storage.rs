@@ -86,7 +86,7 @@ impl QCudaStorage {
     }
 
     /// A zeroed blob of room for `len` bytes of blocks, for storages that take turns over it.
-    pub(crate) fn arena(
+    pub fn arena(
         device: &CudaDevice,
         len: usize,
     ) -> Result<Arc<crate::tensor::gpu_runtime::driver::CudaSlice<u8>>> {
@@ -95,7 +95,7 @@ impl QCudaStorage {
 
     /// This type over a blob that other storages share, whose first `len` bytes hold this one's
     /// blocks while it is the one in use.
-    pub(crate) fn sharing(
+    pub fn sharing(
         blob: Arc<crate::tensor::gpu_runtime::driver::CudaSlice<u8>>,
         len: usize,
         dtype: GgmlDType,
@@ -113,17 +113,13 @@ impl QCudaStorage {
     /// pool of the card that holds only what is lent: the blobs of the default pool share its
     /// segments with long-lived buffers, and a segment goes back to the card only when none of
     /// them is in use, so freeing a blob there seldom gives its memory back. Here it does.
-    pub(crate) fn zeroed_in_lent_pool(
-        device: &CudaDevice,
-        len: usize,
-        dtype: GgmlDType,
-    ) -> Result<Self> {
+    pub fn zeroed_in_lent_pool(device: &CudaDevice, len: usize, dtype: GgmlDType) -> Result<Self> {
         let blob = lent_blob(device, len + BLOB_TAIL_PAD_BYTES)?;
         Self::over(blob, len, dtype, device)
     }
 
     /// [`Self::arena`] taken from the memory pool of what is lent.
-    pub(crate) fn arena_in_lent_pool(
+    pub fn arena_in_lent_pool(
         device: &CudaDevice,
         len: usize,
     ) -> Result<Arc<crate::tensor::gpu_runtime::driver::CudaSlice<u8>>> {
@@ -401,7 +397,7 @@ fn lent_blob(
 
 /// Give the card `ordinal` the memory the lent pool still holds after its blobs were freed.
 #[cfg(feature = "gpu")]
-pub(crate) fn trim_lent_pool(ordinal: usize) {
+pub fn trim_lent_pool(ordinal: usize) {
     let pool = lent_pools().get(&ordinal).copied();
     if let Some(pool) = pool {
         unsafe {

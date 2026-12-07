@@ -13,7 +13,7 @@
 
 /// Every line of the `Tensor` impl, whichever file of `tensor/` it now sits in.
 fn tensor_module_source() -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tensor/tensor");
+    let dir = std::path::Path::new(repo_root!()).join("src/tensor/tensor");
     let mut out = String::new();
     for e in std::fs::read_dir(&dir).expect("tensor module directory") {
         let p = e.expect("entry").path();

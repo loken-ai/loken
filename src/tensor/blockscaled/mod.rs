@@ -11,8 +11,8 @@ pub mod projection;
 
 /// The block-scaled fp8 tensors `scripts/fp8_block_vectors.py` writes, read for the tests of
 /// the readers.
-#[cfg(test)]
-pub(crate) mod test_vectors {
+#[doc(hidden)]
+pub mod test_vectors {
     use std::collections::HashMap;
 
     /// One stored tensor: its shape and raw bytes.
@@ -32,8 +32,8 @@ pub(crate) mod test_vectors {
 
     /// Every tensor of the vector file by name.
     pub fn block_vectors() -> HashMap<String, Stored> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/vectors/fp8_block/blocks.safetensors");
+        let path =
+            std::path::Path::new(repo_root!()).join("tests/vectors/fp8_block/blocks.safetensors");
         let file = std::fs::read(path).unwrap();
         let len = u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
         let header: serde_json::Value = serde_json::from_slice(&file[8..8 + len]).unwrap();

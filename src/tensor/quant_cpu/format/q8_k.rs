@@ -14,7 +14,7 @@ use super::*;
 #[repr(C)]
 pub struct BlockQ8K {
     pub(crate) d: f32,
-    pub(crate) qs: [i8; QK_K],
+    pub qs: [i8; QK_K],
     pub(crate) bsums: [i16; QK_K / 16],
 }
 const _: () = assert!(std::mem::size_of::<BlockQ8K>() == 4 + QK_K + QK_K / 8);

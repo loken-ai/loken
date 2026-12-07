@@ -270,7 +270,7 @@ fn logits(m: &mut GenericHeteroTransformer) -> Vec<Vec<f32>> {
 /// `tolerance` of the largest host logit at every step.
 fn vulkan_matches_host(path: &std::path::Path, what: &str, tolerance: f32) {
     let want = logits(&mut load_on(path, DeviceKind::Cpu));
-    let devices = crate::inference::kernel::vulkan::devices();
+    let devices = crate::inference::vulkan::devices();
     if devices.is_empty() {
         eprintln!("{what}: no Vulkan device, skipped");
     }
@@ -552,7 +552,7 @@ fn a_delta_state_on_vulkan_returns_where_it_was() {
     let path = delta_toy("qwen35", GgmlDType::Q8_0, false, false).write("delta-state");
     let prompt: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
     let n = prompt.len();
-    for d in crate::inference::kernel::vulkan::devices() {
+    for d in crate::inference::vulkan::devices() {
         let mut m = load_on(&path, DeviceKind::Vulkan(d.index));
         assert!(!m.vulkan.is_empty(), "{}: no layer on Vulkan", d.name);
         step(&mut m, &prompt, 0, false);
@@ -729,7 +729,7 @@ fn the_qwen38_delta_rule_runs_on_vulkan() {
     let want = logits(&mut host);
     println!("{what}: host {:.1} tok/s", decode_rate(&mut host, steps));
     drop(host);
-    for d in crate::inference::kernel::vulkan::devices() {
+    for d in crate::inference::vulkan::devices() {
         let mut m = load_on(&path, DeviceKind::Vulkan(d.index));
         println!(
             "{what}: vulkan {}: {:.1} tok/s",
@@ -811,7 +811,7 @@ fn census_of_the_store() {
 /// to the host, read from its header.
 fn store_reasons(content: &gguf_file::Content, arch: &str) -> Vec<String> {
     use super::mixer::{layer_has_ffn, layer_mixer_kind, MixerKind};
-    use crate::inference::kernel::vulkan::stack::{heads_refusal, matrix_refusal};
+    use crate::inference::vulkan::stack::{heads_refusal, matrix_refusal};
     // The config builder needs the RoPE pairing of the architecture.
     if crate::inference::model_facts::rope_pairing(arch).is_err() {
         return vec!["no generic config".into()];

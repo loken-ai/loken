@@ -738,7 +738,7 @@ fn a_float_projection_rebuilt_to_fit_is_rebuilt_on_the_card() {
 #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
 fn a_float_checkpoint_on_vulkan_runs_as_stored() {
     use crate::inference::place::layer_executor::HeteroSegment;
-    let devices = crate::inference::kernel::vulkan::devices();
+    let devices = crate::inference::vulkan::devices();
     if devices.is_empty() {
         eprintln!("skipping: no Vulkan device");
         return;

@@ -396,7 +396,7 @@ impl QKernelMatMul {
     /// The blocks on the card as stored, with their type and the weight's `[n, k]`.
     /// `None` for a weight that is not on a card.
     #[cfg(feature = "gpu")]
-    pub(crate) fn card_blocks(
+    pub fn card_blocks(
         &self,
     ) -> Option<(
         &crate::tensor::gpu_runtime::driver::CudaSlice<u8>,
@@ -1748,7 +1748,7 @@ impl QKernelMatMul {
 
     /// Whether a repacked copy of `bytes` is built or fits the host budget.
     fn repack_fits_bytes(&self, built: bool, bytes: u64) -> bool {
-        built || bytes <= crate::inference::place::layer_executor::host_spill_budget_bytes()
+        built || bytes <= crate::host_memory::host_spill_budget_bytes()
     }
 
     /// Output dim (`n`) - needed to size decode-arena buffers.

@@ -55,7 +55,7 @@ pub use format::*;
 // Results are bit-identical to the serial loop: each output column is an
 // independent dot; only the assignment of columns to threads changes.
 // ===========================================================================
-pub(crate) mod gemv_pool;
+pub mod gemv_pool;
 
 /// Online block-interleaved Q4_K repack + 8-column-wide GEMV (llama.cpp's
 /// `block_q4_Kx8` / `ggml_gemv_q4_K_8x8_q8_K` family, adapted to AVX2-only).

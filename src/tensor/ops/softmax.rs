@@ -52,7 +52,7 @@ pub fn softmax_last_dim(x: &Tensor) -> Result<Tensor> {
 /// The softmax of one row of F32 values, in place: the row's maximum, then each value's
 /// exponential past it summed in order, then each divided by the sum.
 /// Every host softmax of a row over the last dim is this one.
-pub(crate) fn softmax_row_in_place(row: &mut [f32]) {
+pub fn softmax_row_in_place(row: &mut [f32]) {
     let mut m = f32::NEG_INFINITY;
     for &v in row.iter() {
         if v > m {

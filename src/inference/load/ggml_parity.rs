@@ -6,7 +6,7 @@
 //! blocks to the same values, and its own blocks leave at most two percent more error than ggml's,
 //! weighted and plain.
 
-use super::*;
+use crate::tensor::quantized::GgmlDType;
 
 /// How far loken's error may sit above ggml's on the same rows.
 const MARGIN: f64 = 1.02;
