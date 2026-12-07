@@ -113,6 +113,9 @@ resident_engines! {
     /// Stable Audio Open, resident in a slot of its own rather than an engine.
     #[cfg(feature = "audio")]
     StableAudio => "stable-audio",
+    /// Music source separation, resident in a slot of its own rather than an engine.
+    #[cfg(feature = "audio")]
+    Separation => "separation",
 }
 
 /// What an unload actually did.
@@ -173,6 +176,11 @@ impl ResidentEngine {
             }
             #[cfg(feature = "audio")]
             ResidentEngine::StableAudio => {
+                let id = bare(model_id).to_lowercase().replace('_', "-");
+                id == loaded
+            }
+            #[cfg(feature = "audio")]
+            ResidentEngine::Separation => {
                 let id = bare(model_id).to_lowercase().replace('_', "-");
                 id == loaded
             }
@@ -1613,6 +1621,9 @@ impl APIServer {
             #[cfg(feature = "audio")]
             ResidentEngine::StableAudio => crate::inference::model::stable_audio::is_resident()
                 .then(|| kind.reclaimer_name().to_string()),
+            #[cfg(feature = "audio")]
+            ResidentEngine::Separation => crate::api::handlers::separate::is_resident()
+                .then(|| crate::api::handlers::separate::SEPARATION_MODEL.to_string()),
         }
     }
 
@@ -1704,6 +1715,8 @@ impl APIServer {
             ResidentEngine::StableAudio => {
                 crate::inference::model::stable_audio::unload_resident() as u64
             }
+            #[cfg(feature = "audio")]
+            ResidentEngine::Separation => crate::api::handlers::separate::unload_resident() as u64,
         }
     }
 
@@ -1727,6 +1740,8 @@ impl APIServer {
             ResidentEngine::Tts => 0,
             #[cfg(feature = "audio")]
             ResidentEngine::StableAudio => 0,
+            #[cfg(feature = "audio")]
+            ResidentEngine::Separation => 0,
         }
     }
 
@@ -1785,6 +1800,15 @@ impl APIServer {
             }
             #[cfg(feature = "audio")]
             ResidentEngine::StableAudio => {
+                if self.release_resident(kind).await == 0 {
+                    // It said it was holding this model a moment ago and now holds
+                    // nothing: a concurrent reclaim got there first. Nothing was freed
+                    // HERE, and this call has no business claiming it was.
+                    return Ok(false);
+                }
+            }
+            #[cfg(feature = "audio")]
+            ResidentEngine::Separation => {
                 if self.release_resident(kind).await == 0 {
                     // It said it was holding this model a moment ago and now holds
                     // nothing: a concurrent reclaim got there first. Nothing was freed
@@ -2330,6 +2354,13 @@ mod tests {
             ),
             #[cfg(feature = "audio")]
             ResidentEngine::StableAudio => ("stable-audio", "stable_audio", true),
+            // The name /api/ps publishes for the model a separation request keeps.
+            #[cfg(feature = "audio")]
+            ResidentEngine::Separation => (
+                crate::api::handlers::separate::SEPARATION_MODEL,
+                crate::api::handlers::separate::SEPARATION_MODEL,
+                true,
+            ),
         }
     }
 

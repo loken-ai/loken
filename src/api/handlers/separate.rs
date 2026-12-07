@@ -22,27 +22,76 @@ use crate::inference::codec::melband::{MelBandRoformer, SAMPLE_RATE};
 // request "looks like a hang", which is a reason to report progress, not to decline the
 // work: an album side is exactly what someone separating stems is holding.
 
-/// The resident model.
+/// The resident separation model: a slot that holds it, empty until a load puts one in.
 ///
 /// Loaded once and kept: the checkpoint is hundreds of megabytes and a per-request
 /// load would dominate the separation itself.
-// Only a SUCCESS is remembered. `get_or_init` over a `Result` caches the failure too,
-// so a first request made before the weights were installed made every later request
-// fail for the life of the process - telling the user to install what they had just
-// installed. An error now propagates without being written down.
-static NET: std::sync::OnceLock<MelBandRoformer> = std::sync::OnceLock::new();
+// Only a SUCCESS is written into the slot: a failed load leaves it empty, so a later
+// request loads again once the weights are installed.
+fn resident_slot() -> &'static std::sync::Mutex<Option<std::sync::Arc<MelBandRoformer>>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<MelBandRoformer>>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
 
 /// The catalogue name of the separation model.
 pub(crate) const SEPARATION_MODEL: &str = "melband-roformer";
 
-/// Where the resident separation model sits; none when it has not been loaded.
-pub(crate) fn resident_parts() -> Option<crate::inference::serve::progress::placement::Parts> {
-    NET.get().map(|net| vec![(String::new(), net.placement())])
+/// Is the separation model resident right now?
+///
+/// The unload contract has to be able to ask before it answers: a request naming the
+/// separation model when nothing is loaded must not be reported as having freed it.
+pub(crate) fn is_resident() -> bool {
+    resident_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
 }
 
-fn model(hf_models_dir: &str) -> Result<&'static MelBandRoformer, String> {
-    if let Some(m) = NET.get() {
-        return Ok(m);
+/// Where the resident separation model sits; none when it has not been loaded.
+pub(crate) fn resident_parts() -> Option<crate::inference::serve::progress::placement::Parts> {
+    let slot = resident_slot().try_lock().ok()?;
+    let net = slot.as_ref()?;
+    Some(vec![(String::new(), net.placement())])
+}
+
+/// Unloads the resident separation model when a test that separated through it ends.
+///
+/// A separation keeps the model resident, as a server keeps it between requests.
+/// The guard unloads it as the server's unload does, on a failure too.
+/// The cards it held are then free for the next test of the process.
+#[cfg(test)]
+pub(crate) struct UnloadResident;
+
+#[cfg(test)]
+impl Drop for UnloadResident {
+    fn drop(&mut self) {
+        unload_resident();
+    }
+}
+
+/// Let go of the resident separation model (vram_manager reclaim hook).
+/// Returns 1 if something was actually released.
+pub(crate) fn unload_resident() -> usize {
+    let dropped = resident_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .is_some();
+    usize::from(dropped)
+}
+
+/// The resident model, loaded into the slot when nothing is in it.
+///
+/// The handle a caller gets is a clone of the slot's, so an unload during a request
+/// drops the model once that request's own handle does.
+fn model(hf_models_dir: &str) -> Result<std::sync::Arc<MelBandRoformer>, String> {
+    if let Some(net) = resident_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return Ok(net.clone());
     }
     // The loadable form is the safetensors; the .ckpt beside it is the original torch
     // checkpoint and is not what the loader reads.
@@ -56,20 +105,26 @@ fn model(hf_models_dir: &str) -> Result<&'static MelBandRoformer, String> {
     // Placed through the ladder, away from the card the hot models want: its weights
     // resident, with one window's activations kept free beside them.
     let weights = std::fs::metadata(&w).map(|m| m.len()).unwrap_or(0);
-    let net = crate::inference::place::ladder::load_aside(
-        "source separation",
-        weights,
-        crate::inference::codec::melband::window_activation_bytes(w.to_str().unwrap_or_default())
+    let net = std::sync::Arc::new(
+        crate::inference::place::ladder::load_aside(
+            "source separation",
+            weights,
+            crate::inference::codec::melband::window_activation_bytes(
+                w.to_str().unwrap_or_default(),
+            )
             .map_err(|e| format!("separation model shape: {e}"))?,
-        |dev| {
-            tracing::info!("source separation: loading Mel-Band RoFormer on {dev:?}");
-            MelBandRoformer::load(w.to_str().unwrap_or_default(), dev)
-        },
-    )
-    .map_err(|e| format!("separation model load: {e}"))?;
-    // Two concurrent first-requests can both load; the loser's copy is dropped here, which
-    // frees it. Rare enough to be worth less than a lock held across a checkpoint load.
-    Ok(NET.get_or_init(|| net))
+            |dev| {
+                tracing::info!("source separation: loading Mel-Band RoFormer on {dev:?}");
+                MelBandRoformer::load(w.to_str().unwrap_or_default(), dev)
+            },
+        )
+        .map_err(|e| format!("separation model load: {e}"))?,
+    );
+    // The slot is not held across the load: an unload or a reclaim never waits on it.
+    // Two concurrent first requests can both load: the first one stored stays, the other copy
+    // is dropped here.
+    let mut slot = resident_slot().lock().unwrap_or_else(|e| e.into_inner());
+    Ok(slot.get_or_insert(net).clone())
 }
 
 /// Which stems the caller wants back.
@@ -271,6 +326,7 @@ mod tests {
         ignore = "needs the separation weights and the melband reference mix"
     )]
     fn separates_a_real_mix_and_the_stems_sum_back() {
+        let _unload = UnloadResident;
         let path = crate::test_reference("melband", "mix.wav");
         let dir = crate::config::Config::load_test().get_hf_models_dir();
         let bytes = std::fs::read(path).expect("read mix");
