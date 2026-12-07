@@ -123,7 +123,7 @@ pub fn hc_mean_gate(
 /// Most rows a step may carry for [`hc_mix_fused`]: a decode step or a draft verify, whose rows
 /// then see the arithmetic of the decode steps they stand for. A longer chunk reads each weight
 /// once for all its rows in a matrix product instead.
-pub const FUSED_MIX_MAX_ROWS: usize = crate::inference::engine::decode_step::VERIFY_ROWS;
+pub const FUSED_MIX_MAX_ROWS: usize = crate::inference::kernel::shapes::VERIFY_ROWS;
 
 /// A mixer weight `[n, k]` as a launch reads it: dense F32 or F16, or int8 with a scale for each
 /// row.

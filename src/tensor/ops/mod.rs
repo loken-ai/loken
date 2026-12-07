@@ -6,6 +6,7 @@
 //! one namespace would force one of them to be called something it is not.
 
 /// The traits a tensor answers to: indexing, `Module`, identity.
+pub mod f16_rows;
 pub mod traits;
 
 // Named imports rather than a glob: a glob would pull the layer BUILDERS in beside the ops

@@ -24,6 +24,11 @@
 //! next request in tens of seconds and register here. Idle language models give way only to a
 //! language model that ran out of memory mid-generation, through [`evict_idle_llm`].
 
+// The out-of-memory notes each owner keeps, in the tensor layer that raises them.
+pub use crate::tensor::oom_notes::{
+    carry_notes, note_card_oom, notes_of, notes_owner, read_notes, with_notes, NotesScope,
+    OomNotes, SHARED,
+};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -1645,9 +1650,6 @@ struct OwnerPressure {
     cards: Vec<(usize, u64)>,
 }
 
-/// The owner of the pressure the media engines raise and read.
-pub const SHARED: &str = "";
-
 static PRESSURE: std::sync::Mutex<Vec<(String, OwnerPressure)>> = std::sync::Mutex::new(Vec::new());
 
 /// Runs `f` on the pressure of `owner`, made when absent; owners left with none are dropped.
@@ -1729,97 +1731,6 @@ fn largest_card() -> u64 {
         .map(|g| g.total)
         .max()
         .unwrap_or(0)
-}
-
-/// What the work of one owner noted about the cards it ran out of memory on.
-#[derive(Default)]
-struct OomNotes {
-    /// The card that last ran out of memory, until a recovery takes it.
-    last_card: Option<usize>,
-    /// What the work that last ran out on each card lacked there, in bytes.
-    shortfall: Vec<(usize, u64)>,
-    /// What the work that last ran out on each card needed there, in bytes.
-    need: Vec<(usize, u64)>,
-    /// The bytes of one block of the component last placed on each card.
-    block: Vec<(usize, u64)>,
-}
-
-impl OomNotes {
-    fn is_empty(&self) -> bool {
-        self.last_card.is_none()
-            && self.shortfall.is_empty()
-            && self.need.is_empty()
-            && self.block.is_empty()
-    }
-}
-
-/// The out-of-memory notes of each owner.
-/// Work on a thread outside any owner's scope notes under [`SHARED`].
-static OOM_NOTES: Mutex<Vec<(String, OomNotes)>> = Mutex::new(Vec::new());
-
-thread_local! {
-    /// The owner the work on this thread notes its out-of-memory errors under.
-    static NOTES_OWNER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The scope of [`notes_of`]: the thread's previous owner comes back when it drops.
-pub struct NotesScope {
-    previous: Option<String>,
-}
-
-impl Drop for NotesScope {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        NOTES_OWNER.with(|o| *o.borrow_mut() = previous);
-    }
-}
-
-/// Makes the work on this thread note its out-of-memory errors under `owner` until the scope
-/// drops.
-#[must_use = "the scope ends when it drops"]
-pub fn notes_of(owner: &str) -> NotesScope {
-    let previous = NOTES_OWNER.with(|o| o.borrow_mut().replace(owner.to_string()));
-    NotesScope { previous }
-}
-
-/// The owner the work on this thread notes under, [`SHARED`] outside any scope.
-/// A thread a pass fans out to enters this owner with [`notes_of`].
-pub fn notes_owner() -> String {
-    NOTES_OWNER.with(|o| o.borrow().clone().unwrap_or_else(|| SHARED.to_string()))
-}
-
-/// `f`, made to note under the owner of the thread that wraps it, on whatever thread it runs.
-/// A pass wraps the work it fans out to other threads.
-pub fn carry_notes<R>(f: impl FnOnce() -> R) -> impl FnOnce() -> R {
-    let owner = NOTES_OWNER.with(|o| o.borrow().clone());
-    move || {
-        let _scope = owner.as_deref().map(notes_of);
-        f()
-    }
-}
-
-/// Runs `f` on the notes of `owner`, made when absent; owners left with none are dropped.
-fn with_notes<T>(owner: &str, f: impl FnOnce(&mut OomNotes) -> T) -> T {
-    let mut table = OOM_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match table.iter().position(|(o, _)| o == owner) {
-        Some(i) => i,
-        None => {
-            table.push((owner.to_string(), OomNotes::default()));
-            table.len() - 1
-        }
-    };
-    let out = f(&mut table[i].1);
-    table.retain(|(_, n)| !n.is_empty());
-    out
-}
-
-/// What `read` finds in the notes of `owner`, else in the notes made outside any scope.
-/// The notes of another owner are never read.
-fn read_notes<T>(owner: &str, read: impl Fn(&mut OomNotes) -> Option<T>) -> Option<T> {
-    with_notes(owner, &read).or_else(|| match owner {
-        SHARED => None,
-        _ => with_notes(SHARED, &read),
-    })
 }
 
 /// The bytes of the entry of `card` in `notes`.
@@ -2093,11 +2004,6 @@ pub fn vram_reserve_boost() -> u64 {
 /// [`force_cpu_for`] the media engines' shared pressure.
 pub fn vram_force_cpu() -> bool {
     force_cpu_for(SHARED)
-}
-
-/// Notes that card `card` ran out of memory for the thread's owner.
-pub fn note_card_oom(card: usize) {
-    with_notes(&notes_owner(), |n| n.last_card = Some(card));
 }
 
 /// The card the thread's owner ran out of memory on since the last call, if it did.

@@ -5095,7 +5095,7 @@ impl GenericHeteroTransformer {
                 // A float table is large: it goes to a card that keeps at least as much
                 // room as the table takes.
                 #[cfg(feature = "gpu")]
-                if !crate::inference::moe_cuda::embed_table_fits(idx, emb_table_bytes) {
+                if !crate::inference::place::room::embed_table_fits(idx, emb_table_bytes) {
                     continue;
                 }
                 let host = emb_qt.native_qtensor().clone();
@@ -7584,7 +7584,7 @@ impl GenericHeteroTransformer {
                 let Some(card) = cuda_devices.get(&idx) else {
                     continue;
                 };
-                if !crate::inference::moe_cuda::embed_table_fits(idx, bytes) {
+                if !crate::inference::place::room::embed_table_fits(idx, bytes) {
                     continue;
                 }
                 // CONVERSION: the half precision table is stored as it is, for the gather on the card.

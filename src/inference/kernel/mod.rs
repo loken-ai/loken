@@ -68,5 +68,6 @@ pub mod opencl;
 pub mod opencl_probe;
 #[cfg(feature = "opencl")]
 pub mod opencl_stack;
+pub mod shapes;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;

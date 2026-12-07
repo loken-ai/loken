@@ -402,8 +402,8 @@ const SHAPE_KERNELS: &[(&str, &str)] = &[
 /// module and named `<base>_hd<head_dim>`.
 const HEAD_KERNELS: &[(&str, &str)] = &[("ATTN_SCORE_GQA_KERNEL", "attn_score_q8_0_q8_1_gqa")];
 
-pub use crate::inference::cache::kv_core::kv_shape_supported;
-use crate::inference::cache::kv_core::{SHAPE_MAX_HEAD_DIM, SHAPE_MAX_Q_PER_KV};
+pub use crate::inference::kernel::shapes::kv_shape_supported;
+use crate::inference::kernel::shapes::{SHAPE_MAX_HEAD_DIM, SHAPE_MAX_Q_PER_KV};
 
 type ShapeKey = (&'static str, usize, usize);
 static SHAPE_PTX: OnceLock<std::sync::Mutex<std::collections::HashMap<ShapeKey, super::Compiled>>> =

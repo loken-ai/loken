@@ -56,7 +56,7 @@ pub unsafe fn q4_v_scatter_bytes_dev_pos_raw(
     stream: i64,
 ) -> Result<()> {
     if token_bytes < 0
-        || !crate::inference::cache::kv_core::v_scatter_words_ok(token_bytes as usize)
+        || !crate::inference::kernel::shapes::v_scatter_words_ok(token_bytes as usize)
     {
         crate::tensor::bail!(
             "q4_v_scatter_bytes_dev_pos: token_bytes {token_bytes} is not a positive multiple of 4"
@@ -124,9 +124,7 @@ pub(crate) fn delta_net_launch(
     let dev = q.device().as_cuda_device()?;
     let (n_tokens, h, s_v) = q.dims3()?;
     let (k_dim, v_dim) = (k.dims3()?.2, v.dims3()?.2);
-    if !crate::inference::generic_transformer::mixer::delta_net_head_dim_served(k_dim, v_dim)
-        || s_v != v_dim
-    {
+    if !crate::inference::kernel::shapes::delta_net_head_dim_served(k_dim, v_dim) || s_v != v_dim {
         crate::tensor::bail!(
             "gated_delta_net: the kernels serve equal key and value head dims of 64, 128 or 256, got q {s_v}, k {k_dim}, v {v_dim}"
         );

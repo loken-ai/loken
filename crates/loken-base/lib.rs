@@ -67,9 +67,41 @@ pub mod cpu;
 pub mod energy;
 #[path = "../../src/gpu/mod.rs"]
 pub mod gpu;
+#[path = "../../src/inference/place/heap.rs"]
+pub mod heap;
+#[path = "../../src/host_memory.rs"]
+pub mod host_memory;
 #[path = "../../src/api/media_limits.rs"]
 pub mod media_limits;
 #[path = "../../src/stamp.rs"]
 pub mod stamp;
 #[path = "../../src/timestamp.rs"]
 pub mod timestamp;
+
+/// The directory of the test `name`, under the target directory of the repository.
+///
+/// The path is `target/test-tmp/<name>-<pid>`, fixed at compile time from the manifest directory.
+/// The first call of a process for `name` empties it.
+/// Later calls of the same process for `name` return the same directory untouched.
+///
+/// The tests of a binary share one process.
+/// Each call releases the memory earlier tests let go, as an unload does.
+/// The host room a test reads then holds no burst of an earlier test.
+///
+/// Every package of the workspace calls it from its tests.
+#[doc(hidden)]
+pub fn test_dir(name: &str) -> std::path::PathBuf {
+    crate::heap::release_unloaded();
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .join("target")
+        .join("test-tmp")
+        .join(format!("{name}-{}", std::process::id()));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.iter().any(|n| n == name) {
+        seen.push(name.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}

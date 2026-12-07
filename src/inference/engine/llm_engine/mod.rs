@@ -21,12 +21,8 @@ use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, trace, warn};
 
-/// Rows a chunk takes on the paths that do not size their chunks from the cards' memory: the
-/// batched lanes, the sequence worker, the spliced and codec prompts, and the reserves of the
-/// placements outside the LLM load.
-/// The LLM prefill sizes its chunk from the measured free memory and bytes per row (see
-/// `model_backend::adaptive_prefill_chunk`).
-pub(crate) const PREFILL_CHUNK_TOKENS: usize = 512;
+// The prompt rows a chunk runs, which the kernels size their buffers by.
+pub(crate) use crate::inference::kernel::shapes::PREFILL_CHUNK_TOKENS;
 
 /// Reserved sessions-table key for the single in-memory "resident KV" snapshot
 /// (the token sequence currently in the model's KV cache). Used by the ollama-style

@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Rows of the residual stream one step carries: the engine's prefill chunk.
-pub const MAX_TOKENS: usize = crate::inference::engine::llm_engine::PREFILL_CHUNK_TOKENS;
+pub const MAX_TOKENS: usize = crate::inference::kernel::shapes::PREFILL_CHUNK_TOKENS;
 /// Rows a mat-vec dispatch carries: the size of the mat-vec shader's per-token arrays.
 /// A product over more rows runs the mat-vec in several dispatches, or a mat-mat.
 pub const MV_TOKENS: usize = 8;

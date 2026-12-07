@@ -17,7 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 /// The most rows one launch of the float product takes: the rows of a verify.
-pub const FLOAT_MATVEC_ROWS: usize = crate::inference::engine::decode_step::VERIFY_ROWS;
+pub const FLOAT_MATVEC_ROWS: usize = crate::inference::kernel::shapes::VERIFY_ROWS;
 /// Rows a BF16 product takes through [`float_matvec`] outside a verify.
 pub const BF16_MATVEC_ROWS: usize = 8;
 /// Weights the kernel reads at a time: a row's length is a multiple of it.

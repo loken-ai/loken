@@ -139,8 +139,7 @@ pub fn devices() -> Vec<DeviceInfo> {
 
 /// Whether another runtime of this build, kept by `--backends`, drives cards of `vendor_id`.
 fn claimed_by_other_runtime(vendor_id: u32) -> bool {
-    crate::gpu::backends::native_runtime_drives(vendor_id)
-        && crate::inference::place::device_probe::card_count() > 0
+    crate::gpu::backends::native_runtime_drives(vendor_id) && crate::tensor::cards::card_count() > 0
 }
 
 /// The Vulkan devices placement may use: those whose vendor no other runtime of this build,
@@ -158,9 +157,7 @@ pub fn offered() -> Vec<DeviceInfo> {
 /// The weights are f16, as the CUDA timing's are.
 /// `None` when the device has too little free memory to time, or cannot run the product.
 pub fn measured_gflops(index: usize) -> Option<u64> {
-    use crate::inference::place::device_probe::{
-        product_gflops, product_room_bytes, PRODUCT_REPS, PRODUCT_SIDE,
-    };
+    use crate::tensor::cards::{product_gflops, product_room_bytes, PRODUCT_REPS, PRODUCT_SIDE};
     static MEASURED: OnceLock<Mutex<HashMap<usize, Option<u64>>>> = OnceLock::new();
     let table = MEASURED.get_or_init(Default::default);
     if let Some(known) = table.lock().ok()?.get(&index) {

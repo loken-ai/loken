@@ -24,6 +24,8 @@
 //! global-prompt-cache prefix reuse (different policies), and the legacy
 //! `opencl` speculative blocks (compiled out on CUDA builds).
 
+// The rows a verify runs, which the kernels size their buffers by.
+pub(crate) use crate::inference::kernel::shapes::{DRAFT_MAX, VERIFY_ROWS};
 use tokenizers::Tokenizer;
 
 use crate::inference::sample::token_sampling::LogitsProcessor;
@@ -315,10 +317,6 @@ pub(crate) fn pld_verify_commit(
     })
 }
 
-/// Longest draft a drafter is asked for.
-pub(crate) const DRAFT_MAX: usize = 8;
-/// Rows of a verify forward: the token carried forward, then the draft.
-pub(crate) const VERIFY_ROWS: usize = DRAFT_MAX + 1;
 /// Rows of a recorded window through delta-rule layers: each window size costs a recording.
 pub(crate) const RECURRENT_WINDOW_ROWS: usize = 4;
 /// Weight of the newest cycle in the running cost of a draft length.

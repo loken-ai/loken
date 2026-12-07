@@ -469,7 +469,7 @@ pub(crate) fn with_oom_retry<T>(
             );
             emergency_reclaim(dev);
             f().map_err(|e2| {
-                crate::inference::place::vram_manager::note_card_oom(dev.ordinal());
+                crate::tensor::oom_notes::note_card_oom(dev.ordinal());
                 alloc_err(ctx, e2)
             })
         }

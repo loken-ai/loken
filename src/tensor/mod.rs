@@ -7,8 +7,10 @@
 //! spellings for the same thing let three pairs of DIFFERENT types share a name unnoticed.
 
 pub mod blockscaled;
+pub mod cards;
 pub mod choice;
 pub mod conversion;
+pub mod convert_stage;
 mod cpu_storage;
 #[cfg(feature = "gpu")]
 pub mod cuda;
@@ -23,6 +25,7 @@ pub mod kernel_ffi;
 pub mod lora;
 pub mod mapped;
 pub mod marlin;
+pub mod oom_notes;
 pub mod ops;
 /// Bit-exact parity of the quantised block formats against ggml's own scalar
 /// quantisers, which is the only judge the ported engine cannot grade itself with.
@@ -166,7 +169,7 @@ impl Error {
     /// specifically (degrade footprint / fall back to CPU) instead of treating every
     /// error as fatal - and instead of blanket-catching ALL errors as OOM.
     pub fn is_oom(&self) -> bool {
-        crate::inference::place::ladder::is_out_of_memory(&self.0)
+        crate::tensor::oom_notes::is_out_of_memory(&self.0)
     }
 
     /// The one constructor: anything printable becomes the message. Op kernels

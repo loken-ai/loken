@@ -16,26 +16,14 @@
 //! `KvCore` holds the host side of those rules and `DevPos` the device slot; a storage
 //! format keeps only its buffers and kernels.
 
+// The shapes the KV kernels serve, from the kernel layer.
+pub use crate::inference::kernel::shapes::{
+    kv_shape_supported, v_scatter_words_ok, KV_BLOCK, SHAPE_MAX_HEAD_DIM, SHAPE_MAX_Q_PER_KV,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Channels one quantised KV block spans; a head is a whole number of blocks.
-pub const KV_BLOCK: usize = crate::tensor::quantized::GgmlDType::Q8_0.block_size();
 /// Positions a fixed-stride score buffer grows by.
 const STRIDE_STEP: usize = 256;
-/// Largest head size the quantised attention kernels are instantiated for: one warp lane per
-/// block of channels.
-pub const SHAPE_MAX_HEAD_DIM: usize = 512;
-/// Largest number of query heads per KV head: each thread keeps one accumulator per query head
-/// it serves, so this bounds the registers a shape kernel holds.
-pub const SHAPE_MAX_Q_PER_KV: usize = 16;
-
-/// Whether the quantised KV attention kernels can serve this head shape.
-pub fn kv_shape_supported(head_dim: usize, n_q_per_kv: usize) -> bool {
-    head_dim > 0
-        && head_dim.is_multiple_of(KV_BLOCK)
-        && head_dim <= SHAPE_MAX_HEAD_DIM
-        && (1..=SHAPE_MAX_Q_PER_KV).contains(&n_q_per_kv)
-}
 
 /// Length, capacity, device-position and graph bookkeeping of one KV cache.
 #[derive(Debug)]
@@ -335,12 +323,6 @@ impl DevPos {
     pub fn slice(&self) -> &crate::tensor::cuda_ext::CudaSlice<i32> {
         &self.slot
     }
-}
-
-/// Whether a token's quantised V bytes can be scattered by the device-position kernel,
-/// which moves 4 bytes per thread.
-pub fn v_scatter_words_ok(token_bytes: usize) -> bool {
-    token_bytes > 0 && token_bytes.is_multiple_of(4)
 }
 
 #[cfg(test)]

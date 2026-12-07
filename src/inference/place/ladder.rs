@@ -17,7 +17,9 @@
 //! Host-side accelerators, when a caller offers them, take the blocks a rung leaves on the
 //! host before the host does.
 
+// The classifier sits with the out-of-memory notes, in the tensor layer.
 use super::layer_executor::{DeviceKind, HeteroPlan, HeteroSegment};
+pub use crate::tensor::oom_notes::is_out_of_memory;
 use crate::tensor::Device;
 
 /// The offers of the host-assisted rungs: each card of `cards` that `shrinks` offers its free
@@ -768,20 +770,6 @@ pub fn open(kind: DeviceKind) -> anyhow::Result<Device> {
             Err(anyhow::anyhow!("{kind} has no tensor device"))
         }
     }
-}
-
-/// Whether an error is the card running out of memory, whatever layer raised it. The one
-/// classifier: every caller that branches on memory pressure asks this.
-pub fn is_out_of_memory<E: std::fmt::Display + ?Sized>(err: &E) -> bool {
-    let s = err.to_string().to_ascii_lowercase();
-    s.contains("out of memory")
-        || s.contains("out_of_memory")
-        // The substrate's `[oom]` marker, and the word on its own.
-        || s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "oom")
-        // cuBLAS and cuDNN report their workspace and handle allocations with a status of
-        // their own.
-        || s.contains("alloc_failed")
-        || s.contains("alloc failed")
 }
 
 fn cards_used(plan: &HeteroPlan) -> usize {

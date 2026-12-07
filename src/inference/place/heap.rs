@@ -36,8 +36,8 @@ pub fn release_over(limit: u64) -> bool {
 /// [`release_over`] the memory the host keeps free for a burst, at the end of a unit of work,
 /// whose burst is kept.
 pub fn release_retained() -> bool {
-    let released = release_over(super::layer_executor::host_burst_headroom_bytes());
-    super::layer_executor::note_burst();
+    let released = release_over(crate::host_memory::host_burst_headroom_bytes());
+    crate::host_memory::note_burst();
     released
 }
 
@@ -46,11 +46,11 @@ pub fn release_retained() -> bool {
 /// The weights of the unloaded model no longer count as mapped pages in use.
 /// The bursts seen before the unload no longer count as room kept back.
 pub fn release_unloaded() -> bool {
-    super::layer_executor::forget_mapped_weights();
-    super::layer_executor::forget_bursts();
-    super::layer_executor::rebase_peak();
-    let released = release_over(super::layer_executor::host_burst_headroom_bytes());
-    super::layer_executor::rebase_peak();
+    crate::host_memory::forget_mapped_weights();
+    crate::host_memory::forget_bursts();
+    crate::host_memory::rebase_peak();
+    let released = release_over(crate::host_memory::host_burst_headroom_bytes());
+    crate::host_memory::rebase_peak();
     released
 }
 
@@ -58,9 +58,9 @@ pub fn release_unloaded() -> bool {
 /// and starts the peak of the process again on both sides of it.
 /// The room they left is free on the host at once, and is not counted as a burst.
 pub fn release_let_go() -> bool {
-    super::layer_executor::rebase_peak();
+    crate::host_memory::rebase_peak();
     let released = release_over(0);
-    super::layer_executor::rebase_peak();
+    crate::host_memory::rebase_peak();
     released
 }
 

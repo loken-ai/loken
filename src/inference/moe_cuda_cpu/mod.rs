@@ -339,7 +339,7 @@ fn expert_qmms(weights: &Arc<QTensor>) -> Option<Arc<Vec<QMatMul>>> {
 
 // -- optional fused router/conv helpers: None -> caller uses its portable fallback -
 /// The most rows one launch of the float product takes on a card: the rows of a verify.
-pub const FLOAT_MATVEC_ROWS: usize = crate::inference::engine::decode_step::VERIFY_ROWS;
+pub const FLOAT_MATVEC_ROWS: usize = crate::inference::kernel::shapes::VERIFY_ROWS;
 /// Rows a BF16 product takes through [`float_matvec`] outside a verify.
 pub const BF16_MATVEC_ROWS: usize = 8;
 pub fn float_matvec(_x: &Tensor, _w: &Tensor) -> Result<Option<Tensor>> {

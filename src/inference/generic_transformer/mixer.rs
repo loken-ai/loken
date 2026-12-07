@@ -8,6 +8,7 @@
 //!
 //! Which mixer a layer runs is read from the tensors its block carries.
 
+// The head dimensions the card recurrence kernels serve, from the kernel layer.
 use super::compressed_band::{BandState, CompressedBand};
 use super::diff_tpa::{DiffAttention, DiffKv};
 use super::dragon::{Dragon, DragonSnapshot};
@@ -16,6 +17,7 @@ use super::mamba3::{Mamba3Mimo, Mamba3State};
 use super::mla::{Mla, MlaState};
 #[allow(unused_imports)]
 use super::*;
+pub(crate) use crate::inference::kernel::shapes::delta_net_head_dim_served;
 use crate::tensor::D;
 
 /// The operator a block's tensors name.
@@ -1539,13 +1541,6 @@ pub enum DeltaProj {
         z: QMatMul,
         ba: QMatMul,
     },
-}
-
-/// Whether the card recurrence kernels serve these head dimensions.
-/// The state is `[v_dim, k_dim]` per head and the kernels hold it square.
-/// They instantiate 64, 128 and 256.
-pub(crate) fn delta_net_head_dim_served(k_dim: usize, v_dim: usize) -> bool {
-    k_dim == v_dim && matches!(v_dim, 64 | 128 | 256)
 }
 
 /// Delta-rule dimensions, from the file's `ssm.*` metadata.

@@ -548,15 +548,6 @@ cuda_launchers! {
         normed_out: *mut f32, hidden: i32, eps: f32);
 }
 
-/// Whether card `index` keeps at least as much room as a table of `bytes` takes once it holds
-/// the table.
-pub fn embed_table_fits(index: usize, bytes: u64) -> bool {
-    crate::inference::place::room::card_rooms()
-        .iter()
-        .find(|c| c.index == index)
-        .is_some_and(|c| c.available >= bytes.saturating_mul(2))
-}
-
 /// Whether `dtype` has a card decoder behind `embed_rows_gguf`.
 pub fn embed_rows_decodes(dtype: crate::tensor::quantized::GgmlDType) -> bool {
     use crate::tensor::quantized::GgmlDType;

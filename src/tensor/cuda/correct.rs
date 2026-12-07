@@ -9,7 +9,7 @@
 //! its inverse on the host, so a projection runs on the card without waiting on the host.
 
 use super::*;
-use crate::inference::load::compensate::stage::{time, Stage};
+use crate::tensor::convert_stage::{time, Stage};
 use crate::tensor::gpu_runtime::cublas::sys;
 use crate::tensor::gpu_runtime::driver::DevicePtr;
 use crate::tensor::quantized::GgmlDType;

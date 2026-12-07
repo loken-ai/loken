@@ -47,7 +47,7 @@ fn scratch<T: crate::tensor::gpu_runtime::driver::DeviceRepr>(
             crate::tensor::cuda::reclaim_pool(dev.native());
             take().inspect_err(|e| {
                 if e.0 == CUDA_ERROR_OUT_OF_MEMORY {
-                    crate::inference::place::vram_manager::note_card_oom(dev.native().ordinal());
+                    crate::tensor::oom_notes::note_card_oom(dev.native().ordinal());
                 }
             })
         }

@@ -98,7 +98,7 @@ pub fn flash_attn_prefill(
             // First pass: this row's scores, and the maximum they reach.
             let mut m = f32::NEG_INFINITY;
             for (c, dst) in sc.iter_mut().enumerate() {
-                let x = crate::inference::cache::cpu_f16_kv::f16_dot(
+                let x = crate::tensor::ops::f16_rows::f16_dot(
                     qrow,
                     &kd[base + c * hd..base + (c + 1) * hd],
                 ) * s;
@@ -113,7 +113,7 @@ pub fn flash_attn_prefill(
             let acc = &mut acc[..hd];
             acc.fill(0.0);
             for (c, &p) in sc.iter().enumerate() {
-                crate::inference::cache::cpu_f16_kv::f16_axpy(
+                crate::tensor::ops::f16_rows::f16_axpy(
                     p,
                     &vd[base + c * hd..base + (c + 1) * hd],
                     acc,

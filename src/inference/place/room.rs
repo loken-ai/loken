@@ -571,3 +571,12 @@ mod tests {
         );
     }
 }
+
+/// Whether card `index` keeps at least as much room as a table of `bytes` takes once it holds
+/// the table.
+pub fn embed_table_fits(index: usize, bytes: u64) -> bool {
+    card_rooms()
+        .iter()
+        .find(|c| c.index == index)
+        .is_some_and(|c| c.available >= bytes.saturating_mul(2))
+}

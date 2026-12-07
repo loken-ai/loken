@@ -3548,7 +3548,7 @@ pub const MMVQ_DECODE_ORDER_BATCH: usize = 4;
 
 /// The largest batch one decode-order launch takes: past [`MMVQ_DECODE_ORDER_BATCH`] the
 /// `_plain_do` kernels keep the single column's warps. It covers a draft verify.
-pub const MMVQ_DECODE_ORDER_WIDE: usize = crate::inference::engine::decode_step::VERIFY_ROWS;
+pub const MMVQ_DECODE_ORDER_WIDE: usize = crate::inference::kernel::shapes::VERIFY_ROWS;
 
 /// The warps of a group in a decode-order launch over `n` rows of `k` values of `tag` with
 /// F32 output: the fewest whose lanes cover a row in one pass (`mmvq_row_warps`), when the

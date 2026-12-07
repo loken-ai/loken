@@ -25,6 +25,7 @@ nvml-wrapper = "0.12"
 rayon = "1.10"
 reqwest = { version = "0.13", features = ["json", "blocking", "stream", "multipart"] }
 serde = { version = "1.0", features = ["derive"] }
+sysinfo = "0.33"
 thiserror = "2.0"
 tokio = { version = "1.0", features = ["full"] }
 toml = "1.1"
