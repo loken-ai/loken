@@ -84,9 +84,10 @@ impl ParkedPool {
 
 /// Handle to the running continuous-batch worker. Cheap to clone-share via Arc.
 pub struct ContinuousServer {
-    submit_tx: Sender<Submission>,
-    /// The worker thread, joined by `stop`.
-    worker: Worker,
+    /// `None` once the channel has been closed for the worker: by `stop`, `park` or the drop.
+    submit_tx: Option<Sender<Submission>>,
+    /// The worker thread, joined by `stop`, `park` or the drop.
+    worker: Option<Worker>,
     /// The served model when the worker shares it; `stop` takes it back once the worker ends.
     /// `None` when the worker owns it.
     model: Option<Arc<GenericHeteroTransformer>>,
@@ -1348,8 +1349,8 @@ impl ContinuousServer {
         .map_err(|(_, e)| e)?;
 
         Ok(Self {
-            submit_tx,
-            worker,
+            submit_tx: Some(submit_tx),
+            worker: Some(worker),
             model: Some(served),
             cache_tokens: num_blocks * block_size,
         })
@@ -1390,8 +1391,8 @@ impl ContinuousServer {
             max_prefill_tokens,
         ) {
             Ok((submit_tx, worker)) => Ok(Self {
-                submit_tx,
-                worker,
+                submit_tx: Some(submit_tx),
+                worker: Some(worker),
                 model: None,
                 cache_tokens: num_blocks * block_size,
             }),
@@ -1423,8 +1424,8 @@ impl ContinuousServer {
         .map_err(|(_, e)| e)
         .expect("the worker starts");
         Self {
-            submit_tx,
-            worker,
+            submit_tx: Some(submit_tx),
+            worker: Some(worker),
             model: None,
             cache_tokens: num_blocks * CB_BLOCK_SIZE,
         }
@@ -1439,18 +1440,20 @@ impl ContinuousServer {
 
     /// Stops the worker as `stop` does, and keeps its paged pool for the next worker.
     pub fn park(
-        self,
+        mut self,
     ) -> std::result::Result<(GenericHeteroTransformer, Option<ParkedPool>), String> {
-        let Self {
-            submit_tx,
-            worker,
-            model,
-            ..
-        } = self;
-        drop(submit_tx);
-        let SendWrap((owned, parked)) = worker
-            .join()
-            .map_err(|_| "cb-worker panicked".to_string())?;
+        // The worker is taken here: a later drop of this server finds nothing to join.
+        let worker = self.worker.take();
+        // Closing the sender is what ends the worker's loop.
+        drop(self.submit_tx.take());
+        let model = self.model.take();
+        let SendWrap((owned, parked)) = match worker {
+            Some(worker) => worker
+                .join()
+                .map_err(|_| "cb-worker panicked".to_string())?,
+            // A worker already joined hands back nothing.
+            None => SendWrap((None, None)),
+        };
         match (owned, model) {
             (Some(owned), _) => Ok((owned, parked)),
             (None, Some(shared)) => Arc::try_unwrap(shared)
@@ -1513,8 +1516,7 @@ impl ContinuousServer {
         scope: CacheScope,
     ) -> Receiver<CbToken> {
         let (tx, rx) = mpsc::channel();
-        // A worker that has ended answers the request with an error at once.
-        if let Err(refused) = self.submit_tx.send(Submission {
+        let sub = Submission {
             prompt,
             max_new,
             sampling,
@@ -1522,13 +1524,36 @@ impl ContinuousServer {
             probe,
             cancel,
             scope: scope.folded(),
-        }) {
+        };
+        // A worker that has ended answers the request with an error at once.
+        // A server whose drop closed the channel answers it the same way.
+        let sent = match self.submit_tx.as_ref() {
+            Some(sender) => sender.send(sub),
+            None => Err(mpsc::SendError(sub)),
+        };
+        if let Err(refused) = sent {
             let _ = refused
                 .0
                 .tx
                 .send(CbToken::Failed("the batch worker has ended".to_string()));
         }
         rx
+    }
+}
+
+/// A server that goes without `stop` or `park` ends its worker here.
+/// The channel closes, the worker takes its last look at the closed channel and returns.
+/// Joining it drops the model and the paged pool before the drop returns.
+impl Drop for ContinuousServer {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            // Closing the sender is what ends the worker's loop.
+            drop(self.submit_tx.take());
+            let ended = worker.join();
+            if let Err(panic) = ended {
+                tracing::error!("the batch worker panicked: {}", panic_text(&*panic));
+            }
+        }
     }
 }
 
@@ -1577,7 +1602,10 @@ impl BatchedServer for ContinuousServer {
     }
 
     fn ended(&self) -> bool {
-        self.worker.is_finished()
+        match self.worker.as_ref() {
+            Some(worker) => worker.is_finished(),
+            None => false,
+        }
     }
 }
 
@@ -1799,8 +1827,8 @@ mod panic_tests {
             .map_err(|(_, e)| e)
             .expect("the worker starts");
         let server = ContinuousServer {
-            submit_tx,
-            worker,
+            submit_tx: Some(submit_tx),
+            worker: Some(worker),
             model: None,
             cache_tokens: 4 * CB_BLOCK_SIZE,
         };
@@ -1817,6 +1845,67 @@ mod panic_tests {
         assert!(
             matches!(next.recv(), Ok(CbToken::Failed(_))),
             "a request to the ended worker got no error"
+        );
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    /// A value an adapter owns until its worker ends.
+    struct Held;
+
+    /// An adapter whose worker owns the model and the paged pool, both watched by the test.
+    struct OwnsHeld {
+        model: Arc<Held>,
+        pool: Arc<Held>,
+    }
+
+    impl BatchedModel for OwnsHeld {
+        fn step(&mut self, _items: &[StepItem]) -> crate::tensor::Result<Vec<u32>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl Served for OwnsHeld {
+        fn into_parts(self) -> (Option<GenericHeteroTransformer>, Option<Vec<PagedKvStore>>) {
+            // The model and the pool go with the adapter: the worker that ends drops them.
+            let _model = self.model;
+            let _pool = self.pool;
+            (None, None)
+        }
+    }
+
+    /// A server dropped without `stop` or `park` joins its worker before the drop returns.
+    /// What the worker owned is gone once the drop is over.
+    #[test]
+    fn dropping_the_server_drops_the_model_and_the_pool_it_owned() {
+        let model = Arc::new(Held);
+        let pool = Arc::new(Held);
+        let watched_model = Arc::downgrade(&model);
+        let watched_pool = Arc::downgrade(&pool);
+        let (submit_tx, worker) = launch(
+            OwnsHeld { model, pool },
+            Vec::new(),
+            4,
+            CB_BLOCK_SIZE,
+            1,
+            64,
+            64,
+        )
+        .map_err(|(_, e)| e)
+        .expect("the worker starts");
+        let server = ContinuousServer {
+            submit_tx: Some(submit_tx),
+            worker: Some(worker),
+            model: None,
+            cache_tokens: 4 * CB_BLOCK_SIZE,
+        };
+        drop(server);
+        assert!(
+            watched_model.upgrade().is_none() && watched_pool.upgrade().is_none(),
+            "the worker still held what it owned when the drop returned"
         );
     }
 }

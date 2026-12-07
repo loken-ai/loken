@@ -15,6 +15,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Serve: give a batched model's card memory back as soon as it is let go.
 - CLI: send the API key with every command.
 - CLI: print the command's output without log lines or emoji.
 - Experts: end a card's wait once the tier worker has stopped beating.
