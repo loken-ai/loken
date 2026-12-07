@@ -967,6 +967,8 @@ fn compile_kernel(nvcc: &std::path::Path, src: &str, flags: &[String], obj: &std
     inputs.sort_unstable();
     inputs.dedup();
     for input in inputs {
+        // Every file the object is made of reruns the script when it changes, headers included.
+        println!("cargo:rerun-if-changed={input}");
         input.hash(&mut hasher);
         std::fs::read(input)
             .unwrap_or_else(|e| panic!("cannot read {input}: {e}"))
