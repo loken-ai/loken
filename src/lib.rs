@@ -146,6 +146,9 @@ pub(crate) fn test_reference(model: &str, file: &str) -> std::path::PathBuf {
     path
 }
 
+#[cfg(all(test, feature = "gpu"))]
+mod zz_card_floor;
+
 #[cfg(test)]
 mod tests {
     /// The list names each feature once, and the build's runtimes as cargo set them.
