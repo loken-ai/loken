@@ -1039,6 +1039,8 @@ fn a_late_failure_reads_on_from_the_last_kept_state() {
 
 /// A state-cache prefill that runs out of memory at every size stores the prompt it read up to
 /// its last kept state, so the read after a new placement starts there.
+/// The failure goes to the request's out-of-memory ladder, which places the model again: the
+/// read never starts the whole prompt again from its first token.
 ///
 /// The failure falls at the second state the prefill keeps.
 /// It lands past the first chunk whatever size the machine gives the chunk.
@@ -1058,8 +1060,10 @@ fn a_failed_read_stores_the_prompt_read_up_to_its_last_state() {
     let rows = forced.rows();
     drop(forced);
     assert!(
-        read.is_ok_and(|l| l.is_none()),
-        "the read goes to the cold prefill"
+        read.as_ref()
+            .is_err_and(crate::tensor::oom_notes::is_out_of_memory),
+        "the read hands its out-of-memory error to the request's ladder: {:?}",
+        read.map(|l| l.is_some())
     );
     assert!(
         rows < text.len(),
