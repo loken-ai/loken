@@ -1857,11 +1857,19 @@ mod tests {
         ignore = "needs a checkpoint in the model store"
     )]
     fn every_declared_template_renders_with_and_without_tools() {
-        let store = crate::config::ollama_models_dir();
-        let Ok(repos) = std::fs::read_dir(store.join("manifests/registry.ollama.ai/library"))
-        else {
-            return;
-        };
+        // Every repository of every configured store, with the store its manifest sits in.
+        let repos: Vec<(std::path::PathBuf, std::fs::DirEntry)> =
+            crate::config::Config::load_test()
+                .get_ollama_models_dirs()
+                .into_iter()
+                .flat_map(|store| {
+                    std::fs::read_dir(store.join("manifests/registry.ollama.ai/library"))
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(move |repo| (store.clone(), repo))
+                })
+                .collect();
         let tool: Tool = serde_json::from_value(serde_json::json!({
             "type": "function",
             "function": {
@@ -1881,7 +1889,7 @@ mod tests {
         // by design. So a template fails only when it renders under neither shape.
         let with_system = vec![msg("system", "Be brief."), msg("user", "hi")];
         let mut failures = Vec::new();
-        for repo in repos.flatten() {
+        for (store, repo) in repos {
             let Ok(tags) = std::fs::read_dir(repo.path()) else {
                 continue;
             };

@@ -287,7 +287,9 @@ mod tests {
 
     /// The weights blob an Ollama manifest names, header only.
     fn ollama_gguf_header(manifest: &str) -> Option<gguf_file::Content> {
-        let store = crate::config::Config::default_ollama_models_dir();
+        let (name, tag) = manifest.split_once('/').unwrap_or((manifest, "latest"));
+        // The store that holds the tag and its blobs.
+        let store = crate::config::Config::load_test().find_ollama_store(name, tag)?;
         let man = store
             .join("manifests/registry.ollama.ai/library")
             .join(manifest);
@@ -310,14 +312,18 @@ mod tests {
 
     /// The first snapshot of an HF hub repository that ships a `tekken.json`.
     fn hub_tekken(repo_dir: &str) -> Option<std::path::PathBuf> {
-        let root = crate::config::Config::default_hf_models_dir();
-        let mut snaps: Vec<std::path::PathBuf> =
-            std::fs::read_dir(root.join(repo_dir).join("snapshots"))
-                .ok()?
-                .flatten()
-                .map(|e| e.path().join(TEKKEN_FILE))
-                .filter(|p| p.exists())
-                .collect();
+        // The store that holds the repository's snapshots, whether its own directory is the hub cache.
+        let snapshots = crate::config::Config::load_test()
+            .find_hf_model(&format!("hub/{repo_dir}/snapshots"))
+            .or_else(|| {
+                crate::config::Config::load_test().find_hf_model(&format!("{repo_dir}/snapshots"))
+            })?;
+        let mut snaps: Vec<std::path::PathBuf> = std::fs::read_dir(&snapshots)
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join(TEKKEN_FILE))
+            .filter(|p| p.exists())
+            .collect();
         snaps.sort();
         snaps.into_iter().next()
     }

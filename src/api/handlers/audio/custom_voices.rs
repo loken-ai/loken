@@ -750,22 +750,18 @@ mod tests {
         assert_eq!(recording_extension(b"ID3", Some("c/../x")), "audio");
     }
 
-    /// A store of its own whose `hub` links the 2 published checkpoints of the test store,
-    /// `None` when the test store lacks one.
+    /// A store of its own whose `hub` links the 2 published checkpoints of the test stores,
+    /// `None` when no store holds one.
     fn linked_store() -> Option<std::path::PathBuf> {
-        let source = crate::config::Config::load_test()
-            .get_hf_models_dir()
-            .join("hub");
         let dir = crate::inference::generic_transformer::class_load::tests::scratch("voices-api");
         std::fs::create_dir_all(dir.join("hub")).unwrap();
         for repo in [
             "models--Qwen--Qwen3-TTS-12Hz-1.7B-Base",
             "models--Qwen--Qwen3-TTS-12Hz-1.7B-VoiceDesign",
         ] {
-            if !source.join(repo).is_dir() {
-                return None;
-            }
-            std::os::unix::fs::symlink(source.join(repo), dir.join("hub").join(repo)).unwrap();
+            // The store that holds the checkpoint, whichever configured store has it.
+            let found = crate::config::Config::load_test().find_hf_model(&format!("hub/{repo}"))?;
+            std::os::unix::fs::symlink(found, dir.join("hub").join(repo)).unwrap();
         }
         Some(dir)
     }

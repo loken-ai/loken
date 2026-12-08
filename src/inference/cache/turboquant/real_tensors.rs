@@ -30,8 +30,9 @@ use std::io::Cursor;
 /// The blob an ollama tag names, or `None` when the manifest is there and the weights are
 /// not - a manifest without its layer is an empty measurement, never a small one.
 fn ollama_blob(tag: &str) -> Option<std::path::PathBuf> {
-    let dir = Config::load_test().get_ollama_models_dir();
     let (name, ver) = tag.split_once(':').unwrap_or((tag, "latest"));
+    // The store that holds the tag and its blobs.
+    let dir = Config::load_test().find_ollama_store(name, ver)?;
     let text = std::fs::read_to_string(
         dir.join("manifests/registry.ollama.ai/library")
             .join(name)

@@ -1054,12 +1054,17 @@ mod tests {
     )]
     fn the_real_encoder_and_dit_on_each_card_match_the_host() {
         use crate::inference::place::layer_executor::{DeviceKind, HeteroPlan, HeteroSegment};
-        let dir = crate::config::Config::load_test().get_hf_models_dir();
-        let (enc, dit) = (dir.join(REL_ENC_GGUF), dir.join(REL_DIT_GGUF));
-        if !enc.is_file() || !dit.is_file() {
-            eprintln!("no Qwen-Image checkpoint under {}", dir.display());
-            return;
-        }
+        // The store that holds each checkpoint file.
+        let (enc, dit) = match (
+            crate::config::Config::load_test().find_hf_model(REL_ENC_GGUF),
+            crate::config::Config::load_test().find_hf_model(REL_DIT_GGUF),
+        ) {
+            (Some(enc), Some(dit)) => (enc, dit),
+            _ => {
+                eprintln!("no Qwen-Image checkpoint in the Hugging Face stores");
+                return;
+            }
+        };
         let (enc, dit) = (
             enc.to_string_lossy().to_string(),
             dit.to_string_lossy().to_string(),
@@ -1147,8 +1152,11 @@ mod tests {
             }
         }
         // The VAE on a latent of a quarter of the image's side, whole and in tiles.
-        let vae =
-            load_wan_vae_decoder_safetensors(dir.join(REL_VAE).to_string_lossy().as_ref()).unwrap();
+        let Some(vae) = crate::config::Config::load_test().find_hf_model(REL_VAE) else {
+            eprintln!("no Qwen-Image VAE in the Hugging Face stores");
+            return;
+        };
+        let vae = load_wan_vae_decoder_safetensors(vae.to_string_lossy().as_ref()).unwrap();
         let (c, lh, lw) = (cfg.out_channels, 32usize, 32usize);
         let lat = NT::from_vec_f32(
             (0..c * lh * lw).map(|i| (i as f32 * 0.029).sin()).collect(),

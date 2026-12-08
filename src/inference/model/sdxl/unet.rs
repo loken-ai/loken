@@ -1395,8 +1395,11 @@ mod tests {
         ignore = "needs an SDXL checkpoint under the configured models dir"
     )]
     fn loads_and_runs_one_forward_on_a_real_checkpoint() {
-        let dir = crate::config::Config::load_test().get_hf_models_dir();
-        let ckpt = std::fs::read_dir(dir.join("raymnants"))
+        // The store that holds the SDXL shards, whichever configured store has them.
+        let Some(dir) = crate::config::Config::load_test().find_hf_model("raymnants") else {
+            panic!("no raymnants directory in the Hugging Face stores");
+        };
+        let ckpt = std::fs::read_dir(&dir)
             .expect("raymnants dir")
             .flatten()
             .map(|e| e.path())

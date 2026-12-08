@@ -28,7 +28,11 @@ async fn wide_real_engine_generates_the_greedy_ids_on_the_generic_arm() {
         .with_test_writer()
         .try_init();
     assert!(blob(TAG).exists(), "the store holds the file of {TAG}");
-    let store = crate::config::Config::load_test().get_ollama_models_dir();
+    let (name, ver) = TAG.split_once(':').unwrap_or((TAG, "latest"));
+    // The store that holds the tag and its blobs.
+    let store = crate::config::Config::load_test()
+        .find_ollama_store(name, ver)
+        .expect("a configured store holds the tag");
     let engine = LlmEngine::with_config(InferenceConfig {
         model_id: TAG.to_string(),
         models_dir: Some(store),

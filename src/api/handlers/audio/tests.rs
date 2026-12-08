@@ -1799,19 +1799,18 @@ async fn transcribe_form(
 async fn a_recording_longer_than_a_window_keeps_the_words_at_its_edges() {
     const SPEECH: &str = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice";
     const ASR: &str = "openai/whisper-large-v3-turbo";
-    let source = crate::config::Config::load_test()
-        .get_hf_models_dir()
-        .join("hub");
     let hf =
         crate::inference::generic_transformer::class_load::tests::scratch("long-transcription");
     std::fs::create_dir_all(hf.join("hub")).unwrap();
     for repo in [SPEECH, ASR] {
         let dir = format!("models--{}", repo.replace('/', "--"));
-        if !source.join(&dir).is_dir() {
-            eprintln!("{repo} is not in the test store");
+        // The store that holds the checkpoint, whichever configured store has it.
+        let Some(found) = crate::config::Config::load_test().find_hf_model(&format!("hub/{dir}"))
+        else {
+            eprintln!("{repo} is not in a configured store");
             return;
-        }
-        std::os::unix::fs::symlink(source.join(&dir), hf.join("hub").join(&dir)).unwrap();
+        };
+        std::os::unix::fs::symlink(found, hf.join("hub").join(&dir)).unwrap();
     }
     let state = APIServer::new(
         "/nonexistent-ollama-models".to_string(),
@@ -1884,18 +1883,17 @@ async fn a_recording_longer_than_a_window_keeps_the_words_at_its_edges() {
 async fn a_recording_longer_than_a_window_returns_the_time_of_each_word() {
     const SPEECH: &str = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice";
     const ASR: &str = "openai/whisper-large-v3-turbo";
-    let source = crate::config::Config::load_test()
-        .get_hf_models_dir()
-        .join("hub");
     let hf = crate::inference::generic_transformer::class_load::tests::scratch("word-times");
     std::fs::create_dir_all(hf.join("hub")).unwrap();
     for repo in [SPEECH, ASR] {
         let dir = format!("models--{}", repo.replace('/', "--"));
-        if !source.join(&dir).is_dir() {
-            eprintln!("{repo} is not in the test store");
+        // The store that holds the checkpoint, whichever configured store has it.
+        let Some(found) = crate::config::Config::load_test().find_hf_model(&format!("hub/{dir}"))
+        else {
+            eprintln!("{repo} is not in a configured store");
             return;
-        }
-        std::os::unix::fs::symlink(source.join(&dir), hf.join("hub").join(&dir)).unwrap();
+        };
+        std::os::unix::fs::symlink(found, hf.join("hub").join(&dir)).unwrap();
     }
     let state = APIServer::new(
         "/nonexistent-ollama-models".to_string(),
@@ -1973,18 +1971,17 @@ async fn a_recording_longer_than_a_window_returns_the_time_of_each_word() {
 async fn a_sentence_of_acronyms_is_transcribed_back_with_the_same_words() {
     const SPEECH: &str = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice";
     const ASR: &str = "openai/whisper-large-v3-turbo";
-    let source = crate::config::Config::load_test()
-        .get_hf_models_dir()
-        .join("hub");
     let hf = crate::inference::generic_transformer::class_load::tests::scratch("acronyms");
     std::fs::create_dir_all(hf.join("hub")).unwrap();
     for repo in [SPEECH, ASR] {
         let dir = format!("models--{}", repo.replace('/', "--"));
-        if !source.join(&dir).is_dir() {
-            eprintln!("{repo} is not in the test store");
+        // The store that holds the checkpoint, whichever configured store has it.
+        let Some(found) = crate::config::Config::load_test().find_hf_model(&format!("hub/{dir}"))
+        else {
+            eprintln!("{repo} is not in a configured store");
             return;
-        }
-        std::os::unix::fs::symlink(source.join(&dir), hf.join("hub").join(&dir)).unwrap();
+        };
+        std::os::unix::fs::symlink(found, hf.join("hub").join(&dir)).unwrap();
     }
     let state = APIServer::new(
         "/nonexistent-ollama-models".to_string(),

@@ -207,13 +207,12 @@ fn the_walk_counts_the_real_checkpoint_card_by_card() {
     ignore = "needs the local Z-Image-Turbo snapshot"
 )]
 fn the_dry_run_weighs_the_real_checkpoint() {
-    let dir = crate::config::Config::load_test().get_hf_models_dir();
-    let root = if dir.file_name().is_some_and(|n| n == "hub") {
-        dir
-    } else {
-        dir.join("hub")
-    };
-    let snaps = root.join("models--Tongyi-MAI--Z-Image-Turbo/snapshots");
+    const SNAPSHOT: &str = "models--Tongyi-MAI--Z-Image-Turbo/snapshots";
+    // The store that holds the snapshot, whether its own directory is the hub cache or holds it.
+    let snaps = crate::config::Config::load_test()
+        .find_hf_model(&format!("hub/{SNAPSHOT}"))
+        .or_else(|| crate::config::Config::load_test().find_hf_model(SNAPSHOT))
+        .unwrap_or_else(|| panic!("no Z-Image-Turbo snapshot in the Hugging Face stores"));
     let mut files: Vec<String> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&snaps) {
         for snap in rd.flatten() {
@@ -507,13 +506,12 @@ fn the_1536_decision_on_the_real_checkpoint() {
 
 /// The production shards, wherever the local hub keeps them.
 fn real_checkpoint_shards() -> Vec<String> {
-    let dir = crate::config::Config::load_test().get_hf_models_dir();
-    let root = if dir.file_name().is_some_and(|n| n == "hub") {
-        dir
-    } else {
-        dir.join("hub")
-    };
-    let snaps = root.join("models--Tongyi-MAI--Z-Image-Turbo/snapshots");
+    const SNAPSHOT: &str = "models--Tongyi-MAI--Z-Image-Turbo/snapshots";
+    // The store that holds the snapshot, whether its own directory is the hub cache or holds it.
+    let snaps = crate::config::Config::load_test()
+        .find_hf_model(&format!("hub/{SNAPSHOT}"))
+        .or_else(|| crate::config::Config::load_test().find_hf_model(SNAPSHOT))
+        .unwrap_or_else(|| panic!("no Z-Image-Turbo snapshot in the Hugging Face stores"));
     let mut files: Vec<String> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&snaps) {
         for snap in rd.flatten() {

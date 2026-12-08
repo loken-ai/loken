@@ -18,16 +18,15 @@ mod opencl_stage;
 
 /// The Z-Image-Turbo snapshot in the hub cache of the test configuration.
 /// It is the first snapshot that holds the transformer, the tokenizer, the text encoder and the VAE.
-/// Panics naming the directory searched when none does.
+/// Panics when no configured store holds it.
 #[cfg(all(test, feature = "opencl", feature = "image"))]
 pub(crate) fn test_snapshot() -> std::path::PathBuf {
-    let dir = crate::config::Config::load_test().get_hf_models_dir();
-    let root = if dir.file_name().is_some_and(|n| n == "hub") {
-        dir
-    } else {
-        dir.join("hub")
-    };
-    let snaps = root.join("models--Tongyi-MAI--Z-Image-Turbo/snapshots");
+    const SNAPSHOT: &str = "models--Tongyi-MAI--Z-Image-Turbo/snapshots";
+    // The store that holds the snapshot, whether its own directory is the hub cache or holds it.
+    let snaps = crate::config::Config::load_test()
+        .find_hf_model(&format!("hub/{SNAPSHOT}"))
+        .or_else(|| crate::config::Config::load_test().find_hf_model(SNAPSHOT))
+        .unwrap_or_else(|| panic!("no Z-Image-Turbo snapshot in the Hugging Face stores"));
     let complete = |s: &std::path::Path| {
         ["transformer", "text_encoder", "vae"]
             .iter()

@@ -20,11 +20,12 @@ const CARD_RESERVE: u64 = 3 << 30;
 
 /// The first part of the repository's split file, `None` when the tree does not hold it.
 fn first_part() -> Option<std::path::PathBuf> {
-    let tree = crate::config::Config::load_test().get_hf_models_dir();
-    let snapshots = [tree.join("hub"), tree]
-        .into_iter()
-        .map(|t| t.join(PARITY_REPO).join("snapshots"))
-        .find(|p| p.is_dir())?;
+    // The store that holds the repository's snapshots, whether its own directory is the hub cache.
+    let snapshots = crate::config::Config::load_test()
+        .find_hf_model(&format!("hub/{PARITY_REPO}/snapshots"))
+        .or_else(|| {
+            crate::config::Config::load_test().find_hf_model(&format!("{PARITY_REPO}/snapshots"))
+        })?;
     let mut found = Vec::new();
     for snap in std::fs::read_dir(&snapshots).ok()?.flatten() {
         for dir in std::fs::read_dir(snap.path()).ok()?.flatten() {

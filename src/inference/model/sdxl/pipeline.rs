@@ -1075,15 +1075,22 @@ mod tests {
         ignore = "needs an SDXL checkpoint + the CLIP tokenizer in the HF cache"
     )]
     fn generates_an_image_from_a_real_checkpoint() {
-        let dir = crate::config::Config::load_test().get_hf_models_dir();
-        let ckpt = std::fs::read_dir(dir.join("raymnants"))
+        // The store that holds the SDXL shards, whichever configured store has them.
+        let Some(dir) = crate::config::Config::load_test().find_hf_model("raymnants") else {
+            panic!("no raymnants directory in the Hugging Face stores");
+        };
+        let ckpt = std::fs::read_dir(&dir)
             .expect("raymnants dir")
             .flatten()
             .map(|e| e.path())
             .find(|p| p.extension().is_some_and(|x| x == "safetensors"))
             .expect("an SDXL .safetensors");
         // The CLIP BPE vocabulary, already cached for the Flux pipeline.
-        let tok = walk_for(&dir.join("hub"), "tokenizer.json", "clip-vit-large-patch14")
+        // The hub cache of the store that has it.
+        let Some(hub) = crate::config::Config::load_test().find_hf_model("hub") else {
+            panic!("no hub cache in the Hugging Face stores");
+        };
+        let tok = walk_for(&hub, "tokenizer.json", "clip-vit-large-patch14")
             .expect("the CLIP tokenizer in the HF cache");
         let t0 = std::time::Instant::now();
         // The engine holds the UNet in the format the checkpoint stores.
@@ -1155,15 +1162,22 @@ mod tests {
         ignore = "needs an SDXL checkpoint + the CLIP tokenizer in the HF cache"
     )]
     fn img2img_strength_moves_between_the_source_and_a_fresh_render() {
-        let dir = crate::config::Config::load_test().get_hf_models_dir();
-        let ckpt = std::fs::read_dir(dir.join("raymnants"))
+        // The store that holds the SDXL shards, whichever configured store has them.
+        let Some(dir) = crate::config::Config::load_test().find_hf_model("raymnants") else {
+            panic!("no raymnants directory in the Hugging Face stores");
+        };
+        let ckpt = std::fs::read_dir(&dir)
             .expect("raymnants dir")
             .flatten()
             .map(|e| e.path())
             .find(|p| p.extension().is_some_and(|x| x == "safetensors"))
             .expect("an SDXL .safetensors");
-        let tok = walk_for(&dir.join("hub"), "tokenizer.json", "clip-vit-large-patch14")
-            .expect("the CLIP tokenizer");
+        // The hub cache of the store that has it.
+        let Some(hub) = crate::config::Config::load_test().find_hf_model("hub") else {
+            panic!("no hub cache in the Hugging Face stores");
+        };
+        let tok =
+            walk_for(&hub, "tokenizer.json", "clip-vit-large-patch14").expect("the CLIP tokenizer");
         let pipe = SdxlPipeline::load(
             ckpt.to_str().unwrap(),
             tok.to_str().unwrap(),

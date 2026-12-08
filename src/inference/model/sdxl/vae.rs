@@ -328,9 +328,10 @@ mod tests {
         ignore = "needs an SDXL checkpoint and the sdxl reference image"
     )]
     fn round_trips_a_real_image_through_a_real_checkpoint() {
-        let dir = crate::config::Config::load_test().get_hf_models_dir();
-        let ckpt = std::fs::read_dir(&dir)
-            .expect("the models dir")
+        let ckpt = crate::config::Config::load_test()
+            .get_hf_models_dirs()
+            .into_iter()
+            .flat_map(|dir| std::fs::read_dir(&dir).expect("the models dir"))
             .flatten()
             .filter(|d| d.path().is_dir())
             .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())

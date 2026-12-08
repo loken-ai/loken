@@ -18,8 +18,11 @@ const TAG: &str = "qwen3:0.6b";
 const STEPS: usize = 16;
 
 fn model_blob(tag: &str) -> std::path::PathBuf {
-    let store = crate::config::Config::load_test().get_ollama_models_dir();
     let (name, tag) = tag.split_once(':').unwrap_or((tag, "latest"));
+    // The store that holds the tag and its blobs.
+    let store = crate::config::Config::load_test()
+        .find_ollama_store(name, tag)
+        .expect("a configured store holds the tag");
     let m = crate::inference::load::ollama_manager::OllamaManager::new(store.clone());
     let manifest = m
         .read_manifest_json(name, tag)

@@ -608,12 +608,13 @@ fn a_delta_state_on_vulkan_returns_where_it_was() {
 /// The first part of the Qwen3.8 IQ1_M split file in the Hugging Face tree, `None` when the
 /// tree does not hold it.
 fn qwen38_first_part() -> Option<std::path::PathBuf> {
-    let tree = crate::config::Config::load_test().get_hf_models_dir();
     let repo = "models--ISTA-DASLab--Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
-    let snapshots = [tree.join("hub"), tree]
-        .into_iter()
-        .map(|t| t.join(repo).join("snapshots"))
-        .find(|p| p.is_dir())?;
+    // The store that holds the repository's snapshots, whether its own directory is the hub cache.
+    let snapshots = crate::config::Config::load_test()
+        .find_hf_model(&format!("hub/{repo}/snapshots"))
+        .or_else(|| {
+            crate::config::Config::load_test().find_hf_model(&format!("{repo}/snapshots"))
+        })?;
     let mut found = Vec::new();
     for snap in std::fs::read_dir(&snapshots).ok()?.flatten() {
         for dir in std::fs::read_dir(snap.path()).ok()?.flatten() {
@@ -765,19 +766,21 @@ fn the_qwen38_delta_rule_runs_on_vulkan() {
     ignore = "needs a checkpoint in the model store"
 )]
 fn census_of_the_store() {
-    let store = crate::config::Config::load_test().get_ollama_models_dir();
-    let library = store.join("manifests/registry.ollama.ai/library");
     let mut tags = Vec::new();
-    for name in std::fs::read_dir(&library).unwrap().flatten() {
-        for tag in std::fs::read_dir(name.path()).unwrap().flatten() {
-            tags.push(format!(
-                "{}:{}",
-                name.file_name().to_string_lossy(),
-                tag.file_name().to_string_lossy()
-            ));
+    for store in crate::config::Config::load_test().get_ollama_models_dirs() {
+        let library = store.join("manifests/registry.ollama.ai/library");
+        for name in std::fs::read_dir(&library).unwrap().flatten() {
+            for tag in std::fs::read_dir(name.path()).unwrap().flatten() {
+                tags.push(format!(
+                    "{}:{}",
+                    name.file_name().to_string_lossy(),
+                    tag.file_name().to_string_lossy()
+                ));
+            }
         }
     }
     tags.sort();
+    tags.dedup();
     let mut ranked: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for tag in &tags {
         let path = crate::inference::generic_transformer::native_judge::model_blob(tag);

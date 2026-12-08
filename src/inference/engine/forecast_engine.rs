@@ -234,9 +234,14 @@ mod tests {
 
     /// A downloaded forecaster, found by what its files declare.
     fn local_forecaster() -> Option<PathBuf> {
-        let hub = crate::config::Config::default_hf_models_dir();
-        std::fs::read_dir(&hub)
-            .ok()?
+        // Every hub cache of this process: each configured store's, then the platform default's.
+        let hubs = crate::config::Config::load_test()
+            .get_hf_models_dirs()
+            .into_iter()
+            .map(|store| store.join("hub"))
+            .chain([crate::config::Config::default_hf_models_dir()]);
+        hubs.into_iter()
+            .flat_map(|hub| std::fs::read_dir(&hub).into_iter().flatten())
             .flatten()
             .flat_map(|repo| {
                 std::fs::read_dir(repo.path().join("snapshots"))

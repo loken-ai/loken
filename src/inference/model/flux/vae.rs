@@ -204,9 +204,11 @@ mod tests {
         ignore = "needs the FLUX schnell ae.safetensors under the configured models dir"
     )]
     fn decode_varies_at_every_resolution() {
-        let hub = crate::config::Config::load_test()
-            .get_hf_models_dir()
-            .join("hub");
+        // The hub cache of the store that has one.
+        let Some(hub) = crate::config::Config::load_test().find_hf_model("hub") else {
+            println!("no hub cache in the Hugging Face stores; skipping");
+            return;
+        };
         let Some(ae_file) = glob_one(&hub, "ae.safetensors") else {
             println!("no ae.safetensors under {}; skipping", hub.display());
             return;
@@ -283,9 +285,11 @@ mod decode_reference {
         ignore = "needs the FLUX schnell ae.safetensors under the configured models dir"
     )]
     fn the_decoder_answers_what_it_answered() {
-        let hub = crate::config::Config::load_test()
-            .get_hf_models_dir()
-            .join("hub");
+        // The hub cache of the store that has one.
+        let Some(hub) = crate::config::Config::load_test().find_hf_model("hub") else {
+            println!("no hub cache in the Hugging Face stores; skipping");
+            return;
+        };
         let Some(ae_file) = glob_one(&hub, "ae.safetensors") else {
             println!(
                 "no ae.safetensors under {}; this run judges nothing",

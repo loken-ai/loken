@@ -198,12 +198,12 @@ const CHECKPOINT_TOLERANCE: f32 = 5e-4;
 
 /// Downloaded checkpoints of this network, found by what their files declare.
 fn local_checkpoints() -> Vec<PathBuf> {
-    let roots = [
-        crate::config::Config::load_test()
-            .get_hf_models_dir()
-            .join("hub"),
-        crate::config::Config::default_hf_models_dir(),
-    ];
+    let roots = crate::config::Config::load_test()
+        .get_hf_models_dirs()
+        .into_iter()
+        .map(|store| store.join("hub"))
+        .chain([crate::config::Config::default_hf_models_dir()])
+        .collect::<Vec<std::path::PathBuf>>();
     let mut found: Vec<PathBuf> = roots
         .iter()
         .filter_map(|hub| std::fs::read_dir(hub).ok())

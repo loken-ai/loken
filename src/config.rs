@@ -529,6 +529,28 @@ impl Config {
         self.get_hf_models_dirs().swap_remove(0)
     }
 
+    /// The path of `rel`, a model path taken relative to a store (`hub/models--org--name`,
+    /// `wan`), in the first HuggingFace store that holds it. `None` when no store does.
+    pub fn find_hf_model(&self, rel: &str) -> Option<PathBuf> {
+        self.get_hf_models_dirs()
+            .into_iter()
+            .map(|store| store.join(rel))
+            .find(|model| model.exists())
+    }
+
+    /// The Ollama store that holds the manifest of `name:tag`, `None` when no store does.
+    /// A model's manifest and every blob it names live in one store.
+    /// The blobs of the tag this answers are read from that store.
+    pub fn find_ollama_store(&self, name: &str, tag: &str) -> Option<PathBuf> {
+        self.get_ollama_models_dirs().into_iter().find(|store| {
+            store
+                .join("manifests/registry.ollama.ai/library")
+                .join(name)
+                .join(tag)
+                .is_file()
+        })
+    }
+
     /// The separate configuration the ignored tests read, so that they resolve the model
     /// trees on the machine they run on rather than carrying a path of their own. Anchored
     /// to the crate directory, since a test's working directory is not the repository's.
@@ -916,6 +938,79 @@ mod store_tests {
         );
         assert_eq!(super::ollama_models_dirs(), ollama);
         assert_eq!(super::hf_models_dirs(), hf);
+    }
+}
+
+#[cfg(test)]
+mod model_lookup_tests {
+    use super::Config;
+    use std::path::PathBuf;
+
+    /// A configuration listing these Hugging Face stores and these Ollama stores, in order.
+    fn listed(hf: &[PathBuf], ollama: &[PathBuf]) -> Config {
+        let quoted = |dirs: &[PathBuf]| {
+            dirs.iter()
+                .map(|d| format!("\"{}\"", d.display()))
+                .collect::<Vec<String>>()
+                .join(", ")
+        };
+        let body = format!(
+            "huggingface_models_dir = [{}]\nollama_models_dir = [{}]\n",
+            quoted(hf),
+            quoted(ollama),
+        );
+        toml::from_str(&body).unwrap()
+    }
+
+    #[test]
+    fn a_model_is_read_from_the_store_that_holds_it() {
+        let root = crate::inference::load::model_dirs::tests::scratch("hf-lookup");
+        let first = root.join("first-hf");
+        let second = root.join("second-hf");
+        let cfg = listed(
+            &[first.clone(), second.clone()],
+            &[first.clone(), second.clone()],
+        );
+        let rel = "hub/models--org--name/snapshots";
+        // The model sits in the second store alone, and the second store answers.
+        std::fs::create_dir_all(second.join(rel)).unwrap();
+        assert_eq!(cfg.find_hf_model(rel), Some(second.join(rel)));
+        // A model no store holds answers `None`.
+        assert_eq!(cfg.find_hf_model("hub/models--other--name"), None);
+        // A copy in both stores reads the first listed one.
+        std::fs::create_dir_all(first.join(rel)).unwrap();
+        assert_eq!(cfg.find_hf_model(rel), Some(first.join(rel)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_store_of_a_tag_holds_its_manifest_and_its_blobs() {
+        let root = crate::inference::load::model_dirs::tests::scratch("ollama-lookup");
+        let first = root.join("first-ollama");
+        let second = root.join("second-ollama");
+        let cfg = listed(
+            &[first.clone(), second.clone()],
+            &[first.clone(), second.clone()],
+        );
+        let manifest = "manifests/registry.ollama.ai/library/name/latest";
+        // The tag is in the second store alone: its manifest and the blob it names.
+        std::fs::create_dir_all(second.join(manifest).parent().unwrap()).unwrap();
+        std::fs::write(second.join(manifest), "{}").unwrap();
+        std::fs::create_dir_all(second.join("blobs")).unwrap();
+        std::fs::write(second.join("blobs/sha256-ab"), "x").unwrap();
+        let found = cfg
+            .find_ollama_store("name", "latest")
+            .expect("the second store");
+        assert_eq!(found, second);
+        // The blob is read from the store the answer named.
+        assert!(found.join("blobs/sha256-ab").is_file());
+        // A tag no store holds answers `None`.
+        assert_eq!(cfg.find_ollama_store("other", "latest"), None);
+        // A tag both stores hold reads the first listed one.
+        std::fs::create_dir_all(first.join(manifest).parent().unwrap()).unwrap();
+        std::fs::write(first.join(manifest), "{}").unwrap();
+        assert_eq!(cfg.find_ollama_store("name", "latest"), Some(first));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

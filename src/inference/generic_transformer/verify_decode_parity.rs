@@ -12,8 +12,11 @@ use crate::inference::engine::decode_step::VERIFY_ROWS;
 use crate::inference::engine::llm_engine::KvQuant;
 
 fn model_blob(tag: &str) -> std::path::PathBuf {
-    let store = crate::config::Config::load_test().get_ollama_models_dir();
     let (name, tag) = tag.split_once(':').unwrap_or((tag, "latest"));
+    // The store that holds the tag and its blobs.
+    let store = crate::config::Config::load_test()
+        .find_ollama_store(name, tag)
+        .expect("a configured store holds the tag");
     let m = crate::inference::load::ollama_manager::OllamaManager::new(store.clone());
     let manifest = m
         .read_manifest_json(name, tag)

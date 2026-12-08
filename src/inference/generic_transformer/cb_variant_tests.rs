@@ -509,8 +509,11 @@ fn a_mixture_with_sinks_window_and_stretched_rotation_batches_on_the_host() {
 
 /// The file of `tag` in the configured model store.
 fn store_blob(tag: &str) -> std::path::PathBuf {
-    let store = crate::config::Config::load_test().get_ollama_models_dir();
     let (name, tag) = tag.split_once(':').unwrap_or((tag, "latest"));
+    // The store that holds the tag and its blobs.
+    let store = crate::config::Config::load_test()
+        .find_ollama_store(name, tag)
+        .expect("a configured store holds the tag");
     let manager = crate::inference::load::ollama_manager::OllamaManager::new(store.clone());
     let manifest = manager
         .read_manifest_json(name, tag)

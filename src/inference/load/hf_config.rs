@@ -896,8 +896,8 @@ pub(crate) mod tests {
     /// The snapshot of the published repository `repo` in the test store, `None` when the
     /// store lacks it.
     pub(crate) fn speech_snapshot_of(repo: &str) -> Option<std::path::PathBuf> {
-        let store = crate::config::Config::load_test().get_hf_models_dir();
-        let snapshots = store.join("hub").join(repo).join("snapshots");
+        let snapshots =
+            crate::config::Config::load_test().find_hf_model(&format!("hub/{repo}/snapshots"))?;
         std::fs::read_dir(snapshots)
             .ok()?
             .flatten()

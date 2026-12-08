@@ -873,7 +873,9 @@ mod tokenizer_tests {
         ignore = "needs devstral-small-2:latest in the store"
     )]
     fn a_stored_mistral3_vocabulary_splits_as_tekken() {
-        let store = crate::config::Config::load_test().get_ollama_models_dir();
+        let store = crate::config::Config::load_test()
+            .find_ollama_store("devstral-small-2", "latest")
+            .expect("a configured store holds the tag");
         let m = crate::inference::load::ollama_manager::OllamaManager::new(store.clone());
         let manifest = m
             .read_manifest_json("devstral-small-2", "latest")
@@ -1131,7 +1133,8 @@ mod spm_vocabulary_tests {
     /// user-defined tokens. The model layer is taken from the manifest by media type, not
     /// by position, because the first digest in a manifest need not be the weights.
     fn qwen3_small() -> Option<tokenizers::Tokenizer> {
-        let store = crate::config::ollama_models_dir();
+        // The store that holds the tag and its blobs.
+        let store = crate::config::Config::load_test().find_ollama_store("qwen3", "0.6b")?;
         let man = store.join("manifests/registry.ollama.ai/library/qwen3/0.6b");
         let mf: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(man).ok()?).ok()?;
@@ -1154,7 +1157,8 @@ mod spm_vocabulary_tests {
     }
 
     fn ernie() -> Option<tokenizers::Tokenizer> {
-        let store = crate::config::ollama_models_dir();
+        // The store that holds the tag and its blobs.
+        let store = crate::config::Config::load_test().find_ollama_store("ernie4-5", "latest")?;
         let man = store.join("manifests/registry.ollama.ai/library/ernie4-5/latest");
         let text = std::fs::read_to_string(&man).ok()?;
         let digest = text

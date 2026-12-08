@@ -485,7 +485,6 @@ mod tests {
         ignore = "needs a CLIP or SigLIP snapshot in the Hugging Face tree"
     )]
     fn a_caption_is_nearer_its_picture() {
-        let hf = crate::config::Config::load_test().get_hf_models_dir();
         let snapshots: Vec<PathBuf> = [
             "openai/clip-vit-large-patch14",
             "google/siglip-base-patch16-224",
@@ -494,22 +493,23 @@ mod tests {
         .filter_map(|id| {
             let (org, name) = id.split_once('/')?;
             let hub = format!("models--{org}--{name}");
-            [hf.clone(), hf.join("hub")].iter().find_map(|root| {
-                let mut snaps: Vec<PathBuf> = std::fs::read_dir(root.join(&hub).join("snapshots"))
-                    .ok()?
-                    .flatten()
-                    .map(|e| e.path())
-                    .collect();
-                snaps.sort();
-                snaps.pop()
-            })
+            // The store that holds the snapshot, whether its own directory is the hub cache.
+            let snapshots = crate::config::Config::load_test()
+                .find_hf_model(&format!("hub/{hub}/snapshots"))
+                .or_else(|| {
+                    crate::config::Config::load_test().find_hf_model(&format!("{hub}/snapshots"))
+                })?;
+            let mut snaps: Vec<PathBuf> = std::fs::read_dir(&snapshots)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            snaps.sort();
+            snaps.pop()
         })
         .collect();
         if snapshots.is_empty() {
-            println!(
-                "no CLIP or SigLIP snapshot under {}; skipping",
-                hf.display()
-            );
+            println!("no CLIP or SigLIP snapshot in the Hugging Face stores; skipping");
             return;
         }
         for dir in snapshots {

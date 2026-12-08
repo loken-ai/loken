@@ -370,8 +370,9 @@ async fn the_card_comes_back_after_a_batched_model() {
 
 /// The blob an ollama tag names in the store, `None` when the store does not hold its weights.
 fn ollama_blob(tag: &str) -> Option<std::path::PathBuf> {
-    let dir = crate::config::Config::load_test().get_ollama_models_dir();
     let (name, ver) = tag.split_once(':').unwrap_or((tag, "latest"));
+    // The store that holds the tag and its blobs.
+    let dir = crate::config::Config::load_test().find_ollama_store(name, ver)?;
     let text = std::fs::read_to_string(
         dir.join("manifests/registry.ollama.ai/library")
             .join(name)
@@ -391,9 +392,14 @@ fn ollama_blob(tag: &str) -> Option<std::path::PathBuf> {
 
 /// An engine that has loaded the store's `tag`, found through its manifest as a served tag is.
 async fn loaded_tag(tag: &str) -> LlmEngine {
+    let (name, ver) = tag.split_once(':').unwrap_or((tag, "latest"));
+    // The store that holds the tag and its blobs.
+    let store = crate::config::Config::load_test()
+        .find_ollama_store(name, ver)
+        .expect("a configured store holds the tag");
     let engine = LlmEngine::with_config(InferenceConfig {
         model_id: tag.to_string(),
-        models_dir: Some(crate::config::Config::load_test().get_ollama_models_dir()),
+        models_dir: Some(store),
         context_length: 2048,
         ..InferenceConfig::default()
     });
