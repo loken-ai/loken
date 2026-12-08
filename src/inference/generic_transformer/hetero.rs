@@ -2529,6 +2529,11 @@ impl GenericHeteroTransformer {
                 .max()
                 .unwrap_or(0),
             experts,
+            ngram: self
+                .config
+                .ngram
+                .as_ref()
+                .map_or(0, |m| m.heads() * m.row_dim),
         }
     }
 

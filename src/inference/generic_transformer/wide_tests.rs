@@ -1422,6 +1422,7 @@ fn the_wide_prefill_row_follows_the_model() {
         attention: 7168,
         ffn: 0,
         experts: None,
+        ngram: 0,
     };
     let routed = LayerRow {
         experts: Some((160, 10, 640)),

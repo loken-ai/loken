@@ -75,14 +75,22 @@ pub struct LayerRow {
     pub ffn: usize,
     /// The routed experts: their count, the experts a row takes and an expert's width.
     pub experts: Option<(usize, usize, usize)>,
+    /// The width of the n-gram rows a layer gathers, 0 without an n-gram block.
+    pub ngram: usize,
 }
 
 /// Card bytes a row of a prompt keeps live in a layer before a forward has measured it: in F32,
 /// the residual it enters and leaves with, its norm, the attention's queries, keys, values and
 /// output, the feed-forward's gate, up and output rows, and the rows of its routed experts.
+/// A layer with an n-gram block also keeps its gathered rows and 3 rows of the residual's width:
+/// the convolution's window, its sum and one tap's product.
 pub fn row_bytes_before_a_forward(row: &LayerRow) -> usize {
     let f = std::mem::size_of::<f32>();
     let residual = 2 * row.streams.max(1) * row.hidden;
+    let ngram = match row.ngram {
+        0 => 0,
+        gathered => 3 * row.streams.max(1) * row.hidden + gathered,
+    };
     let dense = match row.ffn {
         0 => 0,
         ffn => 2 * ffn + row.hidden,
@@ -92,7 +100,7 @@ pub fn row_bytes_before_a_forward(row: &LayerRow) -> usize {
             used, row.hidden, width,
         )
     });
-    f * (residual + row.hidden + row.attention + row.hidden + dense) + routed
+    f * (residual + row.hidden + row.attention + row.hidden + dense + ngram) + routed
 }
 
 /// Rows one tile of the prefill's products takes.
@@ -3888,6 +3896,7 @@ mod prefill_chunk_memo_tests {
             attention: 6144,
             ffn: 14336,
             experts: None,
+            ngram: 0,
         };
         let wide = super::LayerRow {
             streams: 4,
@@ -3897,9 +3906,15 @@ mod prefill_chunk_memo_tests {
             experts: Some((256, 8, 2048)),
             ..dense
         };
+        let gathering = super::LayerRow {
+            ngram: 2048,
+            ..dense
+        };
         let bytes = super::row_bytes_before_a_forward;
         assert!(bytes(&wide) > bytes(&dense));
         assert!(bytes(&routed) > bytes(&dense));
+        // An n-gram block keeps its gathered rows and 3 rows of the residual's width.
+        assert_eq!(bytes(&gathering) - bytes(&dense), 4 * (3 * 4096 + 2048));
         let tile = super::prefill_tile_rows();
         assert_eq!(super::reserved_chunk_rows(None), tile);
         assert_eq!(super::reserved_chunk_rows(Some((256, 8))), 32 * tile);

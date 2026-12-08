@@ -499,12 +499,16 @@ impl PleBlock {
     pub fn forward(&mut self, r: &Tensor, emb: &Tensor, index_pos: usize) -> Result<Tensor> {
         let (b, seq, wide) = r.dims3()?;
         let (s, d) = (self.streams, self.dim);
-        let emb = emb.to_device(&r.device())?.to_dtype(DType::F32)?;
-        let key = grouped_rms(&self.key.forward(&emb)?, &self.norm_key, s, d, self.eps)?;
-        let value = self.value.forward(&emb)?.reshape((b, seq, 1, d))?;
-        let query = grouped_rms(r, &self.norm_query, s, d, self.eps)?;
-        let dot =
-            (key.reshape((b, seq, s, d))? * query.reshape((b, seq, s, d))?)?.sum(D::Minus1)?;
+        // The gathered rows, the key and the query live until the gate's dot product only.
+        let (value, dot) = {
+            let emb = emb.to_device(&r.device())?.to_dtype(DType::F32)?;
+            let key = grouped_rms(&self.key.forward(&emb)?, &self.norm_key, s, d, self.eps)?;
+            let value = self.value.forward(&emb)?.reshape((b, seq, 1, d))?;
+            let query = grouped_rms(r, &self.norm_query, s, d, self.eps)?;
+            let dot =
+                (key.reshape((b, seq, s, d))? * query.reshape((b, seq, s, d))?)?.sum(D::Minus1)?;
+            (value, dot)
+        };
         let dot = (dot / (d as f64).sqrt())?.unsqueeze(3)?;
         // sign(x) * sqrt(max(|x|, tiny)), then the sigmoid
         let abs = dot.abs()?;
@@ -531,6 +535,7 @@ impl PleBlock {
         };
         // The carried rows and the new ones in one buffer; every tap reads a window of it.
         let padded = Tensor::cat(&[&past, &normed], 0)?;
+        drop((past, normed));
         // One accumulator, seeded by the first tap's window and added into by each later tap:
         // the taps keep one running sum, in tap order, so each position's sum is the same
         // additions in the same order as before.

@@ -100,6 +100,10 @@ impl ModelDims {
             ffn: get_gguf_u32(content, &format!("{arch}.feed_forward_length"))
                 .map_or(widest_ffn, |v| v as usize),
             experts: experts.filter(|&(n, k, _)| n > 0 && k > 0),
+            ngram: crate::inference::generic_transformer::ngram::NgramMeta::from_gguf(
+                content, arch,
+            )
+            .map_or(0, |m| m.heads() * m.row_dim),
         };
         Self {
             num_layers,
