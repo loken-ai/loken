@@ -2237,6 +2237,10 @@ impl Drop for TierWorker {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+        // The worker's steps have ended: a copy held for the end of one goes now.
+        for t in &self.tiers {
+            t.release_held_copy();
+        }
         self.health.copies.stop();
     }
 }
