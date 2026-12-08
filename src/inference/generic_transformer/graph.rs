@@ -2911,6 +2911,55 @@ impl GenericHeteroTransformer {
         Ok(())
     }
 
+    /// [`Self::recurrent_checkpoint`] held in host memory, copied a layer at a time: the cards
+    /// hold no copy beside the passes it is taken for.
+    /// A state with no form in host memory stays where it is.
+    pub fn recurrent_checkpoint_on_host(&self) -> Result<Vec<Option<super::mixer::MixerState>>> {
+        if !self.is_recurrent() {
+            return Ok(Vec::new());
+        }
+        self.fail_checkpoint_for_test()?;
+        let host = Device::Cpu;
+        self.layers
+            .iter()
+            .map(|l| {
+                let Some(state) = l.state_checkpoint()? else {
+                    return Ok(None);
+                };
+                Ok(Some(match state.on_device(&host) {
+                    Ok(on_host) => on_host,
+                    Err(_) => state,
+                }))
+            })
+            .collect()
+    }
+
+    /// Puts the model back at `checkpoint`, taken when it stood at `kv_len` positions, after
+    /// passes that read past it: each cache is cut to `kv_len`, the experts a cut pass left in
+    /// transit are forgotten and each recurrent state goes back to its layer's device.
+    pub fn rewind_to(
+        &mut self,
+        kv_len: usize,
+        checkpoint: &[Option<super::mixer::MixerState>],
+    ) -> Result<()> {
+        self.trim_kv(kv_len);
+        for (l, saved) in self.layers.iter_mut().zip(checkpoint) {
+            #[cfg(feature = "gpu")]
+            if let Some(tier) = l.moe.as_ref().and_then(|m| m.tier.as_ref()) {
+                tier.reset_stage()?;
+            }
+            if let Some(state) = saved {
+                match state.on_device(&l.cos.device()) {
+                    Ok(here) => l.state_restore(&here)?,
+                    Err(_) => l.state_restore(state)?,
+                }
+            }
+        }
+        end_windows_at(&mut self.layers, kv_len);
+        self.invalidate_graph_state();
+        Ok(())
+    }
+
     /// Fails a copy of the recurrent states while a test asks for failures.
     fn fail_checkpoint_for_test(&self) -> Result<()> {
         #[cfg(test)]

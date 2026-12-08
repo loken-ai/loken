@@ -540,6 +540,8 @@ thread_local! {
     pub(crate) static FORCED_LATE_OOM: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((usize::MAX, usize::MAX)) };
     /// Rows the chunked prefill passes have read, for a test.
     pub(crate) static PREFILL_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Passes a state-cache prefill ran again from the state it started at, for a test.
+    pub(crate) static PREFILL_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The most rows a chunk of the chunked prefill passes read, for a test.
     pub(crate) static PREFILL_WIDEST_CHUNK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether every prefill fits the caches to its request, whatever the cards have free, for a
@@ -2064,18 +2066,34 @@ impl GenericBackend {
         self.prepare_prefill(covered, prompt.len() - covered);
         let chunk =
             self.serial_prefill_rows(prompt.len() - covered, prefill_sizing(self.prefill_shape()));
-        // A recurrent state that failed part way through the new tokens cannot be rewound, so
-        // a failure ends in the caller prefilling the whole prompt from position 0 instead,
-        // which starts a fresh state; a card running out of memory is answered first by the
-        // smaller chunk the cold prefill would take, from the state restored again.
+        // A card running out of memory is answered by a smaller chunk, read from the restored
+        // state: its recurrent states are copied to host memory before the first pass, and a
+        // pass that failed is rewound to that copy.
         // A pass that runs out of memory goes on from the last state it kept.
         // A failure that a new placement answers ends the request's read here, the prompt read
         // so far stored for the read after the re-plan.
+        // Any other failure ends in the caller prefilling the whole prompt from position 0,
+        // which starts a fresh state.
         let logits = match &cache {
             Some(cache) => {
                 let (per_token, fixed) = {
                     let sh = self.prefill_shape();
                     (sh.bytes_per_token, sh.fixed_bytes)
+                };
+                let history = self.prefill_history_bytes(prompt.len());
+                // Without the copy, a replay restores the state from the disk store.
+                let restored = match covered > 0 {
+                    true => match self.0.recurrent_checkpoint_on_host() {
+                        Ok(saved) => Some(saved),
+                        Err(e) => {
+                            tracing::info!(
+                                "state cache prefill: the state at token {covered} is not copied \
+                                 to host memory ({e}); a replay takes it from the store"
+                            );
+                            None
+                        }
+                    },
+                    false => None,
                 };
                 let free_now = crate::inference::place::vram_manager::free_on_cards(
                     self.prefill_shape().cards,
@@ -2102,14 +2120,26 @@ impl GenericBackend {
                     |c| {
                         crate::inference::place::vram_manager::forget_oom_notes();
                         if !standing {
-                            self.0.trim_kv(0);
+                            #[cfg(test)]
+                            PREFILL_REPLAYS.with(|r| r.set(r.get() + 1));
+                            // A failed pass is answered first by the memory only later requests
+                            // use.
+                            self.reclaim_for_chunk((c * per_token.max(1) + fixed) as u64 + history);
                             grid.clear();
                             from = covered;
-                            if covered > 0 && cache.restore(&mut self.0, prompt) != covered {
-                                return Err(crate::tensor::Error::msg(
-                                    "state cache: the stored state went away during a replay"
-                                        .to_string(),
-                                ));
+                            match &restored {
+                                Some(saved) => self.0.rewind_to(covered, saved)?,
+                                None => {
+                                    self.0.trim_kv(0);
+                                    if covered > 0 && cache.restore(&mut self.0, prompt) != covered
+                                    {
+                                        return Err(crate::tensor::Error::msg(
+                                            "state cache: the stored state went away during a \
+                                             replay"
+                                                .to_string(),
+                                        ));
+                                    }
+                                }
                             }
                         }
                         standing = false;
@@ -2243,9 +2273,11 @@ impl GenericBackend {
             Ok((Some(logits), kept)) => (logits, kept),
             Ok((None, _)) => return Ok(None),
             Err(e) => {
-                // A failure that a new placement answers keeps the state kept for this prompt:
-                // the model placed again takes it back.
-                match crate::inference::place::recover::needs_placement(&e) {
+                // A card that ran out of memory keeps the state kept for this prompt: the
+                // request's out-of-memory ladder reads the prompt on from it, on the model as
+                // it is or placed again.
+                let oom = crate::inference::place::ladder::is_out_of_memory(&e);
+                match oom {
                     true => self.0.trim_kv_keeping_state_for(prompt),
                     false => self.0.trim_kv(0),
                 }
@@ -2254,9 +2286,9 @@ impl GenericBackend {
                 if crate::request_metrics::prefill_cancelled() {
                     return Err(e);
                 }
-                // A cold prefill of the whole prompt needs the same cards: a failure that a new
-                // placement answers goes to the request's re-plan instead.
-                if crate::inference::place::recover::needs_placement(&e) {
+                // A cold prefill of the whole prompt needs more of the same cards than the
+                // continuation that ran out.
+                if oom {
                     return Err(e);
                 }
                 tracing::warn!("prefix snapshot advance failed ({e}); prefilling the whole prompt");

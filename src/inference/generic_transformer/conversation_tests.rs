@@ -708,6 +708,43 @@ fn a_chunk_that_runs_out_of_memory_is_retried_smaller() {
     assert_close(&logits, &cold(&f, &second, &[50, 85, 120, 155, 190]));
 }
 
+/// A turn resumed from a kept state that the store does not hold, whose chunk runs out of
+/// memory, is read on from that state in smaller chunks.
+/// It reads only its new tokens, and its logits are those of a cold read.
+#[test]
+fn a_resumed_turn_that_runs_out_of_memory_reads_on_from_its_state() {
+    use super::state_cache_tests::{attach, open_store_holding_nothing};
+    use crate::inference::engine::model_backend::{prefill_tile_rows, PREFILL_REPLAYS};
+    let f = Fixture::new("conv-resume-oom");
+    let store = open_store_holding_nothing(&f.store_dir());
+    let mut b = GenericBackend(f.model());
+    attach(&mut b.0, &store, b"");
+    let first = prompt(60);
+    b.set_prefix_boundary(None);
+    b.try_restore_prefix(&first)
+        .unwrap()
+        .expect("the first turn is read");
+    // A turn of one tile of rows: the ladder may read it one row at a time.
+    let second = next_turn(&first, first.len(), prefill_tile_rows(), 3);
+
+    FORCED_CHUNK_ROWS.with(|c| c.set(1));
+    PREFILL_REPLAYS.with(|c| c.set(0));
+    b.set_prefix_boundary(None);
+    let read = b.try_restore_prefix(&second);
+    let replays = PREFILL_REPLAYS.with(|c| c.get());
+    FORCED_CHUNK_ROWS.with(|c| c.set(usize::MAX));
+    crate::inference::engine::llm_engine::reset_adaptive_prefill_chunk();
+
+    let logits = read.unwrap().expect("the turn is read from its kept state");
+    assert!(replays > 0, "no pass ran out of memory");
+    assert_eq!(
+        b.prefix_covered(),
+        first.len(),
+        "the turn did not read on from its kept state"
+    );
+    assert_close(&floats(&logits), &cold(&f, &second, &[first.len()]));
+}
+
 /// A pass that runs out of memory after some chunks went through goes on from the first chunk
 /// that did not, smaller: the rows read before it are not read again, and the prompt reads as
 /// one that never failed.

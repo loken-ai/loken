@@ -15,6 +15,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- State cache: read a resumed turn on from its state when the card runs short.
 - State cache: keep a live conversation on disk when other files fill the disk.
 - State cache: let a turn wait for its state being written instead of reading it again.
 - Serve: give a batched model's card memory back as soon as it is let go.

@@ -188,6 +188,11 @@ pub(super) fn open_store(dir: &std::path::Path) -> Arc<StateStore> {
     Arc::new(StateStore::open(dir.to_path_buf(), 0, BLOCK).unwrap())
 }
 
+/// A store whose budget holds no state: every state it is given goes unstored.
+pub(super) fn open_store_holding_nothing(dir: &std::path::Path) -> Arc<StateStore> {
+    Arc::new(StateStore::open(dir.to_path_buf(), 1, BLOCK).unwrap())
+}
+
 pub(super) fn attach(model: &mut GenericHeteroTransformer, store: &Arc<StateStore>, salt: &[u8]) {
     let identity = crate::inference::cache::state_disk::identity(&[b"synthetic hybrid", salt]);
     assert!(model.attach_state_cache(store.clone(), identity));
