@@ -10,10 +10,12 @@ Its answer gives each generated token's bytes, not its id, so each token is foun
 bytes in the vocabulary of the model's GGUF file.
 The prompt's ids come from loken's `/tokenize` route, and their count must equal the count
 the reference reports.
-The file written is `{"prompt_tokens": [..], "greedy_tokens": [..]}`, the form the tests read.
+The file written is `{"prompt_tokens": [..], "greedy_tokens": [..], "reference_top": [[..]]}`,
+the form the tests read: `reference_top` holds the reference's TOP candidates at each step.
 
-Usage: greedy_vectors.py --reference URL --loken URL --store DIR [--cards] [TAG=FILE ...]
---reference is the Ollama server, --loken a lokend serving the same store, --store the
+Usage: greedy_vectors.py --reference URL [--loken URL] --store DIR [--cards] [TAG=FILE ...]
+--reference is the Ollama server, --loken a lokend serving the same store (without it, the
+prompt's ids of the file being rewritten are kept), --store the
 Ollama models directory. --cards lets the reference place layers on its cards, for a model
 the host cannot hold alone. Without TAG=FILE, it records the 5 runs the parity tests name.
 """
@@ -25,6 +27,9 @@ from pathlib import Path
 
 PROMPT = "The capital of France is"
 STEPS = 32
+# The candidates kept per step: a divergence is accepted when each engine's token is among
+# the other's candidates, as vLLM's `check_logprobs_close` accepts it.
+TOP = 5
 RUNS = {
     "gpt-oss:20b": "gptoss_20b_greedy.json",
     "lfm2:latest": "lfm2_latest_greedy.json",
@@ -138,7 +143,9 @@ def generate(reference, tag, cards, steps):
             "raw": True,
             "stream": False,
             "logprobs": True,
-            "top_logprobs": 1,
+            "top_logprobs": TOP,
+            # The model leaves the reference's memory once the run ends.
+            "keep_alive": 0,
             "options": dict(
                 {
                     "temperature": 0,
@@ -154,7 +161,14 @@ def generate(reference, tag, cards, steps):
     )
 
 
-def record(reference, loken, store, tag, cards):
+def token_bytes(entry):
+    """A logprob entry's bytes, or its text's bytes when the reference gives no bytes."""
+    if entry.get("bytes") is not None:
+        return bytes(entry["bytes"])
+    return entry["token"].encode("utf-8")
+
+
+def record(reference, loken, store, tag, cards, kept):
     reply = generate(reference, tag, cards, STEPS)
     n_prompt = reply.get("prompt_eval_count")
     if not reply.get("done"):
@@ -165,7 +179,7 @@ def record(reference, loken, store, tag, cards):
         n_prompt = generate(reference, tag, cards, 1)["prompt_eval_count"]
     model, tokens = gguf_vocab(model_file(store, tag))
     by_bytes = ids_by_bytes(model, tokens)
-    greedy = []
+    greedy, candidates = [], []
     for step, entry in enumerate(reply["logprobs"]):
         top = entry["top_logprobs"][0]
         if top["logprob"] > entry["logprob"]:
@@ -177,10 +191,18 @@ def record(reference, loken, store, tag, cards):
         if raw not in by_bytes:
             sys.exit(f"{tag}: no token of the vocabulary is {raw!r}")
         greedy.append(by_bytes[raw])
-    prompt = post(f"{loken}/tokenize", {"model": tag, "prompt": PROMPT})["tokens"]
+        candidates.append(
+            [by_bytes[b] for b in map(token_bytes, entry["top_logprobs"]) if b in by_bytes]
+        )
+    if loken:
+        prompt = post(f"{loken}/tokenize", {"model": tag, "prompt": PROMPT})["tokens"]
+    elif kept is not None:
+        prompt = kept
+    else:
+        sys.exit(f"{tag}: no --loken to read the prompt's ids and no earlier file holding them")
     if len(prompt) != n_prompt:
         sys.exit(f"{tag}: loken reads {len(prompt)} prompt tokens, the reference {n_prompt}")
-    return prompt, greedy, reply["response"]
+    return prompt, greedy, candidates, reply["response"]
 
 
 def main(args):
@@ -200,14 +222,24 @@ def main(args):
         else:
             tag, file = a.split("=", 1)
             runs[tag] = file
-    if not (reference and loken and store):
+    if not (reference and store):
         sys.exit(__doc__)
     out = Path(__file__).resolve().parent.parent / "tests" / "vectors"
     out.mkdir(parents=True, exist_ok=True)
     for tag, file in (runs or RUNS).items():
-        prompt, greedy, text = record(reference, loken, store, tag, cards)
+        earlier = out / file
+        kept = json.loads(earlier.read_text())["prompt_tokens"] if earlier.exists() else None
+        prompt, greedy, candidates, text = record(reference, loken, store, tag, cards, kept)
         (out / file).write_text(
-            json.dumps({"model": tag, "prompt_tokens": prompt, "greedy_tokens": greedy}) + "\n"
+            json.dumps(
+                {
+                    "model": tag,
+                    "prompt_tokens": prompt,
+                    "greedy_tokens": greedy,
+                    "reference_top": candidates,
+                }
+            )
+            + "\n"
         )
         print(f"{tag}: {len(prompt)} + {len(greedy)} ids -> {file}: {text!r}")
 
