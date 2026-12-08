@@ -292,6 +292,19 @@ impl QMatMul {
         k > 0 && x.elem_count() / k > 1 && DecodeOrder::active() && w.device().is_cuda()
     }
 
+    /// Whether the rows of a call through this projection on the host take a one-row call each,
+    /// while the decode order asks for it: the dense weights and the half weight held as a view
+    /// of a file mapping, whose host product sums every row of the call at once.
+    /// A block weight's rows are apart in its kernel matmul already.
+    fn host_rows_apart(&self, x: &Tensor) -> bool {
+        let k = x.dims().last().copied().unwrap_or(0);
+        let summed_whole_batch = match self {
+            Self::QTensor(qt) => host_half_view(qt),
+            Self::Tensor(w) | Self::TensorF16(w) | Self::Bf16(w) => w.device().is_cpu(),
+        };
+        k > 0 && x.elem_count() / k > 1 && DecodeOrder::active() && summed_whole_batch
+    }
+
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         // A verify's rows through a float weight on a card go a launch's worth at a time.
         if let Some(per_call) = self.decode_rows().filter(|_| DecodeOrder::active()) {
@@ -299,6 +312,12 @@ impl QMatMul {
             if k > 0 && x.elem_count() / k > per_call {
                 return DecodeOrder::by_rows(x, per_call, |rows| self.forward(rows));
             }
+        }
+        // On the host each row of such a call takes a one-row call: the host product of a dense
+        // weight, or of a half weight read in place, sums the whole call at once and gives a row
+        // other bits than its own call gives.
+        if self.host_rows_apart(x) {
+            return DecodeOrder::by_rows(x, 1, |row| self.forward(row));
         }
         match self {
             Self::QTensor(qt) if host_half_view(qt) => Self::host_half_mapped(x, qt),

@@ -1147,12 +1147,8 @@ impl QKernelMatMul {
 
         // Rows that must each reproduce a one-row call: the decode engine over all of them
         // where it serves the one-row call, else one call per row.
-        if rows > 1
-            && DecodeOrder::active()
-            && matches!(self.device, crate::tensor::Device::Cpu)
-            && crate::tensor::quant_cpu::supports(self.dtype)
-            && self.k.is_multiple_of(self.dtype.block_size())
-        {
+        // A weight whose format or block size the engine does not serve takes one call per row.
+        if rows > 1 && DecodeOrder::active() && matches!(self.device, crate::tensor::Device::Cpu) {
             if x.dtype() == crate::tensor::DType::F32
                 && crate::cpu::dispatch_avx2()
                 && self.dtype != GgmlDType::Q4_0

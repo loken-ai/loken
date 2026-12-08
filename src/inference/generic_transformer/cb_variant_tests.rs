@@ -145,6 +145,8 @@ fn run_batched(
 fn alone_and_batched_agree(model: &GenericHeteroTransformer) {
     assert!(model.cb_eligible(), "{:?}", model.cb_unsupported_reason());
     let prompts = prompts();
+    // Under the decode order every row of a projection is summed as a one-row call.
+    let order = DecodeOrder::enter();
     let together = run_batched(model, &prompts, &[0, 1, 2, 3]);
     let mut worst = 0f32;
     for (s, beside) in together.iter().enumerate() {
@@ -157,6 +159,7 @@ fn alone_and_batched_agree(model: &GenericHeteroTransformer) {
             worst = worst.max(share(a, b));
         }
     }
+    drop(order);
     eprintln!("alone against batched: largest logit difference {worst:.3e} of the range");
     assert!(
         worst <= SHARE,
@@ -256,6 +259,104 @@ fn a_mixture_routes_each_row_of_a_batch_as_it_routes_the_row_alone() {
         );
     }
     tiny_model::remove(&path);
+}
+
+/// The tiny model at `path` loaded whole on the host, its plan holding `level`: the level is
+/// what tells the loader which format float projections run in.
+fn load_at_level(
+    path: &std::path::Path,
+    layers: usize,
+    level: crate::inference::engine::llm_engine::Fidelity,
+) -> GenericHeteroTransformer {
+    let planned = HeteroPlan::calculate_with_kv(layers, 1 << 20, &[], &[], 1.0, 0);
+    let plan = HeteroPlan { level, ..planned };
+    let g = crate::tensor::quantized::gguf_file::open_mapped(path).unwrap();
+    let bytes = g.mmap.clone();
+    GenericHeteroTransformer::from_gguf_with_kv_quant(
+        g.content,
+        &bytes[..],
+        &std::collections::HashMap::new(),
+        &plan,
+        crate::inference::engine::llm_engine::KvQuant::Off,
+        None,
+    )
+    .unwrap()
+}
+
+/// Under the decode order a row of a host projection keeps the bits of its own one-row call,
+/// in every format the loader puts float projections in: `reference` keeps them as stored,
+/// `fast` rebuilds them, and the tiny rows do not fill whole Q4_K blocks, so the rebuild is
+/// Q8_0. A weight held in each format runs the host kernel of that format, alone and in a
+/// batch of rows.
+#[test]
+fn the_host_projections_of_each_float_format_sum_a_row_alone_in_a_batch() {
+    use crate::inference::engine::llm_engine::Fidelity;
+    use crate::tensor::quantized::{GgmlDType, QMatMul, QTensor};
+    // The loader's choice, checked through the batched paths on the tiny model.
+    let path = tiny_model::write("cb-host-formats", LAYERS);
+    for (level, runs) in [(Fidelity::Reference, "f32"), (Fidelity::Fast, "q8_0")] {
+        let model = load_at_level(&path, LAYERS, level);
+        assert_eq!(
+            model.running_format(),
+            Some(runs.to_string()),
+            "the level chose another format",
+        );
+        alone_and_batched_agree(&model);
+    }
+    tiny_model::remove(&path);
+    // Each format as a projection of one weight on the host.
+    let (n, k, rows) = (32usize, tiny_model::QUANT_EMBD, 4usize);
+    let w = Tensor::from_vec_f32(
+        (0..n * k)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) / 400.0)
+            .collect(),
+        vec![n, k],
+    )
+    .unwrap();
+    let x = Tensor::from_vec_f32(
+        (0..rows * k)
+            .map(|i| (((i * 53) % 97) as f32 - 48.0) / 50.0)
+            .collect(),
+        vec![rows, k],
+    )
+    .unwrap();
+    let bits = |t: &Tensor| -> Vec<u32> {
+        t.flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect()
+    };
+    for format in [
+        GgmlDType::F32,
+        GgmlDType::BF16,
+        GgmlDType::Q4K,
+        GgmlDType::Q8_0,
+        GgmlDType::MxFp4,
+    ] {
+        let qt = QTensor::quantize(&w, format).unwrap();
+        let qm = QMatMul::from_arc(std::sync::Arc::new(qt)).unwrap();
+        // A float format is held dense.
+        // A block format takes the kernel matmul.
+        assert!(
+            matches!(QMatMul::float_format(&qm), Some(held) if held == format)
+                || qm.kernel().is_some(),
+            "the weight is not held in {format:?}",
+        );
+        let want: Vec<u32> = (0..rows)
+            .flat_map(|r| bits(&qm.forward(&x.narrow(0, r, 1).unwrap()).unwrap()))
+            .collect();
+        let got = {
+            let _order = DecodeOrder::enter();
+            bits(&qm.forward(&x).unwrap())
+        };
+        assert_eq!(
+            got, want,
+            "{format:?}: a row of the host batch left the bits of its own call",
+        );
+    }
 }
 
 /// A mixture is served by the batched paths on the host: a sequence keeps its tokens inside a

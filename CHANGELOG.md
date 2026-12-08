@@ -59,6 +59,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - API: report the counts and finish reason of each streamed answer itself.
 - Audio: unload the source separation model like the other resident models.
 - Models: give back the host room of an unloaded model on every unload.
+- Drafts: keep each row a host verify checks equal to its decode step.
 
 ## [0.6.0] - 2026-12-05
 
