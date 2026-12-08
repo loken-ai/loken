@@ -3395,10 +3395,12 @@ impl APIServer {
                 }
             }
         }
-        // A GGUF of a hub repository: every part of its set.
+        // A GGUF of a hub repository: every part of its set, the draft head beside it when the
+        // engine drafts with it.
         if let Some(file) = self.hub_gguf(model_id, config) {
-            let parts = crate::tensor::quantized::gguf_source::set_files(&file)
-                .unwrap_or_else(|_| vec![file.clone()]);
+            let parts =
+                crate::tensor::quantized::gguf_source::set_files(&file, config.recorded_drafts)
+                    .unwrap_or_else(|_| vec![file.clone()]);
             let bytes: u64 = parts
                 .iter()
                 .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))

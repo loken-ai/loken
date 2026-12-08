@@ -344,8 +344,8 @@ impl LlmEngine {
 
     /// The files a load of this model reads: the image a sleeping model keeps in host memory.
     ///
-    /// A GGUF brings every part of its set, the draft head beside it, its vision projector and
-    /// the tokenizer files beside it.
+    /// A GGUF brings every part of its set, the draft head beside it when the engine drafts
+    /// with it, its vision projector and the tokenizer files beside it.
     /// A checkpoint directory brings the weight shards of its layout and its JSON files.
     /// `None` when the model resolves to neither.
     pub(crate) fn sleep_files(&self) -> Option<Vec<PathBuf>> {
@@ -362,7 +362,9 @@ impl LlmEngine {
         {
             return None;
         }
-        let mut files = crate::tensor::quantized::gguf_source::set_files(&found).ok()?;
+        let mut files =
+            crate::tensor::quantized::gguf_source::set_files(&found, self.config.recorded_drafts)
+                .ok()?;
         files.extend(
             self.find_projector_blob_for_model(&self.config.model_id)
                 .filter(|p| p.is_file()),

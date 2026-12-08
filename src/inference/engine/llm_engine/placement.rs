@@ -689,7 +689,8 @@ pub(crate) struct Opened {
     pub(crate) content: gguf_file::Content,
     /// The checkpoint directory and its shards, for a safetensors checkpoint.
     pub(crate) awq: Option<(String, Vec<String>)>,
-    /// The parts of a split set, the draft head beside the model included.
+    /// The parts of a split set, the draft head beside the model included when the engine
+    /// drafts with it.
     pub(crate) split: Option<crate::tensor::quantized::gguf_source::SplitGguf>,
     /// Bytes the cards and the host place: the shards, the parts of a set as held, the file
     /// otherwise, less the tables read by row.
@@ -773,9 +774,9 @@ pub(crate) fn open(
     };
     // A split set is one model: the union of its parts is the header and each tensor is
     // read from the part that holds it. A part whose siblings are missing is an error.
-    // The draft head the model ships beside its layers is one more part of the set.
-    let draft_head = awq
-        .is_none()
+    // The draft head the model ships beside its layers is one more part of the set, read
+    // only when the engine drafts with it.
+    let draft_head = (awq.is_none() && level.recorded_drafts())
         .then(|| crate::tensor::quantized::gguf_source::draft_head_beside(model_file))
         .flatten();
     let split = match (
@@ -2045,5 +2046,53 @@ mod given_back_tests {
         let joined = with_given_back(&[(0, 10)], &[(1, 6), (2, 0)], None);
         assert_eq!(joined.len(), 2);
         assert!(joined.contains(&(1, 6)));
+    }
+}
+
+#[cfg(test)]
+mod draft_head_placement_tests {
+    use super::open;
+    use crate::inference::engine::llm_engine::Fidelity;
+    use crate::tensor::gguf_write::{write_gguf_with_metadata, GgufEntry};
+    use crate::tensor::quantized::gguf_file::Value;
+    use crate::tensor::quantized::GgmlDType;
+
+    /// A split set of 2 parts with a draft head beside it.
+    /// The head joins the set's parts only when the engine drafts with it.
+    /// With drafts off, the set holds the model alone.
+    #[test]
+    fn a_draft_head_beside_a_split_set_is_a_part_only_when_the_engine_drafts() {
+        let dir = crate::test_dir("loken-draft-head-parts");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str| GgufEntry {
+            name: name.to_string(),
+            dims: vec![4, 4],
+            dtype: GgmlDType::F32,
+            data: [0f32.to_le_bytes(); 16].concat(),
+        };
+        let one = dir.join("set-00001-of-00002.gguf");
+        let two = dir.join("set-00002-of-00002.gguf");
+        let head = dir.join("set.mtp.gguf");
+        let md1 = vec![
+            ("split.count".to_string(), Value::U32(2)),
+            ("split.no".to_string(), Value::U32(0)),
+        ];
+        let md2 = vec![
+            ("split.count".to_string(), Value::U32(2)),
+            ("split.no".to_string(), Value::U32(1)),
+        ];
+        write_gguf_with_metadata(&one, &md1, &[entry("blk.0.attn_norm.weight")]).unwrap();
+        write_gguf_with_metadata(&two, &md2, &[entry("blk.1.attn_norm.weight")]).unwrap();
+        write_gguf_with_metadata(&head, &[], &[entry("head.mlp.weight")]).unwrap();
+
+        let len = std::fs::metadata(&one).unwrap().len();
+        // Drafts off: the set holds the model's 2 parts, the head is not read.
+        let alone = open(&one, len, Fidelity::Balanced).unwrap();
+        assert_eq!(alone.split.as_ref().map(|s| s.parts().len()), Some(2));
+        // Drafts on: the head stands as one more part.
+        let drafted = open(&one, len, Fidelity::Fast).unwrap();
+        assert_eq!(drafted.split.as_ref().map(|s| s.parts().len()), Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
