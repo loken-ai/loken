@@ -1581,6 +1581,7 @@ impl GenericHeteroTransformer {
             identity,
             layout: Arc::new(layout),
             last_stride: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refused: Arc::new(std::sync::Mutex::new(None)),
         });
         true
     }
@@ -2802,6 +2803,8 @@ pub(crate) struct HybridStateCache {
     identity: [u8; 32],
     layout: Arc<Layout>,
     last_stride: Arc<std::sync::atomic::AtomicUsize>,
+    /// The last state the store refused, by a hash of its tokens, and why.
+    refused: Arc<std::sync::Mutex<Option<(u64, String)>>>,
 }
 
 impl HybridStateCache {
@@ -2855,6 +2858,8 @@ impl HybridStateCache {
         }
         let identity = model.cache_scope.mixed_into(&self.identity);
         let keys = self.store.keys(&identity, prompt);
+        // A state of this prompt still being written is waited for.
+        self.store.await_writes(&keys, prompt.len() - left);
         for entry in self.store.candidates(&keys, prompt.len() - left) {
             let bytes = self.store.entry_bytes(&entry);
             let m = self.store.tuning().get();
@@ -2982,6 +2987,7 @@ impl HybridStateCache {
     /// on the way. The model's rows are copied here; encoding and writing run on a thread of their
     /// own, queued behind earlier writes only while the disk drains them within `prefill_secs`,
     /// the time the prefill took. A prompt shorter than a block is not worth a file.
+    /// A refusal is logged, and kept for the line that says a copy in memory goes.
     pub(crate) fn save(
         &self,
         model: &GenericHeteroTransformer,
@@ -2989,11 +2995,53 @@ impl HybridStateCache {
         grid: Vec<Point>,
         prefill_secs: Option<f64>,
     ) {
-        let layout = &*self.layout;
-        let g = layout.block_tokens;
-        if prompt.len() < g {
+        if prompt.len() < self.layout.block_tokens {
             return;
         }
+        let outcome = self.try_save(model, prompt, grid, prefill_secs);
+        if let Err(why) = &outcome {
+            tracing::info!("state cache: not stored: {why}");
+        }
+        self.note_outcome(prompt, outcome.err());
+    }
+
+    /// Records why the store refused the state of `tokens`, or that it took it.
+    fn note_outcome(&self, tokens: &[u32], refused: Option<String>) {
+        *self.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+            refused.map(|why| (tokens_hash(tokens), why));
+    }
+
+    /// What the store holds of the state of `tokens`, said for a line that drops a copy of it
+    /// kept in memory.
+    pub(crate) fn tier_note(&self, model: &GenericHeteroTransformer, tokens: &[u32]) -> String {
+        let identity = model.cache_scope.mixed_into(&self.identity);
+        let keys = self.store.keys(&identity, tokens);
+        if self.store.holds(&keys, tokens.len()) {
+            return "the disk store holds it".to_string();
+        }
+        if self.store.is_writing(&keys, tokens.len()) {
+            return "the disk store is writing it".to_string();
+        }
+        let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        match refused.as_ref() {
+            Some((hash, why)) if *hash == tokens_hash(tokens) => {
+                format!("the disk store refused it: {why}")
+            }
+            _ => "the disk store does not hold it".to_string(),
+        }
+    }
+
+    /// [`Self::save`] once the prompt fills a block: `Err` says why the store does not take
+    /// the state.
+    fn try_save(
+        &self,
+        model: &GenericHeteroTransformer,
+        prompt: &[u32],
+        grid: Vec<Point>,
+        prefill_secs: Option<f64>,
+    ) -> std::result::Result<(), String> {
+        let layout = &*self.layout;
+        let g = layout.block_tokens;
         use crate::inference::place::layer_executor::host_spill_budget_bytes;
         use crate::inference::place::vram_manager::give_way_host_ram;
         // A host with no room left takes no copy of the state for a store in host memory.
@@ -3002,26 +3050,20 @@ impl HybridStateCache {
             && host_spill_budget_bytes() == 0
             && (give_way_host_ram(1) == 0 || host_spill_budget_bytes() == 0)
         {
-            tracing::info!("state cache: not stored: no host memory left");
-            return;
+            return Err("no host memory left".to_string());
         }
         // A state whose indexer caches alone exceed what the store holds is not captured.
         let extras = model.extras_host_bytes();
         if extras > self.store.room() {
-            tracing::info!(
-                "state cache: not stored: its indexer caches take {} MB, the store holds {} MB",
+            return Err(format!(
+                "its indexer caches take {} MB, the store holds {} MB",
                 extras >> 20,
                 self.store.room() >> 20
-            );
-            return;
+            ));
         }
-        let end = match model.capture_point(prompt.len(), layout) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::info!("state cache: not stored: {e}");
-                return;
-            }
-        };
+        let end = model
+            .capture_point(prompt.len(), layout)
+            .map_err(|e| e.to_string())?;
         let identity = model.cache_scope.mixed_into(&self.identity);
         let keys = self.store.keys(&identity, prompt);
         let nblocks = prompt.len() / g;
@@ -3033,12 +3075,11 @@ impl HybridStateCache {
             .saturating_mul(g as u64)
             .saturating_mul(nblocks.saturating_sub(first) as u64);
         if block_bytes > self.store.room() {
-            tracing::info!(
-                "state cache: not stored: its blocks take {} MB, the store holds {} MB",
+            return Err(format!(
+                "its blocks take {} MB, the store holds {} MB",
                 block_bytes >> 20,
                 self.store.room() >> 20
-            );
-            return;
+            ));
         }
         // The copy of the blocks' rows takes host memory beside the model.
         if !self.store.is_in_memory() {
@@ -3048,13 +3089,11 @@ impl HybridStateCache {
                 give_way_host_ram(need - host_spill_budget_bytes());
             }
             if need > host_spill_budget_bytes() {
-                tracing::info!(
-                    "state cache: not stored: copying its {} MB of blocks does not fit the {} MB \
-                     of host memory left",
+                return Err(format!(
+                    "copying its {} MB of blocks does not fit the {} MB of host memory left",
                     block_bytes >> 20,
                     host_spill_budget_bytes() >> 20
-                );
-                return;
+                ));
             }
         }
         // A store in host memory takes a write only while the host has the room for it now.
@@ -3074,29 +3113,27 @@ impl HybridStateCache {
                 room = host_spill_budget_bytes();
             }
             if !fits_in_memory(bytes, room) {
-                tracing::info!(
-                    "state cache: not stored: a {} MB state does not fit the {} MB of host memory left",
+                return Err(format!(
+                    "a {} MB state does not fit the {} MB of host memory left",
                     bytes >> 20,
                     room >> 20
-                );
-                return;
+                ));
             }
         }
         // The blocks' rows are copied here and encoded on the writer's thread.
-        let rows = match model.block_rows(first..nblocks, layout) {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::info!("state cache: not stored: {e}");
-                return;
-            }
-        };
+        let rows = model
+            .block_rows(first..nblocks, layout)
+            .map_err(|e| e.to_string())?;
         let m = self.store.tuning().get();
         // The blocks' f32 bytes stand for their encoded bytes.
         let bytes = block_bytes + m.manifest_bytes * (grid.len() as u64 + 1);
-        let Some(ticket) = self.store.admit(bytes, prefill_secs) else {
-            tracing::info!("state cache: a write is skipped, the disk is still behind");
-            return;
+        let Some(mut ticket) = self.store.admit(bytes, prefill_secs) else {
+            return Err("the disk is still behind its earlier writes".to_string());
         };
+        // A restore of a prompt these states begin waits for the write.
+        for pos in grid.iter().map(|p| p.pos).chain([prompt.len()]) {
+            ticket.covers(&keys, pos);
+        }
         let this = self.clone();
         let tokens = prompt.to_vec();
         let manifests = m.manifest_bytes * (grid.len() as u64 + 1);
@@ -3107,11 +3144,13 @@ impl HybridStateCache {
                 // On disk, the states that least deserve the room give it back before the write.
                 let write = blocks.iter().map(|b| b.len() as u64).sum::<u64>() + manifests;
                 if !this.store.is_in_memory() && !this.store.make_room(write) {
-                    tracing::info!(
-                        "state cache: not stored: a {} MB write does not fit the store's {} MB",
+                    let why = format!(
+                        "a {} MB write does not fit the store's {} MB",
                         write >> 20,
                         this.store.room() >> 20
                     );
+                    tracing::info!("state cache: not stored: {why}");
+                    this.note_outcome(&tokens, Some(why));
                     return;
                 }
                 let keys = this.store.keys(&identity, &tokens);
@@ -3123,7 +3162,16 @@ impl HybridStateCache {
                 drop(held);
             })
         });
+        Ok(())
     }
+}
+
+/// A hash of `tokens`, which tells the state of one sequence from another in this process.
+fn tokens_hash(tokens: &[u32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tokens.hash(&mut h);
+    h.finish()
 }
 
 /// Puts each of `points`, a position and its manifest in ascending positions, as a state of the

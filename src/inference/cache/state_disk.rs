@@ -162,6 +162,8 @@ pub struct StateStore {
     /// Bytes of writes waiting, and the turn they take on the disk one at a time.
     pending: Arc<AtomicU64>,
     turn: Arc<Mutex<()>>,
+    /// The states the writes admitted are writing, and the signal a write ends with.
+    writing: Arc<Writing>,
     /// Uses recorded in memory that the index file does not hold yet. A use only orders the
     /// evictions, so it is written with the next change and when the store closes, not on every read.
     uses_dirty: std::sync::atomic::AtomicBool,
@@ -182,11 +184,20 @@ impl Drop for StateStore {
     }
 }
 
-/// A write admitted to the queue. Dropping it releases its bytes.
+/// The keys and lengths of the states being written, and the signal a write ends with.
+#[derive(Default)]
+struct Writing {
+    states: Mutex<Vec<(Key, usize)>>,
+    ended: std::sync::Condvar,
+}
+
+/// A write admitted to the queue. Dropping it releases its bytes and the states it covers.
 pub struct WriteTicket {
     pending: Arc<AtomicU64>,
     turn: Arc<Mutex<()>>,
     bytes: u64,
+    writing: Arc<Writing>,
+    covered: Vec<Key>,
 }
 
 impl WriteTicket {
@@ -195,11 +206,37 @@ impl WriteTicket {
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         write()
     }
+
+    /// Counts the state of the first `len` tokens of the sequence `keys` hashes as written by
+    /// this ticket until it is dropped.
+    pub fn covers(&mut self, keys: &PrefixKeys, len: usize) {
+        if let Some((key, _)) = keys.at(len) {
+            let mut states = self
+                .writing
+                .states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            states.push((key, len));
+            self.covered.push(key);
+        }
+    }
 }
 
 impl Drop for WriteTicket {
     fn drop(&mut self) {
         self.pending.fetch_sub(self.bytes, Ordering::Relaxed);
+        let mut states = self
+            .writing
+            .states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for key in &self.covered {
+            if let Some(i) = states.iter().position(|(k, _)| k == key) {
+                states.swap_remove(i);
+            }
+        }
+        drop(states);
+        self.writing.ended.notify_all();
     }
 }
 
@@ -492,6 +529,7 @@ impl StateStore {
             tuning: Default::default(),
             pending: Arc::new(AtomicU64::new(0)),
             turn: Arc::new(Mutex::new(())),
+            writing: Default::default(),
             uses_dirty: Default::default(),
             taken: AtomicU64::new(0),
             #[cfg(test)]
@@ -520,6 +558,7 @@ impl StateStore {
             tuning: Default::default(),
             pending: Arc::new(AtomicU64::new(0)),
             turn: Arc::new(Mutex::new(())),
+            writing: Default::default(),
             uses_dirty: Default::default(),
             taken: AtomicU64::new(0),
             #[cfg(test)]
@@ -715,7 +754,36 @@ impl StateStore {
             pending: self.pending.clone(),
             turn: self.turn.clone(),
             bytes,
+            writing: self.writing.clone(),
+            covered: Vec::new(),
         })
+    }
+
+    /// Whether a write admitted holds the state of the first `len` tokens of the sequence
+    /// `keys` hashes.
+    pub fn is_writing(&self, keys: &PrefixKeys, len: usize) -> bool {
+        let states = self
+            .writing
+            .states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        writes_prefix(&states, keys, len, true)
+    }
+
+    /// Waits for the writes admitted of the states the sequence `keys` hashes begins with, of
+    /// `max_len` tokens at most.
+    /// Each write ends within the time its admission allowed.
+    pub fn await_writes(&self, keys: &PrefixKeys, max_len: usize) {
+        let states = self
+            .writing
+            .states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ended = self
+            .writing
+            .ended
+            .wait_while(states, |states| writes_prefix(states, keys, max_len, false))
+            .unwrap_or_else(|e| e.into_inner());
     }
 
     /// Whether block `b` of the sequence `keys` hashes is held already.
@@ -1213,6 +1281,14 @@ impl StateStore {
     pub fn block_count(&self) -> usize {
         self.lock().block_bytes.len()
     }
+}
+
+/// Whether `states`, being written, hold a state of the sequence `keys` hashes of `len` tokens,
+/// or of `len` at most without `exact`.
+fn writes_prefix(states: &[(Key, usize)], keys: &PrefixKeys, len: usize, exact: bool) -> bool {
+    states.iter().any(|&(key, at)| {
+        (at == len || (!exact && at < len)) && keys.at(at).is_some_and(|(k, _)| k == key)
+    })
 }
 
 /// `bytes` in a new file at `path`, synced and handed back to the kernel, so a snapshot never

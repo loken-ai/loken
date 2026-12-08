@@ -2395,8 +2395,9 @@ impl GenericHeteroTransformer {
         if !takes_back {
             tracing::info!(
                 "conversation state at token {kv_len} dropped: a prompt of {} tokens writes over \
-                 rows a layer's cache cannot take back",
-                prompt.len()
+                 rows a layer's cache cannot take back; {}",
+                prompt.len(),
+                self.disk_tier(&tokens)
             );
             return;
         }
@@ -2448,9 +2449,10 @@ impl GenericHeteroTransformer {
             tracing::info!(
                 "conversation state at token {kv_len} dropped: neither the cards nor the host \
                  have room to set aside the {rows} rows a prompt of {} tokens writes over \
-                 ({:?} (ordinal, card bytes), {host_bytes} host bytes)",
+                 ({:?} (ordinal, card bytes), {host_bytes} host bytes); {}",
                 prompt.len(),
                 need.cards,
+                self.disk_tier(&tokens)
             );
             return;
         }
@@ -2460,7 +2462,8 @@ impl GenericHeteroTransformer {
                 Err(e) => {
                     tracing::info!(
                         "conversation state at token {kv_len} dropped: its row {rows} cannot be \
-                         read: {e}"
+                         read: {e}; {}",
+                        self.disk_tier(&tokens)
                     );
                     return;
                 }
@@ -2490,7 +2493,8 @@ impl GenericHeteroTransformer {
             if let Err(e) = copied {
                 tracing::info!(
                     "conversation state at token {kv_len} dropped: its first {rows} rows were \
-                     not copied: {e}"
+                     not copied: {e}; {}",
+                    self.disk_tier(&tokens)
                 );
                 return;
             }
@@ -2568,11 +2572,15 @@ impl GenericHeteroTransformer {
             return;
         };
         let kv_len = self.kv_snapshots[index].kv_len;
+        let tokens = self.kv_snapshots[index].tokens.clone();
         // A state whose rows past those set aside another prompt wrote over is dropped before
         // the cache is touched.
         if let Some(why) = self.aside_lost(tick) {
             self.kv_snapshots.retain(|s| s.tick != tick);
-            tracing::info!("conversation state at token {kv_len} dropped: {why}");
+            tracing::info!(
+                "conversation state at token {kv_len} dropped: {why}; {}",
+                self.disk_tier(&tokens)
+            );
             return;
         }
         // The states whose rows the cache holds now are written over: their rows go to host
@@ -2601,10 +2609,14 @@ impl GenericHeteroTransformer {
                 Ok(Some(why)) => why.to_string(),
                 Err(e) => format!("its rows were not copied: {e}"),
             };
-            self.kv_snapshots.retain(|s| s.tick != other);
+            let at = self.kv_snapshots.iter().position(|s| s.tick == other);
+            let Some(gone) = at.map(|i| self.kv_snapshots.swap_remove(i)) else {
+                continue;
+            };
             tracing::info!(
                 "conversation state at token {held} dropped: the rows of the state at token \
-                 {kv_len} come back over its rows, and {why}"
+                 {kv_len} come back over its rows, and {why}; {}",
+                self.disk_tier(&gone.tokens)
             );
         }
         let Some(index) = self.kv_snapshots.iter().position(|s| s.tick == tick) else {
@@ -2628,7 +2640,10 @@ impl GenericHeteroTransformer {
             Err(e) => format!("its rows were not put back: {e}"),
         };
         self.kv_snapshots.retain(|s| s.tick != tick);
-        tracing::info!("conversation state at token {kv_len} dropped: {why}");
+        tracing::info!(
+            "conversation state at token {kv_len} dropped: {why}; {}",
+            self.disk_tier(&tokens)
+        );
         self.cut_kv(0, 0);
     }
 
@@ -2690,8 +2705,13 @@ impl GenericHeteroTransformer {
             .collect();
         for (tick, kv_len) in asides {
             if let Some(why) = self.aside_lost(tick) {
-                self.kv_snapshots.retain(|s| s.tick != tick);
-                tracing::info!("conversation state at token {kv_len} dropped: {why}");
+                let at = self.kv_snapshots.iter().position(|s| s.tick == tick);
+                if let Some(gone) = at.map(|i| self.kv_snapshots.swap_remove(i)) {
+                    tracing::info!(
+                        "conversation state at token {kv_len} dropped: {why}; {}",
+                        self.disk_tier(&gone.tokens)
+                    );
+                }
             }
         }
     }
@@ -2956,8 +2976,10 @@ impl GenericHeteroTransformer {
                 prompt.len()
             ),
             Some(why) => tracing::info!(
-                "conversation state at token {} not kept: the cards have no room for it and {why}",
-                prompt.len()
+                "conversation state at token {} not kept in memory: the cards have no room for it \
+                 and {why}; {}",
+                prompt.len(),
+                self.disk_tier(prompt)
             ),
         }
         Ok(())
@@ -3173,8 +3195,9 @@ impl GenericHeteroTransformer {
             let dropped = self.kv_snapshots.swap_remove(victim);
             tracing::info!(
                 "conversation state at token {} dropped from host memory: a newer state needs \
-                 the room",
-                dropped.kv_len
+                 the room; {}",
+                dropped.kv_len,
+                self.disk_tier(&dropped.tokens)
             );
             // The memory the state held is no burst: the next check reads the room it left.
             drop(dropped);
@@ -3203,12 +3226,25 @@ impl GenericHeteroTransformer {
                     Ok(None) => unreachable!(),
                 };
                 let tick = self.kv_snapshots.get(index).map(|s| s.tick);
-                self.kv_snapshots.retain(|s| Some(s.tick) != tick);
+                let at = self.kv_snapshots.iter().position(|s| Some(s.tick) == tick);
+                let disk = at.map_or_else(String::new, |i| {
+                    let gone = self.kv_snapshots.swap_remove(i);
+                    format!("; {}", self.disk_tier(&gone.tokens))
+                });
                 tracing::info!(
-                    "kv snapshot of {kv_len} tokens dropped: {why}, {} MB, and {reason}",
+                    "kv snapshot of {kv_len} tokens dropped: {why}, {} MB, and {reason}{disk}",
                     bytes >> 20
                 );
             }
+        }
+    }
+
+    /// What the disk store holds of the state of `tokens`, said beside the reasons a copy of it
+    /// in memory goes.
+    pub(crate) fn disk_tier(&self, tokens: &[u32]) -> String {
+        match self.hybrid_cache.as_ref() {
+            Some(cache) => cache.tier_note(self, tokens),
+            None => "there is no disk store".to_string(),
         }
     }
 
@@ -3433,8 +3469,10 @@ impl GenericHeteroTransformer {
                 let at = self.kv_snapshots.iter().position(|s| s.tick == tick);
                 if let Some(dropped) = at.map(|i| self.kv_snapshots.swap_remove(i)) {
                     tracing::info!(
-                        "conversation state at token {} not kept through the new placement: {why}",
-                        dropped.kv_len
+                        "conversation state at token {} not kept through the new placement: \
+                         {why}; {}",
+                        dropped.kv_len,
+                        self.disk_tier(&dropped.tokens)
                     );
                 }
             }
@@ -3693,8 +3731,9 @@ impl GenericHeteroTransformer {
                 let snap = self.kv_snapshots.swap_remove(i);
                 tracing::info!(
                     "conversation state at token {} dropped as the last resort: the host does not \
-                     take it, and the read needs the cards' room",
-                    snap.kv_len
+                     take it, and the read needs the cards' room; {}",
+                    snap.kv_len,
+                    self.disk_tier(&snap.tokens)
                 );
                 dropped += 1;
             }
@@ -3833,8 +3872,9 @@ impl GenericHeteroTransformer {
                 let dropped = self.kv_snapshots.swap_remove(index);
                 tracing::warn!(
                     "conversation state at token {} dropped: rows below its last one were \
-                     written over",
-                    dropped.kv_len
+                     written over; {}",
+                    dropped.kv_len,
+                    self.disk_tier(&dropped.tokens)
                 );
                 continue;
             }
@@ -3846,8 +3886,9 @@ impl GenericHeteroTransformer {
             // Another sequence wrote over the rows this state left in the cache.
             let dropped = self.kv_snapshots.swap_remove(index);
             tracing::info!(
-                "conversation state at token {} dropped: the cache no longer holds its rows",
-                dropped.kv_len
+                "conversation state at token {} dropped: the cache no longer holds its rows; {}",
+                dropped.kv_len,
+                self.disk_tier(&dropped.tokens)
             );
         };
         let tick = self.kv_snapshots[index].tick;
@@ -3938,8 +3979,9 @@ impl GenericHeteroTransformer {
             let gone = self.kv_snapshots.swap_remove(i);
             tracing::info!(
                 "conversation state at token {} dropped from host memory: the host has less \
-                 free than the headroom it keeps for a burst",
-                gone.kv_len
+                 free than the headroom it keeps for a burst; {}",
+                gone.kv_len,
+                self.disk_tier(&gone.tokens)
             );
             drop(gone);
             // The memory the state held is no burst.

@@ -184,11 +184,11 @@ fn load_on(path: &std::path::Path, ordinal: Option<usize>) -> GenericHeteroTrans
     GenericHeteroTransformer::from_gguf(content, &mmap[..], &cards, &plan).unwrap()
 }
 
-fn open_store(dir: &std::path::Path) -> Arc<StateStore> {
+pub(super) fn open_store(dir: &std::path::Path) -> Arc<StateStore> {
     Arc::new(StateStore::open(dir.to_path_buf(), 0, BLOCK).unwrap())
 }
 
-fn attach(model: &mut GenericHeteroTransformer, store: &Arc<StateStore>, salt: &[u8]) {
+pub(super) fn attach(model: &mut GenericHeteroTransformer, store: &Arc<StateStore>, salt: &[u8]) {
     let identity = crate::inference::cache::state_disk::identity(&[b"synthetic hybrid", salt]);
     assert!(model.attach_state_cache(store.clone(), identity));
 }
@@ -227,7 +227,7 @@ pub(crate) fn argmax(v: &[f32]) -> usize {
 }
 
 /// Waits for the background write to hold a state of `len` tokens.
-fn wait_for_len(store: &StateStore, len: usize) {
+pub(super) fn wait_for_len(store: &StateStore, len: usize) {
     for _ in 0..600 {
         if store.lengths().contains(&len) {
             return;
@@ -289,7 +289,7 @@ impl Fixture {
             _serial: serial,
         }
     }
-    fn store_dir(&self) -> std::path::PathBuf {
+    pub(super) fn store_dir(&self) -> std::path::PathBuf {
         self.dir.join("states")
     }
     pub(super) fn model(&self) -> GenericHeteroTransformer {

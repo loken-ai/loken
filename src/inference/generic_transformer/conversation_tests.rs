@@ -947,3 +947,116 @@ fn a_kept_state_is_credited_while_its_rows_are_its_own() {
     let (_, n) = request(&mut b, &fifth, 80);
     assert_eq!(n, fifth.len(), "the turn is read whole");
 }
+
+/// Where a conversation's state finds room in [`side_request_between_turns`].
+#[derive(Clone, Copy, Debug)]
+enum Tier {
+    /// The cards keep it.
+    Cards,
+    /// The cards have no room: host memory keeps it.
+    Host,
+    /// Neither the cards nor the host have room: the disk store keeps it, and files of other
+    /// programs fill its disk before the short request.
+    Disk,
+    /// The disk store's filesystem is full from the start: the cards keep it.
+    CardsWithFullDisk,
+    /// The disk store's filesystem is full and the cards have no room: host memory keeps it.
+    HostWithFullDisk,
+}
+
+/// The replay of a coding agent with a disk store: a long conversation's 2 turns, a short
+/// request that shares nothing with it, then the conversation's third turn.
+/// Each turn after the first reads only its new tokens and gives the logits of a cold read.
+fn side_request_between_turns(ordinal: Option<usize>, tier: Tier) {
+    let f = Fixture::new(&format!("conv-tiers-{ordinal:?}-{tier:?}"));
+    let store = super::state_cache_tests::open_store(&f.store_dir());
+    let full = matches!(tier, Tier::CardsWithFullDisk | Tier::HostWithFullDisk);
+    if full {
+        store.set_reach_for_test(Some(0));
+    }
+    // A token of prefill costs what it costs a large model on a long prompt, so a stored state
+    // is worth reading back.
+    store.tuning().prefilled(1, 3600.0);
+    let mut m = f.model_on(ordinal);
+    super::state_cache_tests::attach(&mut m, &store, b"");
+    let mut b = GenericBackend(m);
+    let no_card = !matches!(tier, Tier::Cards | Tier::CardsWithFullDisk);
+    let cards = no_card.then(NoCardRoomForStates::new);
+    let host = matches!(tier, Tier::Disk).then(NoHostRoomForStates::new);
+
+    let first = prompt(100);
+    let (logits, n) = request(&mut b, &first, 99);
+    assert_eq!(n, 100, "a first turn is read whole ({tier:?})");
+    assert_close(&logits, &cold_on(&f, ordinal, &first, &[]));
+    answer(&mut b, &first, &logits, 6);
+    let in_memory = !b.0.kv_snapshots.is_empty();
+    assert_eq!(
+        in_memory,
+        !matches!(tier, Tier::Disk),
+        "memory keeps it ({tier:?})"
+    );
+    if full {
+        assert_eq!(store.stats().0, 0, "the full disk keeps nothing");
+    }
+
+    let second = next_turn(&first, 100, 30, 3);
+    let (logits, n) = request(&mut b, &second, 129);
+    assert_eq!(
+        n, 30,
+        "the second turn reads only its new tokens ({tier:?})"
+    );
+    assert_close(&logits, &cold_on(&f, ordinal, &second, &[100]));
+    answer(&mut b, &second, &logits, 6);
+    if matches!(tier, Tier::Disk) {
+        // Files of other programs take every free byte of the disk.
+        super::state_cache_tests::wait_for_len(&store, second.len());
+        store.set_reach_for_test(Some(store.stats().1));
+    }
+
+    let side = conversation(9, 70);
+    b.set_answer_tokens(5);
+    let (logits, n) = request(&mut b, &side, 69);
+    assert_eq!(n, 70, "the short request is read whole");
+    assert_close(&logits, &cold_on(&f, ordinal, &side, &[]));
+    answer(&mut b, &side, &logits, 5);
+    b.set_answer_tokens(0);
+
+    let third = next_turn(&second, 130, 20, 5);
+    let (logits, n) = request(&mut b, &third, 149);
+    assert_eq!(
+        n, 20,
+        "the third turn reads only its new tokens after the short request ({tier:?})"
+    );
+    assert_close(&logits, &cold_on(&f, ordinal, &third, &[100, 130]));
+    drop((cards, host));
+}
+
+#[test]
+fn a_short_request_between_turns_leaves_the_conversation_in_its_tier() {
+    for tier in [
+        Tier::Cards,
+        Tier::Host,
+        Tier::Disk,
+        Tier::CardsWithFullDisk,
+        Tier::HostWithFullDisk,
+    ] {
+        side_request_between_turns(None, tier);
+    }
+}
+
+/// [`a_short_request_between_turns_leaves_the_conversation_in_its_tier`] with the model on a
+/// card.
+#[cfg(feature = "gpu")]
+#[test]
+#[cfg_attr(not(feature = "card-tests"), ignore = "needs an idle CUDA card")]
+fn a_short_request_between_turns_leaves_the_conversation_in_its_tier_on_a_card() {
+    for tier in [
+        Tier::Cards,
+        Tier::Host,
+        Tier::Disk,
+        Tier::CardsWithFullDisk,
+        Tier::HostWithFullDisk,
+    ] {
+        side_request_between_turns(Some(0), tier);
+    }
+}

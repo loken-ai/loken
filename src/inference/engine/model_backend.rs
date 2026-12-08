@@ -2222,8 +2222,9 @@ impl GenericBackend {
                             ),
                             StateKept::Dropped => tracing::info!(
                                 "conversation state at token {b} not kept: the cards have no \
-                                 room for it and {}; the next turn reads its prompt whole",
-                                refused.unwrap_or("the host does not take it")
+                                 room for it, {}, and {}; the next turn reads its prompt whole",
+                                refused.unwrap_or("the host does not take it"),
+                                self.0.disk_tier(&prompt[..b])
                             ),
                         }
                     }
