@@ -415,10 +415,13 @@ impl HeteroFlux {
         // at a low point, so free VRAM here overstates what the next step will leave -
         // which is exactly what the headroom covers.
         let need = self.bytes_per_block.saturating_add(self.render_headroom);
-        let target = crate::inference::place::ladder::cards_for("media", need)
-            .into_iter()
-            .map(|(idx, _)| idx)
-            .find(|idx| self.cuda_devices.contains_key(idx));
+        let target = crate::inference::place::ladder::cards_for(
+            crate::inference::place::vram_manager::MEDIA_OWNER,
+            need,
+        )
+        .into_iter()
+        .map(|(idx, _)| idx)
+        .find(|idx| self.cuda_devices.contains_key(idx));
         let Some(target) = target else {
             self.repatriate_backoff = REPATRIATE_BACKOFF_STEPS;
             return Ok(None);

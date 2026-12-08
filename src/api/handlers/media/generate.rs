@@ -106,7 +106,7 @@ pub(super) async fn generate_image_resilient(
     // family's figure.
     let loader = image_loader(&state.huggingface_models_dir, model_name)?;
     let _demand = crate::inference::place::recover::hold_scratch(
-        "media",
+        crate::inference::place::vram_manager::MEDIA_OWNER,
         family_runtime_bytes(&state.huggingface_models_dir, loader, model_name, geom),
     );
     // An exhausted card is a placement that stopped being true: each re-plan drops the
@@ -257,7 +257,7 @@ async fn render_batch(
 ) -> Vec<ImageAnswer> {
     if batch.len() > 1 {
         let _demand = crate::inference::place::recover::hold_scratch(
-            "media",
+            crate::inference::place::vram_manager::MEDIA_OWNER,
             per_row.saturating_mul(batch.len() as u64),
         );
         match state.image_engine.generate_batch(batch.clone()).await {

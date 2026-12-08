@@ -2389,4 +2389,80 @@ mod held_form_tests {
         };
         each_value_is_kept_on(&card, "card");
     }
+
+    /// A Wan DiT whose blocks are split over the machine's cards runs one forward.
+    /// Room held on the largest card by another owner leaves it half the model's bytes and the
+    /// forward's room, so the plan puts the other blocks on the next card.
+    #[cfg(feature = "gpu")]
+    #[test]
+    #[cfg_attr(
+        not(all(feature = "card-tests", feature = "model-tests")),
+        ignore = "needs the Wan DiT checkpoint and 2 cards"
+    )]
+    fn a_split_wan_forward_keeps_its_room_on_each_card() {
+        let rooms = crate::inference::place::room::card_rooms();
+        if rooms.len() < 2 {
+            eprintln!("{} card(s): nothing to split", rooms.len());
+            return;
+        }
+        let path = wan_dit_file();
+        let Some((dim, _)) = wan_checkpoint_geometry(&path) else {
+            eprintln!("{}: not a Wan DiT checkpoint", path.display());
+            return;
+        };
+        let model_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        assert_ne!(
+            model_bytes, 0,
+            "the hold is sized from the model's own bytes"
+        );
+        let (frames, h, w) = (5usize, 32usize, 32usize);
+        let tokens = frames * (h / PATCH_H) * (w / PATCH_W);
+        let reserve = dit_activation_bytes(tokens, dim, dim / HEAD_DIM);
+        // The largest card is left with half the model's bytes and the forward's room.
+        let Some((widest, room)) = rooms
+            .iter()
+            .map(|c| (c.index, c.available))
+            .max_by(|a, b| a.1.cmp(&b.1))
+        else {
+            eprintln!("no card to hold on");
+            return;
+        };
+        let hold = room.saturating_sub(model_bytes / 2 + reserve);
+        let lease = crate::inference::place::room::hold_on("wan-split-forward", widest, hold);
+        let model = WanDit::load(tokens, None, None).expect("load wan dit");
+        // The forward runs with the held room given back.
+        drop(lease);
+        let cards: Vec<usize> = model
+            .blocks
+            .iter()
+            .filter_map(|b| crate::inference::place::room::card_of(&b.device))
+            .collect();
+        assert!(
+            cards.iter().zip(cards.iter().skip(1)).any(|(a, b)| a != b),
+            "the hold left {} blocks on one card: the split was never placed",
+            cards.len()
+        );
+        let cards_on = |card: usize| cards.iter().filter(|&&c| c == card).count();
+        eprintln!("split: {} blocks over the cards", cards.len());
+        for r in rooms {
+            let n = cards_on(r.index);
+            if n > 0 {
+                eprintln!("  {} blocks on card {}", n, r.index);
+            }
+        }
+        let n_lat = 16 * frames * h * w;
+        let lat: Vec<f32> = (0..n_lat).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+        let s_txt = 11usize;
+        let ctx: Vec<f32> = (0..s_txt * 4096)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.02)
+            .collect();
+        let out = model
+            .forward(&lat, frames, h, w, 500.0, &ctx, s_txt)
+            .expect("a split forward runs out of memory");
+        assert_eq!(out.len(), n_lat, "velocity element count");
+        assert!(
+            out.iter().all(|x| x.is_finite()),
+            "velocity must be all-finite"
+        );
+    }
 }

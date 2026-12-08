@@ -64,6 +64,9 @@ fn reclaimers() -> &'static Mutex<HashMap<&'static str, Reclaimer>> {
     RECLAIMERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The owner of the room the media requests and their loads announce.
+pub const MEDIA_OWNER: &str = "media";
+
 /// The single probing choke point: return pooled-but-free VRAM to the driver, then probe.
 /// Fastest-first (device_probe throughput ranking); `reserve` is subtracted per card.
 /// EVERY load-time placement must read GPU state through here.
@@ -79,13 +82,20 @@ pub fn probe_under_pressure(reserve: u64) -> Vec<(usize, u64, crate::tensor::Dev
         // host only: no card is offered, so every network lands on the host.
         return Vec::new();
     }
-    probe(reserve.saturating_add(vram_reserve_boost()))
-        .into_iter()
-        .filter_map(|(idx, free, dev)| {
-            let free = free.saturating_sub(card_pressure(idx));
-            (free > 0).then_some((idx, free, dev))
-        })
-        .collect()
+    // The room other owners announced, on a card or for the next load, is not offered.
+    // The media requests' own room is the load's reserve already.
+    #[cfg(feature = "gpu")]
+    crate::inference::engine::llm_engine::trim_cuda_pools();
+    crate::inference::place::device_probe::probe_cuda_devices_for(
+        MEDIA_OWNER,
+        reserve.saturating_add(vram_reserve_boost()),
+    )
+    .into_iter()
+    .filter_map(|(idx, free, dev)| {
+        let free = free.saturating_sub(card_pressure(idx));
+        (free > 0).then_some((idx, free, dev))
+    })
+    .collect()
 }
 
 pub fn probe(reserve: u64) -> Vec<(usize, u64, crate::tensor::Device)> {
