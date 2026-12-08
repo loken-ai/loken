@@ -329,13 +329,13 @@ mod tests {
         let _unload = UnloadResident;
         let path = crate::test_reference("melband", "mix.wav");
         // The store that holds the separation weights, whichever configured store has them.
-        let weights = crate::config::Config::load_test()
-            .find_hf_model("melband-roformer/MelBandRoformer.safetensors")
+        // The model is loaded from the store itself, which holds them under their own folder.
+        let weights = "melband-roformer/MelBandRoformer.safetensors";
+        let dir = crate::config::Config::load_test()
+            .get_hf_models_dirs()
+            .into_iter()
+            .find(|store| store.join(weights).is_file())
             .expect("a store holds the separation weights");
-        let dir = weights
-            .parent()
-            .expect("the weights sit in a store")
-            .to_path_buf();
         let bytes = std::fs::read(path).expect("read mix");
         let (l, r) = decode_to_stereo_44k(&bytes).expect("decode");
         let frames = l.len();
