@@ -846,11 +846,14 @@ pub fn release_idle_cards() -> Vec<usize> {
         .retain(|(_, d, c)| d.strong_count() > 0 || c.strong_count() > 0);
     let mut released = Vec::new();
     for ordinal in 0..count {
+        if !card_context_active(ordinal) {
+            continue;
+        }
         if g.opened
             .iter()
             .any(|(o, d, _)| *o == ordinal && d.strong_count() > 0)
-            || !card_context_active(ordinal)
         {
+            tracing::debug!("cuda card {ordinal}: a device is still held, release deferred");
             continue;
         }
         if !purge_card_caches(ordinal) {
@@ -866,6 +869,8 @@ pub fn release_idle_cards() -> Vec<usize> {
         if reset_card(ordinal) {
             *g.releases.entry(ordinal).or_insert(0) += 1;
             released.push(ordinal);
+        } else {
+            tracing::debug!("cuda card {ordinal}: its context did not reset, release deferred");
         }
     }
     if !released.is_empty() {
