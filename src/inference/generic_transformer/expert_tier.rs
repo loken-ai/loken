@@ -7574,6 +7574,168 @@ mod tests {
         same("A's third turn", &a_ref, &a3);
     }
 
+    /// A conversation resumed from a kept state that the store does not hold, on a card whose
+    /// room holds the smallest chunk of the continuation but not the chunk it starts at.
+    /// The continuation is read on from the restored state in smaller chunks: it reads only its
+    /// new tokens, and its logits are those of the whole prompt read cold.
+    /// On a card that holds no chunk of 1 row by the pass's count, the continuation runs the
+    /// chunk it starts at and is not read again.
+    #[test]
+    #[cfg_attr(not(feature = "card-tests"), ignore = "needs a card")]
+    fn a_resumed_conversation_on_a_full_card_reads_on_from_its_state() {
+        use crate::inference::engine::model_backend::{
+            least_chunk_rows, GenericBackend, ModelBackend, PREFILL_REPLAYS,
+        };
+        use crate::inference::generic_transformer::hetero::LAYER_MAJOR_FREE;
+        use crate::inference::generic_transformer::state_cache_tests::{
+            attach, open_store_holding_nothing, write_hybrid, VOCAB,
+        };
+        struct Room;
+        impl Drop for Room {
+            fn drop(&mut self) {
+                LAYER_MAJOR_FREE.with(|f| f.set(None));
+            }
+        }
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .try_init();
+        let _pool = LENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("skipping: no usable CUDA device");
+            return;
+        };
+        let dir = crate::test_dir("loken-resume-on-full-card");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hybrid.gguf");
+        write_hybrid(&path);
+        // The model on the card, its expert tier lending its extra slots, a store that holds no
+        // state attached when `store` names one.
+        let place = |store: Option<&str>| {
+            let g = crate::tensor::quantized::gguf_file::open_mapped(&path).unwrap();
+            let bytes = g.mmap.clone();
+            let blocks = 4usize;
+            let mut model = super::super::GenericHeteroTransformer::from_gguf_with_kv_quant(
+                g.content,
+                &bytes[..],
+                &std::collections::HashMap::from([(0, card.clone())]),
+                &crate::inference::place::layer_executor::HeteroPlan::forced_gpu(blocks, blocks, 0),
+                crate::inference::engine::llm_engine::KvQuant::Off,
+                None,
+            )
+            .unwrap();
+            let hidden = model.config.embedding_length;
+            let (tiers, stager) = attach_tiers_of(&mut model, &card, 4, 8, (hidden, 64));
+            stager.plan_decode_need(0);
+            if let Some(name) = store {
+                attach(
+                    &mut model,
+                    &open_store_holding_nothing(&dir.join(name)),
+                    b"",
+                );
+            }
+            (GenericBackend(model), tiers)
+        };
+        let values = |t: &Tensor| -> Vec<f32> {
+            t.flatten_all()
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+        };
+        let history: Vec<u32> = (0..300).map(|i| ((i * 7 + 1) % VOCAB) as u32).collect();
+        // A continuation of several chunks of the model's planned size.
+        let planned = ModelBackend::prefill_shape(&place(None).0)
+            .reserve_rows
+            .max(1);
+        let added: Vec<u32> = (0..3 * planned)
+            .map(|i| ((i * 5 + 3) % VOCAB) as u32)
+            .collect();
+        let whole = [history.clone(), added.clone()].concat();
+        // The whole prompt read cold, in one forward.
+        let cold = {
+            let (mut b, _tiers) = place(None);
+            let dev = b.0.layers[0].cos.device().clone();
+            let x = Tensor::new(&whole[..], &Device::Cpu)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap()
+                .to_device(&dev)
+                .unwrap();
+            values(&b.0.forward(&x, 0).unwrap())
+        };
+        // Reads `history`, then the whole prompt from the state kept at its end, with the room
+        // `room` gives the pass for the continuation: the logits, the tokens the kept state
+        // spared and the passes read again.
+        let resume = |name: &str, room: &dyn Fn(&GenericBackend) -> u64| {
+            let (mut b, _tiers) = place(Some(name));
+            b.set_prefix_boundary(None);
+            b.try_restore_prefix(&history)
+                .unwrap()
+                .expect("the history is read");
+            let _room = Room;
+            LAYER_MAJOR_FREE.with(|f| f.set(Some(room(&b))));
+            PREFILL_REPLAYS.with(|r| r.set(0));
+            b.set_prefix_boundary(None);
+            let read = b.try_restore_prefix(&whole);
+            let replays = PREFILL_REPLAYS.with(|r| r.get());
+            crate::inference::engine::llm_engine::reset_adaptive_prefill_chunk();
+            let logits = read
+                .unwrap_or_else(|e| panic!("{name}: the continuation was not read: {e}"))
+                .unwrap_or_else(|| panic!("{name}: the continuation was not read on"));
+            (values(&logits), b.prefix_covered(), replays)
+        };
+        let close = |name: &str, got: &[f32]| {
+            let worst = got
+                .iter()
+                .zip(&cold)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f32::max);
+            eprintln!("{name}: worst difference to the cold read {worst}");
+            let argmax = |v: &[f32]| {
+                v.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+            };
+            assert_eq!(argmax(got), argmax(&cold), "{name}: the next token differs");
+            assert!(worst < 1e-2, "{name}: the logits differ by {worst}");
+        };
+        // The card's room for a chunk of `rows` rows of the continuation, as the pass counts it.
+        let need = |b: &GenericBackend, rows: usize| {
+            let (from, upto) = (history.len(), whole.len());
+            let growth =
+                b.0.history_growth_by_card(from + rows)
+                    .iter()
+                    .map(|&(_, g)| g)
+                    .max()
+                    .unwrap_or(0);
+            b.0.layer_major_chunk_bytes(rows, upto)
+                .saturating_add(b.0.as_held(growth))
+        };
+        let least = least_chunk_rows(added.len());
+        let (logits, covered, replays) =
+            resume("short", &|b| (need(b, least) + need(b, 2 * least)) / 2);
+        assert!(replays > 0, "the continuation's chunk fit the card");
+        assert_eq!(
+            covered,
+            history.len(),
+            "the continuation did not read on from the kept state"
+        );
+        close("a card short of the chunk", &logits);
+        let (logits, covered, replays) = resume("none", &|_| 0);
+        assert_eq!(replays, 0, "a pass was read again");
+        assert_eq!(
+            covered,
+            history.len(),
+            "the continuation did not read on from the kept state"
+        );
+        close("a card with no room by the count", &logits);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A long conversation A keeps its state, its caches grown far past it; then a new
     /// prompt B of half its length, sharing none of it, arrives on a card with no room left.
     /// Starting B sets A's first rows aside; B has written none when its read is planned, so

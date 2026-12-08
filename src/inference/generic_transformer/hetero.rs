@@ -1239,7 +1239,11 @@ impl GenericHeteroTransformer {
                                 // A card whose layers another card takes stops the pass for the
                                 // new placement.
                                 if k == 0 && !moves && first > 0 && self.halves_chunks_in_pass() {
-                                    chunk = chunk.div_ceil(2);
+                                    let least =
+                                        crate::inference::engine::model_backend::least_chunk_rows(
+                                            seq_len - spans[first].0,
+                                        );
+                                    chunk = chunk.div_ceil(2).max(least);
                                     let parts = split_chunks(
                                         c,
                                         h,
@@ -1556,7 +1560,9 @@ impl GenericHeteroTransformer {
         // A card that does not hold one chunk's work stops the pass before it reads on.
         // The caller then places the model again when another card takes the short card's
         // layers, and reads the prompt in smaller chunks otherwise.
-        // A chunk of 1 row stops the pass only when another card takes them.
+        // A smaller chunk is read only above the smallest chunk of the rows left, and only when
+        // the cards hold the work of a chunk of 1 row.
+        // A pass that is not stopped runs its chunk: a card that runs out halves it.
         // PLACEMENT-EXEMPT: the tightest card only names the card that is short; no card is chosen.
         if let Some(&(card, free)) = short_of(1).iter().min_by_key(|&&(_, free)| free) {
             // A model placed again sizes its chunks anew: the card that takes the layers needs
@@ -1572,7 +1578,18 @@ impl GenericHeteroTransformer {
                         least,
                     )
             });
-            if chunk > 1 || moves {
+            let least_rows = crate::inference::engine::model_backend::least_chunk_rows(upto - from);
+            let smaller = chunk > least_rows && self.layer_major_holds_chunk(1, from, upto);
+            if chunk > least_rows && !smaller && !moves {
+                tracing::info!(
+                    "prefill from position {from} layer by layer: card {card} has {} MB beside a \
+                     chunk's {} MB of work to position {upto}, and no room for a chunk of 1 row \
+                     by that count; the pass runs its chunk of {chunk} rows",
+                    free >> 20,
+                    work >> 20
+                );
+            }
+            if smaller || moves {
                 tracing::info!(
                     "prefill from position {from} layer by layer: card {card} has {} MB beside a \
                      chunk's {} MB of work to position {upto}; {}",

@@ -15,6 +15,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Prefill: stop a long prompt crawling one row per pass on a full card.
 - State cache: read a resumed turn on from its state when the card runs short.
 - State cache: keep a live conversation on disk when other files fill the disk.
 - State cache: let a turn wait for its state being written instead of reading it again.

@@ -221,6 +221,22 @@ fn halved_chunk(chunk: usize) -> Option<usize> {
     (chunk > 1).then_some(chunk / 2)
 }
 
+/// The smallest chunk a prefill of `rows` rows is read in after a card ran out of memory: the
+/// chunk that reads the rows in as many passes as a tile of the products has rows, and at most
+/// one tile.
+/// A pass of fewer rows than a tile takes as long as a pass of a tile.
+pub fn least_chunk_rows(rows: usize) -> usize {
+    let tile = prefill_tile_rows();
+    rows.div_ceil(tile).clamp(1, tile)
+}
+
+/// The chunk a prefill of `rows` rows takes after `chunk` ran out of card memory: half of it,
+/// down to [`least_chunk_rows`], and none once it is there.
+fn halved_chunk_within(rows: usize) -> impl Fn(usize) -> Option<usize> {
+    let least = least_chunk_rows(rows);
+    move |chunk| (chunk > least).then(|| (chunk / 2).max(least))
+}
+
 /// Card bytes a prefill chunk of `rows` rows of a model of `shape` takes, beside the `history`
 /// its layers read back.
 pub(crate) fn chunk_bytes(shape: &PrefillShape, rows: usize, history: u64) -> u64 {
@@ -904,7 +920,7 @@ pub(crate) trait ModelBackend: Send {
         let (logits, chunk_tokens) = crate::inference::place::recover::shrink_on_oom(
             "prefill",
             first,
-            halved_chunk,
+            halved_chunk_within(seq_len),
             |chunk| {
                 // One chunk's activation peak, from what the model keeps live per token, beside
                 // the history a layer reads back at the prompt's end.
@@ -2110,7 +2126,7 @@ impl GenericBackend {
                 let walked = crate::inference::place::recover::shrink_on_oom(
                     "state cache prefill",
                     first,
-                    halved_chunk,
+                    halved_chunk_within(prompt.len() - covered),
                     |c| {
                         let want = (c * per_token.max(1) + fixed) as u64;
                         crate::inference::place::vram_manager::ensure_gpu_headroom_blocking(
@@ -2341,12 +2357,13 @@ impl GenericBackend {
         };
         // A chunk a layer-major pass would refuse is halved before it runs, as the refusal
         // would halve it, so the prompt is read in the same chunks without the refused tries.
-        // A card that does not hold a chunk of 1 row keeps the chunk: the pass's refusal then
-        // places the model again.
+        // A card that does not hold a chunk of 1 row keeps the chunk: the pass runs it, or its
+        // refusal places the model again.
         let mut first = first;
+        let halved = halved_chunk_within(rows);
         let floor = self.0.layer_major_holds_chunk(1, from, to);
         while floor && !self.0.layer_major_holds_chunk(first, from, to) {
-            match halved_chunk(first) {
+            match halved(first) {
                 Some(half) => first = half,
                 None => break,
             }
@@ -2358,7 +2375,7 @@ impl GenericBackend {
         let (logits, used) = crate::inference::place::recover::shrink_on_oom(
             "prefill",
             first,
-            halved_chunk,
+            halved,
             |c| {
                 let want = (c * per_token.max(1) + fixed) as u64 + history;
                 crate::inference::place::vram_manager::ensure_gpu_headroom_blocking("llm", want)
@@ -4095,21 +4112,21 @@ mod prompt_room_tests {
 
 #[cfg(test)]
 mod prefill_ladder_tests {
-    use super::halved_chunk;
+    use super::{halved_chunk_within, least_chunk_rows, prefill_tile_rows};
     use crate::inference::place::recover::{shrink_on_oom, CACHE_GROWTH};
     use std::cell::Cell;
 
     const FIRST: usize = 2048;
 
-    /// Walks the prefill's chunk ladder from `FIRST` with every pass failing with `error`;
-    /// returns the chunks tried and the times room was asked for.
-    fn walk(error: &str) -> (Vec<usize>, usize) {
+    /// Walks the chunk ladder of a prefill of `rows` rows from `FIRST` with every pass failing
+    /// with `error`; returns the chunks tried and the times room was asked for.
+    fn walk_rows(rows: usize, error: &str) -> (Vec<usize>, usize) {
         let asked = Cell::new(0);
         let mut tried = Vec::new();
         let got: Result<((), usize), String> = shrink_on_oom(
             "prefill",
-            FIRST,
-            halved_chunk,
+            FIRST.min(rows),
+            halved_chunk_within(rows),
             |_| {
                 asked.set(asked.get() + 1);
                 false
@@ -4123,20 +4140,50 @@ mod prefill_ladder_tests {
         (tried, asked.get())
     }
 
-    /// A forward whose work runs out halves its chunk down to the smallest chunk, and stops
-    /// there.
+    /// [`walk_rows`] for a prompt of more passes of a tile than a tile has rows.
+    fn walk(error: &str) -> (Vec<usize>, usize) {
+        let tile = prefill_tile_rows();
+        walk_rows((FIRST * 64).max(tile * tile + 1), error)
+    }
+
+    const OOM: &str = "alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")";
+
+    /// A forward of a long prompt whose work runs out halves its chunk down to one tile of the
+    /// products, asks for room once, and stops there.
     #[test]
-    fn the_chunk_halves_down_to_the_floor_and_stops() {
-        let (tried, asked) =
-            walk("alloc: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")");
-        let mut want = vec![FIRST];
-        while let Some(next) = halved_chunk(*want.last().unwrap()) {
-            want.push(next);
-        }
-        assert_eq!(tried, want);
-        assert_eq!(*tried.last().unwrap(), 1);
-        assert_eq!(halved_chunk(1), None);
+    fn a_long_prompt_halves_its_chunk_down_to_a_tile_and_stops() {
+        let (tried, asked) = walk(OOM);
+        let tile = prefill_tile_rows();
+        assert_eq!(*tried.last().unwrap(), tile);
+        assert!(tried.windows(2).all(|w| w[1] == (w[0] / 2).max(tile)));
+        assert_eq!(halved_chunk_within(tile * tile + 1)(tile), None);
         assert_eq!(asked, 1);
+    }
+
+    /// A prompt that fits one tile halves its chunk down to 1 row.
+    #[test]
+    fn a_prompt_within_a_tile_halves_its_chunk_down_to_one_row() {
+        let tile = prefill_tile_rows();
+        let (tried, asked) = walk_rows(tile, OOM);
+        assert_eq!(tried.first(), Some(&tile));
+        assert_eq!(*tried.last().unwrap(), 1);
+        assert!(tried.windows(2).all(|w| w[1] == w[0] / 2));
+        assert_eq!(least_chunk_rows(tile), 1);
+        assert_eq!(asked, 1);
+    }
+
+    /// A prompt of a few tiles halves its chunk down to the chunk that reads it in as many
+    /// passes as a tile has rows.
+    #[test]
+    fn a_prompt_of_a_few_tiles_stops_at_a_tile_of_passes() {
+        let tile = prefill_tile_rows();
+        let rows = 3 * tile + 1;
+        let (tried, _) = walk_rows(rows, OOM);
+        let least = least_chunk_rows(rows);
+        assert_eq!(least, 4);
+        assert_eq!(*tried.last().unwrap(), least);
+        assert!(rows.div_ceil(least) <= tile);
+        assert_eq!(least_chunk_rows(tile * tile + 1), tile);
     }
 
     /// A KV cache that could not grow takes no smaller chunk: the pass runs once and the failure
