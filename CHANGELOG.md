@@ -58,6 +58,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Placement: give back the card room kept for a model when it loads again.
 - API: report the counts and finish reason of each streamed answer itself.
 - Audio: unload the source separation model like the other resident models.
+- Models: give back the host room of an unloaded model on every unload.
 
 ## [0.6.0] - 2026-12-05
 

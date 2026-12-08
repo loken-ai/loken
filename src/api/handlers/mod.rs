@@ -3197,8 +3197,6 @@ impl APIServer {
             tracing::warn!("cluster auto-tune {model_id}: whole copy not unloaded: {e}");
         }
         drop(engine);
-        // What the whole copy held goes back past the burst headroom, and is no burst.
-        crate::inference::place::heap::release_unloaded();
         let mut share = config.clone();
         share.layer_share = Some((0, cut));
         let head = Arc::new(LlmEngine::with_config(share));

@@ -97,6 +97,10 @@ impl LlmEngine {
         unsafe {
             libc::malloc_trim(0);
         }
+        // The unloaded model's weights no longer count as mapped pages in active use.
+        // Its bursts no longer count as room kept back from a host spill.
+        // The peak of the process starts again from what it holds now.
+        crate::inference::place::heap::release_unloaded();
         release_idle_cards();
         Ok(())
     }
@@ -212,8 +216,6 @@ impl LlmEngine {
             );
             return false;
         }
-        // What the unloaded placement held goes back past the burst headroom, and is no burst.
-        crate::inference::place::heap::release_unloaded();
         let loaded = self.load_model().await.map_err(|e| e.to_string());
         let kept = kept
             .and_then(|k| std::sync::Arc::try_unwrap(k).ok())

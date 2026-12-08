@@ -464,12 +464,11 @@ impl LoadedModelEntry {
     pub(crate) async fn unload_all(&self) -> Result<(), String> {
         let mut first_error = None;
         for engine in std::iter::once(&self.engine).chain(self.replicas.iter()) {
+            // Each copy's unload gives back the host room its model held.
             if let Err(e) = engine.unload().await {
                 first_error.get_or_insert(e.to_string());
             }
         }
-        // What the unloaded copies held goes back past the burst headroom, and is no burst.
-        crate::inference::place::heap::release_unloaded();
         first_error.map_or(Ok(()), Err)
     }
 
@@ -2149,8 +2148,6 @@ impl APIServer {
             if self.evict_idle_llm(incoming_id).await == 0 {
                 return;
             }
-            // What the unloaded model freed goes back to the kernel past the burst headroom.
-            crate::inference::place::heap::release_unloaded();
         }
     }
 
