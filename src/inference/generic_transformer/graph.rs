@@ -3909,6 +3909,10 @@ impl GenericHeteroTransformer {
         used.used = std::time::Instant::now();
         used.hits = used.hits.saturating_add(1);
         self.prefix_covered = covered;
+        // The disk store's copy of the state counts the turn that came back to it.
+        if let Some(cache) = self.hybrid_cache.as_ref() {
+            cache.note_resumed(self, &self.kv_snapshots[index].tokens);
+        }
         Ok(Some((covered, logits)))
     }
 

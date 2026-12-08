@@ -29,6 +29,15 @@
 //! - those sharing a first block - the one used most, the longest among equals, is pinned: it goes
 //! last, so a long prefix that conversations keep coming back to outlives the one-off tails around
 //! it. The manifest just written is never the victim.
+//!
+//! The states of conversations that went on go after every other state: a state a turn came back
+//! to, and a state that continues one, which takes its uses.
+//! On disk, the most recently used of them is the conversation in progress and stays.
+//! A write makes its room before it starts, so it never needs space the filesystem lacks.
+//!
+//! Room: a store on disk without a budget grows into the free space of its filesystem, less one
+//! more state of the largest size written.
+//! It keeps the place it took when other files fill the filesystem.
 
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
@@ -156,6 +165,13 @@ pub struct StateStore {
     /// Uses recorded in memory that the index file does not hold yet. A use only orders the
     /// evictions, so it is written with the next change and when the store closes, not on every read.
     uses_dirty: std::sync::atomic::AtomicBool,
+    /// The most bytes a store on disk has held once a write settled, from what it found at
+    /// open: the place it keeps when other files fill the filesystem.
+    taken: AtomicU64,
+    /// What the store holds and the filesystem has free together, set by a test in place of
+    /// the filesystem's.
+    #[cfg(test)]
+    reach_for_test: Mutex<Option<u64>>,
 }
 
 impl Drop for StateStore {
@@ -461,7 +477,7 @@ impl StateStore {
             .ok()
             .and_then(decode_geometry)
             .unwrap_or_default();
-        Ok(Self {
+        let store = Self {
             dir,
             memory: None,
             budget,
@@ -477,7 +493,12 @@ impl StateStore {
             pending: Arc::new(AtomicU64::new(0)),
             turn: Arc::new(Mutex::new(())),
             uses_dirty: Default::default(),
-        })
+            taken: AtomicU64::new(0),
+            #[cfg(test)]
+            reach_for_test: Mutex::new(None),
+        };
+        store.taken.store(store.held_bytes(), Ordering::Relaxed);
+        Ok(store)
     }
 
     /// A store in host memory: what a store on disk keeps, held only while the process lives and
@@ -500,6 +521,9 @@ impl StateStore {
             pending: Arc::new(AtomicU64::new(0)),
             turn: Arc::new(Mutex::new(())),
             uses_dirty: Default::default(),
+            taken: AtomicU64::new(0),
+            #[cfg(test)]
+            reach_for_test: Mutex::new(None),
         }
     }
 
@@ -590,19 +614,69 @@ impl StateStore {
     /// Bytes the store may hold with `held` on disk now: the operator's budget, else what is held
     /// and what the filesystem still offers less room for one more state of the largest size
     /// written. `None` when the filesystem cannot say.
+    /// A store on disk keeps the place it took while other files fill the filesystem.
+    /// A store in host memory follows what the host has free.
     fn limit(&self, held: u64) -> Option<u64> {
         if self.budget > 0 {
             return Some(self.budget);
         }
-        let free = match self.memory {
-            Some(_) => crate::inference::place::layer_executor::host_spill_budget_bytes(),
-            None => super::state_tune::free_space(&self.dir)?,
+        let (free, taken) = match self.memory {
+            Some(_) => (
+                crate::inference::place::layer_executor::host_spill_budget_bytes(),
+                0,
+            ),
+            None => (self.free_on_disk(held)?, self.taken.load(Ordering::Relaxed)),
         };
         Some(super::state_tune::derived_budget(
             held,
             free,
             self.tuning.get().largest_state,
+            taken,
         ))
+    }
+
+    /// Free bytes on the filesystem of the store's directory, with `held` bytes in the store.
+    fn free_on_disk(&self, held: u64) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(reach) = *self
+            .reach_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return Some(reach.saturating_sub(held));
+        }
+        let _ = held;
+        super::state_tune::free_space(&self.dir)
+    }
+
+    /// Makes the filesystem hold `reach` bytes for what the store holds and what is free beside
+    /// it, as when other files take the rest, for a test.
+    #[cfg(test)]
+    pub(crate) fn set_reach_for_test(&self, reach: Option<u64>) {
+        *self
+            .reach_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = reach;
+    }
+
+    /// Gives back the states least worth keeping until a write of `bytes` fits beside what the
+    /// store holds, within its limit and in the free space of its filesystem.
+    /// Blocks a write holds stay.
+    /// False, with nothing given back, when `bytes` exceed the limit itself.
+    pub fn make_room(&self, bytes: u64) -> bool {
+        let held = self.held_bytes();
+        let Some(limit) = self.limit(held) else {
+            return true;
+        };
+        if bytes > limit {
+            return false;
+        }
+        self.evict_to(&Key::default(), true, |total| {
+            self.limit(total).map(|l| l.saturating_sub(bytes))
+        });
+        let held = self.held_bytes();
+        self.limit(held)
+            .is_none_or(|l| held.saturating_add(bytes) <= l)
     }
 
     /// Bytes the store could hold now: its limit, unbounded when the filesystem cannot say.
@@ -713,6 +787,33 @@ impl StateStore {
                 Err(anyhow!("{}: {e}", path.display()))
             }
         }
+    }
+
+    /// Counts a use of the stored state of the first `len` tokens of the sequence `keys` hashes,
+    /// which a turn came back to from a copy held elsewhere.
+    /// False when the store holds no such state.
+    pub fn note_use(&self, keys: &PrefixKeys, len: usize) -> bool {
+        let Some((key, _)) = keys.at(len) else {
+            return false;
+        };
+        let used = {
+            let mut g = self.lock();
+            g.entries.get_mut(&key).map(|e| {
+                e.last_used = now_nanos();
+                e.hits += 1;
+            })
+        };
+        if used.is_some() {
+            self.uses_dirty.store(true, Ordering::Relaxed);
+        }
+        used.is_some()
+    }
+
+    /// Whether the store holds the state of the first `len` tokens of the sequence `keys`
+    /// hashes.
+    pub fn holds(&self, keys: &PrefixKeys, len: usize) -> bool {
+        keys.at(len)
+            .is_some_and(|(key, _)| self.lock().entries.contains_key(&key))
     }
 
     /// The bytes of a block a manifest references. A block that cannot be read is an error the
@@ -887,7 +988,7 @@ impl StateStore {
             family,
             bytes: file.len() as u64,
             last_used: now_nanos(),
-            hits: 0,
+            hits: self.uses_continued(&hashes, len),
             blocks: hashes.clone(),
         };
         match self.write_file(&self.path_of(&entry), &file) {
@@ -912,6 +1013,25 @@ impl StateStore {
         self.evict(&key);
         self.save_index();
         Ok(())
+    }
+
+    /// The uses of the stored state that a state of `len` tokens over the blocks `hashes`
+    /// continues: the most uses of a shorter state whose last block is one of `hashes`.
+    /// A block's hash chains every token before it, so a shared block is a shared prefix.
+    /// The state a turn came back to passes its uses to the state of the turn that went on.
+    fn uses_continued(&self, hashes: &[Key], len: usize) -> u64 {
+        self.lock()
+            .entries
+            .values()
+            .filter(|e| e.hits > 0 && e.len < len)
+            .filter(|e| {
+                e.blocks
+                    .last()
+                    .is_some_and(|last| hashes.get(e.blocks.len() - 1) == Some(last))
+            })
+            .map(|e| e.hits)
+            .max()
+            .unwrap_or(0)
     }
 
     /// `bytes` in a new file at `path`: written beside it, synced, renamed in.
@@ -965,21 +1085,31 @@ impl StateStore {
 
     /// Drop manifests, least recently used first and pinned ones last, until the manifests and the
     /// blocks they reference fit the budget. `keep` is never dropped.
+    /// On disk, the conversation in progress is not dropped either.
+    /// The bytes it holds once within the budget are the place a store on disk keeps.
     fn evict(&self, keep: &Key) {
-        self.evict_to(keep, |total| self.limit(total));
+        self.evict_to(keep, self.memory.is_none(), |total| self.limit(total));
+        if self.memory.is_none() {
+            self.taken.fetch_max(self.held_bytes(), Ordering::Relaxed);
+        }
     }
 
     /// Drops states, least recently used first and pinned ones last, until `bytes` are given back
     /// or none is left. Returns the bytes given back.
     pub fn free(&self, bytes: u64) -> u64 {
         let before = self.held_bytes();
-        self.evict_to(&Key::default(), |total| Some(total.saturating_sub(bytes)));
+        self.evict_to(&Key::default(), false, |total| {
+            Some(total.saturating_sub(bytes))
+        });
         before.saturating_sub(self.held_bytes())
     }
 
     /// Drops states, least recently used first and pinned ones last, until what the store holds
     /// is at most `target` of it; `keep` is never dropped. `target` of `None` drops nothing.
-    fn evict_to(&self, keep: &Key, target: impl FnOnce(u64) -> Option<u64>) {
+    /// The states a turn came back to go after the others.
+    /// With `spare_current`, the most recently used of those is not dropped: it is the
+    /// conversation in progress.
+    fn evict_to(&self, keep: &Key, spare_current: bool, target: impl FnOnce(u64) -> Option<u64>) {
         let mut victims = Vec::new();
         let limit;
         {
@@ -1006,8 +1136,18 @@ impl StateStore {
                 }
             }
             let is_pinned = |e: &Entry| pinned.get(&e.family) == Some(&e.key);
-            let mut order: Vec<&Entry> = g.entries.values().filter(|e| &e.key != keep).collect();
-            order.sort_by_key(|e| (is_pinned(e), e.last_used));
+            let current = g
+                .entries
+                .values()
+                .filter(|e| spare_current && e.hits > 0)
+                .max_by_key(|e| e.last_used)
+                .map(|e| e.key);
+            let mut order: Vec<&Entry> = g
+                .entries
+                .values()
+                .filter(|e| &e.key != keep && Some(e.key) != current)
+                .collect();
+            order.sort_by_key(|e| (e.hits > 0, is_pinned(e), e.last_used));
             // A block is freed with its last reference: count what each victim really returns.
             let mut left: HashMap<Key, usize> = g.refs.clone();
             for e in order {
@@ -1631,5 +1771,83 @@ mod tests {
         let set = StateStore::open(dir(), 1 << 20, 8).unwrap();
         assert_eq!(set.room(), 1 << 20);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A conversation whose next turn came back: its state at 24, then the state at 56 that
+    /// continues it, beside a one-off state written after them.
+    fn conversation_and_one_off(store: &StateStore) -> (Vec<u32>, Vec<u32>) {
+        let t = seq(64, 5);
+        let keys = store.keys(&SCOPE, &t);
+        put(store, &t, 24, &[0u8; 100]);
+        assert!(store.note_use(&keys, 24));
+        put(store, &t, 56, &[0u8; 100]);
+        let one_off = seq(16, 9000);
+        put(store, &one_off, 16, &[0u8; 100]);
+        (t, one_off)
+    }
+
+    /// The bytes of the stored state of the first `len` tokens of `t`.
+    fn entry_bytes(store: &StateStore, t: &[u32], len: usize) -> u64 {
+        let keys = store.keys(&SCOPE, t);
+        let e = store.candidates(&keys, len).remove(0);
+        assert_eq!(e.len, len);
+        store.entry_bytes(&e)
+    }
+
+    /// A state that continues one a turn came back to takes its uses, and a one-off state
+    /// written after both goes first when the store needs room.
+    #[test]
+    fn a_one_off_state_gives_way_before_a_conversation_that_went_on() {
+        let store = StateStore::open(dir(), 0, 8).unwrap();
+        let (t, one_off) = conversation_and_one_off(&store);
+        let keys = store.keys(&SCOPE, &t);
+        assert_eq!(
+            store.candidates(&keys, 56)[0].hits,
+            1,
+            "the turn's uses carry on"
+        );
+        let one_off_bytes = entry_bytes(&store, &one_off, 16);
+        assert_eq!(store.free(1), one_off_bytes);
+        assert!(store.holds(&keys, 24) && store.holds(&keys, 56));
+        assert!(!store.holds(&store.keys(&SCOPE, &one_off), 16));
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// Other files that fill the filesystem leave the store the place it took: nothing is given
+    /// back to them.
+    /// A write then makes its room from the states least worth keeping, never from the
+    /// conversation in progress, and is refused when only that conversation holds the room.
+    #[test]
+    fn a_disk_filled_by_other_files_leaves_the_conversation_its_place() {
+        let store = StateStore::open(dir(), 0, 8).unwrap();
+        let (t, one_off) = conversation_and_one_off(&store);
+        let keys = store.keys(&SCOPE, &t);
+        let held = store.stats().1;
+        store.set_reach_for_test(Some(held));
+        assert_eq!(store.room(), held, "the store keeps the place it took");
+        store.relieve();
+        assert_eq!(
+            store.stats().1,
+            held,
+            "nothing is given back to the other files"
+        );
+
+        // The one-off state goes first, then the state the conversation went past.
+        let one_off_bytes = entry_bytes(&store, &one_off, 16);
+        assert!(store.make_room(one_off_bytes));
+        assert!(!store.holds(&store.keys(&SCOPE, &one_off), 16));
+        assert!(store.holds(&keys, 24) && store.holds(&keys, 56));
+        let rest = held - store.stats().1;
+        assert!(store.make_room(rest + 1));
+        assert!(
+            !store.holds(&keys, 24),
+            "the state the conversation went past goes"
+        );
+        assert!(store.holds(&keys, 56));
+
+        // The conversation in progress keeps its place: a write that needs it is refused.
+        assert!(!store.make_room(held));
+        assert!(store.holds(&keys, 56), "the conversation in progress stays");
+        let _ = std::fs::remove_dir_all(store.dir());
     }
 }

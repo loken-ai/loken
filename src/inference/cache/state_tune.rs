@@ -177,8 +177,12 @@ pub fn stride_within_room(stride: usize, rest: usize, manifest_bytes: u64, room:
 
 /// The bytes a store may hold when the operator set none: what it holds already plus what the
 /// filesystem still offers, less room for one more state of the largest size written.
-pub fn derived_budget(held: u64, free: u64, largest_state: u64) -> u64 {
-    (held + free).saturating_sub(largest_state)
+/// It never falls below `taken`, the most the store has held, while its files and the free
+/// space still hold that much.
+/// Files of other programs that fill the filesystem then leave the store the place it took.
+pub fn derived_budget(held: u64, free: u64, largest_state: u64, taken: u64) -> u64 {
+    let reach = held.saturating_add(free);
+    reach.saturating_sub(largest_state).max(taken.min(reach))
 }
 
 /// Whether restoring `bytes` of stored state to skip `covered` tokens of prefill is expected to
@@ -424,10 +428,24 @@ mod tests {
 
     #[test]
     fn the_budget_is_what_is_held_and_what_is_free_less_one_more_state() {
-        assert_eq!(derived_budget(10, 100, 30), 80);
-        assert!(derived_budget(10, 200, 30) > derived_budget(10, 100, 30));
-        assert!(derived_budget(10, 100, 60) < derived_budget(10, 100, 30));
-        assert_eq!(derived_budget(0, 5, 30), 0);
+        assert_eq!(derived_budget(10, 100, 30, 0), 80);
+        assert!(derived_budget(10, 200, 30, 0) > derived_budget(10, 100, 30, 0));
+        assert!(derived_budget(10, 100, 60, 0) < derived_budget(10, 100, 30, 0));
+        assert_eq!(derived_budget(0, 5, 30, 0), 0);
+    }
+
+    /// Other files that fill the disk leave the store the place it took: the budget stays at
+    /// what it held, within what its files and the free space hold.
+    #[test]
+    fn a_disk_filled_by_other_files_leaves_the_store_its_place() {
+        // The store took 70 bytes when the disk had room.
+        assert_eq!(derived_budget(70, 100, 30, 70), 140);
+        // Other files took the free space: the budget stays at the 70 bytes it took.
+        assert_eq!(derived_budget(70, 5, 30, 70), 70);
+        assert_eq!(derived_budget(70, 0, 30, 70), 70);
+        // The store gave back 40 bytes that other files then took: it keeps what is left.
+        assert_eq!(derived_budget(30, 0, 30, 70), 30);
+        assert_eq!(derived_budget(30, 20, 30, 70), 50);
     }
 
     #[test]

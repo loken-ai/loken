@@ -2827,6 +2827,22 @@ impl HybridStateCache {
         crate::inference::place::layer_executor::host_spill_budget_bytes() >= bytes
     }
 
+    /// Counts, off the request's thread, a use of the stored state of `tokens`, which a turn of
+    /// `model` resumed from a copy kept in memory.
+    /// The store then keeps that conversation's states before the states no turn came back to.
+    pub(crate) fn note_resumed(&self, model: &GenericHeteroTransformer, tokens: &[u32]) {
+        if tokens.len() < self.layout.block_tokens {
+            return;
+        }
+        let identity = model.cache_scope.mixed_into(&self.identity);
+        let store = self.store.clone();
+        let tokens = tokens.to_vec();
+        std::thread::spawn(move || {
+            let keys = store.keys(&identity, &tokens);
+            store.note_use(&keys, tokens.len());
+        });
+    }
+
     /// Restores the longest stored state `prompt` extends, shorter than `prompt` by at least a
     /// token so one is left to produce logits, and returns the tokens it covers; zero when none
     /// is usable. A stored state that proves unusable is dropped.
@@ -3083,10 +3099,21 @@ impl HybridStateCache {
         };
         let this = self.clone();
         let tokens = prompt.to_vec();
+        let manifests = m.manifest_bytes * (grid.len() as u64 + 1);
         std::thread::spawn(move || {
             ticket.run(|| {
                 let blocks = rows.encode(&this.layout);
                 drop(rows);
+                // On disk, the states that least deserve the room give it back before the write.
+                let write = blocks.iter().map(|b| b.len() as u64).sum::<u64>() + manifests;
+                if !this.store.is_in_memory() && !this.store.make_room(write) {
+                    tracing::info!(
+                        "state cache: not stored: a {} MB write does not fit the store's {} MB",
+                        write >> 20,
+                        this.store.room() >> 20
+                    );
+                    return;
+                }
                 let keys = this.store.keys(&identity, &tokens);
                 let points = grid
                     .into_iter()
