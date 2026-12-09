@@ -413,22 +413,19 @@ async fn loaded_tag(tag: &str) -> LlmEngine {
 /// T9 for `ranking`, whose requests end by moving the host locks of its hot experts, beside
 /// `decoding`, which decodes meanwhile.
 ///
-/// The reference answer of `decoding` is read beside `ranking` loaded and idle.
-/// Both answers then come from the same placement.
-/// A placement on other cards rounds otherwise, and a greedy decode parts at a near tie.
+/// The reference answer of `decoding` is read beside `ranking` loaded and idle, by the same
+/// loaded copy of `decoding` that answers again beside `ranking`'s requests.
+/// Both answers then come from one placement.
 async fn registration_beside(ranking: &str, decoding: &str) {
     let text = "Write a short story about a lighthouse keeper who finds a message in a bottle.";
     let a = std::sync::Arc::new(loaded_tag(ranking).await);
-    let idle = loaded_tag(decoding).await;
+    let b = loaded_tag(decoding).await;
     let started = std::time::Instant::now();
-    let want = answer(&idle, text, 96)
+    let want = answer(&b, text, 96)
         .await
         .expect("the model beside an idle one answers");
     let idle_secs = started.elapsed().as_secs_f64();
-    idle.unload().await.unwrap();
-    drop(idle);
 
-    let b = loaded_tag(decoding).await;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ranks = {
         let (a, stop) = (a.clone(), stop.clone());
