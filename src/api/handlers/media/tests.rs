@@ -842,9 +842,11 @@ fn oracle_runtime_bytes(
             geom.width,
             geom.height,
         ),
-        ImageFamily::Boogu => {
-            crate::inference::engine::boogu_engine::runtime_headroom_bytes(geom.width, geom.height)
-        }
+        ImageFamily::Boogu => crate::inference::engine::boogu_engine::runtime_headroom_bytes(
+            &std::path::Path::new(dir).join(crate::inference::engine::boogu_engine::REL_DIT),
+            geom.width,
+            geom.height,
+        ),
         ImageFamily::Sdxl => {
             let reference = (1024 / VAE_STRIDE) * (1024 / VAE_STRIDE);
             let measured = demand::MeasuredReserve {

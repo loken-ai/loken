@@ -448,9 +448,12 @@ pub(crate) fn family_runtime_bytes(
         ),
         // The helper the Boogu loader plans its placement against, so admission and
         // placement read one figure for the request.
-        ImageFamily::Boogu => {
-            crate::inference::engine::boogu_engine::runtime_headroom_bytes(geom.width, geom.height)
-        }
+        ImageFamily::Boogu => crate::inference::engine::boogu_engine::runtime_headroom_bytes(
+            &std::path::Path::new(hf_models_dir)
+                .join(crate::inference::engine::boogu_engine::REL_DIT),
+            geom.width,
+            geom.height,
+        ),
         // Same contract: the figure this family was found to need at 1024x1024,
         // scaled by the latent's area, and replaced by measurement once there is one.
         ImageFamily::Sdxl => {

@@ -18,7 +18,7 @@ use crate::tensor::DType;
 use crate::tensor::{Device, Tensor as NT};
 
 /// Relative paths under `huggingface_models_dir`.
-const REL_DIT: &str = "boogu/diffusion_models/boogu_image_turbo_fp8_scaled.safetensors";
+pub(crate) const REL_DIT: &str = "boogu/diffusion_models/boogu_image_turbo_fp8_scaled.safetensors";
 const REL_ENC: &str = "boogu/text_encoders/qwen3vl_8b_fp8_scaled.safetensors";
 const REL_VAE: &str = "boogu/vae/flux1_vae_bf16.safetensors";
 /// Qwen3-VL shares the Qwen2 BPE tokenizer (vocab 151936); reuse the local Qwen2.5-VL one.
@@ -86,14 +86,20 @@ const VAE_DECODER_WIDTH: usize = 128;
 /// The measured reserve scaled linearly by the DiT's token count (image patches plus the
 /// padded caption), never below the VAE decode, which is a sequential phase. Once a render
 /// of this shape has been measured, the measurement replaces the estimate.
-pub fn runtime_headroom_bytes(width: usize, height: usize) -> u64 {
+pub fn runtime_headroom_bytes(dit: &std::path::Path, width: usize, height: usize) -> u64 {
     use crate::inference::place::runtime_demand as demand;
     let vae = demand::vae_decode_bytes(height, width, VAE_DECODER_WIDTH);
+    // A projection dequantises its weight before its product, in F32 on a card without BF16
+    // matrix units: the largest weight's copy is kept whatever the image's size.
+    let dequant = crate::inference::load::fp8_scaled::largest_2d_elems(dit)
+        * std::mem::size_of::<f32>() as u64;
     demand::planning_demand(
         "boogu",
         width,
         height,
-        demand::scale_measured(&measured_at_native(), dit_tokens(width, height)).max(vae),
+        demand::scale_measured(&measured_at_native(), dit_tokens(width, height))
+            .max(vae)
+            .max(dequant),
     )
 }
 
@@ -176,7 +182,7 @@ pub fn load_dit(
     narrows: bool,
     cancel: Option<&crate::inference::serve::cancel::CancelToken>,
 ) -> AnyResult<BooguTransformer2DModel> {
-    let gpu_reserve = runtime_headroom_bytes(geom.width, geom.height);
+    let gpu_reserve = runtime_headroom_bytes(dit_path, geom.width, geom.height);
     tracing::info!(
         "Boogu runtime reserve for {}x{}: {:.2} GB/GPU",
         geom.width,
@@ -244,7 +250,7 @@ pub fn load(
     // NEVER a hardcoded device. The DiT is placed first; the encoder is placed on what the
     // cards offer once the DiT is resident.
     let _ = primary; // placement comes from the plan, not the caller's hint
-    let gpu_reserve = runtime_headroom_bytes(geom.width, geom.height);
+    let gpu_reserve = runtime_headroom_bytes(&dit_path, geom.width, geom.height);
     let dit = load_dit(&dit_path, geom, narrows, cancel)?;
 
     let enc_sz = std::fs::metadata(&enc_path).map(|m| m.len()).unwrap_or(0);
@@ -428,10 +434,30 @@ mod tests {
     /// The reserve follows the request and meets the measured figure at the native size.
     #[test]
     fn the_reserve_scales_with_the_request_from_the_measured_point() {
-        let native = runtime_headroom_bytes(NATIVE_SIDE, NATIVE_SIDE);
+        let none = std::path::Path::new("no-checkpoint.safetensors");
+        let native = runtime_headroom_bytes(none, NATIVE_SIDE, NATIVE_SIDE);
         assert!(native >= measured_at_native().bytes);
-        assert!(runtime_headroom_bytes(512, 512) < native);
-        assert!(runtime_headroom_bytes(2048, 2048) > native);
+        assert!(runtime_headroom_bytes(none, 512, 512) < native);
+        assert!(runtime_headroom_bytes(none, 2048, 2048) > native);
+    }
+
+    /// A small image's reserve still holds the F32 copy of the checkpoint's largest weight.
+    #[test]
+    fn a_small_image_keeps_room_for_the_largest_weight() {
+        use safetensors::tensor::{Dtype, TensorView};
+        let (rows, cols) = (1024usize, 4096usize);
+        let bytes = vec![0u8; rows * cols];
+        let dir = crate::test_dir("boogu-reserve");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dit.safetensors");
+        let tensors = vec![(
+            "img_in.weight".to_string(),
+            TensorView::new(Dtype::F8_E4M3, vec![rows, cols], &bytes).unwrap(),
+        )];
+        safetensors::serialize_to_file(tensors, None, &path).unwrap();
+        let copy = (rows * cols * std::mem::size_of::<f32>()) as u64;
+        assert!(runtime_headroom_bytes(&path, 128, 128) >= copy);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// End-to-end: load Boogu on the fastest GPU and generate one small image. Validates the full
