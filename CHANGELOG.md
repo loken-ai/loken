@@ -68,6 +68,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - State cache: keep the state where a conversation's next turn begins.
 - API: keep a request queued for as long as its client waits.
 - Images: wait for a busy model or render beside it, whichever ends sooner.
+- Host: keep the answers of a model the same whatever host memory frees later.
 
 ## [0.6.0] - 2026-12-05
 

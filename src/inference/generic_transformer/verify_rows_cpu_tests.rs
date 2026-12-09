@@ -484,15 +484,16 @@ fn stored_on(
 fn a_stored_q8_0_model_verifies_its_decode_steps_on_the_host() {
     let prompt: Vec<u32> = (0..108u32).map(|i| 1000 + (i * 37) % 20000).collect();
     let next: Vec<u32> = (0..VERIFY_ROWS as u32).map(|i| 3000 + i * 11).collect();
-    let mut stepped = stored_on_host("falcon3:latest", KvQuant::Off);
-    stepped.forward(&ids(&prompt), 0).unwrap();
+    // One model takes the steps and the verifies: the bits of a product belong to the weights
+    // of one load.
+    let mut verified = stored_on_host("falcon3:latest", KvQuant::Off);
+    verified.forward(&ids(&prompt), 0).unwrap();
     let want: Vec<Vec<f32>> = next
         .iter()
         .enumerate()
-        .map(|(i, &t)| rows(&stepped.forward(&ids(&[t]), prompt.len() + i).unwrap()).remove(0))
+        .map(|(i, &t)| rows(&verified.forward(&ids(&[t]), prompt.len() + i).unwrap()).remove(0))
         .collect();
-    let mut verified = stored_on_host("falcon3:latest", KvQuant::Off);
-    verified.forward(&ids(&prompt), 0).unwrap();
+    verified.trim_kv(prompt.len());
     for width in 2..=VERIFY_ROWS {
         let got = rows(
             &verified
@@ -589,17 +590,16 @@ fn stored_gemma4_verifies_its_decode_steps(load: &dyn Fn() -> GenericHeteroTrans
     let prompt: Vec<u32> = (0..1000u32).map(|i| 1000 + (i * 37) % 20000).collect();
     let next: Vec<u32> = (0..VERIFY_ROWS as u32 + 1).map(|i| 3000 + i * 11).collect();
     let p = prompt.len();
-    let mut stepped = GenericBackend(load());
-    stepped.forward_prefill_chunked(&ids(&prompt), 0).unwrap();
+    // One model takes the steps and the verifies: the bits of a product belong to the weights
+    // of one load.
+    let mut m = GenericBackend(load());
+    m.forward_prefill_chunked(&ids(&prompt), 0).unwrap();
     let want: Vec<Vec<f32>> = next
         .iter()
         .enumerate()
-        .map(|(i, &t)| rows(&stepped.forward(&ids(&[t]), p + i).unwrap()).remove(0))
+        .map(|(i, &t)| rows(&m.forward(&ids(&[t]), p + i).unwrap()).remove(0))
         .collect();
-    drop(stepped);
-    let mut m = GenericBackend(load());
-    m.forward_prefill_chunked(&ids(&prompt), 0).unwrap();
-    m.forward(&ids(&next[..1]), p).unwrap();
+    m.trim_kv(p + 1);
     for width in 2..=VERIFY_ROWS {
         let got = rows(&m.forward_all(&ids(&next[1..1 + width]), p + 1).unwrap());
         for (r, row) in got.iter().enumerate() {

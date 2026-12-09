@@ -147,6 +147,9 @@ pub struct QKernelMatMul {
     /// actually hit by a CPU prefill, so decode-only / CUDA weights pay nothing.
     pub(super) cpu_repack_q4k:
         std::sync::OnceLock<Vec<crate::tensor::quant_cpu::repack_q4k::BlockQ4Kx8>>,
+    /// Whether the host products of this weight read its interleaved copy, decided at its first
+    /// product and kept: the interleaved and the stored blocks do not give the same bits.
+    pub(super) repack_chosen: std::sync::OnceLock<bool>,
     /// CPU Q6_K prefill: 8-column repack in the packed 6-bit planes, same
     /// weight-reuse story as `cpu_repack_q4k`. Built lazily on the first CPU
     /// prefill that hits a Q6_K weight (e.g. the Q6_K `ffn_down` rows).
@@ -247,6 +250,7 @@ impl QKernelMatMul {
             k,
             dequant: std::sync::OnceLock::new(),
             cpu_repack_q4k: std::sync::OnceLock::new(),
+            repack_chosen: std::sync::OnceLock::new(),
             cpu_repack_q6k: std::sync::OnceLock::new(),
             cpu_repack_q5k: std::sync::OnceLock::new(),
             cpu_repack_q4_0: std::sync::OnceLock::new(),
@@ -306,6 +310,7 @@ impl QKernelMatMul {
             k,
             dequant: std::sync::OnceLock::new(),
             cpu_repack_q4k: std::sync::OnceLock::new(),
+            repack_chosen: std::sync::OnceLock::new(),
             cpu_repack_q6k: std::sync::OnceLock::new(),
             cpu_repack_q5k: std::sync::OnceLock::new(),
             cpu_repack_q4_0: std::sync::OnceLock::new(),
@@ -1736,15 +1741,21 @@ impl QKernelMatMul {
     }
 
     /// Whether the interleaved host copy of this weight serves its products: `built` already,
-    /// or the host has the room for its bytes beside the stored blocks now.
+    /// or the host had the room for its bytes beside the stored blocks at the first product.
     /// Without it, the products read the stored blocks.
     fn repack_fits(&self, built: bool) -> bool {
         self.repack_fits_bytes(built, self.host.byte_len() as u64)
     }
 
-    /// Whether a repacked copy of `bytes` is built or fits the host budget.
+    /// Whether a repacked copy of `bytes` serves the products of this weight.
+    ///
+    /// The first product decides: the copy serves when it is `built` or fits the host budget
+    /// then.
+    /// Every later product keeps that choice, so the weight gives the same bits for its life.
     fn repack_fits_bytes(&self, built: bool, bytes: u64) -> bool {
-        built || bytes <= crate::host_memory::host_spill_budget_bytes()
+        *self
+            .repack_chosen
+            .get_or_init(|| built || bytes <= crate::host_memory::host_spill_budget_bytes())
     }
 
     /// Output dim (`n`) - needed to size decode-arena buffers.
@@ -1910,4 +1921,28 @@ fn warn_no_mmq_tile() {
     SAID.call_once(|| {
         tracing::warn!("mmq has no tile that fits; matmuls take the dequantised path instead")
     });
+}
+
+#[cfg(test)]
+mod repack_choice_tests {
+    use super::*;
+
+    /// The first product of a weight decides whether its interleaved copy serves it, and every
+    /// later product keeps that choice whatever the host budget then.
+    #[test]
+    fn a_weight_keeps_the_repack_choice_of_its_first_product() {
+        let (k, n) = (256usize, 8usize);
+        let w: Vec<f32> = (0..n * k).map(|i| ((i % 17) as f32 - 8.0) / 32.0).collect();
+        let bytes = crate::tensor::quant_cpu::from_float_bytes(GgmlDType::Q8_0, &w).unwrap();
+        let qt = QHostTensor::from_bytes(&bytes, GgmlDType::Q8_0, vec![n, k]).unwrap();
+        let mm =
+            QKernelMatMul::from_qtensor_on(std::sync::Arc::new(qt), &crate::tensor::Device::Cpu)
+                .unwrap();
+        assert!(
+            !mm.repack_fits_bytes(false, u64::MAX),
+            "no host holds that copy"
+        );
+        assert!(!mm.repack_fits_bytes(false, 0), "the first choice stays");
+        assert!(!mm.repack_fits_bytes(true, 0), "the first choice stays");
+    }
 }
