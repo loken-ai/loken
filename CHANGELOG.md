@@ -4,6 +4,8 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-09
+
 ### Changed
 
 - Cluster: date the first handshake message and refuse a stale or replayed one.
