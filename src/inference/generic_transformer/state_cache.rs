@@ -3114,8 +3114,9 @@ impl HybridStateCache {
             }
             if !fits_in_memory(bytes, room) {
                 return Err(format!(
-                    "a {} MB state does not fit the {} MB of host memory left",
+                    "writing a {} MB state takes {} MB, more than the {} MB of host memory left",
                     bytes >> 20,
+                    memory_for_write(bytes) >> 20,
                     room >> 20
                 ));
             }
