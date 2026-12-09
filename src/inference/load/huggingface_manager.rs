@@ -559,6 +559,8 @@ impl HuggingFaceManager {
             size: Option<u64>,
             #[serde(default)]
             lfs: Option<HFLfs>,
+            #[serde(default, rename = "blobId")]
+            blob_id: Option<String>,
         }
 
         #[derive(Deserialize)]
@@ -621,11 +623,18 @@ impl HuggingFaceManager {
                 let file_url =
                     format!("{hub}/{}/resolve/{}/{}", model_id, revision, file.rfilename);
 
-                // A file already in the snapshot at its listed size is kept: a pull that was
-                // interrupted resumes at the first file it has not finished.
+                // A file already in the snapshot or in the blobs at its listed size is kept: a
+                // pull that was interrupted resumes at the first file it has not finished.
                 let present = snapshots_dir.join(&file.rfilename);
-                if let (Some(want), Ok(meta)) = (file.size, std::fs::metadata(&present)) {
-                    if meta.len() == want {
+                let sha256 = file
+                    .lfs
+                    .as_ref()
+                    .and_then(|l| l.sha256.as_deref())
+                    .filter(|sha| super::fetch::is_sha256_hex(sha))
+                    .map(str::to_ascii_lowercase);
+                let etag = sha256.clone().or_else(|| file.blob_id.clone());
+                if let Some(want) = file.size {
+                    if held_in_cache(&model_dir, &present, etag.as_deref(), want)? {
                         info!("   ✓ {} already present", file.rfilename);
                         downloaded_size += want;
                         if let Some(ref cb) = progress {
@@ -642,11 +651,14 @@ impl HuggingFaceManager {
                 }
 
                 // The listing's sha256 checks the file, else the `x-linked-etag` of the answer.
-                let check = match file.lfs.as_ref().and_then(|l| l.sha256.as_deref()) {
-                    Some(sha) if super::fetch::is_sha256_hex(sha) => {
-                        super::fetch::Check::Sha256(sha.to_ascii_lowercase())
-                    }
-                    _ => super::fetch::Check::LinkedEtag,
+                let check = match sha256 {
+                    Some(sha) => super::fetch::Check::Sha256(sha),
+                    None => super::fetch::Check::LinkedEtag,
+                };
+                // The bytes land in the blob the etag names, and the snapshot links to it.
+                let dest = match &etag {
+                    Some(etag) => model_dir.join("blobs").join(etag),
+                    None => present.clone(),
                 };
                 let source = super::fetch::Source {
                     client: client.clone(),
@@ -655,7 +667,7 @@ impl HuggingFaceManager {
                     auth: None,
                 };
                 let target = super::fetch::Target {
-                    dest: present.clone(),
+                    dest: dest.clone(),
                     size: file.size,
                     check,
                 };
@@ -671,6 +683,9 @@ impl HuggingFaceManager {
                 })
                 .await
                 .map_err(|e| gated(model_id, e))?;
+                if let Some(etag) = &etag {
+                    link_snapshot(&model_dir, &present, etag)?;
+                }
 
                 let file_size = std::fs::metadata(&present).map_or(0, |m| m.len());
                 downloaded_size += file_size;
@@ -862,9 +877,84 @@ impl HuggingFaceManager {
     }
 }
 
+/// Whether the cache `model_dir` holds the file of `want` bytes whose snapshot entry is
+/// `present` and whose blob is named `etag`.
+///
+/// A snapshot entry already there at that size is kept as it is.
+/// A blob held without its snapshot entry gets the link.
+/// A link to a blob of another size is removed, and the file counts as missing.
+fn held_in_cache(model_dir: &Path, present: &Path, etag: Option<&str>, want: u64) -> Result<bool> {
+    let entry = std::fs::symlink_metadata(present).ok();
+    let Some(etag) = etag else {
+        return Ok(std::fs::metadata(present).is_ok_and(|m| m.len() == want));
+    };
+    let blob = model_dir.join("blobs").join(etag);
+    let blob_held = std::fs::metadata(&blob).is_ok_and(|m| m.is_file() && m.len() == want);
+    match entry {
+        Some(m) if m.file_type().is_symlink() => {
+            if std::fs::metadata(present).is_ok_and(|m| m.len() == want) {
+                return Ok(true);
+            }
+            std::fs::remove_file(present)?;
+        }
+        Some(m) if m.is_file() && m.len() == want => return Ok(true),
+        _ => {}
+    }
+    if blob_held {
+        link_snapshot(model_dir, present, etag)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Makes the snapshot entry `present` of the cache `model_dir` a relative link to the blob
+/// `etag`, as huggingface_hub writes it.
+///
+/// An entry already linking to that blob is kept.
+/// Where the file system refuses links, the blob itself moves to the snapshot, as
+/// huggingface_hub does there.
+fn link_snapshot(model_dir: &Path, present: &Path, etag: &str) -> Result<()> {
+    let rel = present
+        .strip_prefix(model_dir)
+        .map_err(|_| anyhow!("{} is outside {}", present.display(), model_dir.display()))?;
+    let mut target = PathBuf::new();
+    for _ in 1..rel.components().count() {
+        target.push("..");
+    }
+    target.push("blobs");
+    target.push(etag);
+    if std::fs::read_link(present).is_ok_and(|t| t == target) {
+        return Ok(());
+    }
+    if let Some(parent) = present.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&target, present);
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&target, present);
+    match linked {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::read_link(present).is_ok_and(|t| t == target) {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "{} is in the way of its link: {e}",
+                    present.display()
+                ))
+            }
+        }
+        Err(_) => {
+            std::fs::rename(model_dir.join("blobs").join(etag), present)?;
+            Ok(())
+        }
+    }
+}
+
 /// Whether a pull downloads `rfilename`, a file of a repository whose files are `listing`.
 ///
-/// A pull takes the weights, the configurations and the tokenizer files.
+/// A pull takes the weights, the configurations, the tokenizer files and the chat template.
 /// A GGUF file is taken when `selector` names its quantisation, or when there is no selector.
 /// A vendor's native weight file is left when the repository has the usual weights too.
 /// The merges of a byte-level BPE tokenizer are taken: it is built from them and its vocabulary.
@@ -890,6 +980,7 @@ fn pulls_file(rfilename: &str, listing: &[&str], selector: Option<&str>) -> bool
         || name.ends_with("config.json")
         || name.contains("tokenizer")
         || file == "merges.txt"
+        || name.ends_with(".jinja")
         || name.ends_with(".json") && !name.ends_with(".gitattributes")
 }
 
@@ -969,13 +1060,15 @@ mod selector_tests {
     }
 
     /// A pull of a speech checkpoint takes every file its loader reads: the weights and
-    /// configurations of the talker and of its codec, and the files of its BPE tokenizer.
+    /// configurations of the talker and of its codec, the files of its BPE tokenizer and its
+    /// chat template.
     /// It leaves the model card and the attributes of the repository.
     #[test]
     fn a_pull_takes_every_file_a_bpe_tokenizer_is_built_from() {
         let listing = [
             ".gitattributes",
             "README.md",
+            "chat_template.jinja",
             "config.json",
             "generation_config.json",
             "merges.txt",
@@ -1300,6 +1393,41 @@ mod pull_tests {
 
     const REVISION: &str = "rev1";
 
+    /// The git blob id the stub hub lists for `bytes`: 40 hex digits, as the hub gives.
+    fn blob_id(bytes: &[u8]) -> String {
+        sha(bytes)[..40].to_string()
+    }
+
+    /// The blob name huggingface_hub gives the file `name` of `bytes`: the sha256 of an LFS
+    /// file, else its git blob id.
+    fn etag(name: &str, bytes: &[u8]) -> String {
+        match name.ends_with(".gguf") {
+            true => sha(bytes),
+            false => blob_id(bytes),
+        }
+    }
+
+    /// Asserts the cache `model_dir` holds `files` in the layout of huggingface_hub: each
+    /// file in `blobs/<etag>`, each snapshot entry a relative link to it.
+    fn assert_hub_layout(model_dir: &Path, files: &[(String, Vec<u8>)]) {
+        let snapshot = model_dir.join("snapshots").join(REVISION);
+        for (name, bytes) in files {
+            let entry = snapshot.join(name);
+            let mut want = PathBuf::new();
+            for _ in 0..name.split('/').count() + 1 {
+                want.push("..");
+            }
+            want.push("blobs");
+            want.push(etag(name, bytes));
+            assert_eq!(std::fs::read_link(&entry).unwrap(), want, "{name}");
+            assert_eq!(sha(&std::fs::read(&entry).unwrap()), sha(bytes), "{name}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(model_dir.join("refs").join("main")).unwrap(),
+            REVISION
+        );
+    }
+
     /// A stub hub serving the repository `o/r` of `files`, or refusing them with 401 when
     /// `gated`.
     /// It counts the requests for each file.
@@ -1313,7 +1441,12 @@ mod pull_tests {
                 let lfs = name
                     .ends_with(".gguf")
                     .then(|| serde_json::json!({ "sha256": sha(bytes), "size": bytes.len() }));
-                serde_json::json!({ "rfilename": name, "size": bytes.len(), "lfs": lfs })
+                serde_json::json!({
+                    "rfilename": name,
+                    "size": bytes.len(),
+                    "lfs": lfs,
+                    "blobId": blob_id(bytes),
+                })
             })
             .collect();
         let listing = serde_json::json!({ "sha": REVISION, "siblings": siblings });
@@ -1419,19 +1552,61 @@ mod pull_tests {
                 "{seen:?}"
             );
         }
-        let snapshot = dir.join("models--o--r").join("snapshots").join(REVISION);
-        for (name, bytes) in &files {
-            assert_eq!(
-                sha(&std::fs::read(snapshot.join(name)).unwrap()),
-                sha(bytes)
-            );
-        }
-        let left: Vec<_> = std::fs::read_dir(snapshot.join("Q"))
+        let model_dir = dir.join("models--o--r");
+        assert_hub_layout(&model_dir, &files);
+        let left: Vec<_> = std::fs::read_dir(model_dir.join("blobs"))
             .unwrap()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().contains(".partial"))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A pull of a repository a former pull wrote as plain snapshot files downloads only the
+    /// file it lacks, in the layout of huggingface_hub, and leaves the plain files as they are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_downloads_only_the_files_a_snapshot_lacks() {
+        let dir = model_dirs::tests::scratch("hf-adopt");
+        let files = vec![
+            (
+                "config.json".to_string(),
+                br#"{"model_type":"tiny"}"#.to_vec(),
+            ),
+            (
+                "chat_template.jinja".to_string(),
+                b"{{ messages }}".to_vec(),
+            ),
+            ("Q/m.gguf".to_string(), content(1 << 20)),
+        ];
+        let model_dir = dir.join("models--o--r");
+        let snapshot = model_dir.join("snapshots").join(REVISION);
+        for (name, bytes) in files.iter().filter(|(n, _)| n != "chat_template.jinja") {
+            let path = snapshot.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let (url, asked) = hub(files.clone(), false).await;
+        let manager = HuggingFaceManager::with_dirs(vec![dir.clone()]);
+
+        manager.pull_from(&url, "o/r", None).await.unwrap();
+        manager.pull_from(&url, "o/r", None).await.unwrap();
+
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked.get("chat_template.jinja"), Some(&1), "{asked:?}");
+        let (fetched, plain): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|(name, _)| name == "chat_template.jinja");
+        assert_hub_layout(&model_dir, &fetched);
+        for (name, bytes) in plain {
+            let entry = snapshot.join(&name);
+            assert!(
+                std::fs::symlink_metadata(&entry).unwrap().is_file(),
+                "{name}"
+            );
+            assert_eq!(std::fs::read(entry).unwrap(), bytes, "{name}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

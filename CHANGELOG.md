@@ -4,6 +4,10 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Fixed
+
+- Models: store a pulled Hugging Face model as the hub cache does, its chat template included.
+
 ## [0.6.1] - 2026-12-09
 
 ### Changed
