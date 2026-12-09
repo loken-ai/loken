@@ -40,8 +40,8 @@ enum Commands {
         source: Option<String>,
     },
 
-    /// Fetch the draft head a checkpoint ships beside its layers, as a GGUF to place next to the
-    /// served model as `<model stem>.mtp.gguf`
+    /// Fetch the draft head a checkpoint ships beside its layers, as a GGUF to place as
+    /// `<model stem>.mtp.gguf` in `draft-heads/` of the daemon's data directory
     DraftHead {
         /// The checkpoint's HuggingFace repository (e.g. Qwen/Qwen3.8-Flash-Next)
         repo: String,

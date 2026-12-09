@@ -852,10 +852,7 @@ mod real_models {
     ///
     /// The exact level writes beside the list, another level under a directory named after it.
     async fn score_listed_models(level: QualityLevel) {
-        let Some(root) = dirs::cache_dir().map(|d| d.join("loken").join("quality")) else {
-            eprintln!("QUALITY no user cache directory");
-            return;
-        };
+        let root = loken_base::stores::own_dir("quality");
         let Ok(list) = std::fs::read_to_string(root.join("models.txt")) else {
             eprintln!(
                 "QUALITY nothing to score: list one model file per line in {}",

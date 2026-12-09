@@ -3413,10 +3413,10 @@ impl APIServer {
             );
         }
 
-        // Without a configured profile, the model reads and writes its own in the store.
+        // Without a configured profile, the model reads and writes its own in loken's directory.
         if config.expert_profile.is_none() && config.expert_profile_save.is_none() {
             let path = crate::inference::generic_transformer::expert_profile::default_path(
-                std::path::Path::new(&self.ollama_models_dir),
+                &loken_base::stores::own_dir("profiles"),
                 model_id,
             )
             .to_string_lossy()

@@ -342,7 +342,7 @@ fn measure_one(
 
 /// The directory the calibrations of this user are kept in.
 pub fn cache_dir() -> Option<PathBuf> {
-    Some(dirs::cache_dir()?.join("loken"))
+    Some(loken_base::stores::own_root())
 }
 
 /// The file the noise of every model and plan is kept in, under `dir`.

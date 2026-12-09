@@ -140,12 +140,7 @@ fn cache_path(src: &str, args: &[String], kind: &str) -> Option<std::path::PathB
     }
     h.update(src.as_bytes());
     let name: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    Some(
-        dirs::cache_dir()?
-            .join("loken")
-            .join("kernels")
-            .join(format!("{name}.{kind}")),
-    )
+    Some(loken_base::stores::own_dir("kernels").join(format!("{name}.{kind}")))
 }
 
 /// Writes `image` to `path` through a temporary file renamed into place, so a reader never sees

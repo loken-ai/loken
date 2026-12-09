@@ -181,6 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         inference: Default::default(),
                         ollama_models_dir: None,
                         huggingface_models_dir: None,
+                        data_dir: None,
                         energy: None,
                     }
                 }
@@ -327,6 +328,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Loaders without a server handle read the stores this daemon serves.
             loken::config::install_stores(&ollama_models_dirs, &huggingface_models_dirs);
+
+            // loken's own data lives in its data directory, never in a store.
+            if let Some(dir) = &config.data_dir {
+                loken::stores::set_own_root(std::path::PathBuf::from(dir));
+            }
+            info!("Data directory: {}", loken::stores::own_root().display());
 
             // Adapters are named, not pathed: fix the one directory they resolve inside
             // before any request can arrive.

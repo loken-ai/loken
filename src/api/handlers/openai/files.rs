@@ -14,14 +14,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-/// Where the files go: the configured directory, else `files/` under the Ollama model store.
+/// Where the files go: the configured directory, else `files/` in loken's own directory.
 fn files_dir(state: &APIServer) -> PathBuf {
     state
         .default_inference_config
         .files_dir
         .as_ref()
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(&state.ollama_models_dir).join("files"))
+        .unwrap_or_else(|| loken_base::stores::own_dir("files"))
 }
 
 fn now() -> i64 {

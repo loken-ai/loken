@@ -44,7 +44,7 @@ fn first_part() -> Option<std::path::PathBuf> {
 /// The split set at `path` with the draft head beside it as one more part, read under the
 /// loader's names as a served load reads it.
 fn open_with_head(path: &std::path::Path) -> SplitGguf {
-    let head = crate::tensor::quantized::gguf_source::draft_head_beside(path);
+    let head = crate::tensor::quantized::gguf_source::draft_head_of(path);
     let mut split = SplitGguf::open_with(path, head.as_slice()).expect("the file opens");
     if head.is_some() {
         let content = split.merged_content();
@@ -98,7 +98,7 @@ fn load_as(
     };
     // The head is a companion file placed beside the model.
     // A machine without it says so.
-    if head && crate::tensor::quantized::gguf_source::draft_head_beside(&path).is_none() {
+    if head && crate::tensor::quantized::gguf_source::draft_head_of(&path).is_none() {
         eprintln!(
             "no draft head beside {}: the test has nothing to compare",
             path.display()

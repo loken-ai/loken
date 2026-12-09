@@ -152,6 +152,9 @@ pub struct Config {
     pub ollama_models_dir: Option<DirList>,
     /// The Hugging Face stores, as `ollama_models_dir`.
     pub huggingface_models_dir: Option<DirList>,
+    /// Where loken keeps its own data: calibrations, routing profiles, draft heads, uploaded
+    /// files and its measurements. Default: `loken/` in the cache directory of the user.
+    pub data_dir: Option<String>,
     /// Where LoRA adapters are kept. Requests name an adapter, never a path, and the
     /// name is resolved inside this directory - see `native_lora::resolve`.
     pub lora_dir: Option<String>,
@@ -565,6 +568,7 @@ impl Config {
             },
             ollama_models_dir: None,
             huggingface_models_dir: None,
+            data_dir: None,
             lora_dir: None,
             speech_lexicons: None,
             energy: None,
@@ -611,6 +615,7 @@ mod tests {
             inference: InferenceConfigToml::default(),
             ollama_models_dir: Some(DirList::one("d")),
             huggingface_models_dir: Some(DirList::one("d")),
+            data_dir: Some("d".to_string()),
             lora_dir: Some("d".to_string()),
             speech_lexicons: Some(DirList::one("d")),
             energy: Some(EnergyConfig::default()),
@@ -627,6 +632,7 @@ mod tests {
             "cluster.name",
             "cluster.node_id",
             "cluster.secret",
+            "data_dir",
             "energy.carbon_intensity",
             "huggingface_models_dir",
             "inference.context_parallel",

@@ -15,13 +15,9 @@ pub mod video_io;
 
 /// The directory a request's intermediate media files are written to.
 ///
-/// It is `loken/work` under the platform cache directory, created when absent.
-/// Without a platform cache directory it is `loken/work` under the working directory.
+/// It is `work/` in the directory of loken's own data, created when absent.
 pub fn work_dir() -> std::path::PathBuf {
-    let dir = dirs::cache_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("loken")
-        .join("work");
+    let dir = loken_base::stores::own_dir("work");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

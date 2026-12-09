@@ -120,9 +120,9 @@ pub fn file_name(model_id: &str) -> String {
     format!("{safe}-{tag}.profile")
 }
 
-/// Where the profile of `model_id` lives in the model store `store`.
-pub fn default_path(store: &Path, model_id: &str) -> PathBuf {
-    store.join("profiles").join(file_name(model_id))
+/// Where the profile of `model_id` lives in the profile directory `dir`.
+pub fn default_path(dir: &Path, model_id: &str) -> PathBuf {
+    dir.join(file_name(model_id))
 }
 
 /// Halve every count of `counts`.
@@ -195,11 +195,8 @@ mod tests {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')));
         assert!(!odd.contains('/'));
         assert!(file_name(&"x".repeat(1000)).len() < 255);
-        let store = Path::new("store");
-        assert_eq!(
-            default_path(store, "m"),
-            store.join("profiles").join(file_name("m"))
-        );
+        let dir = Path::new("profiles");
+        assert_eq!(default_path(dir, "m"), dir.join(file_name("m")));
     }
 
     /// A missing file is no profile and no error; a stranger is still an error.

@@ -777,7 +777,7 @@ pub(crate) fn open(
     // The draft head the model ships beside its layers is one more part of the set, read
     // only when the engine drafts with it.
     let draft_head = (awq.is_none() && level.recorded_drafts())
-        .then(|| crate::tensor::quantized::gguf_source::draft_head_beside(model_file))
+        .then(|| crate::tensor::quantized::gguf_source::draft_head_of(model_file))
         .flatten();
     let split = match (
         awq.is_none(),

@@ -212,9 +212,14 @@ fn split_name(path: &Path) -> Option<(String, usize, usize, usize)> {
     ))
 }
 
-/// The draft head that sits beside the model at `path`, `<stem>.mtp.gguf` with the stem of a
-/// split's parts, if there is one.
-pub fn draft_head_beside(path: &Path) -> Option<PathBuf> {
+/// The draft head of the model at `path`, `<stem>.mtp.gguf` with the stem of a split's parts,
+/// if there is one: in `draft-heads/` of loken's data directory, else beside the model.
+pub fn draft_head_of(path: &Path) -> Option<PathBuf> {
+    draft_head_in(&loken_base::stores::own_dir("draft-heads"), path)
+}
+
+/// The draft head of the model at `path` in the directory `heads`, else beside the model.
+fn draft_head_in(heads: &Path, path: &Path) -> Option<PathBuf> {
     let stem = match split_name(path) {
         Some((stem, ..)) => stem,
         None => path
@@ -223,8 +228,10 @@ pub fn draft_head_beside(path: &Path) -> Option<PathBuf> {
             .strip_suffix(".gguf")?
             .to_string(),
     };
-    let head = path.parent()?.join(format!("{stem}.mtp.gguf"));
-    head.is_file().then_some(head)
+    let name = format!("{stem}.mtp.gguf");
+    [heads.join(&name), path.parent()?.join(&name)]
+        .into_iter()
+        .find(|head| head.is_file())
 }
 
 fn declared(part: &MappedGguf, key: &str) -> Option<usize> {
@@ -279,7 +286,7 @@ pub fn set_files<P: AsRef<Path>>(path: P, drafts: bool) -> Result<Vec<PathBuf>> 
         .unwrap_or(1) as usize;
     let mut files = vec![path.to_path_buf()];
     files.extend(sibling_paths(path, count)?);
-    files.extend(drafts.then(|| draft_head_beside(path)).flatten());
+    files.extend(drafts.then(|| draft_head_of(path)).flatten());
     Ok(files)
 }
 
@@ -558,18 +565,25 @@ mod tests {
     #[test]
     fn a_draft_head_is_found_by_the_stem_of_the_model_or_of_its_split() {
         let dir = crate::test_dir("draft-head");
-        std::fs::create_dir_all(&dir).unwrap();
+        let heads = dir.join("heads");
+        std::fs::create_dir_all(&heads).unwrap();
         let head = dir.join("model-Q4.mtp.gguf");
         std::fs::write(&head, b"x").unwrap();
         assert_eq!(
-            draft_head_beside(&dir.join("model-Q4.gguf")),
+            draft_head_in(&heads, &dir.join("model-Q4.gguf")),
             Some(head.clone())
         );
         assert_eq!(
-            draft_head_beside(&dir.join("model-Q4-00001-of-00002.gguf")),
+            draft_head_in(&heads, &dir.join("model-Q4-00001-of-00002.gguf")),
             Some(head)
         );
-        assert_eq!(draft_head_beside(&dir.join("other.gguf")), None);
+        assert_eq!(draft_head_in(&heads, &dir.join("other.gguf")), None);
+        let kept = heads.join("model-Q4.mtp.gguf");
+        std::fs::write(&kept, b"y").unwrap();
+        assert_eq!(
+            draft_head_in(&heads, &dir.join("model-Q4.gguf")),
+            Some(kept)
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

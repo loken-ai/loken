@@ -119,7 +119,7 @@ Every tensor is read from the first file, except the routed experts.
 The placement reads the routed experts expert by expert, from 1 file or another.
 
 The placement fills the tiers that keep routed experts in routing-heat order: the cards, then the host tier.
-The heat is the model's routing profile in `profiles/` of the store.
+The heat is the model's routing profile in `profiles/` of the data directory.
 The routing prior orders the experts the profile never counted, and every expert when there is no profile.
 The prior is the one the file records, else the one a companion GGUF of the model declares.
 A wide-residual model keeps its hottest routed experts on a card when the load measures the card faster than the host's cores on a token's experts.
@@ -245,7 +245,7 @@ A file that `--complete` lays out is loken's own layout, not llama.cpp's.
 ### Draft head
 
 A checkpoint may ship a draft head that the served file leaves out: the multi-token-prediction layer of the wide-residual family.
-The loader reads it from a companion file, `<stem>.mtp.gguf`, beside the model.
+The loader reads it from a companion file, `<stem>.mtp.gguf`, in `draft-heads/` of the data directory, else beside the model.
 
 A checkpoint directory that stores a next-token layer after its last block carries its draft head itself.
 GLM-5.3 is one: its layer 78 is read as the head, with its `eh_proj`, `enorm`, `hnorm` and `shared_head.norm`.

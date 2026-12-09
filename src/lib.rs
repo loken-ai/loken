@@ -89,6 +89,8 @@ use loken_kernels as _;
 pub mod privacy;
 pub mod request_metrics;
 pub use loken_base::stamp;
+#[doc(hidden)]
+pub use loken_base::stores;
 pub mod stats;
 // Wall-clock timestamps as the API writes and reads them.
 pub use loken_base::timestamp;

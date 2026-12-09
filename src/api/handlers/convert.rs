@@ -79,10 +79,9 @@ fn default_true() -> bool {
     true
 }
 
-/// Where calibration records live: beside the store's blobs, by name.
-fn calibrations_dir(state: &APIServer) -> PathBuf {
-    let blobs = state.model_manager.ollama().blobs_dir();
-    blobs.parent().unwrap_or(&blobs).join("calibrations")
+/// Where calibration records live: in loken's own directory, by name.
+fn calibrations_dir(_state: &APIServer) -> PathBuf {
+    loken_base::stores::own_dir("calibrations")
 }
 
 /// The folder of the released checkpoint `model` names in the store.

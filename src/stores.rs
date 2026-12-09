@@ -49,6 +49,33 @@ pub fn hub_of(dir: PathBuf) -> PathBuf {
     }
 }
 
+static OWN_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Names the directory of loken's own data, the `data_dir` of the configuration.
+/// The first call holds.
+pub fn set_own_root(dir: PathBuf) {
+    let _ = OWN_ROOT.set(dir);
+}
+
+/// The directory of loken's own data: its calibrations, routing profiles, draft heads, uploaded
+/// files and measurements. It is never a model store.
+///
+/// It is the configured `data_dir`, else `loken/` in the cache directory of this user, else
+/// `loken/` in the working directory.
+pub fn own_root() -> PathBuf {
+    match OWN_ROOT.get() {
+        Some(dir) => dir.clone(),
+        None => dirs::cache_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("loken"),
+    }
+}
+
+/// The directory `name` of loken's own data.
+pub fn own_dir(name: &str) -> PathBuf {
+    own_root().join(name)
+}
+
 /// The Ollama and Hugging Face directories `config.test.toml` names at the repository root, each
 /// kind in the order listed, the defaults where it names none or is absent.
 ///
