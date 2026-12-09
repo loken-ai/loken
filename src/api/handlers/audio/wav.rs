@@ -271,12 +271,14 @@ async fn decode_where_the_model_is(
     // Its load, when it has none, makes its own room.
     let resident_model = !requested.is_empty() && state.get_engine(&requested).await.is_ok();
     if needs_recogniser_room(resident_model) {
-        crate::inference::place::vram_manager::ensure_gpu_headroom(
-            "asr",
-            demand,
-            catalogue::WHOLE_LOAD_RESERVE,
-        )
-        .await;
+        let model = if requested.is_empty() {
+            "whisper"
+        } else {
+            &requested
+        };
+        state
+            .media_room("asr", model, demand, catalogue::WHOLE_LOAD_RESERVE)
+            .await;
     }
     let _job = state.media_note(
         if requested.is_empty() {

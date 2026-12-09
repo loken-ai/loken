@@ -307,6 +307,15 @@ impl MediaJob {
 pub(crate) struct MediaJobs {
     next: u64,
     jobs: Vec<(u64, MediaJob)>,
+    /// The work each job counted in its model's pace: the phase and step it last reported.
+    counted: Vec<(u64, Counted)>,
+}
+
+/// A job's work as its model's pace counts it: each step a phase advances is one step.
+struct Counted {
+    phase: String,
+    step: usize,
+    job: crate::inference::engine::llm_engine::Stepped,
 }
 
 impl MediaJobs {
@@ -348,8 +357,48 @@ impl MediaJobs {
         }
     }
 
+    /// Counts the steps job `id` made in `phase` up to `step` in its model's pace.
+    fn count(&mut self, id: u64, phase: &str, step: usize) {
+        let Some(model) = self
+            .jobs
+            .iter()
+            .find(|(job, _)| *job == id)
+            .map(|(_, j)| &j.model)
+        else {
+            return;
+        };
+        let at = match self.counted.iter().position(|(job, _)| *job == id) {
+            Some(at) => at,
+            None => {
+                // The job runs beside another model when a language request runs.
+                let (_, running) = crate::inference::engine::llm_engine::requests_on(None);
+                let job = crate::inference::engine::llm_engine::Pace::of_model(model)
+                    .steps(None, running > 0);
+                self.counted.push((
+                    id,
+                    Counted {
+                        phase: phase.to_string(),
+                        step: 0,
+                        job,
+                    },
+                ));
+                self.counted.len() - 1
+            }
+        };
+        let counted = &mut self.counted[at].1;
+        if counted.phase != phase {
+            counted.phase = phase.to_string();
+            counted.step = 0;
+        }
+        for _ in counted.step..step {
+            counted.job.step();
+        }
+        counted.step = counted.step.max(step);
+    }
+
     fn end(&mut self, id: u64) {
         self.jobs.retain(|(job, _)| *job != id);
+        self.counted.retain(|(job, _)| *job != id);
     }
 
     fn running(&self) -> Vec<MediaJob> {
@@ -395,6 +444,13 @@ pub(crate) struct MediaProgress {
 }
 
 impl MediaProgress {
+    /// [`Self::note`] for the work of the job, which its model's pace counts.
+    pub(crate) fn step(&self, phase: &str, step: usize, total: usize) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.progress(self.id, phase, step, total);
+        jobs.count(self.id, phase, step);
+    }
+
     pub(crate) fn note(&self, phase: &str, step: usize, total: usize) {
         self.jobs
             .lock()
@@ -2284,8 +2340,16 @@ impl APIServer {
         // Resident language models stay while the cards hold the incoming one too; the
         // least recently used go first when they would push it off the cards.
         let per_card = self.model_load_reserve(model_id, &config);
-        self.evict_to_make_room(model_id, hot, per_card, &config, max_tokens)
-            .await;
+        self.evict_to_make_room(
+            model_id,
+            hot,
+            per_card,
+            model_manager::Incoming::Language {
+                config: &config,
+                max_tokens,
+            },
+        )
+        .await;
         self.evict_for_host_room(model_id).await;
         if hot > 0 {
             crate::inference::place::vram_manager::ensure_gpu_headroom("llm", hot, 0).await;
@@ -4094,10 +4158,6 @@ pub(crate) fn non_chat_pipeline_component(hf_models_dir: &str, model_name: &str)
 // ============================================================================
 // Error Types
 // ============================================================================
-
-/// How long an image request waits for card room taken by other work, before its plan takes
-/// the host.
-pub(crate) const ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Acquires the request gate: the request waits for its turn as long as its client stays.
 /// `Err(ApiError::Busy)` (-> 503) only when the gate lost the request's place.

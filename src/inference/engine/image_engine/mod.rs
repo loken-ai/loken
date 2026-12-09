@@ -113,6 +113,44 @@ fn family_of_model(model: &LoadedImageModel) -> &'static str {
     }
 }
 
+/// The plan `state` runs on, as its pace tells plans apart, and the bytes it holds on each card.
+///
+/// The host holds its host layers at the bytes per layer the cards measured.
+/// A plan with no layer on a card counts its host layers instead of bytes.
+pub(crate) fn plan_signature(
+    state: &LoadedImageModelState,
+) -> (
+    crate::inference::place::decode_time::PlanSignature,
+    Vec<(usize, u64)>,
+) {
+    let dist = describe(state).info.layer_distribution;
+    let layers = |d: &ImageLayerDist| u64::from(d.layer_range.1.saturating_sub(d.layer_range.0));
+    let (mut cards, mut held) = (Vec::new(), Vec::<(usize, u64)>::new());
+    let (mut on_cards, mut on_host) = (0u64, 0u64);
+    for d in &dist {
+        if d.device_type == "CPU" {
+            on_host += layers(d);
+            continue;
+        }
+        on_cards += layers(d);
+        if !cards.contains(&d.device_id) {
+            cards.push(d.device_id);
+        }
+        match held.iter_mut().find(|(c, _)| *c == d.device_id) {
+            Some(entry) => entry.1 = entry.1.saturating_add(d.memory_bytes),
+            None => held.push((d.device_id, d.memory_bytes)),
+        }
+    }
+    let host_bytes = match on_cards {
+        0 => on_host,
+        _ => state.resident_bytes.saturating_mul(on_host) / on_cards,
+    };
+    (
+        crate::inference::place::decode_time::PlanSignature { cards, host_bytes },
+        held,
+    )
+}
+
 /// Name, family and layer placement of a resident model.
 fn describe(state: &LoadedImageModelState) -> Presence {
     let (model_type, total_layers, layer_distribution) = match &state.model {

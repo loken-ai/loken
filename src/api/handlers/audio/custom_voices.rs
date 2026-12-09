@@ -295,12 +295,9 @@ async fn load_talker(state: &APIServer, id: &str) -> Result<(), axum::response::
         .await
         .map(catalogue::whole_load_demand)
         .unwrap_or(0);
-    crate::inference::place::vram_manager::ensure_gpu_headroom(
-        "tts",
-        demand,
-        catalogue::WHOLE_LOAD_RESERVE,
-    )
-    .await;
+    state
+        .media_room("tts", id, demand, catalogue::WHOLE_LOAD_RESERVE)
+        .await;
     ensure_tts_model_loaded(state, Some(id))
         .await
         .map_err(|e| err_resp(http_status_for_load_error(&e), e))

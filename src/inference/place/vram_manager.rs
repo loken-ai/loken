@@ -782,8 +782,7 @@ pub enum Headroom {
     Ready,
     /// There is no CUDA device at all - the caller's CPU path is the right one.
     NoGpu,
-    /// CUDA exists but stayed full for the whole wait: every card is held by work
-    /// that is IN FLIGHT, so nothing could be reclaimed.
+    /// The cards do not hold it once the idle residents of other engines are reclaimed.
     Busy,
     /// The cards of this machine, all of them empty, would not hold it: a matter of
     /// capacity, not occupancy, so there is no gap to wait for. The caller's plan
@@ -806,54 +805,18 @@ pub fn total_gpu_capacity() -> u64 {
     }
 }
 
-/// [`ensure_gpu_headroom`] with a bounded wait.
+/// Makes room on the cards for a hot component of `hot_bytes`, in one pass.
 ///
-/// A resident can only be reclaimed when it is IDLE, and a chat model under steady
-/// load is busy almost continuously. One pass then reports "no room", the caller
-/// spills a 12 GB DiT onto the CPU, and a 1024^2 render never finishes - observed
-/// live: with a chat loop running, an image request sat on the CPU path until the
-/// server's own 600 s timeout killed it, while 90 chat requests sailed through.
-/// The memory is not gone, it is merely busy: waiting for the gap between two
-/// requests turns that into a normal GPU render.
-///
-/// Callers should treat [`Headroom::Busy`] as "tell the user to retry", never as
-/// "load it on the CPU anyway".
-pub async fn ensure_gpu_headroom_within(
-    caller: &'static str,
-    hot_bytes: u64,
-    reserve: u64,
-    max_wait: std::time::Duration,
-) -> Headroom {
+/// Idle residents of other engines are reclaimed, least recently used first.
+/// A component larger than any single card needs the cards' room together, as a split
+/// placement does.
+/// [`Headroom::Busy`] leaves the choice between waiting for busy work and a plan around it to
+/// the caller.
+pub async fn gpu_headroom(caller: &'static str, hot_bytes: u64, reserve: u64) -> Headroom {
     if probe(0).is_empty() {
         return Headroom::NoGpu;
     }
-    // "No single card fits it" is NOT "it cannot run": a model larger than one GPU
-    // runs SPLIT across them, which is the hetero contract and the normal path for
-    // the biggest checkpoints. Only the COMBINED free VRAM falling short means there
-    // is nowhere to run.
-    let combined_free = || -> u64 { probe(0).iter().map(|(_, free, _)| *free).sum() };
-    let spans_devices = |why: &str, total: u64| -> Headroom {
-        if total >= hot_bytes {
-            tracing::info!(
-                "vram_manager: no single GPU fits '{caller}' ({:.1} GB, {why}), but {:.1} GB is \
-                 free across the cards - the load will span devices",
-                hot_bytes as f64 / 1e9,
-                total as f64 / 1e9
-            );
-            return Headroom::Ready;
-        }
-        Headroom::Busy
-    };
-    // WAIT FOR THE CONDITION THAT CAN ACTUALLY BECOME TRUE. When the hot component
-    // exceeds the biggest card's CAPACITY, no gap between two requests will ever make
-    // ONE card fit it - that answer is the same on an idle machine as on a busy one, so
-    // waiting for it burned the whole deadline on every render of such a model
-    // (measured: 90 s of dead wait against 16 s of actual sampling). What CAN become
-    // true is the COMBINED capacity, which is what the split placement needs, so that
-    // is what these models wait on. Skipping the wait entirely instead is equally
-    // wrong: a request arriving while another generation holds VRAM then fails
-    // outright rather than taking its turn.
-    let deadline = std::time::Instant::now() + max_wait;
+    // A component the cards would not hold empty has no gap to wait for.
     if hot_bytes > total_gpu_capacity() {
         tracing::info!(
             "vram_manager: '{caller}' needs {:.1} GB and the cards hold {:.1} GB together; \
@@ -863,69 +826,23 @@ pub async fn ensure_gpu_headroom_within(
         );
         return Headroom::Spills;
     }
-    if hot_bytes > largest_gpu_capacity() {
-        let mut announced = false;
-        loop {
-            let total = combined_free();
-            if total >= hot_bytes {
-                return spans_devices("larger than any single card", total);
+    let fits = match hot_bytes > largest_gpu_capacity() {
+        false => reclaim_for_headroom(caller, hot_bytes, reserve).await,
+        true => loop {
+            if probe(0).iter().map(|(_, free, _)| *free).sum::<u64>() >= hot_bytes {
+                break true;
             }
-            // Idle residents of other engines are what stands between the cards and the
-            // render; they are reclaimed before any waiting, as on a single card.
-            if reclaim_idle_for(caller).await > 0 {
-                continue;
+            if reclaim_idle_for(caller).await == 0 {
+                break false;
             }
-            if std::time::Instant::now() >= deadline {
-                return Headroom::Busy;
-            }
-            if !announced {
-                tracing::info!(
-                    "vram_manager: '{caller}' needs {:.1} GB across the cards and only {:.1} GB \
-                     is free; waiting up to {:.0}s for a gap",
-                    hot_bytes as f64 / 1e9,
-                    total as f64 / 1e9,
-                    max_wait.as_secs_f64()
-                );
-                announced = true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        }
-    }
-    let mut waited = false;
-    loop {
-        if ensure_gpu_headroom(caller, hot_bytes, reserve).await {
-            if waited {
-                tracing::info!("vram_manager: '{caller}' got its headroom after waiting for a gap");
-            }
-            return Headroom::Ready;
-        }
-        if std::time::Instant::now() >= deadline {
-            // The cards never freed up in time; a split is still the right answer if
-            // the combined capacity covers it (this rejected Z-Image on an EMPTY
-            // machine when it was a single-card test).
-            return spans_devices("waited for a gap and none came", combined_free());
-        }
-        if !waited {
-            tracing::info!(
-                "vram_manager: every GPU is busy; '{caller}' waits up to {:.0}s for {:.1} GB",
-                max_wait.as_secs_f64(),
-                hot_bytes as f64 / 1e9
-            );
-            waited = true;
-        }
-        // Long enough that a decode step or a short generation can finish, short
-        // enough to catch the gap between two requests.
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        },
+    };
+    match fits {
+        true => Headroom::Ready,
+        false => Headroom::Busy,
     }
 }
 
-/// Pressure protocol, hetero-first. Ensure at least one GPU has `hot_bytes` free (after
-/// `reserve` headroom): if the post-trim probe already shows room, do nothing - idle residents
-/// stay resident and the caller's hetero plan places around them. Otherwise reclaim registered
-/// idle residents LEAST-recently-used first, re-probing after each, until a card fits or no
-/// reclaimers remain. Returns true when a card has room; false means the caller's plan should
-/// spill (hetero split / CPU) - which its OOM cascade already handles, so this can never
-/// hard-fail a request.
 /// Reclaim every idle resident of another engine, least recently used first, until one
 /// gives something back. Returns the bytes freed, zero when nothing could be.
 async fn reclaim_idle_for(caller: &'static str) -> u64 {
@@ -960,7 +877,15 @@ async fn reclaim_idle_for(caller: &'static str) -> u64 {
     0
 }
 
+/// Whether the cards have room for `hot_bytes` once [`gpu_headroom`] made it.
+/// False means the caller's plan spills to other cards or the host, as its ladder does.
 pub async fn ensure_gpu_headroom(caller: &'static str, hot_bytes: u64, reserve: u64) -> bool {
+    gpu_headroom(caller, hot_bytes, reserve).await == Headroom::Ready
+}
+
+/// One pass of the pressure protocol: whether a card fits `hot_bytes` after `reserve`, once
+/// idle residents of other engines are reclaimed, least recently used first, one at a time.
+async fn reclaim_for_headroom(caller: &'static str, hot_bytes: u64, reserve: u64) -> bool {
     let fits = |probe: &[(usize, u64, crate::tensor::Device)]| {
         probe.iter().any(|(_, free, _)| *free >= hot_bytes)
     };

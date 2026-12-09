@@ -172,6 +172,19 @@ fn render_on(
         &state.model,
         fidelity,
     ));
+    // The model's pace counts the denoise steps of the render, beside other requests or alone.
+    let (_, running) = crate::inference::engine::llm_engine::requests_on(None);
+    let pace = crate::inference::engine::llm_engine::Pace::of_model(&state.name);
+    let (signature, held) = plan_signature(state);
+    pace.placed(signature, held);
+    let job = std::cell::RefCell::new(pace.steps(Some(params.num_steps as u64), running > 0));
+    let counted = |completed: usize, total: usize| {
+        let mut job = job.borrow_mut();
+        job.runs(total as u64);
+        job.step();
+        on_step(completed, total);
+    };
+    let on_step: StepSink = &counted;
 
     match &mut state.model {
         LoadedImageModel::Flux(flux_state) => generate_flux_image(

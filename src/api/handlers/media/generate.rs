@@ -435,21 +435,8 @@ pub(crate) async fn ensure_image_model_loaded_reporting(
         // taken the other card).
         let hot = family_hot_bytes(&state.huggingface_models_dir, loader, model_name)
             + family_runtime_bytes(&state.huggingface_models_dir, loader, model_name, geom);
-        // WAIT for the gap instead of spilling. A resident is only reclaimable while
-        // idle, and a chat model under steady load is busy almost continuously - one
-        // pass then reports "no room", the loader puts every DiT block on the CPU,
-        // and a 1024^2 render runs past the request timeout without ever producing
-        // an image (observed: 90 chat requests served while the single image request
-        // sat on the CPU path for 600 s). The VRAM is not gone, it is busy.
         use crate::inference::place::vram_manager::Headroom;
-        match crate::inference::place::vram_manager::ensure_gpu_headroom_within(
-            "image",
-            hot,
-            0,
-            crate::api::handlers::ROOM_WAIT,
-        )
-        .await
-        {
+        match crate::inference::place::vram_manager::gpu_headroom("image", hot, 0).await {
             // No CUDA at all: the CPU path is the intended one here.
             Headroom::Ready | Headroom::NoGpu => {}
             // No card of this machine holds it at any occupancy: the plan spills to the
@@ -461,11 +448,17 @@ pub(crate) async fn ensure_image_model_loaded_reporting(
                     hot as f64 / 1e9
                 );
             }
+            // Busy models hold the room: the choice every model makes against them decides
+            // whether this load waits for them or is placed around them.
             Headroom::Busy => {
-                return Err(format!(
-                    "every GPU is busy with an in-flight generation and {model_name} needs                      {:.1} GB; retry in a moment (loading it on the CPU instead would not                      finish within the request timeout)",
-                    hot as f64 / 1e9
-                ));
+                state
+                    .evict_to_make_room(
+                        model_name,
+                        hot,
+                        0,
+                        crate::api::handlers::model_manager::Incoming::Media { steps: None, hot },
+                    )
+                    .await;
             }
         }
         // A headroom check is not a RESERVATION: between the check above and the upload
@@ -477,6 +470,7 @@ pub(crate) async fn ensure_image_model_loaded_reporting(
         // on purpose - that step can wait on a busy resident, and holding the admission
         // lock through the wait would block the very loader it is waiting for.
         let _admission = crate::inference::place::vram_manager::load_admission().await;
+        let started = std::time::Instant::now();
         let load_result: Result<(), LoadErr> = crate::inference::place::recover::retry_on_oom(
             model_name,
             || {
@@ -508,20 +502,30 @@ pub(crate) async fn ensure_image_model_loaded_reporting(
             crate::inference::place::recover::oom_message,
             crate::inference::place::ladder::release_pools,
             || std::future::ready(0),
-            |_, oom| async move {
+            |_, _| async move {
                 state.image_engine.unload().await;
-                let room = crate::inference::place::vram_manager::ensure_gpu_headroom_within(
-                    "image",
-                    hot,
-                    0,
-                    crate::api::handlers::ROOM_WAIT,
-                )
-                .await;
-                (room == Headroom::Busy).then(|| Err(oom.into()))
+                let room =
+                    crate::inference::place::vram_manager::gpu_headroom("image", hot, 0).await;
+                if room == Headroom::Busy {
+                    state
+                        .evict_to_make_room(
+                            model_name,
+                            hot,
+                            0,
+                            crate::api::handlers::model_manager::Incoming::Media {
+                                steps: None,
+                                hot,
+                            },
+                        )
+                        .await;
+                }
+                None
             },
         )
         .await;
         load_result.map_err(|e| format!("load image model: {e}"))?;
+        // The load time a choice between waiting and a plan around busy work reads.
+        crate::distributed::rate_meter::record_load(model_name, started.elapsed().as_secs_f64());
     } else {
         // ALREADY RESIDENT: the pressure protocol above only runs on the load path,
         // so a generation against a warm image model never checked whether some

@@ -673,6 +673,56 @@ pub(crate) fn request_tokens(
         .or_else(|| (expected > 0).then_some(expected as f64))
 }
 
+/// The model a load makes room for, as the choice against a resident model reads it.
+pub(crate) enum Incoming<'a> {
+    /// A language model loaded with `config`, whose request may write `max_tokens`.
+    Language {
+        config: &'a crate::inference::engine::llm_engine::InferenceConfig,
+        max_tokens: Option<u64>,
+    },
+    /// A media model whose request runs `steps` steps and whose hot component and the work
+    /// beside it take `hot` bytes of one card.
+    Media { steps: Option<u64>, hot: u64 },
+}
+
+/// `resident`, the figures of a resident model, with those of the incoming media model
+/// `incoming_id`: the steps its request runs, its load, and the rates `kept`, its jobs,
+/// measured.
+///
+/// Its rate in full is the rate of its jobs on plans with no block on the host.
+/// Its rate beside the resident model is the rate of its jobs on plans with blocks on the
+/// host: `hot` bytes do not fit the cards as they are.
+/// A rate not measured stays unknown.
+fn media_figures(
+    incoming_id: &str,
+    kept: &crate::inference::engine::llm_engine::Kept,
+    steps: Option<u64>,
+    hot: u64,
+    resident: ShareInputs,
+) -> ShareInputs {
+    let cards = crate::inference::place::room::card_rooms_for(incoming_id);
+    let demand = crate::inference::place::ladder::Demand {
+        block_bytes: hot,
+        ..Default::default()
+    };
+    let on_cards = hot <= crate::inference::place::room::room_for(&demand, &cards);
+    let shares_card = cards
+        .iter()
+        .any(|card| crate::inference::engine::llm_engine::requests_on(Some(card.index)).1 > 0);
+    ShareInputs {
+        tokens_b: request_tokens(steps, kept.mean_answer_tokens(), 0),
+        load_b: load_secs(incoming_id),
+        rate_b: kept.measured_where(|p| p.host_bytes == 0),
+        rate_b_beside: match on_cards {
+            true => kept.measured_where(|p| p.host_bytes == 0),
+            false => kept.measured_where(|p| p.host_bytes > 0),
+        },
+        beside_on_cards: on_cards,
+        shares_card,
+        ..resident
+    }
+}
+
 /// `resident`, the figures of a resident model, with those of the incoming model `incoming_id`
 /// loaded with `config`: what its earlier loads and answers measured, the plan it would build
 /// now beside the resident models, and the plan in full it would build once `given_back`, the
@@ -682,11 +732,17 @@ pub(crate) fn request_tokens(
 /// never stands for it.
 async fn incoming_figures(
     incoming_id: &str,
-    config: &crate::inference::engine::llm_engine::InferenceConfig,
+    incoming: &Incoming<'_>,
     resident: ShareInputs,
     given_back: Vec<(usize, u64)>,
-    max_tokens: Option<u64>,
 ) -> ShareInputs {
+    let (config, max_tokens) = match incoming {
+        Incoming::Language { config, max_tokens } => (*config, *max_tokens),
+        Incoming::Media { steps, hot } => {
+            let kept = crate::inference::engine::llm_engine::Pace::of_model(incoming_id).kept();
+            return media_figures(incoming_id, &kept, *steps, *hot, resident);
+        }
+    };
     let kept = crate::inference::engine::llm_engine::Pace::load(incoming_id).unwrap_or_default();
     let tokens_b = request_tokens(
         max_tokens,
@@ -1813,6 +1869,48 @@ impl APIServer {
         self.residents().release_resident(kind).await
     }
 
+    /// Makes room on the cards for `hot` bytes of the media model `model` with `reserve` free
+    /// beside them, and returns whether a card has it.
+    ///
+    /// Idle residents of other engines are reclaimed first.
+    /// When busy models still hold the room, the choice every model makes against them decides
+    /// whether the load waits for them or is placed around them.
+    pub(crate) async fn media_room(
+        &self,
+        caller: &'static str,
+        model: &str,
+        hot: u64,
+        reserve: u64,
+    ) -> bool {
+        use crate::inference::place::vram_manager::{ensure_gpu_headroom, gpu_headroom, Headroom};
+        match gpu_headroom(caller, hot, reserve).await {
+            Headroom::Ready => true,
+            Headroom::NoGpu | Headroom::Spills => false,
+            Headroom::Busy => {
+                let incoming = Incoming::Media {
+                    steps: None,
+                    hot: hot.saturating_add(reserve),
+                };
+                self.evict_to_make_room(model, hot, reserve, incoming).await;
+                ensure_gpu_headroom(caller, hot, reserve).await
+            }
+        }
+    }
+
+    /// The media model other than `incoming_id` and those in `waited` whose job runs now and
+    /// counts its steps.
+    fn busy_media(
+        &self,
+        incoming_id: &str,
+        waited: &std::collections::HashSet<String>,
+    ) -> Option<String> {
+        self.media_jobs()
+            .into_iter()
+            .map(|job| job.model)
+            .filter(|m| m != incoming_id && !waited.contains(m))
+            .find(|m| crate::inference::engine::llm_engine::Pace::of_model(m).busy())
+    }
+
     /// Release `kind`'s resident IF `model_id` names it. `Ok(false)` = not this engine's.
     async fn release_named(&self, kind: ResidentEngine, model_id: &str) -> Result<bool, ApiError> {
         let loaded = self.holding(kind, model_id).await;
@@ -1934,7 +2032,7 @@ impl APIServer {
     /// Each choice logs one line with its estimated times.
     /// A model serving a request is never unloaded under it.
     /// When only busy models are left, [`choose_share`] weighs the least recently used one
-    /// against the incoming model, whose `config` gives the plan it would build beside it:
+    /// against the incoming model, whose figures `incoming` gives:
     /// wait for its end and unload it, place the incoming model around it now, or wait for
     /// its end and keep it.
     /// A model still busy after its wait stays, and the incoming model is placed around it.
@@ -1943,14 +2041,14 @@ impl APIServer {
     ///
     /// `per_card` is what the load keeps free on each card it uses beyond the weights: the
     /// KV cache, workspaces and staging the loader reserves.
-    /// `max_tokens` is what the request that asks for the incoming model may write.
+    /// `incoming` gives what the incoming model is: a language model and what its request may
+    /// write, or a media model and the steps its request runs.
     pub(crate) async fn evict_to_make_room(
         &self,
         incoming_id: &str,
         need: u64,
         per_card: u64,
-        config: &crate::inference::engine::llm_engine::InferenceConfig,
-        max_tokens: Option<u64>,
+        incoming: Incoming<'_>,
     ) {
         if need == 0 {
             info!("⚖️  {incoming_id}: the size of its weights is not known, no model gives way");
@@ -2019,6 +2117,51 @@ impl APIServer {
                             (e.model_id.clone(), e.copies(), pace, figures)
                         })
                 };
+                if busy.is_none() {
+                    if let Some(id) = self.busy_media(incoming_id, &waited) {
+                        let pace = crate::inference::engine::llm_engine::Pace::of_model(&id);
+                        let figures = ShareInputs {
+                            end_a: pace.expected_end_secs(),
+                            load_a: load_secs(&id),
+                            rate_a: pace.decode_tok_s(),
+                            rate_a_beside: pace.beside_tok_s(),
+                            gap_a: pace.mean_gap_secs(),
+                            ..ShareInputs::default()
+                        };
+                        let inputs =
+                            incoming_figures(incoming_id, &incoming, figures, pace.held()).await;
+                        let choice = choose_share(&inputs);
+                        let [wait_evict, beside, wait] = choice.costs.map(seconds);
+                        info!(
+                            "⚖️  {incoming_id} beside busy {id}: wait and evict {wait_evict}, \
+                             run beside {beside}, wait {wait}: {}",
+                            choice.choice.label()
+                        );
+                        if choice.choice == Share::Beside {
+                            info!("⚖️  {incoming_id} is placed around {id}, both run at once");
+                            return;
+                        }
+                        info!(
+                            "⚖️  {id} is busy, expected to end in {}: {incoming_id} waits for it",
+                            seconds(pace.expected_end_secs())
+                        );
+                        let started = std::time::Instant::now();
+                        // The wait lasts as long as the job runs; a client that leaves drops it.
+                        pace.until_idle().await;
+                        info!(
+                            "⚖️  {id} ended after {:.1} s",
+                            started.elapsed().as_secs_f64()
+                        );
+                        if choice.choice == Share::Wait {
+                            return;
+                        }
+                        if let Err(e) = self.unload_model(&id).await {
+                            info!("⚖️  {id} did not unload: {e:?}");
+                        }
+                        waited.insert(id);
+                        continue;
+                    }
+                }
                 let Some((id, copies, pace, figures)) = busy else {
                     let engines = self.engines.read().await;
                     if engines
@@ -2030,8 +2173,7 @@ impl APIServer {
                     return;
                 };
                 let given_back = held_by(&copies);
-                let inputs =
-                    incoming_figures(incoming_id, config, figures, given_back, max_tokens).await;
+                let inputs = incoming_figures(incoming_id, &incoming, figures, given_back).await;
                 let choice = choose_share(&inputs);
                 let [wait_evict, beside, wait] = choice.costs.map(seconds);
                 info!(
@@ -2073,8 +2215,7 @@ impl APIServer {
             let Some((figures, given_back)) = resident else {
                 continue;
             };
-            let inputs =
-                incoming_figures(incoming_id, config, figures, given_back, max_tokens).await;
+            let inputs = incoming_figures(incoming_id, &incoming, figures, given_back).await;
             let choice = choose_share(&inputs);
             let evict = choice.choice == Share::WaitEvict;
             info!(
@@ -3264,6 +3405,66 @@ mod tests {
         });
         assert_eq!(choice.choice, Share::WaitEvict);
         assert_eq!(choice.costs, [None; 3]);
+    }
+
+    /// A media model weighed against a busy model reads the rates its renders measured: in full
+    /// on plans with no host block, around the busy model on plans with host blocks.
+    /// Until a render around a busy model was measured, it waits and evicts.
+    /// It runs around the busy model when that ends sooner, and waits when the busy model ends
+    /// first.
+    #[test]
+    fn a_media_model_runs_around_a_busy_model_only_when_that_ends_sooner() {
+        use crate::inference::engine::llm_engine::Pace;
+        use crate::inference::place::decode_time::PlanSignature;
+        let id = "test/media-share";
+        crate::distributed::rate_meter::record_load(id, 1.0);
+        let pace = std::sync::Arc::new(Pace::default());
+        let render = |plan: PlanSignature, gap_ms: u64| {
+            pace.placed(plan, Vec::new());
+            let mut job = pace.steps(Some(2), false);
+            job.step();
+            std::thread::sleep(std::time::Duration::from_millis(gap_ms));
+            job.step();
+        };
+        let busy = |end_a: f64| ShareInputs {
+            end_a: Some(end_a),
+            rate_a: Some(50.0),
+            rate_a_beside: Some(40.0),
+            ..ShareInputs::default()
+        };
+        let weigh = |end_a: f64| {
+            choose_share(&media_figures(
+                id,
+                &pace.kept(),
+                None,
+                u64::MAX,
+                busy(end_a),
+            ))
+        };
+        render(
+            PlanSignature {
+                cards: vec![0],
+                host_bytes: 0,
+            },
+            10,
+        );
+        assert_eq!(
+            weigh(100.0).choice,
+            Share::WaitEvict,
+            "no render around a busy model"
+        );
+        assert_eq!(weigh(100.0).costs[1], None);
+        render(
+            PlanSignature {
+                cards: vec![0],
+                host_bytes: 1 << 30,
+            },
+            100,
+        );
+        let long = weigh(100.0);
+        assert_eq!(long.choice, Share::Beside, "{long:?}");
+        let short = weigh(0.01);
+        assert_eq!(short.choice, Share::WaitEvict, "{short:?}");
     }
 
     /// With both rates measured, B's 11.4 s on the host plan exceed its 0.4 s in full: the idle

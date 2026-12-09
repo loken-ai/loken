@@ -573,7 +573,7 @@ pub(crate) async fn video_generations(
             }
             _media_guard = state.media_lock_for(&model_name, "video").await;
         }
-        crate::inference::place::vram_manager::ensure_gpu_headroom("video", hot, 0).await;
+        state.media_room("video", &model_name, hot, 0).await;
     }
 
     // Streaming (SSE): emit a per-DiT-step progress event, then a final "done" event carrying the
@@ -625,7 +625,7 @@ pub(crate) async fn video_generations(
                 // name however much it knew: minutes of the word "Decoding" and nothing
                 // else. A phase knows its own position; a relay's job is to relay it.
                 let cb = move |phase: &str, done: usize, total: usize| {
-                    record.note(phase, done, total);
+                    record.step(phase, done, total);
                     let _ = tx.blocking_send((phase.to_string(), done, total));
                 };
                 let clips = crate::inference::model::wan::pipeline::render_many_sampled(
@@ -773,7 +773,7 @@ pub(crate) async fn video_generations(
     let res = tokio::task::spawn_blocking(
         move || -> Result<(Vec<u8>, &'static str, usize, usize, usize), String> {
             let _placed = crate::inference::serve::progress::placement::publish(place_fn);
-            let cb = move |phase: &str, done: usize, total: usize| record.note(phase, done, total);
+            let cb = move |phase: &str, done: usize, total: usize| record.step(phase, done, total);
             let clips = crate::inference::model::wan::pipeline::render_many_sampled(
                 &prompt_v,
                 frames,

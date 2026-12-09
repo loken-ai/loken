@@ -2110,7 +2110,7 @@ mod handover_rate;
 mod kept_memory;
 mod loading;
 mod pace;
-pub(crate) use pace::Pace;
+pub(crate) use pace::{Kept, Pace, Stepped};
 mod placement;
 #[cfg(test)]
 pub(crate) use placement::planned_now;

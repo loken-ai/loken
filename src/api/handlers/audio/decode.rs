@@ -761,7 +761,12 @@ pub(crate) async fn audio_generations(
         {
             return relayed;
         }
-        crate::inference::place::vram_manager::ensure_gpu_headroom("music", hot, 2 << 30).await;
+        let model = body
+            .0
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or(DEFAULT_SOUND_MODEL);
+        _state.media_room("music", model, hot, 2 << 30).await;
     }
 
     let b = body.0;
@@ -995,7 +1000,7 @@ pub(crate) async fn audio_generations(
             // A weight reader that sees the token stops a load nobody waits for.
             let _stop = crate::inference::serve::cancel::scoped::publish(&cancel_load);
             let cb = move |phase: &str, step: usize, total: usize| {
-                record.note(phase, step, total);
+                record.step(phase, step, total);
                 let _ = tx.blocking_send((phase.to_string(), step, total));
                 cancel_m.bail()
             };
@@ -1116,7 +1121,7 @@ pub(crate) async fn audio_generations(
                 sao_init_s.as_ref().map(|(pcm, lvl)| (pcm.as_slice(), *lvl)),
                 narrows,
                 |phase: &str, step, total| {
-                    record.note(phase, step, total);
+                    record.step(phase, step, total);
                     let _ = tx.blocking_send((phase.to_string(), step, total));
                     cancel_s.bail()
                 },
@@ -1260,7 +1265,7 @@ pub(crate) async fn audio_generations(
             );
             let _placed = crate::inference::serve::progress::placement::publish(place_fn);
             let cb = move |phase: &str, step: usize, total: usize| {
-                record.note(phase, step, total);
+                record.step(phase, step, total);
                 Ok(())
             };
             crate::inference::model::acestep::music::render_with_progress(
@@ -1946,12 +1951,9 @@ pub(crate) async fn audio_speech(
         {
             return relayed;
         }
-        crate::inference::place::vram_manager::ensure_gpu_headroom(
-            "tts",
-            demand,
-            catalogue::WHOLE_LOAD_RESERVE,
-        )
-        .await;
+        state
+            .media_room("tts", wanted, demand, catalogue::WHOLE_LOAD_RESERVE)
+            .await;
     }
     let _job = state.media_note(requested_model.as_deref().unwrap_or("speech"), "speech");
 

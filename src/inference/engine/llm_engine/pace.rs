@@ -12,6 +12,8 @@ pub struct Pace {
     state: Mutex<State>,
     /// For automatic saving: the model id of this pace.
     model_id: Mutex<Option<String>>,
+    /// Wakes the waits for the end of the requests, at each end.
+    ended: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -306,8 +308,33 @@ impl Pace {
             );
         }
         drop(s);
+        self.ended.notify_waiters();
         // Save pace measures after request ends, if a model_id is set.
         self.save_if_loaded();
+    }
+
+    /// Whether a request runs.
+    pub fn busy(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .running
+            .is_empty()
+    }
+
+    /// Returns once no request runs.
+    pub async fn until_idle(&self) {
+        loop {
+            // Armed before the check, so an end between the check and the wait is not missed.
+            let ended = self.ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if !self.busy() {
+                return;
+            }
+            ended.await;
+        }
     }
 
     /// Save pace measures if a model_id is set.
@@ -372,6 +399,36 @@ impl Drop for Followed {
     }
 }
 
+/// A job followed step by step, as a media render reports its steps: each step counts as a
+/// token.
+/// The job ends when it is dropped.
+pub struct Stepped {
+    watched: Watched,
+}
+
+impl Stepped {
+    /// Notes one more step of the job.
+    pub fn step(&mut self) {
+        self.watched.pace.token(self.watched.id);
+        let now = std::time::Instant::now();
+        self.watched.first.get_or_insert(now);
+        self.watched.last = Some(now);
+    }
+
+    /// Notes that the job runs `steps` steps in all.
+    pub fn runs(&self, steps: u64) {
+        let mut s = self
+            .watched
+            .pace
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(running) = s.running.get_mut(&self.watched.id) {
+            running.max_tokens = Some(steps);
+        }
+    }
+}
+
 impl Pace {
     /// Follows a request answered whole, whose tokens come at its end.
     ///
@@ -383,6 +440,20 @@ impl Pace {
             id: self.begin(max_tokens),
             decode_secs: None,
             beside,
+        }
+    }
+
+    /// Follows a job whose steps come one at a time, `steps` in all when known.
+    /// If `beside` is true, the stats will be recorded as beside stats.
+    pub fn steps(self: &Arc<Self>, steps: Option<u64>, beside: bool) -> Stepped {
+        Stepped {
+            watched: Watched {
+                pace: self.clone(),
+                id: self.begin(steps),
+                first: None,
+                last: None,
+                beside,
+            },
         }
     }
 
@@ -455,6 +526,19 @@ impl Kept {
     /// Mean tokens per answer, `None` before an answer finished.
     pub fn mean_answer_tokens(&self) -> Option<f64> {
         (self.answers > 0).then(|| self.answer_tokens as f64 / self.answers as f64)
+    }
+
+    /// The rate measured on the plans `on` accepts together, `None` before a request ran alone
+    /// on one of them.
+    pub fn measured_where(&self, on: impl Fn(&PlanSignature) -> bool) -> Option<f64> {
+        let (decoded, secs) = self
+            .plans
+            .iter()
+            .filter(|r| on(&r.plan))
+            .fold((0u64, 0.0f64), |(n, t), r| {
+                (n + r.decoded, t + r.decode_secs)
+            });
+        (decoded > 0 && secs > 0.0).then(|| decoded as f64 / secs)
     }
 
     /// The decode rate measured on `plan`, `None` before an answer ran alone on it.
@@ -594,6 +678,32 @@ impl Pace {
             path,
             serde_json::to_string_pretty(&map).ok().unwrap_or_default(),
         );
+    }
+}
+
+/// The pace of each model an engine without a pace of its own runs, by model id.
+static MODEL_PACES: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Arc<Pace>>>> =
+    std::sync::OnceLock::new();
+
+impl Pace {
+    /// The pace of `model_id` for an engine that keeps none of its own, as a media engine.
+    ///
+    /// The first use restores what earlier runs measured and saved.
+    /// Every later use returns the same pace.
+    pub fn of_model(model_id: &str) -> Arc<Pace> {
+        let paces = MODEL_PACES.get_or_init(Default::default);
+        let mut paces = paces.lock().unwrap_or_else(|e| e.into_inner());
+        paces
+            .entry(model_id.to_string())
+            .or_insert_with(|| {
+                let pace = Pace::default();
+                if let Some(kept) = Pace::load(model_id) {
+                    pace.restore(&kept);
+                }
+                pace.set_model_id(Some(model_id.to_string()));
+                Arc::new(pace)
+            })
+            .clone()
     }
 }
 
@@ -865,6 +975,28 @@ mod tests {
         assert_eq!(pace.mean_answer_tokens(), Some(11.0));
         assert_eq!(pace.decode_tok_s(), Some(10.0));
         assert_eq!(pace.expected_end_secs(), Some(0.0));
+    }
+
+    /// A job followed by its steps gives its rate in steps per second and, while it runs, the
+    /// time its steps left take.
+    #[test]
+    fn a_stepped_job_gives_its_rate_and_its_end() {
+        let pace = Arc::new(Pace::default());
+        let mut job = pace.steps(Some(4), false);
+        job.step();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        job.step();
+        drop(job);
+        let rate = pace.decode_tok_s().expect("2 steps give a rate");
+        assert!(rate > 0.0 && rate <= 50.0, "{rate}");
+        assert_eq!(pace.mean_answer_tokens(), Some(2.0));
+        let mut job = pace.steps(None, false);
+        job.runs(6);
+        job.step();
+        let end = pace
+            .expected_end_secs()
+            .expect("a known rate and 5 steps left");
+        assert!((end - 5.0 / rate).abs() < 1e-9, "{end}");
     }
 
     #[tokio::test]
