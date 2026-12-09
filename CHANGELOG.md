@@ -64,6 +64,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Placement: leave the room other engines hold when a media model loads.
 - Images: keep the exact fp8 weights of Boogu at the reference fidelity.
 - Images: keep room for Boogu's largest weight at any image size.
+- State cache: store a long state with one block in host memory at a time.
 
 ## [0.6.0] - 2026-12-05
 

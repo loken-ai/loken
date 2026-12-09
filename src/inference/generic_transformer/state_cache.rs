@@ -419,10 +419,10 @@ fn memory_for_write(point_bytes: u64) -> u64 {
     point_bytes.saturating_mul(3)
 }
 
-/// The host memory a copy of blocks whose rows take `block_bytes` as f32 takes: the rows read and
-/// their encoded form.
-fn memory_for_blocks(block_bytes: u64) -> u64 {
-    block_bytes.saturating_mul(2)
+/// The host memory a copy of `blocks` blocks whose rows take `block_bytes` as f32 takes: the rows
+/// read and 1 block encoded at a time.
+fn memory_for_blocks(block_bytes: u64, blocks: usize) -> u64 {
+    block_bytes.saturating_add(block_bytes.div_ceil(blocks.max(1) as u64))
 }
 
 fn dtype_code(d: DType) -> Result<u8> {
@@ -1202,23 +1202,22 @@ struct LayerBlockRows {
 }
 
 impl BlockRows {
-    /// Each block of the range, encoded, in order.
-    pub(crate) fn encode(&self, layout: &Layout) -> Vec<Vec<u8>> {
-        (0..self.blocks.len())
-            .map(|i| {
-                let rows: Vec<(&[f32], &[f32])> = self
-                    .layers
-                    .iter()
-                    .map(|l| {
-                        (
-                            &l.a[i * l.a_width..(i + 1) * l.a_width],
-                            &l.b[i * l.b_width..(i + 1) * l.b_width],
-                        )
-                    })
-                    .collect();
-                encode_block(&rows, layout)
+    /// Block `i` of the range, encoded; `None` past the range.
+    pub(crate) fn encode_one(&self, i: usize, layout: &Layout) -> Option<Vec<u8>> {
+        if i >= self.blocks.len() {
+            return None;
+        }
+        let rows: Vec<(&[f32], &[f32])> = self
+            .layers
+            .iter()
+            .map(|l| {
+                (
+                    &l.a[i * l.a_width..(i + 1) * l.a_width],
+                    &l.b[i * l.b_width..(i + 1) * l.b_width],
+                )
             })
-            .collect()
+            .collect();
+        Some(encode_block(&rows, layout))
     }
 }
 
@@ -1780,11 +1779,14 @@ impl GenericHeteroTransformer {
         blocks: std::ops::Range<usize>,
         layout: &Layout,
     ) -> Result<Vec<Vec<u8>>> {
-        Ok(self.block_rows(blocks, layout)?.encode(layout))
+        let rows = self.block_rows(blocks, layout)?;
+        Ok((0..rows.blocks.len())
+            .filter_map(|i| rows.encode_one(i, layout))
+            .collect())
     }
 
     /// The rows of the blocks `blocks`, copied from the model, to be encoded by
-    /// [`BlockRows::encode`].
+    /// [`BlockRows::encode_one`].
     ///
     /// Each layer's rows of all the blocks are read from its cache once.
     pub(crate) fn block_rows(
@@ -3083,7 +3085,7 @@ impl HybridStateCache {
         }
         // The copy of the blocks' rows takes host memory beside the model.
         if !self.store.is_in_memory() {
-            let need = memory_for_blocks(block_bytes);
+            let need = memory_for_blocks(block_bytes, nblocks.saturating_sub(first));
             if need > host_spill_budget_bytes() {
                 // The sleeping models' images give way first.
                 give_way_host_ram(need - host_spill_budget_bytes());
@@ -3140,10 +3142,9 @@ impl HybridStateCache {
         let manifests = m.manifest_bytes * (grid.len() as u64 + 1);
         std::thread::spawn(move || {
             ticket.run(|| {
-                let blocks = rows.encode(&this.layout);
-                drop(rows);
                 // On disk, the states that least deserve the room give it back before the write.
-                let write = blocks.iter().map(|b| b.len() as u64).sum::<u64>() + manifests;
+                // The blocks' f32 bytes stand for their encoded bytes.
+                let write = block_bytes + manifests;
                 if !this.store.is_in_memory() && !this.store.make_room(write) {
                     let why = format!(
                         "a {} MB write does not fit the store's {} MB",
@@ -3159,7 +3160,16 @@ impl HybridStateCache {
                     .into_iter()
                     .chain(std::iter::once(end))
                     .map(|p| (p.pos, encode_manifest(&identity, &this.layout, &p)));
-                put_points(&this.store, &keys, g, first, &blocks, points);
+                // Each block is encoded when the store writes it.
+                put_points(
+                    &this.store,
+                    &keys,
+                    g,
+                    first,
+                    |i| rows.encode_one(i, &this.layout),
+                    points,
+                );
+                drop(rows);
                 drop(held);
             })
         });
@@ -3177,7 +3187,7 @@ fn tokens_hash(tokens: &[u32]) -> u64 {
 
 /// Puts each of `points`, a position and its manifest in ascending positions, as a state of the
 /// sequence `keys` hashes in blocks of `g` tokens.
-/// `blocks` holds the bytes of the blocks from `first` on.
+/// `block` gives the bytes of block `first + i` for `i`, `None` past the blocks copied.
 /// A block before `first` that is not on disk stops every point that needs it, with one log line.
 /// The points before it stay stored.
 /// Returns the points stored.
@@ -3186,7 +3196,7 @@ fn put_points(
     keys: &PrefixKeys,
     g: usize,
     first: usize,
-    blocks: &[Vec<u8>],
+    block: impl Fn(usize) -> Option<Vec<u8>>,
     points: impl IntoIterator<Item = (usize, Vec<u8>)>,
 ) -> usize {
     let mut lost: Option<usize> = None;
@@ -3199,8 +3209,8 @@ fn put_points(
         }
         let mut gone = None;
         let put = store.put(keys, pos, &manifest, nblocks, |b| {
-            match b.checked_sub(first).and_then(|i| blocks.get(i)) {
-                Some(bytes) => bytes.clone(),
+            match b.checked_sub(first).and_then(&block) {
+                Some(bytes) => bytes,
                 None => {
                     gone = Some(b);
                     Vec::new()
@@ -3301,7 +3311,10 @@ mod put_points_tests {
         store.put(&keys, 8, b"m", 1, |_| vec![1u8; 10]).unwrap();
         let blocks = vec![vec![2u8; 10]; 4];
         let points = [12, 16, 24, 40].map(|pos| (pos, b"m".to_vec()));
-        assert_eq!(super::put_points(&store, &keys, 8, 2, &blocks, points), 1);
+        assert_eq!(
+            super::put_points(&store, &keys, 8, 2, |i| blocks.get(i).cloned(), points),
+            1
+        );
         let lens: Vec<usize> = store.candidates(&keys, 48).iter().map(|e| e.len).collect();
         assert_eq!(lens, vec![12, 8]);
         assert_eq!(store.block_count(), 1);
