@@ -1421,14 +1421,17 @@ mod tests {
                 img = layer.forward(&img, (&img_i.0, &img_i.1), &temb).unwrap();
                 dump(&format!("noise_refiner.{i}_sigma{tag}"), &img);
             }
+            // Each block runs on the device the route placed it on, its inputs moved there.
+            let on = |t: &NT, d: &Device| t.to_device(d).unwrap();
             for (i, layer) in model.double_stream_layers.iter().enumerate() {
+                let d = &layer.device;
                 let (ni, nt) = layer
                     .forward(
-                        &img,
-                        &text,
-                        (&joint_i.0, &joint_i.1),
-                        (&img_i.0, &img_i.1),
-                        &temb,
+                        &on(&img, d),
+                        &on(&text, d),
+                        (&on(&joint_i.0, d), &on(&joint_i.1, d)),
+                        (&on(&img_i.0, d), &on(&img_i.1, d)),
+                        &on(&temb, d),
                     )
                     .unwrap();
                 img = ni;
@@ -1437,12 +1440,17 @@ mod tests {
             }
             let mut hidden = NT::cat(&[&text, &img], 0).unwrap();
             for (i, layer) in model.single_stream_layers.iter().enumerate() {
+                let d = &layer.device;
                 hidden = layer
-                    .forward(&hidden, (&joint_i.0, &joint_i.1), &temb)
+                    .forward(
+                        &on(&hidden, d),
+                        (&on(&joint_i.0, d), &on(&joint_i.1, d)),
+                        &on(&temb, d),
+                    )
                     .unwrap();
                 dump(&format!("single.{i}_sigma{tag}"), &hidden);
             }
-            let hidden = model.norm_out.forward(&hidden, &temb).unwrap();
+            let hidden = model.norm_out.forward(&on(&hidden, &idev), &temb).unwrap();
             dump(&format!("norm_out_sigma{tag}"), &hidden);
             println!("stage dump complete for sigma={sigma}");
         }
