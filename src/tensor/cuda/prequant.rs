@@ -47,6 +47,9 @@ pub fn take(ptr: usize, k: usize) -> Option<CudaSlice<u8>> {
 }
 
 /// Drops the row kept for the buffer at `ptr`: the buffer is changing hands.
+///
+/// Only the HIP allocator hands buffers on.
+#[cfg(feature = "rocm")]
 pub(crate) fn forget(ptr: usize) {
     let dropped = {
         let mut t = table();
