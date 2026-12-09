@@ -161,13 +161,13 @@ for bin in lokend loken; do
 done
 cp LICENSE-MIT LICENSE-APACHE NOTICE.md "$STAGE/$NAME/"
 
-archs="$(grep -o 'code=sm_[0-9][0-9]*a\?' build.rs | sed 's/code=//' | sort -u | tr '\n' ' ')"
+archs="$(grep -o 'code=sm_[0-9][0-9]*a\?' crates/loken-kernels/build.rs | sed 's/code=//' | sort -u | tr '\n' ' ')"
 cuda_version="$(sed -n 's/.*"cuda" *: *{[^}]*"version" *: *"\([^"]*\)".*/\1/p' "$CUDA_PATH/version.json" 2>/dev/null | head -1)"
 [ -n "$cuda_version" ] || cuda_version="$("$CUDA_PATH/bin/nvcc" --version | sed -n 's/.*release \([0-9.]*\).*/\1/p')"
 features="${FEATURES:-$crate_defaults}"
 rocm_line="none (built without rocm)"
 if [ -n "$with_rocm" ]; then
-    rocm_archs="${LOKEN_ROCM_ARCHS:-$(sed -n '/^const ROCM_ARCHS/,/^];/p' build.rs | grep -o '"gfx[0-9a-z]*"' | tr -d '"' | tr '\n' ' ')}"
+    rocm_archs="${LOKEN_ROCM_ARCHS:-$(sed -n '/^const ROCM_ARCHS/,/^];/p' crates/loken-kernels/build.rs | grep -o '"gfx[0-9a-z]*"' | tr -d '"' | tr '\n' ' ')}"
     rocm_line="$rocm_version, targets $rocm_archs; the target needs the ROCm runtime (libamdhip64, hipRTC, hipBLAS) for AMD cards"
 fi
 cat > "$STAGE/$NAME/BUILD-INFO" <<EOF
