@@ -236,7 +236,7 @@ resolver = "2"
 
 # The one version of every package of the workspace.
 [workspace.package]
-version = "0.6.1"
+version = "0.6.2"
 
 # The microbenches: `cargo bench --features cuda,microbench --bench microbench -- <name>`.
 # Their own command line, so no harness runs them, and only with the feature that compiles the
