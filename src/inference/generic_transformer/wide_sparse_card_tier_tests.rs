@@ -328,10 +328,12 @@ fn card_format_file(path: &Path) {
 
 /// The generic model of the card-format file with the cards keeping the experts a room of
 /// `experts` experts gives, on card 0.
+///
+/// An expert of the room counts the bytes it takes on card 0, as the plan counts them.
 #[cfg(feature = "gpu")]
 fn with_card_experts(path: &Path, experts: u64) -> GenericHeteroTransformer {
     let mut model = generic_of(open_mapped(path).unwrap());
-    let (_, bytes) = expert_facts(&model, 0);
+    let bytes = card_expert_bytes(&mut model, &[0]);
     model.set_wide_card_rooms(vec![(0, experts * bytes)]);
     let plan = model
         .plan_wide_experts(VariantChoice::Plan)
