@@ -116,23 +116,42 @@ pub fn load_state_dict(path: &str, dev: &Device) -> Result<HashMap<String, NT>> 
 /// dequantized on the fly at matmul time; the optional bias `[out]` stays dense. `forward`:
 /// `x @ w + b`.
 enum QLinear {
-    Quant { qm: QKernelMatMul, b: Option<NT> },
+    Quant {
+        qm: QKernelMatMul,
+        b: Option<NT>,
+    },
+    /// A weight held as its stored values, in F16, whose scale the product's output takes.
+    /// Each product reads it in F32, a copy made for that product alone.
+    Held {
+        w: NT,
+        scale: f32,
+        b: Option<NT>,
+    },
 }
 
 impl QLinear {
     /// Load `<prefix>.weight` as a Q8_0 QKernelMatMul (stored `[out, in]`) + optional dense `<prefix>.bias`.
     fn load(vb: &QVarBuilder, dev: &Device, prefix: &str) -> Result<Self> {
-        let qm = vb.qmatmul_auto(&format!("{prefix}.weight"), dev)?;
+        let weight = format!("{prefix}.weight");
         let b = if vb.contains(&format!("{prefix}.bias")) {
             Some(vb.get_f32_auto_on(&format!("{prefix}.bias"), dev)?)
         } else {
             None
         };
-        Ok(QLinear::Quant { qm, b })
+        Ok(match vb.output_scale(&weight) {
+            Some(scale) => QLinear::Held {
+                w: vb.get_held_on(&weight, dev)?,
+                scale,
+                b,
+            },
+            None => QLinear::Quant {
+                qm: vb.qmatmul_auto(&weight, dev)?,
+                b,
+            },
+        })
     }
 
     fn forward(&self, x: &NT) -> Result<NT> {
-        let QLinear::Quant { qm, b } = self;
         let dims = x.shape().dims().to_vec();
         let k = *dims.last().unwrap();
         let rows: usize = dims[..dims.len() - 1].iter().product();
@@ -143,14 +162,15 @@ impl QLinear {
         // decode-width (rows<=5) routes through MMVQ (int32 accumulation, correct + fast); wider
         // rows dequant the weight on-device and run one cuBLAS F32 GEMM. On CPU, an exact dense
         // F32 matmul.
-        let y = if x2.device().is_cuda() {
-            if rows <= 5 {
-                qm.forward(&x2)?
-            } else {
-                qm.forward_dequant_gpu(&x2)?
-            }
-        } else {
-            qm.forward_dequant_f32(&x2)?
+        let (y, b) = match self {
+            QLinear::Quant { qm, b } if x2.device().is_cuda() && rows <= 5 => (qm.forward(&x2)?, b),
+            QLinear::Quant { qm, b } if x2.device().is_cuda() => (qm.forward_dequant_gpu(&x2)?, b),
+            QLinear::Quant { qm, b } => (qm.forward_dequant_f32(&x2)?, b),
+            QLinear::Held { w, scale, b } => (
+                x2.matmul_t(&w.to_dtype(crate::tensor::DType::F32)?)?
+                    .affine(*scale, 0.0)?,
+                b,
+            ),
         };
         let out = y.shape().dims()[1];
         let y = match b {
@@ -846,26 +866,38 @@ impl BooguTransformer2DModel {
     /// device the plan assigns. Embedders + refiners + norm_out sit on the input (block-0) device;
     /// they are small and this keeps the multi-stream plumbing simple.
     pub fn load(path: &str, plan: &HeteroPlan) -> Result<Self> {
-        Self::load_cancellable(path, plan, None)
+        Self::load_cancellable(path, plan, true, None)
     }
 
     /// [`Self::load`] with cooperative cancellation: checked per tensor during the fp8 decode
     /// and per block during assembly, so an abandoned load stops in seconds.
+    /// A load that does not narrow holds the weights as stored: see
+    /// [`crate::inference::load::fp8_scaled::load_qvarbuilder_as_stored_cancellable`].
     pub fn load_cancellable(
         path: &str,
         plan: &HeteroPlan,
+        narrows: bool,
         cancel: Option<&crate::inference::serve::cancel::CancelToken>,
     ) -> Result<Self> {
         let shapes = crate::inference::load::shapes::Shapes::read(&[path])?.canonical();
         let cfg = Config::default().with_depths_of(&shapes);
         // SAFETY: `load_qvarbuilder` copies every tensor out of the mmap before returning.
         let vb = unsafe {
-            crate::inference::load::fp8_scaled::load_qvarbuilder_cancellable(
-                &[path],
-                GgmlDType::Q8_0,
-                &Device::Cpu,
-                cancel,
-            )
+            match narrows {
+                true => crate::inference::load::fp8_scaled::load_qvarbuilder_cancellable(
+                    &[path],
+                    GgmlDType::Q8_0,
+                    &Device::Cpu,
+                    cancel,
+                ),
+                false => {
+                    crate::inference::load::fp8_scaled::load_qvarbuilder_as_stored_cancellable(
+                        &[path],
+                        &Device::Cpu,
+                        cancel,
+                    )
+                }
+            }
         }?;
         // The plan distributes the main block stack: double (0..n_double) then single (n_double..).
         let n_double = cfg.num_double_stream_layers;
@@ -1239,7 +1271,13 @@ mod tests {
             pixels_of_latent(width),
             pixels_of_latent(height),
         );
-        load_dit(&path, geom, None).expect("load boogu DiT")
+        load_dit(
+            &path,
+            geom,
+            crate::inference::engine::llm_engine::Fidelity::Reference.narrows(),
+            None,
+        )
+        .expect("load boogu DiT")
     }
 
     // Reference-diff harness: run the SAME fixed inputs as the official torch implementation
@@ -1281,7 +1319,17 @@ mod tests {
             let tag = format!("{sigma}").replace('.', "p");
             let bytes: Vec<u8> = v.iter().flat_map(|z| z.to_le_bytes()).collect();
             std::fs::write(out_dir.join(format!("rust_out_sigma{tag}.f32")), bytes).unwrap();
-            println!("sigma={sigma}: mean={mean:.5} std={std:.5} -> rust_out_sigma{tag}.f32");
+            let want = read_f32(&format!("ref_out_sigma{tag}.f32"));
+            let diff: f32 = v
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>();
+            let norm: f32 = want.iter().map(|b| b * b).sum::<f32>();
+            let rel = (diff / norm).sqrt();
+            println!(
+                "sigma={sigma}: mean={mean:.5} std={std:.5} rel-L2 against the reference {rel:.3e}"
+            );
         }
     }
 

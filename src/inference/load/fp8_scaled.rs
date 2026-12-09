@@ -81,7 +81,7 @@
 //! print(list(json.load(open(p,'rb').read ...)))"` on the safetensors header)
 //! and diff the key set against what `Flux::new` / the DiT loader fetch.
 
-use crate::tensor::quantized::{GgmlDType, QVarBuilder};
+use crate::tensor::quantized::{GgmlDType, QHostTensor, QVarBuilder};
 use crate::tensor::safetensors_io::SafeTensorsLoader;
 use crate::tensor::{DType, Device, Result, Tensor};
 
@@ -385,6 +385,91 @@ pub unsafe fn load_qvarbuilder_cancellable<P: AsRef<std::path::Path>>(
     QVarBuilder::from_named_tensors(tensors, weight_dtype, device)
 }
 
+/// Loads an fp8-scaled checkpoint into a [`QVarBuilder`] that holds the values it stores.
+///
+/// An fp8 matrix is held in F16 and its `weight_scale` is kept for its product's output.
+/// Every other tensor is held in F32.
+/// Nothing is written beside the checkpoint.
+///
+/// # Safety
+/// Same contract as [`load_qvarbuilder`].
+pub unsafe fn load_qvarbuilder_as_stored_cancellable<P: AsRef<std::path::Path>>(
+    paths: &[P],
+    device: &Device,
+    cancel: Option<&crate::inference::serve::cancel::CancelToken>,
+) -> Result<QVarBuilder> {
+    use rayon::prelude::*;
+    let loader = unsafe { SafeTensorsLoader::multi(paths) }?;
+    let mut names: Vec<String> = loader.names().into_iter().map(|s| s.to_string()).collect();
+    names.sort();
+    let counted = FanOutCount::new(names.iter().filter(|n| !n.ends_with(SCALE_SUFFIX)).count());
+    // Each tensor is held as soon as it is decoded.
+    // MEMORY: bounded by the held checkpoint and 1 decoded tensor a worker.
+    let held = names
+        .par_iter()
+        .filter(|raw| !raw.ends_with(SCALE_SUFFIX))
+        .map(
+            |raw| -> Result<(String, std::sync::Arc<QHostTensor>, Option<f32>)> {
+                if let Some(c) = cancel {
+                    c.bail()?;
+                }
+                let (values, scale) = stored_tensor(&loader, raw)?;
+                let tensor = QVarBuilder::held_as_stored(&values, scale.is_some())?;
+                counted.tick();
+                Ok((
+                    canonical_name(raw).to_string(),
+                    std::sync::Arc::new(tensor),
+                    scale,
+                ))
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(c) = cancel {
+        c.bail()?;
+    }
+    let scales: std::collections::HashMap<String, f32> = held
+        .iter()
+        .filter_map(|(name, t, scale)| {
+            scale
+                .filter(|_| t.dims.len() == 2)
+                .map(|s| (name.clone(), s))
+        })
+        .collect();
+    tracing::info!(
+        "safetensors bridge: {} fp8 projections held as stored, in f16",
+        scales.len()
+    );
+    let tensors = held.into_iter().map(|(name, t, _)| (name, t)).collect();
+    Ok(QVarBuilder::from_held(tensors, scales, device))
+}
+
+/// Tensor `raw` of an fp8-scaled checkpoint as its values and the scale its product takes.
+///
+/// An fp8 tensor gives its decoded values and its `weight_scale`, unfolded.
+/// Any other tensor gives its values with its scale folded in, and no scale.
+fn stored_tensor(loader: &SafeTensorsLoader, raw: &str) -> Result<(Tensor, Option<f32>)> {
+    let fp8 = loader
+        .stored_format(raw)
+        .is_some_and(|(form, width)| width == 1 && form.starts_with("f8"));
+    let scale = scale_name_of(raw)
+        .filter(|name| fp8 && loader.contains(name))
+        .map(|name| -> Result<Option<f32>> {
+            Ok(loader
+                .load(&name)?
+                .to_dtype(DType::F32)?
+                .to_vec_f32()
+                .first()
+                .copied())
+        })
+        .transpose()?
+        .flatten();
+    let values = match scale {
+        Some(_) => loader.load(raw)?.to_dtype(DType::F32)?,
+        None => load_folded(loader, raw)?,
+    };
+    Ok((values, scale))
+}
+
 /// Whether a tensor of `dims` is held in `weight_dtype`: a matrix whose rows tile in its blocks.
 ///
 /// Every other tensor is held in F32.
@@ -596,6 +681,62 @@ mod tests {
             Some("img_in.weight_scale")
         );
         assert_eq!(scale_name_of("img_in.bias"), None);
+    }
+
+    /// A load as stored holds an fp8 matrix in F16 with its exact values, and its scale apart.
+    /// Its product times the scale is the product of the folded weight.
+    /// A tensor stored otherwise is held in F32.
+    #[test]
+    fn an_fp8_matrix_is_held_as_stored_with_its_scale_apart() {
+        // e4m3 bytes of 1.0, 2.0, 0.5 and -1.0, as in the test below.
+        let weight_bytes: [u8; 4] = [0x38, 0x40, 0x30, 0xB8];
+        let scale_bytes = 2.0f32.to_le_bytes();
+        let bias_bytes: Vec<u8> = [half::bf16::from_f32(0.25), half::bf16::from_f32(-4.0)]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let tensors = vec![
+            (
+                "model.diffusion_model.img_in.weight".to_string(),
+                TensorView::new(Dtype::F8_E4M3, vec![2, 2], &weight_bytes).unwrap(),
+            ),
+            (
+                "model.diffusion_model.img_in.weight_scale".to_string(),
+                TensorView::new(Dtype::F32, vec![], &scale_bytes).unwrap(),
+            ),
+            (
+                "model.diffusion_model.img_in.bias".to_string(),
+                TensorView::new(Dtype::BF16, vec![2], &bias_bytes).unwrap(),
+            ),
+        ];
+        let dir = crate::test_dir("fp8_as_stored_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.safetensors");
+        safetensors::serialize_to_file(tensors, None, &path).unwrap();
+        let vb = unsafe { load_qvarbuilder_as_stored_cancellable(&[&path], &Device::Cpu, None) }
+            .unwrap();
+        assert_eq!(vb.output_scale("img_in.weight"), Some(2.0));
+        assert_eq!(vb.output_scale("img_in.bias"), None);
+        let qm = vb.qmatmul_auto("img_in.weight", &Device::Cpu).unwrap();
+        assert_eq!(qm.dtype(), GgmlDType::F16);
+        let x = Tensor::from_vec_f32(vec![1.0, 0.0, 0.0, 1.0], vec![2, 2]).unwrap();
+        // The identity reads the held values back: the stored ones, unscaled.
+        assert_eq!(
+            qm.forward_dequant_f32(&x).unwrap().to_vec_f32(),
+            vec![1.0, 0.5, 2.0, -1.0]
+        );
+        let x = Tensor::from_vec_f32(vec![1.0, 1.0], vec![1, 2]).unwrap();
+        let y = qm
+            .forward_dequant_f32(&x)
+            .unwrap()
+            .affine(2.0, 0.0)
+            .unwrap();
+        assert_eq!(y.to_vec_f32(), vec![6.0, -1.0]);
+        assert_eq!(
+            vb.get_f32(2, "img_in.bias").unwrap().to_vec_f32(),
+            vec![0.25, -4.0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// End-to-end proof on a synthesized fp8-scaled fixture: fp8 e4m3 decode +

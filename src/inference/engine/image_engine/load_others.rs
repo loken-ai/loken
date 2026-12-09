@@ -25,6 +25,7 @@ impl ImageEngine {
         } = req;
         let free_before_load = crate::inference::place::vram_manager::free_total();
         let model_state = self.model_state.clone();
+        let narrows = self.fidelity.narrows();
         let result = tokio::task::spawn_blocking(move || -> AnyResult<()> {
             let stage = LoadStage::new("Boogu", progress_tx);
             let send = |msg: &str| stage.say(msg);
@@ -38,6 +39,7 @@ impl ImageEngine {
                 &hf_models_dir,
                 &primary,
                 geom,
+                narrows,
                 cancel.as_ref(),
             )?;
             let mut guard = model_state.blocking_lock();

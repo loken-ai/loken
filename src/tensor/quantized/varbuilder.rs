@@ -19,6 +19,8 @@ pub struct QVarBuilder {
 
 struct QvbInner {
     tensors: HashMap<String, std::sync::Arc<QHostTensor>>,
+    /// The scale a weight's product takes on its output, for a weight held as its stored values.
+    out_scales: HashMap<String, f32>,
 }
 
 impl QVarBuilder {
@@ -79,7 +81,10 @@ impl QVarBuilder {
             tensors.insert(name, std::sync::Arc::new(qt));
         }
         Ok(Self {
-            inner: std::sync::Arc::new(QvbInner { tensors }),
+            inner: std::sync::Arc::new(QvbInner {
+                tensors,
+                out_scales: HashMap::new(),
+            }),
             prefix: Prefix::root(),
             device: device.clone(),
         })
@@ -141,10 +146,55 @@ impl QVarBuilder {
             )
             .collect::<Result<HashMap<_, _>>>()?;
         Ok(Self {
-            inner: std::sync::Arc::new(QvbInner { tensors: map }),
+            inner: std::sync::Arc::new(QvbInner {
+                tensors: map,
+                out_scales: HashMap::new(),
+            }),
             prefix: Prefix::root(),
             device: device.clone(),
         })
+    }
+
+    /// `t` held as its stored values: in F16 for a 2-D weight whose product takes a scale on its
+    /// output, which holds every fp8 value exactly, else in F32.
+    pub fn held_as_stored(t: &crate::tensor::Tensor, scaled: bool) -> Result<QHostTensor> {
+        let dims = t.dims().to_vec();
+        // MEMORY: bounded by 1 tensor: the one given.
+        let f32s: Vec<f32> = t
+            .to_dtype(crate::tensor::DType::F32)?
+            .flatten_all()?
+            .to_device(&crate::tensor::Device::Cpu)?
+            .to_vec1::<f32>()?;
+        let dtype = if scaled && dims.len() == 2 {
+            GgmlDType::F16
+        } else {
+            GgmlDType::F32
+        };
+        let bytes = crate::tensor::quant_cpu::from_float_bytes(dtype, &f32s)?;
+        QHostTensor::from_bytes(&bytes, dtype, dims)
+    }
+
+    /// Builds from tensors already held, with the scale each 2-D weight's product takes on its
+    /// output: see [`Self::output_scale`].
+    pub fn from_held(
+        tensors: HashMap<String, std::sync::Arc<QHostTensor>>,
+        out_scales: HashMap<String, f32>,
+        device: &crate::tensor::Device,
+    ) -> Self {
+        Self {
+            inner: std::sync::Arc::new(QvbInner {
+                tensors,
+                out_scales,
+            }),
+            prefix: Prefix::root(),
+            device: device.clone(),
+        }
+    }
+
+    /// The scale the product of weight `{prefix}.{name}` takes on its output: `None` for a weight
+    /// whose values hold it already.
+    pub fn output_scale(&self, name: &str) -> Option<f32> {
+        self.inner.out_scales.get(&self.full(name)).copied()
     }
 
     /// Build from already-quantized GGUF-shaped entries (the fallback when a sidecar cache
@@ -160,7 +210,10 @@ impl QVarBuilder {
             map.insert(e.name, std::sync::Arc::new(qht));
         }
         Ok(Self {
-            inner: std::sync::Arc::new(QvbInner { tensors: map }),
+            inner: std::sync::Arc::new(QvbInner {
+                tensors: map,
+                out_scales: HashMap::new(),
+            }),
             prefix: Prefix::root(),
             device: device.clone(),
         })
@@ -322,6 +375,26 @@ impl QVarBuilder {
     /// Like `get_f32_auto`, but lands the dense tensor on `device` instead of the builder's default
     /// device. Needed for per-block hetero placement: a block's norms/biases/embedders must follow
     /// the (possibly different) device its matmuls (`qmatmul_auto(.., device)`) were placed on.
+    /// Weight `{prefix}.{name}` on `device` in the float format it is held in, for a weight held
+    /// as its stored values: see [`Self::from_held`].
+    pub fn get_held_on(
+        &self,
+        name: &str,
+        device: &crate::tensor::Device,
+    ) -> Result<crate::tensor::Tensor> {
+        let qt = self.fetch(name)?;
+        let dtype = match qt.dtype {
+            GgmlDType::F16 => crate::tensor::DType::F16,
+            _ => crate::tensor::DType::F32,
+        };
+        // MEMORY: bounded by 1 weight: the entry asked for.
+        // CONVERSION: a held entry goes to the card in the dtype it is stored in, read through F32.
+        let data = qt.dequantize_f32()?;
+        crate::tensor::Tensor::from_vec_f32(data, qt.dims.clone())?
+            .to_dtype(dtype)?
+            .to_device(device)
+    }
+
     pub fn get_f32_auto_on(
         &self,
         name: &str,

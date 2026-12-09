@@ -173,6 +173,7 @@ pub fn pixels_of_latent(latent: usize) -> usize {
 pub fn load_dit(
     dit_path: &std::path::Path,
     geom: crate::inference::place::runtime_demand::RequestGeometry,
+    narrows: bool,
     cancel: Option<&crate::inference::serve::cancel::CancelToken>,
 ) -> AnyResult<BooguTransformer2DModel> {
     let gpu_reserve = runtime_headroom_bytes(geom.width, geom.height);
@@ -182,7 +183,9 @@ pub fn load_dit(
         geom.height,
         gpu_reserve as f64 / 1e9
     );
-    let dit_sz = std::fs::metadata(dit_path).map(|m| m.len()).unwrap_or(0);
+    // Held as stored, each value takes twice the bytes the file stores it in.
+    let held_per_stored = if narrows { 1 } else { 2 };
+    let dit_sz = std::fs::metadata(dit_path).map_or(0, |m| m.len() * held_per_stored);
     // The plan distributes the main stack, double-stream then single-stream blocks. Undivided
     // on the fastest GPU that fits (hot path); OOM-fallback cascade -> split -> CPU (never OOM).
     let dit_blocks = crate::inference::load::shapes::Shapes::read(&[dit_path])
@@ -199,7 +202,7 @@ pub fn load_dit(
         "Boogu DiT",
         cancel,
         |plan| {
-            BooguTransformer2DModel::load_cancellable(&dit_path_str, plan, cancel)
+            BooguTransformer2DModel::load_cancellable(&dit_path_str, plan, narrows, cancel)
                 .map_err(|e| anyhow!("{e}"))
         },
     )
@@ -212,6 +215,7 @@ pub fn load(
     hf_models_dir: &str,
     primary: &Device,
     geom: crate::inference::place::runtime_demand::RequestGeometry,
+    narrows: bool,
     cancel: Option<&crate::inference::serve::cancel::CancelToken>,
 ) -> AnyResult<BooguModelState> {
     let base = std::path::Path::new(hf_models_dir);
@@ -241,7 +245,7 @@ pub fn load(
     // cards offer once the DiT is resident.
     let _ = primary; // placement comes from the plan, not the caller's hint
     let gpu_reserve = runtime_headroom_bytes(geom.width, geom.height);
-    let dit = load_dit(&dit_path, geom, cancel)?;
+    let dit = load_dit(&dit_path, geom, narrows, cancel)?;
 
     let enc_sz = std::fs::metadata(&enc_path).map(|m| m.len()).unwrap_or(0);
     // One-shot encoder: best-fit remaining device (undivided on the fastest GPU that still fits,
@@ -448,6 +452,7 @@ mod tests {
             &hf,
             &dev,
             crate::inference::place::runtime_demand::RequestGeometry::new(512, 512),
+            crate::inference::engine::llm_engine::Fidelity::default().narrows(),
             None,
         )
         .expect("load boogu");
