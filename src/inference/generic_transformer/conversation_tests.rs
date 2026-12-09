@@ -1097,3 +1097,30 @@ fn a_short_request_between_turns_leaves_the_conversation_in_its_tier_on_a_card()
         side_request_between_turns(Some(0), tier);
     }
 }
+
+/// With a state cache, a turn read from the start keeps the state at its boundary in the cache,
+/// and the next turn read by another copy of the model resumes from it.
+#[test]
+fn a_turn_read_through_the_state_cache_keeps_its_boundary() {
+    use super::state_cache_tests::{attach, open_store, wait_for_len};
+    let f = Fixture::new("conv-cache-boundary");
+    let store = open_store(&f.store_dir());
+    let mut writer = f.model();
+    attach(&mut writer, &store, b"boundary");
+    let mut writer = GenericBackend(writer);
+    let first = prompt(200);
+    let (_, read_first) = read(&mut writer, &first, 150);
+    assert_eq!(read_first, 200, "a first turn is read whole");
+    wait_for_len(&store, 150);
+
+    let mut reader = f.model();
+    attach(&mut reader, &store, b"boundary");
+    let mut reader = GenericBackend(reader);
+    let second = next_turn(&first, 150, 40, 3);
+    let (logits, read_second) = read(&mut reader, &second, 180);
+    assert_eq!(
+        read_second, 40,
+        "the second turn reads only its 40 new tokens"
+    );
+    assert_close(&logits, &cold(&f, &second, &[150, 180]));
+}

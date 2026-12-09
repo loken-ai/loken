@@ -2174,6 +2174,9 @@ impl GenericBackend {
                         // bytes are known.
                         let mut c = c;
                         let mut head = self.measures_rows_first(prompt.len() - from, c);
+                        // The pass stops at the boundary once, and the state there joins the
+                        // grid: the prompt of the conversation's next turn begins with it.
+                        let mut stop_at = boundary.filter(|&b| b > from);
                         let e = loop {
                             if !head {
                                 self.reserve_prompt_cache(prompt.len())?;
@@ -2182,6 +2185,7 @@ impl GenericBackend {
                                 true => from + c,
                                 false => prompt.len(),
                             };
+                            let end = stop_at.map_or(end, |b| end.min(b));
                             let stride = cache.stride(c, prompt.len() - from);
                             let pass = self.0.prefill_with_grid_into(
                                 &prompt[..end],
@@ -2194,6 +2198,16 @@ impl GenericBackend {
                             match pass {
                                 Ok(logits) if end == prompt.len() => return Ok(logits),
                                 Ok(_) => {
+                                    if stop_at == Some(end) {
+                                        stop_at = None;
+                                        match self.0.capture_point(end, cache.layout()) {
+                                            Ok(p) => grid.push(p),
+                                            Err(e) => tracing::info!(
+                                                "state cache prefill: the state at the boundary \
+                                                 {end} is not kept ({e})"
+                                            ),
+                                        }
+                                    }
                                     from = end;
                                     head = false;
                                     self.reserve_prompt_cache(prompt.len())?;

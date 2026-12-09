@@ -65,6 +65,7 @@ All notable changes to loken. The format follows [Keep a Changelog](https://keep
 - Images: keep the exact fp8 weights of Boogu at the reference fidelity.
 - Images: keep room for Boogu's largest weight at any image size.
 - State cache: store a long state with one block in host memory at a time.
+- State cache: keep the state where a conversation's next turn begins.
 
 ## [0.6.0] - 2026-12-05
 
