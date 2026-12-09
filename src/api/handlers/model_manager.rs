@@ -2045,17 +2045,13 @@ impl APIServer {
                 }
                 info!("⚖️  {id} is busy, expected to end in {pace}: {incoming_id} waits for it");
                 let started = std::time::Instant::now();
-                // The wait is bounded as a request's wait at its gate is.
-                let ended = tokio::time::timeout(super::GATE_WAIT, async {
-                    for copy in &copies {
-                        copy.until_no_request().await;
-                    }
-                })
-                .await
-                .is_ok();
+                // The request waits as long as the model's requests run; a client that leaves
+                // drops the wait.
+                for copy in &copies {
+                    copy.until_no_request().await;
+                }
                 info!(
-                    "⚖️  {id} {} after {:.1} s",
-                    if ended { "ended" } else { "still runs" },
+                    "⚖️  {id} ended after {:.1} s",
                     started.elapsed().as_secs_f64()
                 );
                 if choice.choice == Share::Wait {
@@ -2616,7 +2612,7 @@ mod tests {
                 crate::api::gate::Priority::Interactive,
                 "b".to_string(),
                 "/test",
-                Duration::from_secs(1),
+                Some(Duration::from_secs(1)),
             )
             .await
             .unwrap();

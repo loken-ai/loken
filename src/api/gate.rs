@@ -162,9 +162,10 @@ impl RequestGate {
         })
     }
 
-    /// Like [`acquire_with_info`] but gives up after `wait`: returns `None` so the
-    /// caller can answer 503 "busy" instead of queueing forever behind a wedged
-    /// generation. On timeout the waiter is removed under the lock; the race where
+    /// Takes a permit, waiting for it in priority order.
+    /// With `wait`, gives up after it and returns `None`; without, waits until the permit comes.
+    /// A request whose client leaves drops this future, and the gate skips its waiter.
+    /// On timeout the waiter is removed under the lock; the race where
     /// the permit was already transferred to us (release popped our waiter and the
     /// send landed just as the deadline fired) is handled by draining the channel
     /// and handing the permit onward - no slot is ever leaked.
@@ -173,7 +174,7 @@ impl RequestGate {
         priority: Priority,
         model: String,
         endpoint: &'static str,
-        wait: std::time::Duration,
+        wait: Option<std::time::Duration>,
     ) -> Option<RequestGuard> {
         let req_id = self.req_id_counter.fetch_add(1, Ordering::Relaxed);
         let queued_at_ms = now_unix_ms();
@@ -223,11 +224,16 @@ impl RequestGate {
             }
         };
         if let Some(mut rx) = rx_opt {
-            let sleep = tokio::time::sleep(wait);
-            tokio::pin!(sleep);
-            let timed_out = tokio::select! {
-                _ = &mut rx => false,
-                _ = &mut sleep => true,
+            let timed_out = match wait {
+                Some(wait) => {
+                    let sleep = tokio::time::sleep(wait);
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        _ = &mut rx => false,
+                        _ = &mut sleep => true,
+                    }
+                }
+                None => (&mut rx).await.is_err(),
             };
             if timed_out {
                 let mut g = self.state.lock().await;
@@ -246,7 +252,7 @@ impl RequestGate {
                 tracing::warn!(
                     "RequestGate: TIMEOUT req_id={} after {:?} (endpoint={endpoint})",
                     req_id,
-                    wait
+                    wait.unwrap_or_default()
                 );
                 return None;
             }
@@ -452,7 +458,7 @@ mod tests {
                 Priority::Interactive,
                 "m".into(),
                 "/test",
-                std::time::Duration::from_secs(1),
+                Some(std::time::Duration::from_secs(1)),
             )
             .await
             .unwrap();
@@ -607,7 +613,7 @@ mod tests {
             priority,
             String::new(),
             "test",
-            std::time::Duration::from_secs(30),
+            Some(std::time::Duration::from_secs(30)),
         )
         .await
         .expect("the gate should admit within 30s in a test")
@@ -684,6 +690,31 @@ mod tests {
         assert_eq!(order.lock().unwrap().clone(), vec![0, 1, 2, 3, 4]);
     }
 
+    /// Without a bound, a request waits as long as the work ahead of it runs, and takes the
+    /// permit when that work ends.
+    #[tokio::test]
+    async fn a_request_without_a_bound_waits_for_the_work_ahead() {
+        let gate = RequestGate::new(1);
+        let held = acquire(&gate, Priority::Interactive).await;
+        let waiter = {
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                gate.acquire_with_info_timeout(Priority::Interactive, String::new(), "test", None)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !waiter.is_finished(),
+            "the request waits behind the work ahead"
+        );
+        drop(held);
+        assert!(
+            waiter.await.unwrap().is_some(),
+            "the request takes the permit when the work ends"
+        );
+    }
+
     /// One gate reads as itself; 2 gates read as the sum of their counts and requests.
     #[tokio::test]
     async fn the_figures_of_several_gates_add_up() {
@@ -695,7 +726,7 @@ mod tests {
                     Priority::Interactive,
                     model,
                     "/test",
-                    std::time::Duration::from_secs(1),
+                    Some(std::time::Duration::from_secs(1)),
                 )
                 .await
                 .unwrap()

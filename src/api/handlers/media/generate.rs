@@ -446,7 +446,7 @@ pub(crate) async fn ensure_image_model_loaded_reporting(
             "image",
             hot,
             0,
-            crate::api::handlers::GATE_WAIT,
+            crate::api::handlers::ROOM_WAIT,
         )
         .await
         {
@@ -514,7 +514,7 @@ pub(crate) async fn ensure_image_model_loaded_reporting(
                     "image",
                     hot,
                     0,
-                    crate::api::handlers::GATE_WAIT,
+                    crate::api::handlers::ROOM_WAIT,
                 )
                 .await;
                 (room == Headroom::Busy).then(|| Err(oom.into()))

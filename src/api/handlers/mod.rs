@@ -4095,11 +4095,12 @@ pub(crate) fn non_chat_pipeline_component(hf_models_dir: &str, model_name: &str)
 // Error Types
 // ============================================================================
 
-/// How long a request may wait for its turn, at the inference slot or for card room,
-/// before the server answers 503 instead of queueing forever behind a wedged generation.
-pub(crate) const GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long an image request waits for card room taken by other work, before its plan takes
+/// the host.
+pub(crate) const ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Acquire the request gate with a bounded wait; `Err(ApiError::Busy)` (-> 503) on timeout.
+/// Acquires the request gate: the request waits for its turn as long as its client stays.
+/// `Err(ApiError::Busy)` (-> 503) only when the gate lost the request's place.
 async fn acquire_gate(
     state: &APIServer,
     priority: crate::api::gate::Priority,
@@ -4117,15 +4118,12 @@ async fn acquire_gate(
     };
     let (gate, copies) = own.unwrap_or_else(|| (state.request_gate.clone(), Vec::new()));
     match gate
-        .acquire_with_info_timeout(priority, model, endpoint, GATE_WAIT)
+        .acquire_with_info_timeout(priority, model, endpoint, None)
         .await
     {
         Some(guard) => Ok(guard),
         None => Err(ApiError::Busy(
-            format!(
-                "no inference slot became available within {}s ({endpoint}); retry later",
-                GATE_WAIT.as_secs()
-            ),
+            format!("the request lost its place in the queue ({endpoint}); retry later"),
             retry_after(
                 model_manager::expected_end_of(&copies),
                 gate.retry_after_secs().await,
